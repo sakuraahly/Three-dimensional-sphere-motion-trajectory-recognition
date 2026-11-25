@@ -202,7 +202,10 @@ class JunkDialog(tk.Toplevel):
         if btn is None:
             return
         try:
-            want = "还原" if self.state() == "zoomed" else "全屏"
+            # 写入点现场翻译：运行期 configure(text=中文) 会覆盖 after_idle
+            # 翻好的英文，且比较也要用译文，否则英文显示 vs 中文 want 永不相等，
+            # 每次 <Configure> 都白写一遍（2026-11-25 渲染审计抓到）。
+            want = i18n.t("还原" if self.state() == "zoomed" else "全屏")
             if str(btn.cget("text")) != want:
                 btn.configure(text=want)
         except (tk.TclError, AttributeError):
@@ -225,11 +228,11 @@ class JunkDialog(tk.Toplevel):
             if self.state() == "zoomed":
                 self.state("normal")
                 self.geometry(self._normal_geometry)
-                self.btn_full.configure(text="全屏")
+                self.btn_full.configure(text=i18n.t("全屏"))
             else:
                 self._normal_geometry = self.geometry()
                 self.state("zoomed")
-                self.btn_full.configure(text="还原")
+                self.btn_full.configure(text=i18n.t("还原"))
         except tk.TclError:
             pass                     # 某些窗口管理器不支持 zoomed，忽略即可
 

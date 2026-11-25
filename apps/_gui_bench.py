@@ -387,7 +387,10 @@ class BenchWindow(tk.Toplevel):
         # 同一个容器里混用 pack 与 grid 会直接抛 TclError。
         section.pack(fill="x", padx=16, pady=(10, 0))
         for step in STEP_SPECS:
-            self.surface.hint(section.content, f"{step.title}　{step.hint}")
+            # 逐段翻再拼：标题/说明各自有整句译文，f"{title}　{hint}" 拼出来的
+            # 整句命不中词典，英文模式下五行全留中文（2026-11-25 审计抓到）。
+            self.surface.hint(section.content,
+                              i18n.t(step.title) + "　" + i18n.t(step.hint))
 
     # ------------------------------------------------------------------ #
     # 状态

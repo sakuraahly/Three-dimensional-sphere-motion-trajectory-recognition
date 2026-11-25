@@ -131,7 +131,10 @@ CAMERA_HINT_BASE = ("「#编号」只用实测采集索引；角色对上不代�
 
 
 def camera_hint_text(note: str) -> str:
-    return CAMERA_HINT_BASE + (note or "")
+    # 先翻 base 再拼 note：整句 CAMERA_HINT_BASE+note 命不中词典（note 是
+    # 变量），dynamic() 的正则模板也够不着，于是英文模式下整行留中文
+    #（2026-11-25 全窗口渲染审计抓到）。base 有整句译文，note 走 dynamic。
+    return i18n.t(CAMERA_HINT_BASE) + (i18n.dynamic(note) if note else "")
 
 
 def enumerate_devices() -> tuple[list, str]:

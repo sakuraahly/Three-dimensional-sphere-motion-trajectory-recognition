@@ -678,7 +678,10 @@ class App(tk.Tk):
             existing.focus_force()
             return existing
         win = factory(self)
-        win.title(title)
+        # 工厂构造完就写标题；这一步晚于 after_idle 的自动翻译，必须用
+        # i18n.t() 现场翻，否则后写的中文会盖掉已翻好的英文标题
+        #（2026-11-25 全窗口审计：会话工作台标题英文模式下仍中文）。
+        win.title(i18n.t(title))
         # 统一归属：窗口关掉时 close_window 按它停自己起的任务。
         # stereo 的 key 是 stereo_parallel / stereo_angled，start 时用这个
         # 全名正好对上 close_window 的 key（不需要再按前缀猜）。

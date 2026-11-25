@@ -140,7 +140,11 @@ TEXT_POSITIONAL = {
     # 自绘控件工厂：这些调用不一定有 text= 关键字，但第一/第二个位置参数
     # 就是标题或说明；漏掉它们时新按钮在 --check 里看不见。
     "CollapsibleSection": (1, 2), "_hint_pack": (1,),
-    "_Button": (1,), "_Step": (1, 2), "button": (1,),
+    "_Button": (1,), "_Step": (1, 2, 3), "button": (1,),
+    # 2026-11-25 全窗口渲染审计抓到的两个新盲区（静态 --check 全绿但界面中文）：
+    # _Step 的第 3 参是整段说明（工作台 ①–⑤）；_param_row 的标题+标签元组
+    # 全是给用户看的参数名（复检参数/采样帧数/容差 px）。
+    "card": (1, 2), "_param_row": (1, 2),
     "Label": (0,), "Button": (0,), "Checkbutton": (0,),
     "Radiobutton": (0,), "LabelFrame": (0,),
     # 翻译函数本身的首参就是界面文案（含 tf 的占位符模板）。不登记这两条，

@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1077 条界面文案。
+扫描到 1088 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1077/1077 条已有译文
+# EN_US: 1088/1088 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nApps currently running that may hold the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -258,6 +258,7 @@ EN_US: dict[str, str] = {
     '分组目录': 'Group directory',
     '分辨率': 'resolution',
     '切换': 'Switch',
+    '列数': 'Columns',
     '删除': 'delete',
     '删除失败': 'Delete failed',
     '删除目录': 'delete directory',
@@ -365,6 +366,7 @@ EN_US: dict[str, str] = {
     '备注（可留空）': 'Remarks (can be left blank)',
     '复制 seeds.json 路径': 'Copy the seeds.json path',
     '复制会话路径': 'Copy session path',
+    '复检参数': 'Verification parameters',
     '复检标定': 'Verify calibration',
     '复检标定（检查装置有没有被碰动）': 'Recheck calibration (check whether the device has been touched)',
     '外参方法': 'external reference method',
@@ -389,6 +391,7 @@ EN_US: dict[str, str] = {
     '实时（相机）': 'Live (camera)',
     '实测 {angle:.1f}°': 'measured {angle:.1f}°',
     '实际模式探测返回了 0x0，未填入': 'Actual mode detection returned 0x0, not filled in',
+    '容差 px': 'Tolerance px',
     '宽': 'Width',
     '宽高要一起填；都留空 = 按标定记录的采集档。双路建议 1920×1080（2560 双开会让一路掉线）': 'Width and height should be filled in together; leave both blank = the capture file is recorded according to the calibration. Dual-camera recommended: 1920×1080 (dual-camera 2560 will cause one camera to be disconnected)',
     '导出': 'Export',
@@ -408,6 +411,7 @@ EN_US: dict[str, str] = {
     '尚无标定': 'no calibration yet',
     '就绪': 'ready',
     '就绪：': 'Ready: ',
+    '尺寸': 'Size',
     '尺寸与半径': 'Dimensions and radii',
     '尺寸门自动阶梯怎么找': 'How to find automatic ladder for size door',
     '尺寸门自动阶梯：按 4 档上限逐档试探找最大候选；留空像素门限就走它，物理直径不控制尺寸门。': 'Size-gate auto ladder: probes 4 upper limits to find the largest candidate; leaving the pixel threshold empty uses it. The physical diameter does not control the size gate.',
@@ -547,6 +551,7 @@ EN_US: dict[str, str] = {
     '打开离线视频': 'Open offline video',
     '执行双目标定（需要两台相机 + 打印棋盘格）': 'Perform dual target targeting (requires two cameras + printed checkerboard)',
     '扫描失败': 'Scan failed',
+    '批大小': 'Batch size',
     '批次已永久删除。': 'The batch has been permanently deleted.',
     '找不到标定文件': 'Calibration file not found',
     '找不到的位置：{text}': 'Missing locations: {text}',
@@ -693,6 +698,7 @@ EN_US: dict[str, str] = {
     '检测方法': 'Detection method',
     '检测方法、颜色预设：\n  实时摄像头 / 离线视频 / 双目会话都用。\n\n摄像头编号：仅实时摄像头。\n球直径：仅单目三维估计；双目深度来自标定。\n预测视野：仅单目预测；双目预测已关闭。\n焦距 fx：仅单目测距；双目用标定内参。\n启用三维估计：仅单目；双目始终输出三维。': 'Detection method, color preset:\n  Live camera/offline video/binocular conversation are all used.\n\nCamera number: Live cameras only.\nBall diameter: only monocular three-dimensional estimation; binocular depth comes from calibration.\nPrediction field of view: Monocular prediction only; binocular prediction is turned off.\nFocal length fx: Only monocular distance measurement; binocular calibration intrinsics are used.\nEnable 3D estimation: monocular only; binocular always outputs 3D.',
     '棋盘内角点': 'Board inner corners',
+    '棋盘（内角点）': 'Chessboard (inner corners)',
     '模式': 'model',
     '模式记为 angled': 'mode recorded as angled',
     '模式说明': 'Mode description',
@@ -892,6 +898,7 @@ EN_US: dict[str, str] = {
     '自定义：检测方法直接取注册表里的实现；换一种球就换一个方法。': 'Custom: use the detector implementation from the registry directly; change the method when you change the ball.',
     '至少选一个导出类别。': 'Select at least one export category.',
     '虚拟(不绑定)': 'Virtual (not bound)',
+    '行数': 'Rows',
     '装置档案': 'Rig profiles',
     '装置档案 · 管理当前装置': 'Device files · Manage current device',
     '装置档案声明「{pm}」，标定文件却记为「{cm}」—— 这很可能是别套装置的标定，请给当前装置重新标定': "Rig profile says {pm} but the calibration says {cm} - this is likely another rig's calibration. Recalibrate the current rig",
@@ -910,6 +917,7 @@ EN_US: dict[str, str] = {
     '视频按当前三维点的 frame 号取同一帧，左右切开分别显示。\n\n如果提示「视频只有 N 帧，当前要点第 M 帧」，那是 **annotated.mp4 不完整**（生成中断或被覆盖），不是解码器的问题。原始录像还在的话重跑一次离线流程就能补上。': 'The video takes the same frame according to the frame number of the current three-dimensional point, and displays it separately on the left and right sides.\n\nIf it prompts "The video only has N frames, the current focus is the Mth frame", it means that **annotated.mp4 is incomplete** (generated interrupted or overwritten), and it is not a problem with the decoder. If the original video is still there, you can make it up by running the offline process again.',
     '视频面板：两格时间和帧号': 'Video panel: two frames of time and frame number',
     '计算并保存': 'Calculate and save',
+    '训练参数': 'Training parameters',
     '记录已存，但未应用：标定按原始画面（--skip-fov）、录制不裁剪。要应用请勾上面的开关。': 'The record has been saved but not applied: the calibration is based on the original image (--skip-fov) and the recording is not cropped. To apply please check the switch above.',
     '设为主相机': 'Set as main camera',
     '设为右': 'Set as right',
@@ -931,11 +939,13 @@ EN_US: dict[str, str] = {
     '跑离线双目': 'Run offline binocular',
     '路径默认在哪：为什么不再打开“文档”': 'Where is the default path: Why is "Documents" no longer open?',
     '跳过标定（我已完成标定 / 先快速体验）': 'Skip calibration (I have completed the calibration/experience it quickly first)',
+    '轮数': 'Epochs',
     '轴向大板（前后推）': 'Axial large board (move along the optical axis)',
     '载入该帧': 'load the frame',
     '输入 DELETE 确认永久删除：': 'Type DELETE to confirm permanent deletion:',
     '输出': 'output',
     '输出路径': 'Output path',
+    '边长 mm': 'Square size mm',
     '运行中': 'Running',
     '运行中（外部）': 'Running (external)',
     '运行日志': 'Run log',
@@ -1012,6 +1022,7 @@ EN_US: dict[str, str] = {
     '选目录…': 'Select folder…',
     '逗号分隔，留空 = 三种全导（json,yaml,toml）。': 'Comma separated, leave blank = three kinds of total import (json, yaml, toml).',
     '速度': 'speed',
+    '采样帧数': 'Sample frames',
     '采集 #{n}': 'capture #{n}',
     '采集会话失效（不是相机坏）：先把这台 USB 拔插一次，再点「重试这一路」': 'Capture session invalidated (the camera is not broken): unplug and replug this USB device once, then click Retry this feed',
     '采集宽/高/fps 与录制共用：在 ③「采集」卡设置（空 = 自动/标定档）。': 'Capture width/height/fps are shared with recording: set in ③"Capture" card (empty = automatic/calibration file).',

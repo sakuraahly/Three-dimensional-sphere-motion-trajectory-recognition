@@ -478,8 +478,10 @@ def _apply_tree(widget) -> None:
         cols = widget.cget("columns")
     except (tk.TclError, KeyError):
         return
-    if not cols:
-        return
+    # 注意：`show="tree"` 的纯目录树（帮助窗口的分区导航）`columns` 是空串，
+    # 但节点文字就在 #0 上。旧代码 `if not cols: return` 把整棵树跳过了，
+    # 于是英文模式下帮助目录十个节点全是中文（2026-11-25 全窗口渲染审计抓到）。
+    # 空 columns 照样要翻 #0；只有连 #0 heading 都取不到才真退出。
     d = _orig_map(widget)
     for col in ("#0", *[str(c) for c in cols]):
         try:

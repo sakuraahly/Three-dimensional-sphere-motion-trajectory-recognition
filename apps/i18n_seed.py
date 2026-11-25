@@ -1157,6 +1157,19 @@ SEED: dict[str, str] = {
         "Chain input check passed with warnings (see bottom run log for frame quality/count hints)",
     "链式输入自检通过，可以点「开始标定」":
         "Chain input check passed — ready to click Start calibration",
+    # 2026-11-25 全窗口渲染审计抓到的参数标签（_param_row 的标题/标签元组，
+    # 提取器原先漏扫，英文界面仍是中文；i18n_extract 已登记该调用）。
+    "复检参数": "Verification parameters",
+    "采样帧数": "Sample frames",
+    "容差 px": "Tolerance px",
+    "棋盘（内角点）": "Chessboard (inner corners)",
+    "列数": "Columns",
+    "行数": "Rows",
+    "边长 mm": "Square size mm",
+    "训练参数": "Training parameters",
+    "尺寸": "Size",
+    "批大小": "Batch size",
+    "轮数": "Epochs",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是
