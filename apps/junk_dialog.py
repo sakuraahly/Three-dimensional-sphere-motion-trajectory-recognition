@@ -436,7 +436,10 @@ class JunkDialog(tk.Toplevel):
     def _clean_picked(self) -> None:
         chosen = [i for i in self.plan.items if i.key in self._picked]
         if not chosen:
-            self.lbl_note.configure(text="先勾选要清理的项", foreground=WARN)
+            # 运行期写入点现场翻译：这条提示由按钮触发、发生在 after_idle
+            # 自动 apply 之后，写中文会一直留在英文界面（2026-11-25 操作审计）。
+            self.lbl_note.configure(text=i18n.t("先勾选要清理的项"),
+                                    foreground=WARN)
             return
         self._execute(chosen, title="清理选中项")
 

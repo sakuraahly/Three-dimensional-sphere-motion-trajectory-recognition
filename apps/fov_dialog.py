@@ -245,25 +245,28 @@ class FovDialog(tk.Toplevel):
         """从当前装置配的那份标定里读 meta.fov。"""
         prof = self._profile()
         if prof is None or not self._profile_name():
-            self.status.configure(text="先选一个装置档案", foreground=WARN)
+            self.status.configure(text=i18n.t("先选一个装置档案"),
+                                  foreground=WARN)
             return
         json_path = _fov_store.calibration_json_path(
             self.app.state._stereo_calib_path())
         payload = _fov_store.fov_payload_from_calibration(json_path)
         if payload is None:
+            # 运行期按钮触发：骨架用 tf 翻，文件名是用户数据不翻。
             self.status.configure(
-                text=f"{json_path.name} 里没有 FOV 记录（旧标定 / --skip-fov / "
-                     f"估计降级成 null）。改用「从会话量一次…」。",
+                text=i18n.tf("{name} 里没有 FOV 记录（旧标定 / --skip-fov / "
+                             "估计降级成 null）。改用「从会话量一次…」。",
+                             name=json_path.name),
                 foreground=WARN)
             return
         try:
             _fov_store.save_to_profile(prof, payload)
         except profiles.ProfileError as exc:
-            self.status.configure(text=f"写档案失败：{exc}", foreground=WARN)
+            self.status.configure(text=i18n.tf("写档案失败：{err}", err=exc), foreground=WARN)
             return
         self.app.state.reload()
         self._load()
-        self.status.configure(text=f"已从 {json_path.name} 读入并写进档案",
+        self.status.configure(text=i18n.tf("已从 {name} 读入并写进档案", name=json_path.name),
                              foreground=MUTED)
         if self.on_changed:
             self.on_changed()
@@ -284,7 +287,7 @@ class FovDialog(tk.Toplevel):
         """
         name = self._profile_name()
         if not name:
-            self.status.configure(text="先选一个装置档案", foreground=WARN)
+            self.status.configure(text=i18n.t("先选一个装置档案"), foreground=WARN)
             return
         start = STEREO_ROOT if Path(STEREO_ROOT).is_dir() else ROOT
         picked = filedialog.askdirectory(
@@ -298,12 +301,13 @@ class FovDialog(tk.Toplevel):
         left = pick_left_video(sess)
         if left is None:
             self.status.configure(
-                text=f"{sess.name} 里没有左路视频（left.mkv/.mp4/.avi）—— "
-                     f"这里要的是双目会话目录（data/stereo/<时间戳>）", foreground=WARN)
+                text=i18n.tf("{name} 里没有左路视频（left.mkv/.mp4/.avi）—— "
+                             "这里要的是双目会话目录（data/stereo/<时间戳>）",
+                             name=sess.name), foreground=WARN)
             return
         right = pick_right_video(sess)
         if right is None:
-            self.status.configure(text=f"{sess.name} 里没有右路视频（right.mkv/.mp4/.avi）",
+            self.status.configure(text=i18n.tf("{name} 里没有右路视频（right.mkv/.mp4/.avi）", name=sess.name),
                                   foreground=WARN)
             return
 
@@ -317,8 +321,9 @@ class FovDialog(tk.Toplevel):
             cmd = [sys.executable, str(tool),
                    "--left-video", str(left), "--right-video", str(right),
                    "--frame", "30", "--write-profile", name]
-            note = (f"{sess.name} 没有 FOV 记录，正在用第 30 帧现场量…"
-                    f"（若这段录像已裁剪，会被拒绝而不是给假值）")
+            note = i18n.tf("{name} 没有 FOV 记录，正在用第 30 帧现场量…"
+                       "（若这段录像已裁剪，会被拒绝而不是给假值）",
+                       name=sess.name)
         self.status.configure(text=note, foreground=MUTED)
         self.app.tasks.start(cmd, f"取 FOV（{sess.name}）",
                              on_done=self._on_measured,
@@ -331,7 +336,7 @@ class FovDialog(tk.Toplevel):
         self.app.state.reload()
         self._load()
         if code == 0:
-            self.status.configure(text="取到了，已写进档案", foreground=MUTED)
+            self.status.configure(text=i18n.t("取到了，已写进档案"), foreground=MUTED)
             if self.on_changed:
                 self.on_changed()
         else:
@@ -344,18 +349,18 @@ class FovDialog(tk.Toplevel):
     def _clear(self) -> None:
         prof = self._profile()
         if prof is None or not self._profile_name():
-            self.status.configure(text="先选一个装置档案", foreground=WARN)
+            self.status.configure(text=i18n.t("先选一个装置档案"), foreground=WARN)
             return
         try:
             # 清了记录就不能还开着应用开关：一起置 False。
             profiles.upsert(dataclasses.replace(prof, fov=None, fov_apply=False),
                             replace_existing=True)
         except profiles.ProfileError as exc:
-            self.status.configure(text=f"清除失败：{exc}", foreground=WARN)
+            self.status.configure(text=i18n.tf("清除失败：{err}", err=exc), foreground=WARN)
             return
         self.app.state.reload()
         self._load()
-        self.status.configure(text="已清除；应用开关已一并关闭", foreground=MUTED)
+        self.status.configure(text=i18n.t("已清除；应用开关已一并关闭"), foreground=MUTED)
         if self.on_changed:
             self.on_changed()
 
@@ -375,7 +380,7 @@ class FovDialog(tk.Toplevel):
                             replace_existing=True)
         except profiles.ProfileError as exc:
             self._load()                       # 把勾选框回滚到档案实际值
-            self.status.configure(text=f"写应用开关失败：{exc}", foreground=WARN)
+            self.status.configure(text=i18n.tf("写应用开关失败：{err}", err=exc), foreground=WARN)
             return
         self.app.state.reload()
         self._load()

@@ -522,8 +522,11 @@ class ToolsDialog(tk.Toplevel):
 
     def _refresh_env_status(self) -> None:
         current = _setup_env.read_pointer()
+        # 运行期刷新：用 tf 模板翻"当前："骨架，路径数据是用户数据不翻。
         self._env_status.configure(
-            text="当前：" + (str(current) if current is not None else "未登记（由启动器/安装器决定）"))
+            text=i18n.tf("当前：{path}",
+                         path=str(current) if current is not None
+                         else i18n.t("未登记（由启动器/安装器决定）")))
 
     def _do_env_switch(self) -> None:
         python = self._text(self._env_python)

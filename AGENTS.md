@@ -86,7 +86,7 @@ sphere_tracker/   单目核心库（检测 → 跟踪 → 预测）；discovery.
 calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断
-tests/            回归测试（34 个，改动后必跑）
+tests/            回归测试（35 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -96,7 +96,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 34 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 35 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -401,11 +401,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：34 个回归测试
+## 7. 质量底线：35 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 34 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 35 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -422,9 +422,10 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | ---- | ------ |
 | `selftest_ci_gate.py` | CI 门的自律：显式跳过机制不能被悄悄放宽 |
 | `selftest_gui_budget.py` | GUI 预算自测：防止分窗重做之后又长回"一个窗口装全部" |
+| `selftest_i18n_interactive.py` | **操作级**多语言判据（2026-11-25）：真点按钮、拦弹窗、切下拉、语言来回切 |
 | `selftest_i18n_render.py` | 多语言**渲染级**判据：在 en-US 下真建窗口、注入报错、读控件文本 |
 | `selftest_i18n_windows.py` | 全窗口**渲染级**多语言判据（2026-11-25）：12 个窗口在 en-US 下逐个真建、扫控件文本 |
-| `selftest_installer_runtime.py` | （自动登记：模块无文档串） |
+| `selftest_installer_runtime.py` | 安装程序「内嵌 Python + 解释器选择 + 卸载勾选/停进程」链路的静态判据（CI / 无 GUI 也能跑） |
 | `selftest_localization.py` | 新多语言映射系统（Unity 风格）判据 |
 | `selftest_mono_calib.py` | 单目内参标定自测：合成棋盘回收内参 + **判定真的会红** |
 | `selftest_package.py` | P2 打包层（自包含交付包）自测：目录包往返 / 标定逐字不变 / 三态 / 覆盖语义 |
@@ -441,7 +442,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_config_wiring.py` | 配置接线（每个配置项都必须真的被读） |
 | `selftest_board_corner_order.py` | SB/经典检测器的角点顺序（= `rot180`）+ 标定守卫该盯物理量而非 RMS |
 | `selftest_calib_facts.py` | 真机标定日志口径（拒收分布 / 基线 199.67 mm）+ 不可用不得保存 |
-| `selftest_session_index.py` | 数据管理的**数据层**（**69 个检查点**；其中 45 条是 2026-11-09 枚举收归那一轮的，D/E 追加第 13/14/15 节 +24 条）：集合树（三层嵌套 / 中文名 UTF-8 不转义 / 空目录不消失 / 坏 JSON 不回写成空配置）；**枚举口径 5 条**：① `candidate_session_dirs` == `discover_session_dirs(strict=True)` ② `list_sessions` 同一集合 ③ `recursive=False` 是 `recursive=True` 的**真**子集（临时树 `平行/<ts>` + `实验1/梨子/<ts>`）④ `candidate` 也看得到第 3 层 ⑤ `strict=True` 是 `strict=False` 的真子集；索引可重建（除 `built` 外逐键相同、`root` 不匹配返回 `None`）、sid 稳定（搬进 `parallel/` 不变）与撞车确定性（`same-id` / `same-id~2`）。**第 13 节**：22 份不可再生交付物逐一判「不能删」、`clean_junk` 第三道边界即使被勾推荐档也拒删、普通调试产物仍可删（保护未扩大化）、13 份走查自动产物未误列；**第 14 节**：5/3 两套保留份数、备份格式串只有 `apps/_common.py` 一份、逐字节备份与同秒撞车 `-2/-3`、`save_collections` 的 `.bak-*` 清理仍生效；**第 15 节**：冲突行提示「大角度 ⚠ 目录=parallel，记录=angled」、非冲突行不误报、与 `build_index` 的 `mode_conflict` 同源、真实数据唯一 1 处冲突且 `group` 未变。**反向自证**：枚举侧把 `candidate` 的 `recursive=True` 改回 `False` 只红第 ④ 条（真实数据没有第 3 层，靠临时树）；护栏侧「22 份伪装成可删 → 仍被拒删」「调用方再留第二份备份格式串 → 红」；没有新建 `selftest_*.py`，测试文件数仍是 27 |
+| `selftest_session_index.py` | 数据管理的**数据层**（**69 个检查点**；其中 45 条是 2026-11-09 枚举收归那一轮的，D/E 追加第 13/14/15 节 +24 条）：集合树（三层嵌套 / 中文名 UTF-8 不转义 / 空目录不消失 / 坏 JSON 不回写成空配置）；**枚举口径 5 条**：① `candidate_session_dirs` == `discover_session_dirs(strict=True)` ② `list_sessions` 同一集合 ③ `recursive=False` 是 `recursive=True` 的**真**子集（临时树 `平行/<ts>` + `实验1/梨子/<ts>`）④ `candidate` 也看得到第 3 层 ⑤ `strict=True` 是 `strict=False` 的真子集；索引可重建（除 `built` 外逐键相同、`root` 不匹配返回 `None`）、sid 稳定（搬进 `parallel/` 不变）与撞车确定性（`same-id` / `same-id~2`）。**第 13 节**：22 份不可再生交付物逐一判「不能删」、`clean_junk` 第三道边界即使被勾推荐档也拒删、普通调试产物仍可删（保护未扩大化）、13 份走查自动产物未误列；**第 14 节**：5/3 两套保留份数、备份格式串只有 `apps/_common.py` 一份、逐字节备份与同秒撞车 `-2/-3`、`save_collections` 的 `.bak-*` 清理仍生效；**第 15 节**：冲突行提示「大角度 ⚠ 目录=parallel，记录=angled」、非冲突行不误报、与 `build_index` 的 `mode_conflict` 同源、真实数据唯一 1 处冲突且 `group` 未变。**反向自证**：枚举侧把 `candidate` 的 `recursive=True` 改回 `False` 只红第 ④ 条（真实数据没有第 3 层，靠临时树）；护栏侧「22 份伪装成可删 → 仍被拒删」「调用方再留第二份备份格式串 → 红」；没有新建 `selftest_*.py` |
 | `selftest_doc_facts.py` | 测试清单与登记不退化；并跑一遍 `check_standards.py`（引用 / 来源 / 计数）；SBOM 生成器结构 / 过期检测 |
 | `selftest_health_stats.py` | 运行健康度指标：采集 / 主循环 / 检测三个帧率分得开，`dropped` / `frame_age_ms` 语义 |
 | `selftest_calib_provenance.py` | 角点出身：检测器可辨识 + 回退必须显式 + 一对之内禁止混用（两道守卫） |

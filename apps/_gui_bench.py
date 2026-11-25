@@ -584,8 +584,9 @@ class BenchWindow(tk.Toplevel):
             return
         self.app.tasks.start(
             _actions.view_3d(src),
-            f"3D 查看器 {s.id}", owner=self.task_owner)
-        self.status.set_status(f"正在打开 3D 查看器：{s.id}", "info")
+            i18n.tf("3D 查看器 {id}", id=s.id), owner=self.task_owner)
+        self.status.set_status(i18n.tf("正在打开 3D 查看器：{name}", name=s.id),
+                               "info")
 
     def _open_video(self) -> None:
         s = self._summary

@@ -441,7 +441,9 @@ class MonoSessionPicker(tk.Toplevel):
         # tests/selftest_gui_budget.py），而「点选球心」比它更常用 ——
         # 镜面球没有可靠的自动初始化，每段录像几乎都要点一下。
         self.on_root_change = on_root_change
-        self.title("历史会话 · 单目")
+        # 子窗在按钮触发后才创建，晚于主窗的 after_idle 自动 apply：
+        # 写入点必须现场翻译，否则英文界面点「浏览…」弹出中文标题。
+        self.title(i18n.t("历史会话 · 单目"))
         self.geometry("860x520")
         self.minsize(680, 400)
         self.configure(bg=BG)
@@ -450,9 +452,10 @@ class MonoSessionPicker(tk.Toplevel):
 
         box = self.surface.card(
             self, "会话",
-            f"这里列出 {self._short(self.root_dir)} 下的每一个目录。"
-            "「已录，未检测」表示视频在、还没跑过离线检测；"
-            "坏目录（红字）是元数据读不了的，可以先移进回收站再看要不要恢复。")
+            i18n.tf("这里列出 {root} 下的每一个目录。"
+                    "「已录，未检测」表示视频在、还没跑过离线检测；"
+                    "坏目录（红字）是元数据读不了的，可以先移进回收站再看要不要恢复。",
+                    root=self._short(self.root_dir)))
         self.lbl_note = self.surface.hint(box, "")
 
         frame = ttk.Frame(self)

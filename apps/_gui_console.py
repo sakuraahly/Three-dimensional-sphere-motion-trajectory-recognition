@@ -15,6 +15,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import TYPE_CHECKING
 
+from apps import i18n
 from apps._gui_widgets import BG, Surface
 from apps.run_all import quality_note_of_task
 
@@ -155,9 +156,9 @@ class ConsoleWindow(tk.Toplevel):
                 self.tree.delete(item)
             for t in self.app.tasks.tasks():
                 if t.running:
-                    state = "运行中"
+                    state = i18n.t("运行中")
                 elif t.exit_code == 0:
-                    state = "完成"
+                    state = i18n.t("完成")
                     # 质量差也返回 0、也照常出结果；把质量状态并到这一行，
                     # 别让「完成」两个字把「仅供参考」盖过去。
                     # 解析只在结束后发生、内部已兜底；这里再包一层，
@@ -173,7 +174,7 @@ class ConsoleWindow(tk.Toplevel):
                 if t.kill_note:
                     state += "（未停干净）"
                 self.tree.insert("", "end", iid=str(t.tid),
-                                 values=(t.tid, t.title, t.proc.pid,
+                                 values=(t.tid, i18n.t(t.title), t.proc.pid,
                                          f"{t.elapsed():.1f}s", state))
             if sel is not None and self.tree.exists(str(sel)):
                 self.tree.selection_set(str(sel))
@@ -206,8 +207,8 @@ class ConsoleWindow(tk.Toplevel):
             run_tree.delete(item)
         rows: list[tuple[str, tuple]] = []
         for t in local:
-            rows.append((str(t.tid), (t.tid, t.title, t.proc.pid,
-                                      f"{t.elapsed():.1f}s", "运行中")))
+            rows.append((str(t.tid), (t.tid, i18n.t(t.title), t.proc.pid,
+                                      f"{t.elapsed():.1f}s", i18n.t("运行中"))))
         for rec in external:
             # runner 写的记录本进程已有 Task 对象，跳过以免同一任务显示两行；
             # 只留 data_manager 那种跨进程的。
@@ -222,13 +223,13 @@ class ConsoleWindow(tk.Toplevel):
                       f"ext-{rec.get('pid')}-{rec.get('tid')}")
             rows.append((key, (rec.get("tid", "?"), rec.get("title", "?"),
                                rec.get("pid", "?"), f"{elapsed:.1f}s",
-                               "运行中（外部）")))
+                               i18n.t("运行中（外部）"))))
         for iid, values in rows:
             run_tree.insert("", "end", iid=iid, values=values)
         lf = getattr(self, "_run_lf", None)
         if lf is not None:
             try:
-                lf.configure(text=f"正在运行（{len(rows)}）")
+                lf.configure(text=i18n.tf("正在运行（{n}）", n=len(rows)))
             except tk.TclError:
                 pass
 

@@ -62,6 +62,12 @@ SEED: dict[str, str] = {
     "相机": "Camera", "相机设备": "Camera devices",
     "相机设备管理": "Camera devices", "相机设置": "Camera setup",
     "相机检查": "Camera check", "左目": "Left camera", "右目": "Right camera",
+    "Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，不需要「实际模式」再逐档探测":
+        "Harvester/GenTL cameras use their maximum resolution and frame rate automatically; "
+        "the actual-mode probe is not needed.",
+    "Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；请直接点「设为左 / 设为右」。":
+        "Harvester/GenTL cameras are bound by serial and do not use capture_index; "
+        "use Set as left/right directly.",
     "左": "Left", "右": "Right", "双目": "Stereo", "单目": "Monocular",
     "平行": "Parallel", "大角度": "Angled", "装置": "Rig",
     "装置档案": "Rig profiles", "当前装置：": "Active rig: ",
@@ -1170,6 +1176,72 @@ SEED: dict[str, str] = {
     "尺寸": "Size",
     "批大小": "Batch size",
     "轮数": "Epochs",
+    # 2026-11-25 交互式操作审计抓到：这些文案只在"点了按钮之后"才创建的
+    # 子窗口/异步填入的树值里，静态扫描与建窗扫描都看不见。
+    "任意装置": "Any rig",
+    "历史会话 · 单目": "Session history · monocular",
+    "（无标签）": "(no label)",
+    "旧扁平层": "old flat layout",
+    "这里列出 {root} 下的每一个目录。「已录，未检测」表示视频在、还没跑过离线检测；坏目录（红字）是元数据读不了的，可以先移进回收站再看要不要恢复。":
+        "Lists every directory under {root}. 'Recorded, not detected' means the "
+        "video is there but offline detection has not run; bad directories "
+        "(in red) have unreadable metadata — you can move them to the trash "
+        "first and decide later whether to restore them.",
+    "这里列出全部双目会话（新布局 data/stereo/<模式>/<时间戳>、旧扁平层 data/stereo/<时间戳>、以及 data/sessions 都认）。工作台不管你用哪套装置，所以不做过滤。":
+        "Lists all stereo sessions (new layout data/stereo/<mode>/<timestamp>, "
+        "old flat layout data/stereo/<timestamp>, and data/sessions are all "
+        "recognised). The workbench is rig-agnostic, so nothing is filtered.",
+    "这里只列「{mode}」的会话：新布局在 data/stereo/{slug}/ 下；旧扁平层的会话按 session.json 的 stereo_mode 归位。未记录的默认不显示 —— 它不是「可能匹配」，是「不知道」，用错几何解算会得到系统性错的深度且不报错。":
+        "Lists only '{mode}' sessions: new layout lives under data/stereo/{slug}/; "
+        "sessions in the old flat layout are filed by the stereo_mode in "
+        "session.json. Unrecorded ones are hidden by default — that is not "
+        "'possibly matching' but 'unknown', and using the wrong geometry yields "
+        "systematically wrong depth without any error.",
+    # 2026-11-25 第二批：修掉提取器把 `{` 前缀当格式串跳过的盲区后，
+    # 这 26 条以占位符开头的 tf 模板才现形——全是操作后才出现的动态状态句。
+    "{base}｜未开相机验证": "{base} | not verified with the camera open",
+    "{base}｜设备还没枚举到": "{base} | no devices enumerated yet",
+    "{base}｜这台当前不在线，换「#编号」那个选项或重新 pin":
+        "{base} | this device is offline — pick the '#index' option or re-pin it",
+    "{cam}（按实测采集索引，不依赖角色绑定）｜未开相机验证":
+        "{cam} (by measured capture index, not role binding) | not verified with the camera open",
+    "{cam}（读 config/cameras.json 失败）": "{cam} (failed to read config/cameras.json)",
+    "{head}，但实测夹角 {angle:.1f}° 已不算平行":
+        "{head}, but the measured angle {angle:.1f}° is no longer parallel",
+    "{name} 没有 FOV 记录，正在用第 30 帧现场量…（若这段录像已裁剪，会被拒绝而不是给假值）":
+        "{name} has no FOV record — measuring from frame 30 now "
+        "(a cropped recording will be rejected rather than yielding a fake value)",
+    "{name} 里没有 FOV 记录（旧标定 / --skip-fov / 估计降级成 null）。改用「从会话量一次…」。":
+        "{name} has no FOV record (old calibration / --skip-fov / estimate "
+        "degraded to null). Use 'Measure from a session…' instead.",
+    "{name} 里没有右路视频（right.mkv/.mp4/.avi）":
+        "{name} has no right video (right.mkv/.mp4/.avi)",
+    "{name} 里没有左路视频（left.mkv/.mp4/.avi）—— 这里要的是双目会话目录（data/stereo/<时间戳>）":
+        "{name} has no left video (left.mkv/.mp4/.avi) — a stereo session directory "
+        "is required (data/stereo/<timestamp>)",
+    "{n} 个月前": "{n} months ago",
+    "{n} 天前": "{n} days ago",
+    "{n} 帧": "{n} frames",
+    "{n} 年前": "{n} years ago",
+    "{role}={label} 一致": "{role}={label} consistent",
+    "{role}={label} 不在线/身份变了": "{role}={label} offline or identity changed",
+    "{role}={label} 采集索引未实测": "{role}={label} capture index not measured",
+    "{role}：未固定": "{role}: not pinned",
+    "{role}：未固定（启动时自动挑）": "{role}: not pinned (auto-picked at startup)",
+    "{secs} 秒": "{secs} s",
+    "{sessions} 个会话 / {files} 个文件 / {size}":
+        "{sessions} sessions / {files} files / {size}",
+    "{stage} 已等 {secs} 秒": "{stage} has waited {secs} s",
+    "{v} 未绑定": "{v} not bound",
+    "{v}（{label}）GenTL 不在线": "{v} ({label}) GenTL offline",
+    "{v}（{label}）缺少 serial": "{v} ({label}) missing serial",
+    "{v}（{label}）采集索引未实测": "{v} ({label}) capture index not measured",
+    "写应用开关失败：{err}": "Failed to write the apply switch: {err}",
+    "写档案失败：{err}": "Failed to write the profile: {err}",
+    "清除失败：{err}": "Failed to clear: {err}",
+    "已从 {name} 读入并写进档案": "Read from {name} and saved to the profile",
+    "正在运行（{n}）": "Running ({n})",
+    "3D 查看器 {id}": "3D viewer {id}",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

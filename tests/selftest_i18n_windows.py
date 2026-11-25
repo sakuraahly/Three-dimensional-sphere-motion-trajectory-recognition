@@ -109,6 +109,7 @@ def main() -> int:
         from apps.help_window import HelpWindow
         from apps.junk_dialog import JunkDialog
         from apps.fov_dialog import FovDialog
+        from apps._gui_stereo import StereoWindow
     except Exception as exc:                           # noqa: BLE001
         print(f"  FAIL 无法导入 GUI 模块：{exc}")
         print("判定结果：有不达标项")
@@ -125,8 +126,9 @@ def main() -> int:
         targets = [
             ("门厅", app.hub),
             ("单目窗", app.open_mono()),
-            ("平行双目窗", app.open_stereo("parallel")),
-            ("大角度双目窗", app.open_stereo("angled")),
+            # 双目模式窗互斥：直接构造两套做渲染扫描，不经过 open_stereo。
+            ("平行双目窗", StereoWindow(app, mode="parallel")),
+            ("大角度双目窗", StereoWindow(app, mode="angled")),
             ("会话工作台", app.open_bench()),
             ("控制台", app.open_console()),
             ("相机管理", CamerasDialog(app)),

@@ -177,10 +177,11 @@ def _docstring_ids(tree: ast.AST) -> set[int]:
 def _clean(s: str) -> bool:
     if not s or not _CN.search(s):
         return False
-    # `#` 在 _SKIP_PREFIX 里是为了排除颜色码（#b91c1c）。但 "#{index} 出图了"
-    # / "#N 打不开" 这类是**真界面文案**（相机卡片状态句），含中文就该收。
-    # 所以含中文的字符串不受 `#` 前缀排除影响（2026-11-24）。
-    prefixes = tuple(p for p in _SKIP_PREFIX if p != "#") if _CN.search(s) else _SKIP_PREFIX
+    # `#` / `{` 在 _SKIP_PREFIX 里本来是排除颜色码（#b91c1c）和纯格式串
+    # （{0}）的。但 "#{index} 出图了" 和 "{name} 里没有 FOV 记录" 这类是
+    # **真界面文案**（tf 模板常以占位符开头），含中文就该收（11-24 / 11-25）。
+    prefixes = tuple(p for p in _SKIP_PREFIX if p not in ("#", "{")) \
+        if _CN.search(s) else _SKIP_PREFIX
     if s.startswith(prefixes) or s in NO_AUTOFILL:
         return False
     if len(s) > 600:                       # 超长的是文档段落，不是控件文案

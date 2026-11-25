@@ -421,6 +421,8 @@ class SessionPicker(tk.Toplevel):
             "选择会话 · {kind}",
             kind=i18n.t({"parallel": "平行双目", "angled": "大角度双目"}
                         .get(str(mode), "任意装置"))))
+        # 子窗由按钮触发创建，晚于主窗 after_idle：标题/内部标签在这里
+        # 现场翻译，否则英文模式下从工作台点进来全是中文。
         self.geometry("900x580")
         self.minsize(720, 460)
         self.configure(bg=BG)
@@ -430,15 +432,15 @@ class SessionPicker(tk.Toplevel):
         self._rows = scan_sessions()
 
         if mode is None:
-            intro = ("这里列出全部双目会话（新布局 data/stereo/<模式>/<时间戳>、"
-                     "旧扁平层 data/stereo/<时间戳>、以及 data/sessions 都认）。"
-                     "工作台不管你用哪套装置，所以不做过滤。")
+            intro = i18n.t("这里列出全部双目会话（新布局 data/stereo/<模式>/<时间戳>、"
+                           "旧扁平层 data/stereo/<时间戳>、以及 data/sessions 都认）。"
+                           "工作台不管你用哪套装置，所以不做过滤。")
         else:
-            intro = (f"这里只列「{mode_label(mode)}」的会话：新布局在 "
-                     f"data/stereo/{mode}/ 下；旧扁平层的会话按 session.json 的 "
-                     "stereo_mode 归位。未记录的默认不显示 —— "
-                     "它不是\"可能匹配\"，是\"不知道\"，"
-                     "用错几何解算会得到系统性错的深度且不报错。")
+            intro = i18n.tf("这里只列「{mode}」的会话：新布局在 data/stereo/{slug}/ 下；"
+                            "旧扁平层的会话按 session.json 的 stereo_mode 归位。"
+                            "未记录的默认不显示 —— 它不是「可能匹配」，是「不知道」，"
+                            "用错几何解算会得到系统性错的深度且不报错。",
+                            mode=mode_label(mode), slug=mode)
         box = self.surface.card(self, "会话", intro)
         self.lbl_note = self.surface.hint(box, "")   # 统计/过滤提示
         self.lbl_sel = self.surface.hint(box, "")    # 选中那一行的说明
@@ -523,9 +525,10 @@ class SessionPicker(tk.Toplevel):
                 hidden += 1
                 continue
             tag = {"匹配": "ok", "不匹配": "mismatch", "未记录": "unknown"}[state]
-            label = row["label"] or "（无标签）"
-            mode_text = mode_label(row["mode"]) if row["mode"] else "未记录"
-            where = f"{row['layout']}/" if row.get("layout") else "旧扁平层"
+            # 只翻固定文案；row["label"] / row["layout"] 是用户数据原样保留。
+            label = row["label"] or i18n.t("（无标签）")
+            mode_text = mode_label(row["mode"]) if row["mode"] else i18n.t("未记录")
+            where = f"{row['layout']}/" if row.get("layout") else i18n.t("旧扁平层")
             self.tree.insert("", "end", iid=str(row["path"]),
                              values=(row["id"], label, row["created"],
                                      mode_text, row["frames"], where),
