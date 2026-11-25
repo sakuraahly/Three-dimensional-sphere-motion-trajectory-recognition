@@ -10,6 +10,9 @@
 2. **可选接管**（``enable_bridge``）：把旧 ``i18n.t/tf/dynamic`` 转发到新
    Resolver。现有 120+ 处调用点**一行都不用改**就能用上新系统；
    不调用本函数则旧行为完全不变。可 ``disable_bridge()`` 随时回退。
+   接管时还会订阅 ``registry.on_change()``（Unity: StringChanged）：
+   无论从旧 UI 的 ``i18n.set_language()`` 还是新系统的
+   ``localization.set_language()`` 切语言，已打开的窗口都会重新刷新。
 
 为什么不直接改旧系统：用户明确要求"目前的先不要去除"。
 桥接是单向的、可逆的，新旧可长期并存，迁移可逐模块进行。
@@ -109,6 +112,8 @@ def default_system() -> SimpleNamespace:
 # 可选接管：旧 API → 新 resolver（可回退）
 # --------------------------------------------------------------------------- #
 _BRIDGED: list = []                    # [(module, name, original)]，供 disable
+_CHANGE_HOOKS: list = []               # [(registry, listener)]，供 disable 退订
+_SUPPRESS_REFRESH = False              # 旧 set_language 已刷新过，别让事件再刷一次
 
 
 def enable_bridge(system: SimpleNamespace | None = None) -> Resolver:
@@ -157,9 +162,26 @@ def enable_bridge(system: SimpleNamespace | None = None) -> Resolver:
     old_set_language = legacy.set_language
 
     def new_set_language(lang: str) -> None:
-        old_set_language(lang)
-        if resolver.registry.current() != lang:
-            resolver.registry.select(lang, persist=False)
+        global _SUPPRESS_REFRESH
+        _SUPPRESS_REFRESH = True
+        try:
+            old_set_language(lang)         # 旧系统已写偏好并 refresh_all()
+            # refresh_all() 期间 patched t 的 sync() 已经把 registry 当前值
+            # 改成 lang；补发事件给新订阅者，但不再重复刷窗口。
+            if resolver.registry.current() != lang:
+                resolver.registry._current = lang
+            resolver.registry.notify()
+        finally:
+            _SUPPRESS_REFRESH = False
+
+    def on_language_changed(_code: str) -> None:
+        """新系统直接 set_language 时，旧 GUI 的已开窗口也要重刷。"""
+        if _SUPPRESS_REFRESH:
+            return
+        try:
+            legacy.refresh_all()
+        except Exception:                                  # noqa: BLE001
+            pass                      # 订阅者不该让切语言失败
 
     if not _BRIDGED:
         for module, name, replacement in (
@@ -169,11 +191,16 @@ def enable_bridge(system: SimpleNamespace | None = None) -> Resolver:
         ):
             _BRIDGED.append((module, name, getattr(module, name)))
             setattr(module, name, replacement)
+        resolver.registry.on_change(on_language_changed)
+        _CHANGE_HOOKS.append((resolver.registry, on_language_changed))
     return resolver
 
 
 def disable_bridge() -> None:
-    """还原旧 ``i18n`` 的四个函数（回到未接管的原始行为）。"""
+    """还原旧 ``i18n`` 的四个函数，并退订 StringChanged（回到原始行为）。"""
+    while _CHANGE_HOOKS:
+        registry, listener = _CHANGE_HOOKS.pop()
+        registry.off_change(listener)
     while _BRIDGED:
         module, name, original = _BRIDGED.pop()
         setattr(module, name, original)

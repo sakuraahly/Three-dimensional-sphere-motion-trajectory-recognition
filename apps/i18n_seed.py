@@ -68,6 +68,20 @@ SEED: dict[str, str] = {
     "Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；请直接点「设为左 / 设为右」。":
         "Harvester/GenTL cameras are bound by serial and do not use capture_index; "
         "use Set as left/right directly.",
+    # 2026-11-25 补：这些状态句只在按钮触发后才出现，静态门禁扫不到。
+    "左右是 auto：先固定成角色名或实测采集编号，「实际模式」不能替 auto 猜是哪台":
+        "Both sides are set to auto: bind them to role names or verified capture "
+        "indices first. Actual mode cannot guess the camera for auto.",
+    "「{value}」不是角色名也不是采集编号：port:/id:/name: 先用「换相机…」pin 成 left/right；实际模式只认角色或实测编号":
+        '"{value}" is neither a role name nor a capture index: for port:/id:/name: '
+        "values, use Change camera… to pin it as left/right first. Actual mode "
+        "accepts only roles or verified indices.",
+    "正在连接（Harvester/GenTL）…": "Connecting (Harvester/GenTL)…",
+    "已连接，等第一帧…": "Connected, waiting for the first frame…",
+    "正在连接（逐档试分辨率）…": "Connecting (probing resolutions)…",
+    "还没拿到实时画面，不能确认采集索引；等画面出来后再点":
+        "No live frame yet, so the capture index cannot be confirmed. "
+        "Try again after a frame appears.",
     "左": "Left", "右": "Right", "双目": "Stereo", "单目": "Monocular",
     "平行": "Parallel", "大角度": "Angled", "装置": "Rig",
     "装置档案": "Rig profiles", "当前装置：": "Active rig: ",

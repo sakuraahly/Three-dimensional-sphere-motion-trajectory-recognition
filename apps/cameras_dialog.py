@@ -1460,14 +1460,16 @@ class CamerasDialog(tk.Toplevel):
             if str(pane.identity or "").lower().startswith("gentl:"):
                 from sphere_tracker.harvester_camera import HarvesterSource
                 serial = str(pane.identity).split(":", 1)[1]
-                self._events.put(("pstatus", index, "正在连接（Harvester/GenTL）…"))
+                self._events.put(("pstatus", index,
+                                  i18n.t("正在连接（Harvester/GenTL）…")))
                 try:
                     src = HarvesterSource(serial, width=0, height=0, fps=0.0)
                 except BaseException as exc:                 # noqa: BLE001
                     self._events.put(("perror", index, _short_reason(exc),
                                       str(exc), _camera_hogs_text()))
                     return
-                self._events.put(("pstatus", index, "已连接，等第一帧…"))
+                self._events.put(("pstatus", index,
+                                  i18n.t("已连接，等第一帧…")))
                 self._stream(lambda: src.read()[:2], pane, stop, None,
                              tag="Harvester/GenTL")
                 return
@@ -1485,7 +1487,7 @@ class CamerasDialog(tk.Toplevel):
                     return
                 if attempt == 1:
                     self._events.put(("pstatus", index,
-                                      "正在连接（逐档试分辨率）…"))
+                                      i18n.t("正在连接（逐档试分辨率）…")))
                 else:
                     self._events.put((
                         "pstatus", index,
@@ -1787,12 +1789,13 @@ class CamerasDialog(tk.Toplevel):
         """预览卡片已拿到 real frames 时，把实测 OpenCV 索引写入 role.capture_index。"""
         pane = self._previews.get(pane_index)
         if pane is None or not pane.got:
-            self._say("还没拿到实时画面，不能确认采集索引；等画面出来后再点", error=True)
+            self._say(i18n.t("还没拿到实时画面，不能确认采集索引；等画面出来后再点"),
+                      error=True)
             return
         if str(pane.identity or "").lower().startswith("gentl:"):
-            self._say(
+            self._say(i18n.t(
                 "Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；"
-                "请直接点「设为左 / 设为右」。", error=True)
+                "请直接点「设为左 / 设为右」。"), error=True)
             return
         try:
             reg = cr.load_registry()

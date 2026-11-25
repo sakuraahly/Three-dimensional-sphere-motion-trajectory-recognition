@@ -1568,8 +1568,8 @@ class StereoWindow(tk.Toplevel):
             return
         if left.lower() in ("auto", "自动") or right.lower() in ("auto", "自动"):
             self.status.set_status(
-                "左右是 auto：先固定成角色名或实测采集编号，"
-                "「实际模式」不能替 auto 猜是哪台", "warn")
+                i18n.t("左右是 auto：先固定成角色名或实测采集编号，"
+                       "「实际模式」不能替 auto 猜是哪台"), "warn")
             return
         # 只认「角色名」或「纯数字采集编号」：port:/id:/name: 需要先 pin 成角色，
         # 否则 `cameras.py modes` 会把它当角色名查不到，报错离用户的操作很远。
@@ -1585,15 +1585,16 @@ class StereoWindow(tk.Toplevel):
             _gentl = []
         if _gentl:
             self.status.set_status(
-                "Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，"
-                "不需要「实际模式」再逐档探测", "info")
+                i18n.t("Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，"
+                       "不需要「实际模式」再逐档探测"), "info")
             return
         for _value in (left, right):
             if _value.isdigit() or _value in _roles:
                 continue
             self.status.set_status(
-                f"「{_value}」不是角色名也不是采集编号：port:/id:/name: 先用"
-                "「换相机…」pin 成 left/right；实际模式只认角色或实测编号", "warn")
+                i18n.tf("「{value}」不是角色名也不是采集编号：port:/id:/name: 先用"
+                        "「换相机…」pin 成 left/right；实际模式只认角色或实测编号",
+                        value=_value), "warn")
             return
         indices = ""
         if left.isdigit() or right.isdigit():

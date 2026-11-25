@@ -240,7 +240,9 @@ outputs/chain_frames/
 不属于上表的顶层模块：稳定 id 的 Key Registry + 每 Locale 一张表 + Smart String
 + 回退链 + 按实际取值记账的缺译审计 + 可逆新旧桥接。
 **旧 `apps/i18n.py` 一行未改、仍是默认实现**；新系统默认不接管，
-要接管调 `enable_bridge()`（`disable_bridge()` 回退）。详见 `docs/用户手册.md` §12.0。
+要接管调 `enable_bridge()`（`disable_bridge()` 回退）。桥接开启时同时订阅
+`registry.on_change()`（StringChanged）：新入口切语言也会刷新已开窗口，
+旧入口切语言仍只刷一次、不重复。详见 `docs/用户手册.md` §12.0。
 
 | 组 | 文件 | 用途 |
 | -- | ---- | ---- |

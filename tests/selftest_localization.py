@@ -133,6 +133,7 @@ def main() -> int:
             loc.disable_bridge()
         old_t = i18n.t
         old_lang = i18n._current
+        old_lang_file = i18n.LANG_FILE
         try:
             loc.enable_bridge(loc.default_system())
             loc.T("ui.selftest.bridge", "桥接测试")
@@ -145,6 +146,42 @@ def main() -> int:
                            i18n.t("ui.selftest.bridge") == "Bridge OK"))
             checks.append(("旧 i18n.t 的中文原文 alias 仍工作",
                            i18n.t("相机管理") == "Camera Manager"))
+
+            # StringChanged 接通：新系统直接切语言要刷新窗口；旧入口切语言
+            # 只由旧系统刷一次（不重复）；disable 后订阅必须被摘掉。
+            loc.disable_bridge()          # 先摘掉上面 default_system 的桥接
+            sys_events = _fresh_system(tmp_cfg)
+            refreshed: list[str] = []
+            old_refresh_all = i18n.refresh_all
+            i18n.refresh_all = lambda: refreshed.append("refresh")
+            i18n.LANG_FILE = tmp_cfg
+            try:
+                loc.enable_bridge(sys_events)
+                sys_events.registry.select("en-US", persist=False)
+                checks.append((
+                    "新系统切语言触发 StringChanged -> 刷新已开窗口",
+                    len(refreshed) == 1,
+                ))
+                refreshed.clear()
+                i18n._current = "zh-CN"
+                i18n.set_language("en-US")
+                checks.append((
+                    "旧 set_language 仍只刷一次（事件不重复刷窗口）",
+                    len(refreshed) == 1
+                    and sys_events.registry.current() == "en-US",
+                ))
+                loc.disable_bridge()
+                refreshed.clear()
+                sys_events.registry.select("zh-CN", persist=False)
+                checks.append((
+                    "disable_bridge 退订 StringChanged（不再刷新窗口）",
+                    not refreshed,
+                ))
+            finally:
+                loc.disable_bridge()
+                i18n.refresh_all = old_refresh_all
+                i18n.LANG_FILE = old_lang_file
+                i18n._current = old_lang
         finally:
             loc.disable_bridge()
             i18n._current = old_lang

@@ -102,12 +102,21 @@ class LocaleRegistry:
                 self._config.write_text(code, encoding="utf-8")
             except OSError:
                 pass
+        self.notify()
+        return True
+
+    def notify(self) -> None:
+        """把**当前**语言补发给订阅者（Unity: StringChanged）。
+
+        桥接场景下旧 ``i18n.set_language()`` 已经刷新过窗口，但同步阶段
+        可能把 registry 的当前值直接改掉而没有走 ``select()``；补发一次
+        事件才能让新系统的订阅者也知道"语言变了"，且不会重复改偏好文件。
+        """
         for fn in list(self._listeners):
             try:
-                fn(code)
+                fn(self._current)
             except Exception:                              # noqa: BLE001
                 pass                      # 一个订阅者坏了不该挡住其他刷新
-        return True
 
     def on_change(self, fn) -> None:
         """订阅语言切换（Unity: SelectedLocaleChanged / StringChanged）。"""

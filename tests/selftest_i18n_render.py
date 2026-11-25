@@ -61,6 +61,23 @@ def main() -> int:
     old_file = i18n.LANG_FILE
     root = None
     dlg = None
+
+    # 2026-11-25：GenTL 按钮触发的状态句/弹窗提取器原先扫不到，编译期
+    # 钉住写入点必须走 i18n.t，别再退回裸中文（否则 --check 又会假绿）。
+    cam_src = (ROOT / "apps" / "cameras_dialog.py").read_text(encoding="utf-8")
+    stereo_src = (ROOT / "apps" / "_gui_stereo.py").read_text(encoding="utf-8")
+    for label, needle, src in (
+        ("相机窗 GenTL 连接状态", 'i18n.t("正在连接（Harvester/GenTL）…")', cam_src),
+        ("相机窗首帧状态", 'i18n.t("已连接，等第一帧…")', cam_src),
+        ("相机窗重绑提示",
+         'i18n.t(\n                "Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；"',
+         cam_src),
+        ("双目窗 GenTL 提示",
+         'i18n.t("Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，"',
+         stereo_src),
+    ):
+        checks.append((f"{label} 写入点已 i18n 化", needle in src))
+
     try:
         i18n.LANG_FILE = ROOT / "config" / "language.txt"
         i18n._current = "en-US"
