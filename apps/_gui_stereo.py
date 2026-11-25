@@ -790,8 +790,16 @@ class StereoWindow(tk.Toplevel):
         # 勾/取消时 _on_toggle_use_fov 立刻写回档案；_refresh_state 会从档案同步。
         self.var_use_fov = tk.BooleanVar(
             value=bool(getattr(self.app.state.profile, "fov_apply", False)))
-        self.var_left = tk.StringVar(value="left")
-        self.var_right = tk.StringVar(value="right")
+        # 没有 left/right 绑定时用 `auto`，不要继续把角色名写死：角色为空时
+        # `--left left --right right` 只会报“不在线”，任何新相机都进不来。
+        # 有绑定时仍优先用户绑的角色（身份比编号稳）。
+        try:
+            _roles = self.app.state.camera_roles()
+        except Exception:                                  # noqa: BLE001
+            _roles = {}
+        _bound = bool(_roles.get("left")) and bool(_roles.get("right"))
+        self.var_left = tk.StringVar(value="left" if _bound else "auto")
+        self.var_right = tk.StringVar(value="right" if _bound else "auto")
         # 卷尺量出来的两镜头中心距（mm）。零共视链路**唯一**独立于图像之外
         # 的物理核对锚：填了后端才会把解出的基线和它比，差 >20% 在报告里明说。
         # 留空 = 不核对（不能替用户猜一个数）。2026-11-09 修 §67 A1 老缺陷。
@@ -1225,6 +1233,18 @@ class StereoWindow(tk.Toplevel):
     # ------------------------------------------------------------------ #
     def _refresh_state(self) -> None:
         st = self.app.state
+        # 首次识别后用户会在「换相机…」里把 left/right 绑定起来；窗口已经开着，
+        # 不能继续停在 auto（否则录制/标定仍会走 OpenCV 自动挑，绕过 GenTL）。
+        # 只在两边**都还是 auto** 时接管，绝不覆盖用户手填的编号或角色。
+        try:
+            _roles = st.camera_roles()
+            if (self.var_left.get().strip().lower() in ("auto", "自动")
+                    and self.var_right.get().strip().lower() in ("auto", "自动")
+                    and _roles.get("left") and _roles.get("right")):
+                self.var_left.set("left")
+                self.var_right.set("right")
+        except Exception:                                    # noqa: BLE001
+            pass
         # 装置级 FOV 应用开关是单一事实：FOV 管理器里改了、已经开着的双目窗
         # 也要跟着变（broadcast_state_refresh 会遍历调用本方法）。
         self.var_use_fov.set(
@@ -1259,13 +1279,20 @@ class StereoWindow(tk.Toplevel):
 
         # 相机身份：只读 config/cameras.json，改它只能通过「换相机…」
         try:
-            # 这一行用**短标签**（位置优先）：完整身份 / PnP 位次 / 采集索引
-            # 在「换相机…」对话框里。把完整状态塞进这一行会超过换行边界，
-            # 大角度窗内容会高出 16 px（2026-11-20 实测，selftest_window_mode）。
-            self._cam_text = i18n.tf(
-                TPL_CAM_LINE,
-                left=st.camera_role_short("left"),
-                right=st.camera_role_short("right"))
+            # 没有 left/right 绑定时界面实际走 auto；不要再把“未固定”
+            # 和“auto 不在角色表里”拼成一行（既误导又可能超宽）。
+            _lv = self.var_left.get().strip().lower()
+            _rv = self.var_right.get().strip().lower()
+            if _lv == "auto" and _rv == "auto":
+                self._cam_text = i18n.tf(TPL_CAM_LINE, left="auto", right="auto")
+            else:
+                # 这一行用**短标签**（位置优先）：完整身份 / PnP 位次 / 采集索引
+                # 在「换相机…」对话框里。把完整状态塞进这一行会超过换行边界，
+                # 大角度窗内容会高出 16 px（2026-11-20 实测，selftest_window_mode）。
+                self._cam_text = i18n.tf(
+                    TPL_CAM_LINE,
+                    left=st.camera_role_short("left"),
+                    right=st.camera_role_short("right"))
         except Exception:                                   # noqa: BLE001
             self._cam_text = i18n.t(CAM_READ_FAILED)
         self._sync_check_enabled()
@@ -1315,7 +1342,9 @@ class StereoWindow(tk.Toplevel):
             from apps._gui_mono import role_online
             offline = [r for r in (self.var_left.get().strip(),
                                    self.var_right.get().strip())
-                       if r and not r.startswith("#") and role_online(r) is False]
+                       if r and not r.startswith("#")
+                       and r.lower() not in ("auto", "自动")
+                       and role_online(r) is False]
             if offline:
                 text += ("｜" + "、".join(offline) + " 没在 config/cameras.json "
                          "绑定：点「换相机…」跑 identify 固定；要用编号请填**实测的"
@@ -1363,6 +1392,18 @@ class StereoWindow(tk.Toplevel):
                 spec = reg.roles.get(v)
                 if spec is None:
                     missing.append(i18n.tf("{v} 未绑定", v=v))
+                elif spec.backend == "gentl":
+                    # GenTL 按 serial 打开；capture_index 是 OpenCV/MSMF 的号，
+                    # 对它没有意义，不能拿“未实测”误拦；但在线状态仍要检查。
+                    if not str(spec.serial or "").strip():
+                        missing.append(i18n.tf("{v}（{label}）缺少 serial",
+                                               v=v, label=spec.name or v))
+                    else:
+                        h = cr.role_health(v, reg=reg)
+                        if h.status != "ok":
+                            missing.append(i18n.tf(
+                                "{v}（{label}）GenTL 不在线", v=v,
+                                label=spec.name or v))
                 elif spec.capture_index is None:
                     label = spec.name or v
                     missing.append(i18n.tf(
@@ -1533,8 +1574,17 @@ class StereoWindow(tk.Toplevel):
             from sphere_tracker import camera_registry as _cr
             _reg = _cr.load_registry()
             _roles = set(_reg.roles)
+            _gentl = [r for r in (left, right)
+                      if (s := _reg.roles.get(r)) is not None
+                      and s.backend == "gentl"]
         except Exception:                                    # noqa: BLE001
             _roles = set()
+            _gentl = []
+        if _gentl:
+            self.status.set_status(
+                "Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，"
+                "不需要「实际模式」再逐档探测", "info")
+            return
         for _value in (left, right):
             if _value.isdigit() or _value in _roles:
                 continue

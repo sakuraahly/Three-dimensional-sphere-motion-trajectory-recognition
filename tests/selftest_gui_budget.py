@@ -1651,10 +1651,19 @@ def main() -> int:
 
     try:
         app.update_idletasks()
+        from apps._gui_stereo import StereoWindow
+        # 两个双目模式窗互斥（App.open_stereo 会关另一个）；预算判据要同时
+        # 量两套布局，直接构造，不经过互斥入口。
         windows = [("mono", app.open_mono()),
-                   ("stereo(parallel)", app.open_stereo("parallel")),
-                   ("stereo(angled)", app.open_stereo("angled")),
+                   ("stereo(parallel)", StereoWindow(app, mode="parallel")),
+                   ("stereo(angled)", StereoWindow(app, mode="angled")),
                    ("console", app.open_console())]
+        # 直接构造的 StereoWindow 不经过 open_window，不会自动获得任务归属；
+        # 预算判据里会点「实时 3D」按钮，必须补上，否则 owner=self.task_owner
+        # 会 AttributeError（不是产品缺陷）。
+        for _name, _win in windows:
+            if not hasattr(_win, "task_owner"):
+                _win.task_owner = "stereo_parallel" if "parallel" in _name else "stereo_angled"
         # 「标定与训练」工具台（2026-11-07 新窗口）：**必须进同一套预算与文案判据**。
         # 不进的话它就是"没人量的那一屏"—— 实测这条加进来之前，卡片说明里的
         # `**` 星号（B-96 同型）就原样印在截图上了。
@@ -2442,6 +2451,10 @@ def main() -> int:
         # 采集索引未实测：即使标定就绪，录制也必须禁用，且按钮指向**相机**
         # 而不是错误地写"先解决标定"。
         w = wins["stereo(parallel)"]
+        # 该判据守的是“角色绑定了但 capture_index 未实测”的门禁；角色为空时
+        # 界面会走 auto（不再经过角色门禁），所以这里显式给角色名。
+        w.var_left.set("left")
+        w.var_right.set("right")
         with patch("sphere_tracker.camera_registry.load_registry",
                    return_value=null_cap_reg), \
                 patch.object(app.state, "parallel_status", return_value=(True, "")):

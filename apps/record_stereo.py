@@ -75,6 +75,12 @@ if str(ROOT) not in sys.path:
 
 from apps._common import calib_capture_size, setup_logging      # noqa: E402
 from calib.params import StereoRig                           # noqa: E402
+from stereo.pair_source import (                              # noqa: E402
+    HIGH_SPEED_EXPOSURE_US,
+    HIGH_SPEED_FPS,
+    HIGH_SPEED_HEIGHT,
+    HIGH_SPEED_WIDTH,
+)
 from stereo.fov_align import (                              # noqa: E402
     MIN_FOV_INLIERS,
     MIN_FOV_QUALITY,
@@ -167,10 +173,23 @@ def _role_spec(reg, value: str):
 def _open_one(side: str, value: str, args, api: int, out: dict) -> None:
     try:
         reg = load_registry()
+        spec = _role_spec(reg, value)
+        if spec is not None and spec.backend == "gentl":
+            if not str(spec.serial or "").strip():
+                raise RuntimeError(f"{side} 的 gentl 角色缺少 serial")
+            from sphere_tracker.harvester_camera import HarvesterSource
+            src = HarvesterSource(
+                spec.serial,
+                width=int(args.width or 0),
+                height=int(args.height or 0),
+                fps=(float(args.fps) if getattr(args, "high_speed", False) else 0.0),
+                exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0),
+            )
+            out[side] = (0 if side == "left" else 1, src)
+            return
         idx = resolve_camera_arg(value, reg=reg, interactive=False)
         if idx is None:
             raise RuntimeError(f"{side} 没有解析出相机编号")
-        spec = _role_spec(reg, value)
         if args.capture_api in ("auto", "mf") and spec is not None \
                 and (spec.identity or spec.port):
             from sphere_tracker.sources import open_camera_source
@@ -195,11 +214,36 @@ def _open_one(side: str, value: str, args, api: int, out: dict) -> None:
 
 
 def _open_pair(args) -> tuple[dict, int]:
+    # `auto` 是“没有角色绑定”时的通用入口：不能把不存在的 left/right
+    # 直接丢给 resolve_camera_arg，否则新相机永远进不来。先自动挑两台，
+    # 再用它们的采集索引走后面的并行打开（仍只用一个后端）。
+    if (str(args.left or "").strip().lower() == "auto"
+            or str(args.right or "").strip().lower() == "auto"):
+        from sphere_tracker.camera_registry import select_cameras
+        picks = select_cameras(need=2)
+        if len(picks) < 2:
+            print("[错误] 自动选择失败：没有找到两台可用相机。")
+            print("       先跑 python apps/tools/cameras.py list，")
+            print("       或用 --left 0 --right 2 显式指定实测采集索引。")
+            return {}, 2
+        args.left, args.right = str(picks[0].index), str(picks[1].index)
+        print(f"[自动选择] 左 #{args.left}｜右 #{args.right}（未绑定角色）")
+
     if args.backend == "dshow" and (
             _looks_like_role(args.left) or _looks_like_role(args.right)):
         print("[错误] 角色名不能和 --backend dshow 一起用：角色名解析出的是 PnP 位次，")
         print("       DSHOW 编号是另一套命名空间。请改成显式编号（如 --left 0 --right 1），")
         print("       或把后端改回 msmf。")
+        return {}, 2
+
+    _reg = load_registry()
+    _specs = {s: _role_spec(_reg, v)
+              for s, v in (("left", args.left), ("right", args.right))}
+    _gentl_flags = {s: (sp is not None and sp.backend == "gentl")
+                    for s, sp in _specs.items()}
+    if any(_gentl_flags.values()) and not all(_gentl_flags.values()):
+        print("[错误] 左右相机不能混用 OpenCV 与 Harvester/GenTL；")
+        print("       请两边都绑定 gentl 角色（或两边都改回 OpenCV）。")
         return {}, 2
 
     api = _backend_of(args)
@@ -232,12 +276,18 @@ def _open_pair(args) -> tuple[dict, int]:
         return {}, 1
 
     cams = {}
+    reg = load_registry()
+    gentl = any(
+        (s := _role_spec(reg, v)) is not None and s.backend == "gentl"
+        for v in (args.left, args.right))
+    actual_sizes: list[tuple[int, int]] = []
     for side in ("left", "right"):
         idx, src = out[side]
         info = src.info
         print(f"[{side}] camera {idx}: {info.width}x{info.height} @ {info.fps:.1f} fps "
               f"({info.backend})")
-        if (info.width, info.height) != (args.width, args.height):
+        actual_sizes.append((int(info.width), int(info.height)))
+        if not gentl and (info.width, info.height) != (args.width, args.height):
             print(f"[错误] {side} 实际 {info.width}x{info.height}，"
                   f"与请求 {args.width}x{args.height} 不一致；双目要求两路完全一致")
             for item in out.values():
@@ -245,6 +295,17 @@ def _open_pair(args) -> tuple[dict, int]:
                     item[1].release()
             return {}, 1
         cams[side] = (idx, src)
+    if gentl:
+        if actual_sizes[0] != actual_sizes[1]:
+            print(f"[错误] GenTL 两路尺寸不一致：left={actual_sizes[0]} "
+                  f"right={actual_sizes[1]}；双目要求两路完全一致")
+            for item in out.values():
+                if isinstance(item, tuple):
+                    item[1].release()
+            return {}, 1
+        # 录制/写盘必须用**真实相机尺寸**，不能继续拿标定档或 1920x1080
+        # 去覆盖 GenTL 实际帧；否则 FOV/输出尺寸会与真帧对不上。
+        args.width, args.height = actual_sizes[0]
     return cams, 0
 
 
@@ -523,17 +584,15 @@ def angled_ignore_message(fov) -> str:
     return "[FOV] 标定记录里带裁剪/缩放参数，但模式为 angled：忽略它。"
 
 
-def _actual_device(idx: int, devices) -> tuple[str, str, str]:
+def _actual_device(idx: int, devices, spec=None) -> tuple[str, str, str]:
     """本次**实际打开**的那台设备的 ``(name, identity, port)``。
 
-    ⚠ 记录口径（2026-11-11 修）：以前这里写的是**角色绑定**的名字
-    （`_role_spec(reg, args.left)`）。用户手动选的左路因此被记成
-    "Integrated IR Camera" —— 而算法用的是另一个编号。**名字不能冒充设备**：
-    角色名留在 `role` 字段，设备名按实际打开用的 capture index 回查 PnP 表。
-
-    口径同 `AGENTS.md` §9：`#N` 来自 PnP 枚举，MSMF 下实测与 PnP 位次一致
-    （这条是**实测**，不是证明）；查不到就留空，不编造一个名字。
+    对 GenTL 角色返回 serial/model；**不拿**它冒充 PnP 编号。
     """
+    if spec is not None and getattr(spec, "backend", "") == "gentl":
+        return (str(getattr(spec, "name", "") or ""),
+                str(getattr(spec, "serial", "") or ""),
+                "GenTL")
     for d in devices:
         if int(getattr(d, "order", -1)) == int(idx):
             return (str(getattr(d, "name", "") or ""),
@@ -571,10 +630,12 @@ def main() -> int:
     ap.add_argument("--right", default="right", help="右路：角色名 / 编号 / name:...")
     ap.add_argument("--backend", choices=("auto", "msmf", "dshow"), default="auto")
     ap.add_argument(
-        "--capture-api", choices=("auto", "mf", "opencv"), default="opencv",
+        "--capture-api", choices=("auto", "mf", "opencv", "gentl"), default="opencv",
         help="采集后端：opencv=默认，原有编号路径；"
              "mf=按设备 symlink 打开（必须绑定角色）；"
-             "auto=角色有 identity/port 时先 MF、失败回退 OpenCV。"
+             "gentl=Harvesters+MVS GenTL，按 serial 打开；"
+             "auto=角色有 identity/port 时先 MF、有 serial 时 GenTL，"
+             "失败回退 OpenCV。"
              "显式数字编号只能用 opencv。")
     ap.add_argument("--width", type=int, default=None,
                     help=f"录制采集宽度。**默认不填 = 采用标定记录的采集档 "
@@ -586,6 +647,13 @@ def main() -> int:
     ap.add_argument("--fps", type=fps_type, default=DEFAULT_FPS,
                     help="请求相机的帧率（提示值，可填小数，如 29.97），**不是**容器"
                          "标称帧率；容器帧率取相机协商值（取不到才退回本值）。默认 24")
+    ap.add_argument("--exposure-us", type=float, default=0.0,
+                    help="GenTL/Harvester 相机曝光时间（微秒）。0=不改；"
+                         "高帧率须同时压曝光（720x540 下 100us 约 526fps，"
+                         "5000us 约 195fps）。只对 gentl 后端生效")
+    ap.add_argument("--high-speed", action="store_true",
+                    help="高速双目预设：曝光 100us，未显式给宽高时用 720x300 居中 ROI。"
+                         "720x300 实测双路约 522fps；**改变尺寸后必须用同一档重新标定**")
     ap.add_argument("--codec", choices=tuple(CODECS), default="hfyuv",
                     help="无损编码器：hfyuv（默认，FOV 对齐后 1718x972@30 稳定）/ "
                          "ffv1（更通用但很慢）")
@@ -623,6 +691,17 @@ def main() -> int:
     ap.add_argument("--self-check-only", action="store_true",
                     help="只做编码器写/读逐位自检，不开相机（无相机也能验）")
     args = ap.parse_args()
+    if args.high_speed:
+        if not args.exposure_us:
+            args.exposure_us = HIGH_SPEED_EXPOSURE_US
+        if args.width is None:
+            args.width = HIGH_SPEED_WIDTH
+        if args.height is None:
+            args.height = HIGH_SPEED_HEIGHT
+        args.fps = HIGH_SPEED_FPS
+        print(f"[高速预设] 曝光 {args.exposure_us:g} us，"
+              f"{args.width}x{args.height} 居中 ROI，请求 {args.fps:g} fps；"
+              "改变尺寸后必须用同一档重新标定")
     # 标定路径：显式 --calib 优先，否则跟随激活装置档案，再回落顶层。
     # 2026-11-04 前这里硬编码顶层，档案"切换装置"是假动作。
     # **必须在这里（最早处）解析**：下面的"采集档"分支用 args.calib 读
@@ -1163,12 +1242,16 @@ def main() -> int:
         left_fps = left_rec.frame_count / elapsed
         right_fps = right_rec.frame_count / elapsed
 
-        session.left = _camera_info("left", left_idx, left_src, args,
-                                    _actual_device(left_idx, list_devices()),
-                                    out_w, out_h)
-        session.right = _camera_info("right", right_idx, right_src, args,
-                                      _actual_device(right_idx, list_devices()),
-                                      out_w, out_h)
+        _reg = load_registry()
+        _devs = list_devices()
+        session.left = _camera_info(
+            "left", left_idx, left_src, args,
+            _actual_device(left_idx, _devs, _role_spec(_reg, args.left)),
+            out_w, out_h)
+        session.right = _camera_info(
+            "right", right_idx, right_src, args,
+            _actual_device(right_idx, _devs, _role_spec(_reg, args.right)),
+            out_w, out_h)
         session.left.frame_count = left_rec.frame_count
         session.right.frame_count = right_rec.frame_count
         session.left.fps_measured = left_fps

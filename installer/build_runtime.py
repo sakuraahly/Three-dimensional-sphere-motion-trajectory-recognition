@@ -139,12 +139,29 @@ def cv2_version() -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def install_process_name() -> None:
+    """给 GUI 进程一个专用名字，而不是任务管理器里的 pythonw.exe。
+
+    只复制同一目录下的 pythonw.exe 为 SphereMotion.exe：Python 会按 exe
+    所在目录找 python3xx.dll / Lib，因此可重定位运行时仍然成立；进程名变成
+    SphereMotion.exe，卸载器不必再按“所有 python.exe”猜。
+    """
+    src = STAGE / "pythonw.exe"
+    dst = STAGE / "SphereMotion.exe"
+    if not src.is_file():
+        return
+    if not dst.is_file() or src.stat().st_mtime > dst.stat().st_mtime:
+        shutil.copy2(src, dst)
+        log("已生成 GUI 专用进程名：SphereMotion.exe")
+
+
 def build(force: bool) -> None:
     download()
     if STAGE.is_dir() and not force:
         got = cv2_version()
         if got == EXPECTED_CV2:
             removed = prune_runtime()
+            install_process_name()
             log(f"已有运行时 {STAGE}（{size_mb(STAGE):.0f} MB，OpenCV {got}），"
                 f"跳过构建；清理 {removed} 处")
             return
@@ -179,6 +196,7 @@ def build(force: bool) -> None:
     # import 会重新生成 __pycache__，必须在验证后再清一次。
     removed = prune_runtime()
     log(f"import 后清理 {removed} 处")
+    install_process_name()
     log(f"完成：{size_mb(STAGE):.0f} MB @ {STAGE}")
 
 

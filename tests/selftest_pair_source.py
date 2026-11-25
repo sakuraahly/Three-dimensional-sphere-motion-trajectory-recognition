@@ -1032,6 +1032,85 @@ def test_auto_negotiate_guards() -> bool:
     return ok_all
 
 
+def test_gentl_from_args() -> bool:
+    """GenTL 角色必须走 serial，不经过 OpenCV 索引解析。"""
+    print("----- GenTL/Harvesters 角色映射 -----")
+    import argparse
+    from unittest.mock import patch
+
+    from sphere_tracker.camera_registry import RoleSpec
+    from stereo.pair_source import from_args
+
+    def spec(backend: str, serial: str = "") -> RoleSpec:
+        return RoleSpec(backend=backend, serial=serial, name="MV-CS004-10UC")
+
+    def ns() -> argparse.Namespace:
+        return argparse.Namespace(
+            left="left", right="right", left_video=None, right_video=None,
+            left_dir=None, right_dir=None, width=1920, height=1080, fps=24,
+            backup_camera=None, backend=None, auto_cameras=False,
+            capture_api="opencv", pairing="canary",
+            high_speed=False, exposure_us=0.0)
+
+    checks: list[tuple[str, bool]] = []
+    specs = {"left": spec("gentl", "DB0448677"),
+             "right": spec("gentl", "DB0448843")}
+    with patch("stereo.pair_source._spec_of_role", side_effect=specs.get), \
+            patch("stereo.pair_source.PairSource") as pair, \
+            patch("stereo.pair_source._resolve_arg_noninteractive") as resolve:
+        from_args(ns())
+        kw = pair.call_args.kwargs
+        checks.append(("两侧 gentl -> capture_api=gentl",
+                       kw.get("capture_api") == "gentl"))
+        checks.append(("两侧 gentl -> 不解析 OpenCV 索引",
+                       not resolve.called))
+        checks.append(("GenTL 不使用 1920x1080 请求（要相机最高能力）",
+                       kw.get("width") == 0 and kw.get("height") == 0))
+        checks.append(("GenTL left/right role 原样传给 PairSource",
+                       kw.get("left_role") == "left"
+                       and kw.get("right_role") == "right"))
+
+    hs = ns()
+    hs.high_speed = True
+    hs.width = 0
+    hs.height = 0
+    with patch("stereo.pair_source._spec_of_role", side_effect=specs.get), \
+            patch("stereo.pair_source.PairSource") as pair:
+        from_args(hs)
+        kw = pair.call_args.kwargs
+        checks.append(("高速预设 -> 720x300 / 526 fps / 100us / 允许 ROI",
+                       kw.get("width") == 720 and kw.get("height") == 300
+                       and kw.get("fps") == 526.0
+                       and kw.get("exposure_us") == 100.0
+                       and kw.get("gentl_roi") is True))
+
+    with patch("stereo.pair_source._spec_of_role",
+               side_effect={"left": spec("gentl", "A"),
+                            "right": spec("opencv")}.get):
+        try:
+            from_args(ns())
+        except RuntimeError as exc:
+            checks.append(("gentl/opencv 混用 -> 明确拒绝",
+                           "不能混用" in str(exc)))
+        else:
+            checks.append(("gentl/opencv 混用 -> 明确拒绝", False))
+
+    with patch("stereo.pair_source._spec_of_role",
+               side_effect={"left": spec("gentl", ""),
+                            "right": spec("gentl", "B")}.get):
+        try:
+            from_args(ns())
+        except RuntimeError as exc:
+            checks.append(("gentl 缺 serial -> 明确拒绝",
+                           "serial" in str(exc)))
+        else:
+            checks.append(("gentl 缺 serial -> 明确拒绝", False))
+
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
 # --------------------------------------------------------------------------
 def main() -> int:
     ap = argparse.ArgumentParser(description="成对帧源自测")
@@ -1052,6 +1131,7 @@ def main() -> int:
             test_end_to_end(base),
             test_guards(base),
             test_from_args(base),
+            test_gentl_from_args(),
             test_sessions(base),
             test_short_side(base),
             test_timestamp_pairing(base),

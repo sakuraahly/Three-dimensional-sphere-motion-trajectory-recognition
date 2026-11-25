@@ -653,6 +653,14 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
   用于人工核对；`settings.virtual_names`（vivo / 原子笔记 / OBS / …）命中的虚拟摄像机
   不参与绑定，phantom 索引命中必须告警。判据：`selftest_camera_registry.py`
   （缺 `capture_index` 必拒、check 报危险、virtual 不绑定、location 往返、对话框列）。
+- **Hikrobot USB3 Vision（Harvester/GenTL）是身份寻址，不是第三种 OpenCV 编号**：
+  角色 `backend="gentl"` + `serial`；`capture_index` 必须为 `null`。由
+  `sphere_tracker/harvester_camera.py` 通过 Harvesters + MVS
+  `MvProducerU3V.cti` 打开，`PairSource` / `record_stereo` / `capture_board`
+  全部按 serial 走，**不许**把 GenTL 设备塞进 `#N` 或 MSMF/DSHOW 索引。
+  首次识别由「相机设备」列出 serial，用户手动设为左/右；默认用相机最高
+  分辨率和最高帧率。MVS/Harvesters 是可选外部依赖，不打包进安装包；
+  判据：`selftest_camera_registry.py` 与 `selftest_pair_source.py` 的 gentl 段。
 - **不做"相机名对不上就自动按名字找回"**（2026-10-18 已决策，**别再提**）：
   两台相机已改名成 `…left` / `…right`（**名字唯一**），所以"按名字兜底"技术上可行 ——
   **但明确不做**。理由：自动兜底省的是几十秒的 `identify`，赌的是**静默用错相机**

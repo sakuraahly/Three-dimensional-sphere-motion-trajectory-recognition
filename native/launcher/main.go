@@ -232,14 +232,18 @@ func findGuiScript(root string) string {
 	return ""
 }
 
-// guiPython 用 pythonw.exe 才不会带控制台；没有就退回 python.exe。
+// guiPython 优先用安装包生成的 SphereMotion.exe；没有专用副本再退回
+// pythonw.exe（无控制台），最后 python.exe。
 func guiPython(py string) string {
 	if py == "" {
 		return ""
 	}
-	w := filepath.Join(filepath.Dir(py), "pythonw.exe")
-	if st, err := os.Stat(w); err == nil && !st.IsDir() {
-		return w
+	dir := filepath.Dir(py)
+	for _, name := range []string{"SphereMotion.exe", "pythonw.exe"} {
+		candidate := filepath.Join(dir, name)
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return candidate
+		}
 	}
 	return py
 }

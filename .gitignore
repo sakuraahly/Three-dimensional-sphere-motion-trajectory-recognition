@@ -30,6 +30,7 @@
 !/README.md
 !/requirements.txt
 !/requirements-ai.txt
+!/requirements-mvs.txt
 !/environment.yml
 !/run.bat
 !/install.bat
@@ -92,6 +93,7 @@
 !/installer/*.isl
 !/installer/*.bat
 !/installer/*.py
+!/installer/*.ps1
 
 # ---------- 公开文档（GitHub 发布用，逐个列出） ----------
 # 2026-11-05 补：上面把 docs/ 整体排除了，但"其他资产全部没有"指的是实验数据、

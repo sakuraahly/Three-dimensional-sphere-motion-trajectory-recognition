@@ -204,10 +204,23 @@ def add_stereo_source_args(
                          "1440p 全尺寸写盘约 24fps；"
                          "FOV 对齐后写盘 1718x972 时 30fps 实测稳定")
     ap.add_argument(
-        "--capture-api", choices=("auto", "mf", "opencv"), default="opencv",
+        "--exposure-us", type=float, default=0.0,
+        help="GenTL/Harvester 相机的曝光时间（微秒）。0=不改相机当前值；"
+             "高帧率必须同时压曝光：720x540 下 5000us 只有约 195fps，"
+             "100us 可到约 526fps。只对 gentl 后端生效。")
+    ap.add_argument(
+        "--high-speed", action="store_true",
+        help="高速双目预设：曝光 100us；未显式给 --height 时用 300px 居中 ROI。"
+             "720x300 实测双路约 522fps（720x540 时 Type-A 链路约 325fps）。"
+             "**改变高度会改变 image_size，必须用同一档重新标定**；"
+             "显式给的 --height/--exposure-us 仍然优先。")
+    ap.add_argument(
+        "--capture-api", choices=("auto", "mf", "opencv", "gentl"), default="opencv",
         help="相机采集后端：opencv=默认，原有编号路径；"
              "mf=按设备 symlink 打开（必须绑定角色）；"
-             "auto=角色有 identity/port 时先 MF、失败回退 OpenCV。"
+             "gentl=Harvesters+MVS GenTL，按 serial 打开；"
+             "auto=角色有 identity/port 时先 MF、有 serial 时 GenTL，"
+             "失败回退 OpenCV。"
              "显式数字编号只能用 opencv。")
     return ap
 

@@ -51,7 +51,7 @@ PY_DIRS = ("apps", "sphere_tracker", "stereo", "calib", "tests")
 #: 两个启动脚本已搬进 apps/（英文名），由 PY_DIRS 的 rglob 收集，不用在这里重复列。
 ROOT_FILES = (
     ".gitignore", ".gitattributes", "LICENSE", "README.md",
-    "requirements.txt", "requirements-ai.txt", "environment.yml",
+    "requirements.txt", "requirements-ai.txt", "requirements-mvs.txt", "environment.yml",
     "run.bat", "install.bat", "uninstall.bat",
 )
 #: 其余运行必需物：标定板（拍标定图要打印）+ 空目录占位 / 放置说明
@@ -84,16 +84,18 @@ INSTALLER_FILES = (
     "installer/ChineseSimplified.isl",
     "installer/build_installer.bat",
     "installer/verify_payload.py",
+    "installer/stop_app.ps1",
 )
 #: 发布包首页：本地 README.md 是内部状态概览，不适合当 GitHub 首页。
 #: 打包时用它替换根目录 README.md（名字不变，所以白名单与 zip 清单仍对得上）。
 GITHUB_README = ROOT / "docs" / "GitHub-README.md"
 
 ALLOWED_SUFFIX = {".py", ".md", ".txt", ".yml", ".bat", ".png", ".pdf",
-                  ".go", ".mod", ".rc", ".ico", ".iss", ".isl", ".manifest"}
+                  ".go", ".mod", ".rc", ".ico", ".iss", ".isl", ".manifest",
+                  ".ps1"}
 ALLOWED_NAMES = {".gitignore", ".gitattributes", ".gitkeep", "LICENSE"}
 TEXT_SUFFIX = {".py", ".md", ".txt", ".yml", ".bat", ".go", ".mod", ".rc",
-               ".iss", ".isl", ".manifest"}
+               ".iss", ".isl", ".manifest", ".ps1"}
 FORBIDDEN_PARTS = {
     "outputs", "logs", "legacy", ".workbuddy", "__pycache__",
     ".git", "node_modules", "venv", ".venv",

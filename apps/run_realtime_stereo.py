@@ -109,6 +109,12 @@ from sphere_tracker.types import Detection
 from sphere_tracker.viz import draw_3d_panel
 from stereo import MatchConfig, StereoReconstructor
 from stereo.angled import AngledMatchConfig, AngledReconstructor
+from stereo.pair_source import (
+    HIGH_SPEED_EXPOSURE_US,
+    HIGH_SPEED_FPS,
+    HIGH_SPEED_HEIGHT,
+    HIGH_SPEED_WIDTH,
+)
 from stereo.stereo_mode import mode_label, normalize_mode
 from stereo.triangulate import epipolar_gate_px, geometry_verdict
 from apps._common import (
@@ -784,6 +790,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-every", type=float, default=5.0,
                    help="每隔几秒往日志写一行健康度（0=不写）")
     args = p.parse_args(argv)
+
+    # 高帧率会收紧 skew 门限，所以必须**先**把高速预设落到 args.fps，
+    # 再按它派生 max_skew_ms；否则 526 fps 仍会用 30 fps 的 60 ms 门限。
+    if args.high_speed:
+        if not args.exposure_us:
+            args.exposure_us = HIGH_SPEED_EXPOSURE_US
+        if not args.width:
+            args.width = HIGH_SPEED_WIDTH
+        if not args.height:
+            args.height = HIGH_SPEED_HEIGHT
+        args.fps = HIGH_SPEED_FPS
+        print(f"[高速预设] 曝光 {args.exposure_us:g} us，"
+              f"{args.width}x{args.height} 居中 ROI，请求 {args.fps:g} fps；"
+              "改变尺寸后必须用同一档重新标定", flush=True)
 
     # --max-skew-ms 的 None 必须**在这里**填成实际数字：`should_drop()` 里
     # `max_skew_ms=None` 的语义是"不设门限"，绝不会是想表达"用默认值"。

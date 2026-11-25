@@ -2575,6 +2575,16 @@ def test_identify_no_console_fails_loudly() -> bool:
                    not dlg_ok(dlg_src.replace("threading.Thread", "NoThread"))))
     checks.append(("反向：去掉 CameraSource（改用别的开法）→ 判据会红",
                    not dlg_ok(dlg_src.replace("CameraSource(", "SlowSource("))))
+    # 2026-11-25 用户实测：Hikrobot 行刷新后“出现一下又消失”。
+    # 根因是首次刷新追加 GenTL，1.5s 自动轮询却只枚举 PnP；
+    # 两个入口必须共用 _list_all_devices()。
+    poll_body = dlg_src.split("def _poll_worker")[1].split("\n    def ", 1)[0]
+    enum_body = dlg_src.split("def _enumerate_worker")[1].split("\n    def ", 1)[0]
+    checks.append(("自动轮询与首次刷新共用 GenTL 枚举（Hikrobot 行不消失）",
+                   "_list_all_devices" in poll_body
+                   and "_list_all_devices" in enum_body))
+    checks.append(("反向：轮询退回纯 cr.list_devices() → 判据会红",
+                   "cr.list_devices()" not in poll_body))
     checks.append(("反向：把裸 cv2.VideoCapture 加回来（快路复活）→ 判据会红",
                    not dlg_ok(dlg_src + "\ndef f():\n    import cv2\n"
                               "    cap = cv2.VideoCapture(0, cv2.CAP_MSMF)\n"
@@ -3324,6 +3334,28 @@ def test_autobind_pure(tmp: Path) -> bool:
     back = cr.load_registry(path)
     checks.append(("RoleSpec.serial 往返",
                    back.roles["left"].serial == "20190322001"))
+    # GenTL 角色：serial 是身份，capture_index 必须为空；旧配置没有 backend
+    # 字段仍按 opencv 解析。
+    reg_g = cr.Registry()
+    cr.set_role(reg_g, "left", backend="gentl", serial="DB0448677",
+                name="MV-CS004-10UC", verified=True)
+    path_g = tmp / "gentl_roundtrip.json"
+    cr.save_registry(reg_g, path_g)
+    back_g = cr.load_registry(path_g)
+    gspec = back_g.roles["left"]
+    checks.append(("RoleSpec.backend/serial 往返",
+                   gspec.backend == "gentl" and gspec.serial == "DB0448677"
+                   and gspec.capture_index is None))
+    old = tmp / "old_no_backend.json"
+    old.write_text('{"v":1,"roles":{"left":{"identity":"USB\\\\A",'
+                   '"name":"old","capture_index":2}},"ignored":[],"settings":{}}',
+                   encoding="utf-8")
+    checks.append(("旧配置缺 backend -> opencv",
+                   cr.load_registry(old).roles["left"].backend == "opencv"))
+    gdev = cr.DeviceEntry(order=-1, name="MV-CS004-10UC", identity="gentl:DB0448677",
+                          port="GenTL", source="gentl")
+    checks.append(("gentl 角色按 serial 匹配设备",
+                   cr.roles_of_device(reg_g, gdev) == ["left"]))
 
     cam_dev = dev(0, "cam", "USB\\A", "6&aaa")
     sig0 = cr.device_signature([cam_dev])

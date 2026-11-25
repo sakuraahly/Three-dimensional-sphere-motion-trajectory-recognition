@@ -708,6 +708,33 @@ class App(tk.Tk):
             except Exception:                       # noqa: BLE001
                 pass
 
+    def close_other_stereo_windows(self, keep: str | None) -> list[str]:
+        """同一时刻只允许一个双目模式窗；关掉不等于 ``keep`` 的那个。
+
+        ``keep`` 用完整 key（``stereo_parallel`` / ``stereo_angled``）；``None``
+        表示没有匹配的 active 档案，两个都关。返回实际关掉的 key，方便调用方
+        留痕或测试。
+        """
+        closed: list[str] = []
+        for key in ("stereo_parallel", "stereo_angled"):
+            if key == keep:
+                continue
+            if key in self._windows:
+                self.close_window(key)
+                closed.append(key)
+        return closed
+
+    def enforce_profile_windows(self) -> list[str]:
+        """把已开的双目窗收敛到当前 active 档案的模式。
+
+        用户可以在平行双目窗开着时切到「90度装置」档案；如果不处理，再进大角度
+        就会同时存在两个模式窗，两个窗口各读一份几何，风险很高。档案模式是
+        唯一判据；没有模式（档案损坏/未设置）时两个都关，宁可不显示也不混用。
+        """
+        mode = self.state.profile_mode()
+        keep = f"stereo_{mode}" if mode in ("parallel", "angled") else None
+        return self.close_other_stereo_windows(keep)
+
     def close_window(self, key: str) -> None:
         """关一个子窗：先停本窗任务，再销毁，**最后**才从表里移除。
 
@@ -799,6 +826,9 @@ class App(tk.Tk):
     def open_stereo(self, mode: str):
         from apps._gui_stereo import StereoWindow
         key = f"stereo_{mode}"
+        # 同一时刻只允许一个双目模式窗：先关掉另一个模式的旧窗，避免两份
+        # 不同几何的窗口同时存在（切档案后再进另一个模式是复现路径）。
+        self.close_other_stereo_windows(key)
         # t() 现场翻（变量 ← IfExp 提取器回溯不到，2026-11-24 截图实测标题中文）。
         # 两句必须是 DATA_CONSTS 常量才能进词典（见 i18n_extract）。
         title = i18n.t(TITLE_STEREO_PARALLEL if mode == "parallel"
@@ -1014,6 +1044,9 @@ class HubWindow(tk.Toplevel):
     # ---------- 动作 ----------
     def _reload_state(self) -> None:
         self.app.state.reload()
+        # 档案切到另一模式后，已开的双目窗必须跟着收敛；否则“重新读取标定”
+        # 之后仍能保留另一个模式的窗口。
+        self.app.enforce_profile_windows()
         # B3：状态条复用 _refresh() 按当前装置算出的 head（当前装置：X（标定模式 Y）｜notes），
         # 不再用写死的「已重新读取装置与标定状态」覆盖 —— 那句永远不随档案变化，
         # 正是用户报的「切了装置再按重新读取、提示词没变」的主因。level 也跟着
@@ -1061,6 +1094,9 @@ class HubWindow(tk.Toplevel):
 
         def changed() -> None:
             self.app.state.reload()
+            # 先收敛窗口：平行/大角度档案切换后，另一个模式窗必须先关掉，
+            # 否则用户可以同时保有两套几何窗口。
+            self.app.enforce_profile_windows()
             # B3：切换档案后状态条也复用 _refresh() 的 head（当前装置：新档案名），
             # 而不是一句写死的「已切换装置档案…」—— 用户要的是提示词随档案变化。
             head, level = self._refresh()

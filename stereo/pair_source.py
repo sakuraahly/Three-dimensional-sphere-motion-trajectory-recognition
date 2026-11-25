@@ -102,6 +102,19 @@ CAMERA_POLL_INTERVAL = 0.005     # 轮询间隔，比 30 fps 的帧间隔（33 m
 # （这是减小时间差，不是消除 —— 真正的同步要靠硬件触发。）
 CAMERA_ALIGN_STEPS = 2
 
+#: "高速双目"预设（2026-11-25 真机实测）。
+#:
+#: 两台 MV-CS004-10UC：720x540 时 Type-A 侧约 325 fps（链路上限），
+#: Type-C 侧约 526 fps；把两路同时裁到 720x300、曝光 100 us 后，
+#: 双路各自约 522 fps。高度 300 是**目标**，相机不支持时会由真实帧尺寸报错，
+#: 不会假装成功。改变高度会改变 `image_size`，必须用同一档重新标定。
+HIGH_SPEED_WIDTH = 720
+HIGH_SPEED_HEIGHT = 300
+HIGH_SPEED_EXPOSURE_US = 100.0
+#: 相机侧请求的目标帧率；实际以 `ResultingFrameRate` 为准（Type-A 在
+#: 720x300 下约 526，720x540 下只有约 325）。
+HIGH_SPEED_FPS = 526.0
+
 #: 并行打开两路相机的**整体**等待上限（秒）。它是"驱动层挂死"的兜底，
 #: 不是"正常慢相机"的上限 —— 取足够宽，宁晚判、不误杀。
 #: `CameraSource.search_budget_s` 默认 60；而 `_open` 在打不开时会**再试一次**
@@ -457,20 +470,29 @@ class CameraPairReader(FrameReader):
         left_role: str = "",
         right_role: str = "",
         capture_api: str = "opencv",
+        exposure_us: float = 0.0,
+        gentl_roi: bool = False,
     ) -> None:
         if left_index == right_index:
-            raise RuntimeError(f"左右相机不能是同一个索引（都是 {left_index}）")
+            raise RuntimeError("左右相机不能是同一个索引（都是同一个编号）")
         self.label = f"camera {left_index} / {right_index}"
         self._left_index, self._right_index = int(left_index), int(right_index)
         self._left_role = str(left_role or "").strip()
         self._right_role = str(right_role or "").strip()
         self._capture_api = str(capture_api or "auto").strip().lower()
-        if self._capture_api not in ("auto", "mf", "opencv"):
-            raise ValueError(f"capture_api 只能是 auto/mf/opencv，收到 {capture_api!r}")
+        self._exposure_us = max(float(exposure_us or 0.0), 0.0)
+        # GenTL 的默认契约是“按 serial 打开、用相机最高能力”，普通
+        # --width/--height 不覆盖它（test 钉住）；只有显式高速预设才允许 ROI。
+        self._gentl_roi = bool(gentl_roi)
+        if self._capture_api not in ("auto", "mf", "opencv", "gentl"):
+            raise ValueError(
+                f"capture_api 只能是 auto/mf/opencv/gentl，收到 {capture_api!r}")
         # **不截断成整数**：29.97 被 int() 截成 29 后，录 1 分钟就少 1.8 帧，
         # 而且相机侧收到的请求也从 29.97 变成 29 —— 错得很安静。
         self._fps = float(fps)
         self._backup_camera = backup_camera
+        self._req_width = int(width or 0)
+        self._req_height = int(height or 0)
         # auto（含 0）：宽或高任一边 <= 0 就进自适应协商；否则按该显式档打开。
         self._auto = (width <= 0 or height <= 0)
         self.requested_size: str | tuple[int, int] = (
@@ -491,6 +513,11 @@ class CameraPairReader(FrameReader):
         self.last_skew_ms: float | None = None
         #: `read_pair()` 因时间差超限而丢弃的**对数**（不是帧数）。
         self.dropped_pairs: int = 0
+
+        if self._capture_api == "gentl":
+            self._open_gentl_pair()
+            self._primed = False
+            return
 
         # 两路必须用同一个后端，且要**成对地**挑：一个后端能同时打开两路才算数。
         # 原因（2026-10 实测）：同一进程里混用 DSHOW + MSMF 时，MSMF 那路会
@@ -545,6 +572,74 @@ class CameraPairReader(FrameReader):
         if not self._auto:                # auto 的定案行已在 _negotiate 里打过
             for i, idx in enumerate((left_index, right_index)):
                 print(f"相机 {idx}: {describe_info(self.cams[i].info)}")
+
+    # ------------------------------------------------------------------
+    def _open_gentl_pair(self) -> None:
+        """按左右角色的 serial 打开两台 GenTL 相机，拥最高能力自由跑。
+
+        这里**不**使用 ``left_index/right_index``，也不进入 OpenCV 的
+        DSHOW/MSMF 候选或分辨率协商；两者是两套编号空间，混用就是回到
+        “程序显示的相机 ≠ 真实相机”。宽高/帧率由 ``HarvesterSource``
+        读取相机 ``*Max`` 后决定。
+        """
+        from sphere_tracker.harvester_camera import HarvesterSource
+
+        left_spec = _spec_of_role(self._left_role)
+        right_spec = _spec_of_role(self._right_role)
+        problems: list[str] = []
+        for side, spec, raw in (("left", left_spec, self._left_role),
+                                ("right", right_spec, self._right_role)):
+            if spec is None:
+                problems.append(f"{side}: 不是已绑定的角色（{raw or '空'}）")
+            elif spec.backend != "gentl":
+                problems.append(f"{side}: 角色后端是 {spec.backend!r}，不是 gentl")
+            elif not str(spec.serial or "").strip():
+                problems.append(f"{side}: 角色没有 serial")
+        if problems:
+            raise RuntimeError(
+                "Harvesters/GenTL 双目需要左右都绑定 gentl 角色与 serial：\n  "
+                + "\n  ".join(problems))
+
+        assert left_spec is not None and right_spec is not None
+        if left_spec.serial.casefold() == right_spec.serial.casefold():
+            raise RuntimeError(
+                f"左右角色指向同一个 GenTL serial：{left_spec.serial}")
+        sources: list = []
+        try:
+            for side, spec in (("left", left_spec), ("right", right_spec)):
+                src = HarvesterSource(
+                    spec.serial,
+                    width=self._req_width if self._gentl_roi else 0,
+                    height=self._req_height if self._gentl_roi else 0,
+                    fps=self._fps, exposure_us=self._exposure_us)
+                sources.append(src)
+                print(f"[{side}] GenTL serial={spec.serial}  "
+                      f"{src.info.width}x{src.info.height} @ {src.info.fps:.1f} fps",
+                      flush=True)
+            self.cams = [LatestFrameCamera(src) for src in sources]
+            frames, why = _probe_real_frames(self.cams)
+            if frames is None:
+                raise RuntimeError(f"GenTL 相机已打开但取不到真帧：{why}")
+            self.actual_sizes = [(f.shape[1], f.shape[0]) for f in frames]
+            if self.actual_sizes[0] != self.actual_sizes[1]:
+                raise RuntimeError(
+                    "GenTL 两路真帧尺寸不一致："
+                    f"left={_wh(self.actual_sizes[0])} "
+                    f"right={_wh(self.actual_sizes[1])}；"
+                    "双目要求两路完全一致")
+            self.resolved_size = self.actual_sizes[0]
+            self.width, self.height = self.resolved_size
+            self.requested_size = "auto"
+            self.pair_fps = min(float(c.info.fps or 0.0) for c in self.cams)
+            print(f"[GenTL] 双目定案：{_wh(self.resolved_size)}，"
+                  f"相机最高帧率约 {self.pair_fps:.1f} fps", flush=True)
+        except Exception:
+            for src in sources:
+                try:
+                    src.release()
+                except Exception:                           # noqa: BLE001
+                    pass
+            raise
 
     # ------------------------------------------------------------------
     def _open_one(self, role: str, role_name: str, idx: int, api: int,
@@ -953,6 +1048,8 @@ class PairSource:
         left_role: str = "",
         right_role: str = "",
         capture_api: str = "opencv",
+        exposure_us: float = 0.0,
+        gentl_roi: bool = False,
     ) -> None:
         given = [name for name, v in
                  (("camera", camera), ("video", video), ("directory", directory)) if v]
@@ -991,7 +1088,8 @@ class PairSource:
                 backup_camera=backup_camera, backend=backend,
                 max_skew_ms=max_skew_ms, min_pair_fps=min_pair_fps,
                 left_role=left_role, right_role=right_role,
-                capture_api=capture_api)
+                capture_api=capture_api, exposure_us=exposure_us,
+                gentl_roi=gentl_roi)
             self.kind = "camera"
             # 把协商结果暴露出来（显式档也有：resolved == 实际值）。
             self.requested_size = self._left.requested_size
@@ -1329,8 +1427,50 @@ def from_args(args) -> PairSource:
     right_spec = _spec_of_role(right_raw)
     capture_api = (str(getattr(args, "capture_api", "") or "").strip().lower()
                    or "opencv")
+    if bool(getattr(args, "high_speed", False)):
+        if not float(getattr(args, "exposure_us", 0.0) or 0.0):
+            args.exposure_us = HIGH_SPEED_EXPOSURE_US
+        if not int(getattr(args, "width", 0) or 0):
+            args.width = HIGH_SPEED_WIDTH
+        if not int(getattr(args, "height", 0) or 0):
+            args.height = HIGH_SPEED_HEIGHT
+        args.fps = HIGH_SPEED_FPS
+        print(f"[高速预设] 曝光 {float(args.exposure_us):g} us，"
+              f"{int(args.width)}x{int(args.height)} 居中 ROI，"
+              f"请求 {HIGH_SPEED_FPS:g} fps；"
+              "改变高度后必须用同一档重新标定", flush=True)
     auto = (bool(getattr(args, "auto_cameras", False))
             or left_raw == AUTO_TOKEN or right_raw == AUTO_TOKEN)
+
+    # GenTL 是身份寻址：角色里写了 serial，就不能再走
+    # resolve_camera_arg() 变成 OpenCV/MSMF 编号，也不能和 OpenCV 角色混用。
+    gentl_roles = [s for s in (left_spec, right_spec)
+                   if s is not None and s.backend == "gentl"]
+    if gentl_roles:
+        if not (left_spec is not None and right_spec is not None
+                and left_spec.backend == "gentl"
+                and right_spec.backend == "gentl"):
+            raise RuntimeError(
+                "左右相机不能混用 OpenCV 与 Harvester/GenTL："
+                f"left={left_raw!r} right={right_raw!r}。请两边都绑定 gentl 角色。")
+        if not str(left_spec.serial or "").strip() or not str(right_spec.serial or "").strip():
+            raise RuntimeError(
+                "Harvester/GenTL 角色缺少 serial；请先在「相机设备」里识别并重新绑定。")
+        # 占位编号只用于 CameraPairReader 的既有非空检查；真正打开在
+        # _open_gentl_pair() 内按 serial 进行，绝不拿 0/1 去开 OpenCV。
+        return PairSource(
+            camera=(0, 1),
+            width=(int(getattr(args, "width", 0) or 0)
+                   if getattr(args, "high_speed", False) else 0),
+            height=(int(getattr(args, "height", 0) or 0)
+                    if getattr(args, "high_speed", False) else 0),
+            fps=(float(getattr(args, "fps", 0.0) or 0.0)
+                 if getattr(args, "high_speed", False) else 0.0),
+            left_role=str(left_raw), right_role=str(right_raw),
+            capture_api="gentl",
+            exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0),
+            gentl_roi=bool(getattr(args, "high_speed", False)),
+            pairing=getattr(args, "pairing", "canary"))
 
     if auto or (left_raw is not None and right_raw is not None):
         if auto:

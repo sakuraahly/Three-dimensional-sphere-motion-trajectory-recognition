@@ -37,9 +37,17 @@ if /i "%MODE%"=="install" goto :do_install
 rem 打印出来的棋盘格量到多少就改成多少（毫米）
 set "SQUARE=25"
 
-rem 有固定好的角色就用角色名（换 USB 口也不漂），否则自动挑两台
+rem 有固定好的角色就用角色名（换 USB 口也不漂），否则自动挑两台。
+rem 不能只看 cameras.json 是否存在：文件里 roles 被清空/没有绑定是正常状态，
+rem 这时必须回落 --auto-cameras，否则会拿不存在的 left/right 去开相机。
 set "CAM=--auto-cameras"
-if exist "config\cameras.json" set "CAM=--left left --right right"
+if exist "config\cameras.json" (
+    findstr /C:"\"left\"" "config\cameras.json" >nul
+    if not errorlevel 1 (
+        findstr /C:"\"right\"" "config\cameras.json" >nul
+        if not errorlevel 1 set "CAM=--left left --right right"
+    )
+)
 
 echo ============================================================
 echo   球形物体三维运动轨迹识别 · 启动器
@@ -175,13 +183,17 @@ goto :ui_gui
 :ui_gui
 echo [3/3] 启动图形界面 ...
 set "PYRUN=%PY%"
-rem guiw = 给 launcher.exe 用：GUI 不需要控制台。pythonw 不创建控制台，
-rem 也让 launcher 不必用 CREATE_NO_WINDOW 去藏一条本来就没有的控制台。
+rem 优先用安装包生成的专用进程名 SphereMotion.exe（与 pythonw.exe 同目录），
+rem 这样任务管理器里看到的是产品名，而不是一堆分不清的 pythonw.exe。
+rem 没有专用副本（例如开发机外部环境）才退回 pythonw / python。
+for %%I in ("%PY%") do (
+    if exist "%%~dpISphereMotion.exe" set "PYRUN=%%~dpISphereMotion.exe"
+)
 if /i "%MODE%"=="guiw" (
     rem 不能先 set PYW 再 if exist "%PYW%"：cmd 在解析整个块时就把
     rem %PYW% 展开成空值。直接把 %%~dpI 放进 if，展开发生在执行时。
     for %%I in ("%PY%") do (
-        if exist "%%~dpIpythonw.exe" set "PYRUN=%%~dpIpythonw.exe"
+        if not exist "%%~dpISphereMotion.exe" if exist "%%~dpIpythonw.exe" set "PYRUN=%%~dpIpythonw.exe"
     )
 )
 "%PYRUN%" -c "import tkinter" >nul 2>nul

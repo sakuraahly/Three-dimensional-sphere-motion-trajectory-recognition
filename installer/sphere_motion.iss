@@ -20,7 +20,7 @@
 ; ===========================================================================
 
 #define AppName "球形物体三维运动轨迹识别"
-#define AppVer "0.3.3"
+#define AppVer "0.3.4"
 #define Publisher "SphereMotion"
 #define AppId "6E4A1B7C-2D9F-4A3E-9B11-5C8D7E2F0A44"
 ; ISCC 把脚本所在目录（installer\）当相对路径基准，回退一层到仓库根。
@@ -123,11 +123,8 @@ Type: files; Name: "{app}\environment.yml"
 Type: filesandordirs; Name: "{app}\runtime"
 
 [UninstallDelete]
-; 运行时是程序本身，永远删（现在固定在 C: 的 localappdata）。
-; 用户数据（config / data / logs / outputs）由 [Code] 的卸载选项决定：
-; 「只删程序」保留；「程序+数据」才 DelTree。
-Type: filesandordirs; Name: "{app}\runtime"
-Type: filesandordirs; Name: "{localappdata}\SphereMotion\runtime"
+; 运行时不是无条件删：卸载勾选页的「删除内嵌 Python 运行时」控制
+; [Code] 里的 DelTree；不勾选就保留。
 
 [Code]
 // ---------------------------------------------------------------------------
@@ -140,7 +137,11 @@ var
   PathPage: TInputFileWizardPage;
   ChosenPython: String;
   ChosenKind: String;
-  DeleteUserData: Boolean;
+  DeleteData: Boolean;
+  DeleteConfig: Boolean;
+  DeleteLogs: Boolean;
+  DeleteOutputs: Boolean;
+  DeleteRuntime: Boolean;
 
 function IsChinese: Boolean;
 begin
@@ -299,51 +300,231 @@ begin
 end;
 
 // ---------------------------------------------------------------------------
-// 卸载选项：只删程序 / 程序 + 用户数据。默认保留数据（最安全的默认）。
-// 这不是安装向导页；Inno 卸载器的 [Code] 以 InitializeUninstall 的返回值
-// 决定是否继续，所以用一次经典 Yes/No/Cancel 确认。
+// 卸载前自动结束本程序的进程。
+//
+// 只认安装目录 / 内嵌 runtime 下的进程，不按 python.exe 名字乱杀；helper 在
+// installer\stop_app.ps1，uninstall.bat 的兜底路径复用同一份实现。
+// 卸载器自身（uninsNNN.exe）和 PowerShell/cmd 父进程由 helper 排除。
 // ---------------------------------------------------------------------------
-function InitializeUninstall(): Boolean;
+procedure StopAppProcesses;
 var
-  ans: Integer;
-  msg: String;
+  rc: Integer;
+  appDir, runtimeDir, helper: String;
 begin
-  // 静默卸载不弹窗，默认保留用户数据，避免脚本/部署队列误删。
+  appDir := ExpandConstant('{app}');
+  runtimeDir := ExpandConstant('{localappdata}\SphereMotion\runtime');
+  helper := appDir + '\installer\stop_app.ps1';
+  if FileExists(helper) then
+    Exec('powershell.exe',
+      '-NoProfile -ExecutionPolicy Bypass -File "' + helper + '" ' +
+      '-AppDir "' + appDir + '" -RuntimeDir "' + runtimeDir + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, rc)
+  else
+    // 旧安装包没有 helper 时的最小兜底；正常安装包不使用这条。
+    Exec('taskkill.exe', '/F /T /IM launcher.exe', '',
+      SW_HIDE, ewWaitUntilTerminated, rc);
+end;
+
+// ---------------------------------------------------------------------------
+// 卸载选项：用真正的勾选框选择要删除的内容。
+//
+// Inno 的卸载器没有安装向导的 CreateCustomPage 生命周期，但可以创建标准
+// TSetupForm；这里用 TNewCheckBox 做一页选择框：
+//   - 程序文件：Inno 卸载器负责，必删，所以勾选且禁用；
+//   - 用户数据：默认不勾，勾了才删 config/data/logs/outputs；
+//   - 内嵌运行时：默认勾选，取消勾选则保留 %LOCALAPPDATA%\SphereMotion\runtime。
+// 只有点「卸载」才返回 True；点「取消」不杀进程、不删任何东西。
+// ---------------------------------------------------------------------------
+function ShowUninstallOptions(): Boolean;
+var
+  Form: TSetupForm;
+  Title, Hint: TNewStaticText;
+  ProgramCheck, DataCheck, ConfigCheck, LogsCheck, OutputsCheck,
+    RuntimeCheck: TNewCheckBox;
+  OKButton, CancelButton: TNewButton;
+  W: Integer;
+begin
+  Result := False;
+  Form := CreateCustomForm(ScaleX(600), ScaleY(400), False, True);
+  try
+    Form.Caption := '卸载 · 球形物体三维运动轨迹识别 / Uninstall';
+
+    Title := TNewStaticText.Create(Form);
+    Title.Parent := Form;
+    Title.Left := ScaleX(16);
+    Title.Top := ScaleY(14);
+    Title.Width := Form.ClientWidth - ScaleX(32);
+    Title.AutoSize := False;
+    Title.Font.Style := [fsBold];
+    if IsChinese then
+      Title.Caption := '选择要卸载的内容'
+    else
+      Title.Caption := 'Choose what to remove';
+
+    Hint := TNewStaticText.Create(Form);
+    Hint.Parent := Form;
+    Hint.Left := ScaleX(16);
+    Hint.Top := ScaleY(40);
+    Hint.Width := Form.ClientWidth - ScaleX(32);
+    Hint.Height := ScaleY(30);
+    Hint.AutoSize := False;
+    Hint.WordWrap := True;
+    if IsChinese then
+      Hint.Caption := '程序文件由卸载器强制删除；下面每一项都可以单独勾选保留。'
+    else
+      Hint.Caption := 'Program files are always removed. Each item below can be kept separately.';
+
+    ProgramCheck := TNewCheckBox.Create(Form);
+    ProgramCheck.Parent := Form;
+    ProgramCheck.Left := ScaleX(16);
+    ProgramCheck.Top := ScaleY(80);
+    ProgramCheck.Width := Form.ClientWidth - ScaleX(32);
+    ProgramCheck.Height := ScaleY(22);
+    ProgramCheck.Checked := True;
+    ProgramCheck.Enabled := False;
+    if IsChinese then
+      ProgramCheck.Caption := '程序文件（必删）'
+    else
+      ProgramCheck.Caption := 'Program files (required)';
+
+    DataCheck := TNewCheckBox.Create(Form);
+    DataCheck.Parent := Form;
+    DataCheck.Left := ScaleX(16);
+    DataCheck.Top := ScaleY(112);
+    DataCheck.Width := Form.ClientWidth - ScaleX(32);
+    DataCheck.Height := ScaleY(22);
+    DataCheck.Checked := False;
+    if IsChinese then
+      DataCheck.Caption := '删除 data（录制会话）'
+    else
+      DataCheck.Caption := 'Remove data (recorded sessions)';
+
+    ConfigCheck := TNewCheckBox.Create(Form);
+    ConfigCheck.Parent := Form;
+    ConfigCheck.Left := ScaleX(16);
+    ConfigCheck.Top := ScaleY(140);
+    ConfigCheck.Width := Form.ClientWidth - ScaleX(32);
+    ConfigCheck.Height := ScaleY(22);
+    ConfigCheck.Checked := False;
+    if IsChinese then
+      ConfigCheck.Caption := '删除 config（装置档案 / 标定）'
+    else
+      ConfigCheck.Caption := 'Remove config (profiles / calibration)';
+
+    LogsCheck := TNewCheckBox.Create(Form);
+    LogsCheck.Parent := Form;
+    LogsCheck.Left := ScaleX(16);
+    LogsCheck.Top := ScaleY(168);
+    LogsCheck.Width := Form.ClientWidth - ScaleX(32);
+    LogsCheck.Height := ScaleY(22);
+    LogsCheck.Checked := False;
+    if IsChinese then
+      LogsCheck.Caption := '删除 logs（运行日志）'
+    else
+      LogsCheck.Caption := 'Remove logs (runtime logs)';
+
+    OutputsCheck := TNewCheckBox.Create(Form);
+    OutputsCheck.Parent := Form;
+    OutputsCheck.Left := ScaleX(16);
+    OutputsCheck.Top := ScaleY(196);
+    OutputsCheck.Width := Form.ClientWidth - ScaleX(32);
+    OutputsCheck.Height := ScaleY(22);
+    OutputsCheck.Checked := False;
+    if IsChinese then
+      OutputsCheck.Caption := '删除 outputs（导出 / 一次性产物）'
+    else
+      OutputsCheck.Caption := 'Remove outputs (exports / one-off artifacts)';
+
+    RuntimeCheck := TNewCheckBox.Create(Form);
+    RuntimeCheck.Parent := Form;
+    RuntimeCheck.Left := ScaleX(16);
+    RuntimeCheck.Top := ScaleY(224);
+    RuntimeCheck.Width := Form.ClientWidth - ScaleX(32);
+    RuntimeCheck.Height := ScaleY(22);
+    RuntimeCheck.Checked := True;
+    if IsChinese then
+      RuntimeCheck.Caption := '删除内嵌 Python 运行时（%LOCALAPPDATA%\SphereMotion\runtime）'
+    else
+      RuntimeCheck.Caption := 'Remove bundled Python runtime (%LOCALAPPDATA%\SphereMotion\runtime)';
+
+    OKButton := TNewButton.Create(Form);
+    OKButton.Parent := Form;
+    OKButton.Caption := '卸载 / Uninstall';
+    OKButton.ModalResult := mrOk;
+    OKButton.Default := True;
+    OKButton.Height := ScaleY(23);
+    W := ScaleX(110);
+    OKButton.Width := W;
+
+    CancelButton := TNewButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Caption := '取消 / Cancel';
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+    CancelButton.Height := ScaleY(23);
+    CancelButton.Width := W;
+    CancelButton.Left := Form.ClientWidth - ScaleX(16) - W;
+    CancelButton.Top := Form.ClientHeight - ScaleY(23 + 12);
+    OKButton.Left := CancelButton.Left - ScaleX(8) - W;
+    OKButton.Top := CancelButton.Top;
+
+    Form.ActiveControl := OKButton;
+    if Form.ShowModal() = mrOk then
+    begin
+      DeleteData := DataCheck.Checked;
+      DeleteConfig := ConfigCheck.Checked;
+      DeleteLogs := LogsCheck.Checked;
+      DeleteOutputs := OutputsCheck.Checked;
+      DeleteRuntime := RuntimeCheck.Checked;
+      Result := True;
+    end;
+  finally
+    Form.Free();
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  // 静默卸载不弹窗；默认保留全部用户数据，但运行时跟程序一起删。
   if UninstallSilent then
   begin
-    DeleteUserData := False;
+    DeleteData := False;
+    DeleteConfig := False;
+    DeleteLogs := False;
+    DeleteOutputs := False;
+    DeleteRuntime := True;
+    StopAppProcesses;
     Result := True;
     Exit;
   end;
 
-  if IsChinese then
-    msg := '卸载 球形物体三维运动轨迹识别' + #13#10 + #13#10 +
-      '是：删除程序 + 用户数据（data / config / logs / outputs）' + #13#10 +
-      '否：只删除程序，保留用户数据' + #13#10 +
-      '取消：退出卸载'
-  else
-    msg := 'Uninstall SphereMotion' + #13#10 + #13#10 +
-      'Yes: remove program + user data (data / config / logs / outputs)' + #13#10 +
-      'No: remove program only, keep user data' + #13#10 +
-      'Cancel: abort uninstall';
-
-  ans := MsgBox(msg, mbConfirmation, MB_YESNOCANCEL);
-  if ans = IDCANCEL then
+  if not ShowUninstallOptions() then
   begin
     Result := False;
     Exit;
   end;
-  DeleteUserData := ans = IDYES;
+
+  // 用户点「卸载」后才结束进程；没有额外的“是否强制结束”询问。
+  StopAppProcesses;
   Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if (CurUninstallStep = usPostUninstall) and DeleteUserData then
+  if CurUninstallStep = usPostUninstall then
   begin
-    DelTree(ExpandConstant('{app}\data'), True, True, True);
-    DelTree(ExpandConstant('{app}\config'), True, True, True);
-    DelTree(ExpandConstant('{app}\logs'), True, True, True);
-    DelTree(ExpandConstant('{app}\outputs'), True, True, True);
+    if DeleteRuntime then
+    begin
+      DelTree(ExpandConstant('{app}\runtime'), True, True, True);
+      DelTree(ExpandConstant('{localappdata}\SphereMotion\runtime'), True, True, True);
+    end;
+    if DeleteData then
+      DelTree(ExpandConstant('{app}\data'), True, True, True);
+    if DeleteConfig then
+      DelTree(ExpandConstant('{app}\config'), True, True, True);
+    if DeleteLogs then
+      DelTree(ExpandConstant('{app}\logs'), True, True, True);
+    if DeleteOutputs then
+      DelTree(ExpandConstant('{app}\outputs'), True, True, True);
   end;
 end;

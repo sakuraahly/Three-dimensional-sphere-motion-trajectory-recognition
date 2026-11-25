@@ -75,6 +75,8 @@ from calib.capture import CaptureConfig, focus_gate  # noqa: E402
 from sphere_tracker import camera_registry as cr  # noqa: E402
 from sphere_tracker.sources import open_source  # noqa: E402
 from sphere_tracker.video_profiles import fps_type  # noqa: E402
+from stereo.pair_source import (  # noqa: E402
+    HIGH_SPEED_EXPOSURE_US, HIGH_SPEED_FPS, HIGH_SPEED_HEIGHT, HIGH_SPEED_WIDTH)
 
 log = logging.getLogger("capture_board")
 
@@ -316,6 +318,22 @@ def _open_source(source: str | None, camera: str | None, args,
         return open_source(path, kind="file" if forced_video else None)
 
     want = camera or side
+    try:
+        _spec = cr.load_registry().roles.get(str(want))
+    except Exception:                                       # noqa: BLE001
+        _spec = None
+    if _spec is not None and getattr(_spec, "backend", "") == "gentl":
+        from sphere_tracker.harvester_camera import HarvesterSource
+        if not str(_spec.serial or "").strip():
+            raise RuntimeError(f"{want!r} 的 gentl 角色缺少 serial")
+        src = HarvesterSource(
+            _spec.serial, width=int(args.width or 0), height=int(args.height or 0),
+            fps=float(args.fps or 0.0),
+            exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0))
+        # 采图边车/画布要写真帧尺寸，不能继续用 2560x1440 的名义默认。
+        args.width, args.height = int(src.info.width), int(src.info.height)
+        args.fps = float(src.info.fps or args.fps)
+        return src
     index = cr.resolve_camera_arg(want, interactive=False)
     if index is None:
         raise RuntimeError(f"没能把 {want!r} 解析成相机索引；"
@@ -600,10 +618,19 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="显式相机：索引 / 角色名 / name:...；默认取 --side 的角色")
     ap.add_argument("--backend", choices=["auto", "dshow", "msmf"], default="auto",
                     help="相机后端（默认 auto，由 CameraSource 成对挑）")
-    ap.add_argument("--width", type=int, default=2560, help="采集宽度（默认 2560）")
-    ap.add_argument("--height", type=int, default=1440, help="采集高度（默认 1440）")
-    ap.add_argument("--fps", type=fps_type, default=30,
-                    help="采集帧率（默认 30，可填小数，如 29.97）")
+    ap.add_argument("--width", type=int, default=None,
+                    help="采集宽度（默认 2560；--high-speed 下默认 720）")
+    ap.add_argument("--height", type=int, default=None,
+                    help="采集高度（默认 1440；--high-speed 下默认 300）")
+    ap.add_argument("--fps", type=fps_type, default=None,
+                    help="采集帧率（默认 30，可填小数，如 29.97；--high-speed 下 526）")
+    ap.add_argument("--exposure-us", type=float, default=0.0,
+                    help="GenTL/Harvester 曝光微秒（0=不改相机当前值；"
+                         "高速档必须压到 100us，光改 ROI 不压曝光仍上不去帧率）")
+    ap.add_argument("--high-speed", action="store_true",
+                    help="高速预设：曝光 100us + 720x300 居中 ROI + 526fps；"
+                         "显式给的 --width/--height/--fps/--exposure-us 优先。"
+                         "改变尺寸后必须用同一档重新标定")
     ap.add_argument("--cols", type=int, default=8, help="标定板内角点列数（默认 8）")
     ap.add_argument("--rows", type=int, default=5, help="标定板内角点行数（默认 5）")
     ap.add_argument("--square", type=float, default=25.0, help="方格边长 mm（默认 25）")
@@ -668,6 +695,26 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _check_args(ap: argparse.ArgumentParser, args) -> None:
     """参数组合的合法性 —— 全部走 ``ap.error``（退出码 2）。"""
+    # 高速档必须在补默认值**之前**应用：默认 2560x1440/30 是"没给"的哨兵，
+    # 不是用户显式选的档；先填默认会把 --high-speed 的 ROI 吃掉。
+    if getattr(args, "high_speed", False):
+        if not args.width:
+            args.width = HIGH_SPEED_WIDTH
+        if not args.height:
+            args.height = HIGH_SPEED_HEIGHT
+        if not args.fps:
+            args.fps = HIGH_SPEED_FPS
+        if not args.exposure_us:
+            args.exposure_us = HIGH_SPEED_EXPOSURE_US
+        print(f"[高速预设] 曝光 {args.exposure_us:g} us，"
+              f"{args.width}x{args.height}，请求 {args.fps:g} fps；"
+              "改变尺寸后必须用同一档重新标定", flush=True)
+    if args.width is None:
+        args.width = 2560
+    if args.height is None:
+        args.height = 1440
+    if args.fps is None:
+        args.fps = 30
     if getattr(args, "stationary_px", None) is None:
         args.stationary_px = 10.0 if getattr(args, "relaxed", False) else 3.0
     if getattr(args, "min_sharpness", None) is None:

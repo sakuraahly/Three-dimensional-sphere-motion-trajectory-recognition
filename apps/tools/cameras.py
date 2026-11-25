@@ -130,6 +130,21 @@ def cmd_list(args) -> int:
     reg = cr.load_registry()
     print("检测到的相机（`#N` = **PnP 枚举位次**，不是采集索引；请用 identify 目视确认）：")
     print(cr.format_device_table(devices, probes, settings=reg.settings, reg=reg))
+    # Hikrobot / USB3 Vision 不经过 PnP 的 Camera 类，也不该混进上面的
+    # `#N`（那是 OpenCV/MSMF 的语义）。单独列出 serial；不自动绑定。
+    try:
+        from sphere_tracker.harvester_camera import list_devices as _gentl_list
+        gentl = _gentl_list()
+    except Exception as exc:                                  # noqa: BLE001
+        gentl = []
+        if "Harvesters" in str(exc) or "GenTL" in str(exc):
+            print(f"\nGenTL 相机：不可用（{_first_line(exc)}）")
+    if gentl:
+        print("\nGenTL / Hikrobot 相机（按 serial 绑定，不使用 #N）：")
+        for i, d in enumerate(gentl, 1):
+            print(f"  [{i}] {d.model or d.display_name or 'Hikrobot'}"
+                  f"  serial={d.serial or '-'}  tl={d.tl_type or '-'}")
+        print("  绑定：在 GUI「相机设备」里选中后点「设为左/右」。")
     virtuals = [d for d in devices if cr.is_virtual(d.name, reg.settings)]
     if virtuals:
         # 虚拟摄像头**必须单独点名**：它们不是物理设备，绑上去等于绑了一个
@@ -1105,6 +1120,11 @@ def cmd_modes(args) -> int:
             spec = reg.roles.get(role)
             if spec is None:
                 errors.append(f"角色 {role} 不在 config/cameras.json 里")
+                continue
+            if spec.backend == "gentl":
+                errors.append(
+                    f"{role}：GenTL 相机自动使用自身最高分辨率/帧率，"
+                    "不需要 --indices/modes 逐档探测")
                 continue
             try:
                 got = cr.resolve_role(role, reg=reg, devices=devices, interactive=False)
@@ -2132,6 +2152,17 @@ def cmd_check(args) -> int:
     for role in sorted(reg.roles):
         spec = reg.roles[role]
         tag = "已确认" if spec.verified else "未确认"
+        if spec.backend == "gentl":
+            h = cr.role_health(role, reg=reg, devices=devices)
+            if h.status == "ok":
+                print(f"[一致] 「{role}」({tag}) GenTL serial={spec.serial} 在线")
+            else:
+                danger = True
+                print(f"[危险] 「{role}」({tag}) GenTL serial={spec.serial} "
+                      f"{h.detail or '不在线'}")
+                print("        先确认 MVS 驱动/线缆，重跑 cameras.py check；"
+                      "不要改回 OpenCV 编号")
+            continue
         cap_missing = spec.capture_index is None
         try:
             res = cr.resolve_role(role, reg, devices, interactive=False)

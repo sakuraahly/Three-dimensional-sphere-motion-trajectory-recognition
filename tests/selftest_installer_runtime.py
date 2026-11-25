@@ -1,11 +1,13 @@
-"""安装程序「内嵌 Python + 解释器选择」链路的静态判据（CI / 无 GUI 也能跑）。
+"""安装程序「内嵌 Python + 解释器选择 + 卸载勾选/停进程」链路的静态判据（CI / 无 GUI 也能跑）。
 
 守什么：
   1. .iss 真的用了 Inno 标准向导页（单选 + 文件浏览），不是 bat 让用户自己填；
   2. 安装器写出的 python_env.txt 与 setup_env.py 的 write_pointer 同格式
      （三方同读一份真相），且内嵌解释器写的是相对路径；
   3. Go launcher 会把仓库内相对指针按 root 还原；
-  4. runtime 是**构建产物**：不进源码白名单、不算源码文件。
+  4. runtime 是**构建产物**：不进源码白名单、不算源码文件；
+  5. 0.3.4 卸载勾选页真的存在、停进程只按安装目录/运行时匹配，
+     进程名优先 `SphereMotion.exe`，不按 `python.exe` 名字乱杀。
 
 为什么静态判据：runtime 是几百 MB 的构建产物，只在打包机上有；
 CI 干净 checkout 不该有它。所以这里查的是"承诺与协议"，不是 runtime 本身。
@@ -18,6 +20,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ISS = ROOT / "installer" / "sphere_motion.iss"
+STOP_HELPER = ROOT / "installer" / "stop_app.ps1"
+UNINSTALL_BAT = ROOT / "uninstall.bat"
+BUILD_RUNTIME = ROOT / "installer" / "build_runtime.py"
+RUN_BAT = ROOT / "run.bat"
 ZH_ISL = ROOT / "installer" / "ChineseSimplified.isl"
 INSTALLER_WORKFLOW = ROOT / ".github" / "workflows" / "installer.yml"
 LAUNCHER_BAT = ROOT / "native" / "launcher" / "build.bat"
@@ -58,13 +64,42 @@ def main() -> int:
                    and "runtime\\*" in iss))
     checks.append(("默认安装目录在 C 盘用户级 Programs",
                    "DefaultDirName={userpf}\\SphereMotion" in iss))
-    checks.append((".iss 卸载清掉两处 runtime，并提供只删程序/程序+数据选择",
-                   "filesandordirs; Name: \"{app}\\runtime\"" in iss
-                   and "filesandordirs; Name: \"{localappdata}\\SphereMotion\\runtime\"" in iss
-                   and "InitializeUninstall" in iss
-                   and "DeleteUserData" in iss
-                   and "UninstallSilent" in iss
-                   and "DelTree" in iss))
+    checks.append((".iss 卸载用勾选框选择删除内容，程序文件必删",
+                   "CreateCustomForm" in iss
+                   and "TNewCheckBox" in iss
+                   and "ShowUninstallOptions" in iss
+                   and "ProgramCheck" in iss
+                   and "DeleteData" in iss
+                   and "DeleteConfig" in iss
+                   and "DeleteLogs" in iss
+                   and "DeleteOutputs" in iss
+                   and "DeleteRuntime" in iss))
+    checks.append((".iss 运行时只在勾选时删除（不再由 [UninstallDelete] 无条件删）",
+                   "filesandordirs; Name: \"{app}\\runtime\"" not in iss.split("[UninstallDelete]", 1)[-1]
+                   and "filesandordirs; Name: \"{localappdata}\\SphereMotion\\runtime\"" not in iss.split("[UninstallDelete]", 1)[-1]
+                   and "if DeleteRuntime then" in iss
+                   and "DelTree(ExpandConstant('{app}\\runtime')" in iss))
+    helper = _read(STOP_HELPER)
+    bat = _read(UNINSTALL_BAT)
+    checks.append((".iss 卸载自动结束本程序进程，不额外询问强制结束",
+                   "StopAppProcesses" in iss
+                   and "stop_app.ps1" in iss
+                   and "taskkill.exe" in iss))
+    checks.append(("stop_app.ps1 只按安装目录/runtime 匹配进程，不按 python 名字乱杀",
+                   STOP_HELPER.is_file()
+                   and "taskkill.exe" in helper
+                   and "AppDir" in helper
+                   and "RuntimeDir" in helper
+                   and "Get-CimInstance Win32_Process" in helper))
+    br = _read(BUILD_RUNTIME)
+    rb = _read(RUN_BAT)
+    checks.append(("运行时生成专用进程名 SphereMotion.exe，run.bat 优先使用",
+                   "SphereMotion.exe" in br
+                   and "pythonw.exe" in br
+                   and "SphereMotion.exe" in rb
+                   and "PYRUN=%%~dpISphereMotion.exe" in rb))
+    checks.append(("uninstall.bat 兜底路径也调用 stop_app.ps1",
+                   "stop_app.ps1" in bat and "call :stop_app" in bat))
 
     # 1a2. 覆盖升级（2026-11-25）：新版直接覆盖旧版，不新开一份，
     # 且**绝不**在 [InstallDelete] 里删用户数据（config/data/logs/outputs/models）。

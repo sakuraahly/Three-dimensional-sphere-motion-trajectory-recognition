@@ -8,7 +8,7 @@ rem    1) 只认自己所在的目录，不接受外部传入的任意目标路�
 rem    2) 目录必须同时有 run.bat 与 apps\gui_main.py，才认为是本程序；
 rem    3) 出现 .git / .workbuddy / AGENTS.md 任一开发仓库标记，立即拒绝；
 rem       —— 分发出去的纯净包里没有这三者，所以不会拦正常卸载；
-rem    4) 列出将删内容，要求手输 UNINSTALL 二次确认；
+rem    4) 弹出 Windows 标准「是 / 否 / 取消」确认（不是勾选框，也不要求手输口令）；
 rem    5) 只走回收站（可还原），**绝不永久删除**；回收站失败就停下来；
 rem    6) 脚本先复制一份到 %TEMP% 再执行，否则删不掉正在运行的自己。
 rem
@@ -55,8 +55,14 @@ echo   都会被送进 Windows 回收站。回收站可还原，但请先确认�
 echo   本脚本不会做永久删除，也不会碰这个目录之外的任何位置。
 echo.
 set "ANS="
-set /p "ANS=确认请输入 UNINSTALL（其他任何输入都取消）： "
-if /i not "%ANS%"=="UNINSTALL" (
+for /f "usebackq delims=" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('卸载 球形物体三维运动轨迹识别？ 目录：%TARGET% 此操作会把该目录送进 Windows 回收站，可还原。','卸载','YesNoCancel','Warning')"`) do set "ANS=%%A"
+if /i "%ANS%"=="Cancel" (
+    echo.
+    echo   已取消，没有改动任何文件。
+    pause
+    exit /b 0
+)
+if /i not "%ANS%"=="Yes" (
     echo.
     echo   已取消，没有改动任何文件。
     pause
@@ -126,6 +132,10 @@ if "%TARGET:~1,1%"==":" if "%TARGET:~2,1%"=="" goto :execute_root
 if "%TARGET:~1,1%"==":" if "%TARGET:~2,1%"=="\" if "%TARGET:~3,1%"=="" goto :execute_root
 rem 等上一个窗口彻底退出（它的文件句柄释放有一小段延迟），再开始删。
 timeout /t 1 >nul
+rem 先自动结束本程序的 launcher / Python / cmd 子进程。不是按 python.exe
+rem 名字乱杀：只认安装目录和内嵌 runtime 下的命令行/路径。
+call :stop_app
+timeout /t 1 >nul
 set "SPHERE_UNINSTALL_TARGET=%TARGET%"
 echo   正在送入回收站：%TARGET%
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ok=$false; $msg=''; for($i=0; $i -lt 6 -and -not $ok; $i++){ try { Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:SPHERE_UNINSTALL_TARGET, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin); $ok=$true } catch { $msg=$_.Exception.Message; Start-Sleep -Milliseconds 700 } }; if(-not $ok){ Write-Host ('FAIL: ' + $msg); exit 1 }; Write-Host 'RECYCLED'" >> "%TEMP%\sphere_uninstall_last.log" 2>&1
@@ -146,6 +156,15 @@ timeout /t 8 >nul
 rem 收掉 TEMP 里的临时副本与目标文件（删不掉也不影响结果，交给系统清理 TEMP）。
 del /q "%~f0" >nul 2>nul
 del /q "%TARGETFILE%" >nul 2>nul
+exit /b 0
+
+rem 卸载前自动关闭本程序进程。helper 与 Inno 卸载器共用一份实现。
+:stop_app
+if exist "%TARGET%\installer\stop_app.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%TARGET%\installer\stop_app.ps1" -AppDir "%TARGET%" -RuntimeDir "%LOCALAPPDATA%\SphereMotion\runtime" >> "%TEMP%\sphere_uninstall_last.log" 2>&1
+) else (
+    taskkill /F /T /IM launcher.exe >> "%TEMP%\sphere_uninstall_last.log" 2>&1
+)
 exit /b 0
 
 :execute_refuse

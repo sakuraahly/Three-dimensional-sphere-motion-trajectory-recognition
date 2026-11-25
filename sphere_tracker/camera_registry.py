@@ -211,6 +211,9 @@ class RoleSpec:
     #: USB 父设备的序列号（如果设备暴露）。有它就能在换口后按序列号找回；
     #: 没有就留空，绝不拿端口路径冒充。
     serial: str = ""
+    #: 打开这个角色用的后端：``opencv``（默认，MSMF/DSHOW）或 ``gentl``
+    #: （Harvesters + MVS GenTL，按 serial 打开）。旧配置没有这个键 = opencv。
+    backend: str = "opencv"
 
 
 #: 「位置」的未标注值（空串）。对话框/工具按"未标注"显示。
@@ -681,6 +684,19 @@ def role_health(role: str, *, reg: Registry | None = None,
     spec = reg.roles.get(str(role))
     if spec is None:
         return RoleHealth(str(role), "missing", "未配置")
+    if spec.backend == "gentl":
+        if not spec.serial:
+            return RoleHealth(str(role), "missing", "gentl 角色缺少 serial",
+                              spec.name, "")
+        try:
+            from .harvester_camera import find_device
+            dev = find_device(serial=spec.serial)
+        except Exception as exc:                            # noqa: BLE001
+            return RoleHealth(str(role), "missing",
+                              (str(exc).splitlines() or ["GenTL 相机不在线"])[0],
+                              spec.name, "")
+        return RoleHealth(str(role), "ok", "serial 在线", spec.name,
+                          dev.model or dev.display_name or spec.serial)
 
     def _current() -> DeviceEntry | None:
         for d in devices:
@@ -1711,6 +1727,8 @@ def load_registry(path: str | Path | None = None) -> Registry:
                 # 「位置」：旧配置没有这个键 -> 空串（= 未标注），**不报错、不改语义**。
                 location=str(spec.get("location") or "").strip(),
                 serial=str(spec.get("serial") or "").strip(),
+                backend=str(spec.get("backend") or "opencv").strip().lower()
+                or "opencv",
             )
     settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
     return Registry(v=int(data.get("v") or 1), roles=roles,
@@ -1740,6 +1758,8 @@ def _parse_spec_list(raw) -> list[RoleSpec]:
                            and not isinstance(cap, bool) and int(cap) >= 0 else None),
             location=str(spec.get("location") or "").strip(),
             serial=str(spec.get("serial") or "").strip(),
+            backend=str(spec.get("backend") or "opencv").strip().lower()
+            or "opencv",
         ))
     return out
 
@@ -1765,7 +1785,9 @@ def describe_identity(want: str | None) -> dict:
            # `camera_index` 在旧语义里可能是"配置里记的 PnP 位次"，
            # 而 `capture_index`/`capture_index_measured` 才回答"这个号是实测过的采集索引吗"。
            "camera_capture_index": None, "camera_pnp_index": None,
-           "camera_index_measured": False, "camera_location": ""}
+           "camera_index_measured": False, "camera_location": "",
+           # GenTL 角色没有 PnP 编号，必须把 serial/backend 单独记下来。
+           "camera_backend": "", "camera_serial": ""}
     text = (want or "").strip()
     if not text:
         return out
@@ -1796,6 +1818,8 @@ def describe_identity(want: str | None) -> dict:
         out["camera_identity"] = str(spec.identity or "")
         out["camera_port"] = str(spec.port or "")
         out["camera_location"] = str(spec.location or "")
+        out["camera_backend"] = str(spec.backend or "opencv")
+        out["camera_serial"] = str(spec.serial or "")
         out["camera_pnp_index"] = spec.index
         out["camera_capture_index"] = spec.capture_index
         out["camera_index_measured"] = spec.capture_index is not None
@@ -1832,6 +1856,9 @@ def set_role(
     capture_index: int | None = None,
     location: str | None = None,
     settings: dict | None = None,
+    backend: str = "opencv",
+    serial: str = "",
+    name: str = "",
 ) -> RoleSpec:
     """把一个角色固定到某台设备（`cameras.py pin/identify` 与 GUI 共用）。
 
@@ -1862,13 +1889,39 @@ def set_role(
     都清一遍，任何调用顺序都不会留下矛盾状态。
     """
     merged = merged_settings(settings, reg)
+    backend = str(backend or "opencv").strip().lower() or "opencv"
+    if backend not in ("opencv", "gentl"):
+        raise ValueError(f"未知相机后端 {backend!r}；只支持 opencv / gentl")
+    old = reg.roles.get(str(role))
+    new_location = (str(location).strip() if location is not None
+                    else (old.location if old is not None else LOCATION_UNSET))
+
+    if backend == "gentl":
+        serial = str(serial or "").strip()
+        if not serial:
+            raise ValueError("gentl 角色必须给 serial；不允许按枚举序号猜设备")
+        spec = RoleSpec(
+            identity="", port="",
+            name=str(name or (old.name if old is not None else "")).strip(),
+            index=None, verified=verified, capture_index=None,
+            location=new_location, serial=serial, backend="gentl")
+        reg.roles[str(role)] = spec
+        # 同一台 serial 不能同时挂两个角色；按 serial 清理，不去碰 OpenCV 角色。
+        moved = [r for r, s in reg.roles.items()
+                 if r != str(role) and s.backend == "gentl"
+                 and s.serial.casefold() == serial.casefold()]
+        for other in moved:
+            reg.roles.pop(other, None)
+        if moved:
+            print(f"[警告] serial={serial} 原来还挂着 {'、'.join(sorted(moved))}，已摘掉")
+        return spec
+
     if entry is not None and is_virtual(entry.name, merged):
         raise ValueError(
             f"「{entry.name}」是**虚拟摄像头**（settings.virtual_names 命中），"
             f"不参与绑定：它不是物理设备，编号换一个后端就指到别的东西。"
             f"请换一台真实相机（跑 python apps/tools/cameras.py list 看哪些带"
             f"[虚拟,不参与绑定]）。")
-    old = reg.roles.get(str(role))
     new_identity = entry.identity if entry else ""
     old_capture = old.capture_index if old is not None else None
     same_identity = bool(old and old.identity and new_identity
@@ -1882,17 +1935,17 @@ def set_role(
     if old_capture is not None and not same_identity and capture_index is None:
         print(f"[警告] 「{role}」的 identity 已变化，原 capture_index="
               f"{old_capture} 已清空；请重新确认本机 MSMF 索引。")
-    new_location = (str(location).strip() if location is not None
-                    else (old.location if old is not None else LOCATION_UNSET))
     spec = RoleSpec(
         identity=new_identity,
         port=entry.port if entry else "",
-        name=entry.name if entry else "",
+        name=entry.name if entry else str(name or "").strip(),
         index=index if index is not None else (entry.order if entry else None),
         verified=verified,
         capture_index=new_capture,
         location=new_location,
-        serial=(old.serial if same_identity and old is not None else ""),
+        serial=(str(serial or "").strip()
+                or (old.serial if same_identity and old is not None else "")),
+        backend="opencv",
     )
     reg.roles[str(role)] = spec
 
@@ -1970,6 +2023,10 @@ def _spec_matches_device(spec: RoleSpec, d: DeviceEntry) -> bool:
     `verified=False` 的记录 —— 与 `resolve_role()` 的兜底口径一致：
     **没被目视确认过的记录才允许按编号走。**
     """
+    if spec.backend == "gentl":
+        serial = str(spec.serial or "").strip()
+        return bool(serial and d.identity
+                    and d.identity.casefold() == f"gentl:{serial}".casefold())
     if spec.identity and d.identity:
         return spec.identity.upper() == d.identity.upper()
     if spec.port and d.port:
@@ -2412,6 +2469,10 @@ def resolve_role(
             f"配置里没有角色「{role}」。已配置的角色：{known}\n"
             f"先跑 python apps/tools/cameras.py identify 固定相机。"
         )
+    if spec.backend == "gentl":
+        raise RuntimeError(
+            f"「{role}」是 Harvester/GenTL 角色（serial={spec.serial}），"
+            "不能解析成 OpenCV/MSMF 采集索引；请走 Gentl 相机源。")
 
     entry, how = _match_entry(spec, devices)
     if entry is not None:

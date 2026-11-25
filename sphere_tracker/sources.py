@@ -1056,6 +1056,8 @@ def open_camera_source(
     identity: str = "",
     port: str = "",
     symbolic_link: str = "",
+    serial: str = "",
+    cti_path: str = "",
     width: int = 1280,
     height: int = 720,
     fps: float = 30.0,
@@ -1064,19 +1066,27 @@ def open_camera_source(
     first_frame_timeout_s: float = 3.0,
     capture_api: str = "auto",
 ) -> VideoSource:
-    """按 `capture_api` 打开相机：MF（按 symlink）或 OpenCV（按编号）。
+    """按 `capture_api` 打开相机：MF（按 symlink）、GenTL（按 serial）或 OpenCV（按编号）。
 
     - ``opencv``：原 `CameraSource`，行为不变；
     - ``mf``：必须给 identity/port/symbolic_link；不给就报错，不猜编号；
-    - ``auto``：有 identity/port 先走 MF；MF 枚举/匹配失败时打印警告并回退
-      OpenCV（仅当给了 index）。**不按名字找设备**。
-
-    显式数字索引（例如 `--left 0`）没有设备身份，调用方应传 ``opencv``；
-    ``mf`` 对数字索引直接报错，避免又把编号当设备身份。
+    - ``gentl``：必须给 serial；由 Harvesters + MVS GenTL producer 打开，
+      **绝不**把 GenTL 设备塞进 OpenCV 编号空间；
+    - ``auto``：有 identity/port 先走 MF；有 serial 时走 GenTL；否则回退 OpenCV。
     """
     api = (capture_api or "auto").strip().lower()
-    if api not in ("auto", "mf", "opencv"):
-        raise ValueError(f"capture_api 只能是 auto/mf/opencv，收到 {capture_api!r}")
+    if api not in ("auto", "mf", "opencv", "gentl"):
+        raise ValueError(
+            f"capture_api 只能是 auto/mf/opencv/gentl，收到 {capture_api!r}")
+    if api in ("auto", "gentl") and str(serial or "").strip():
+        from .harvester_camera import HarvesterSource  # 惰性：不用 GenTL 不加载 SDK
+        return HarvesterSource(
+            str(serial).strip(), width=width, height=height, fps=fps,
+            cti_path=cti_path)
+    if api == "gentl":
+        raise RuntimeError(
+            "capture_api=gentl 需要相机 serial；显式数字编号没有 GenTL 身份。"
+            "请先在「相机设备」里识别 Hikrobot 相机并绑定 serial。")
     if api in ("auto", "mf") and (identity or port or symbolic_link):
         try:
             from .mf_camera import MFCameraSource  # 惰性：不用 MF 就不加载 COM

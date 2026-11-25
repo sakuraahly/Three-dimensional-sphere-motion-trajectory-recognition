@@ -28,7 +28,10 @@
 ⑥ ``config_for_fps``：24/30 fps 必须等于旧硬编码的 180/30；
 ⑦ ``stream_bandwidth`` 的估算值与告警判据（按**单路**判，不是两路合计）;
 ⑧ ``timestamp_tolerance_s`` 固定 0.033，**不**按帧率派生；
-⑨ ``fps: int`` 注解已清（帧率全链是浮点）。
+⑨ ``fps: int`` 注解已清（帧率全链是浮点）；
+⑩ ``capture_board.py`` 与录制/实时**同档**：``--high-speed`` 真落
+   100 µs / 720×300 / 526 fps，显式参数优先，且 GenTL 分支把曝光传下去
+   （以前只改尺寸不压曝光，拍板图仍被 5000 µs 拖到 195 fps）。
 
 反向自证（改了就会红，2026-11-18 实测）
 ------------------------------------
@@ -510,6 +513,48 @@ def test_fps_annotations() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# ⑩ capture_board 的高速档必须与录制/实时同口径
+# ---------------------------------------------------------------------------
+def test_capture_board_high_speed() -> bool:
+    """收标定板图是标定链的入口；它若只裁 ROI 不压曝光，整条高速链就断在这里。"""
+    print("----- ⑩ capture_board 高速预设与曝光传递 -----")
+    checks: list[tuple[str, bool]] = []
+
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "capture_board_probe", ROOT / "apps" / "tools" / "capture_board.py")
+    cb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cb)
+
+    ap = cb._build_parser()
+    fast = ap.parse_args(["--out", "x", "--high-speed"])
+    cb._check_args(ap, fast)
+    got = (fast.width, fast.height, fast.fps, fast.exposure_us)
+    _ck(checks, "capture_board --high-speed -> 720x300 / 526fps / 100us",
+        got == (720, 300, 526.0, 100.0), repr(got))
+
+    explicit = ap.parse_args([
+        "--out", "x", "--high-speed", "--width", "800", "--height", "400",
+        "--fps", "123", "--exposure-us", "50"])
+    cb._check_args(ap, explicit)
+    got = (explicit.width, explicit.height, explicit.fps, explicit.exposure_us)
+    _ck(checks, "显式给的宽高/帧率/曝光优先于预设",
+        got == (800, 400, 123.0, 50.0), repr(got))
+
+    normal = ap.parse_args(["--out", "x"])
+    cb._check_args(ap, normal)
+    got = (normal.width, normal.height, normal.fps, normal.exposure_us)
+    _ck(checks, "不给 --high-speed 时旧默认逐项不变",
+        got == (2560, 1440, 30.0, 0.0), repr(got))
+
+    src = _src("apps/tools/capture_board.py")
+    _ck(checks, "GenTL 分支把 exposure_us 传给 HarvesterSource",
+        'exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0)' in src)
+
+    return all(ok for _n, ok in checks)
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 70)
     print("高帧率/高分辨率扩容自测（8K/5K 档不进自动协商、帧率浮点、门限按 fps 派生）")
@@ -523,7 +568,8 @@ def main() -> int:
                test_sync_window_derivation,
                test_stream_bandwidth,
                test_timestamp_tolerance_fixed,
-               test_fps_annotations):
+               test_fps_annotations,
+               test_capture_board_high_speed):
         results.append(fn())
         print()
     ok = all(results)

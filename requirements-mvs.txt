@@ -1,0 +1,20 @@
+# Hikrobot / USB3 Vision 相机（可选后端）
+
+本项目的默认相机路径仍是 OpenCV（MSMF/DSHOW），不需要本文件。
+
+如果使用 Hikrobot `MV-CS004-10UC` 等 USB3 Vision 相机：
+
+1. 安装 Hikrobot **MVS 5.1.1**（含 USB3 Vision 驱动）；
+2. 确认 `MvProducerU3V.cti` 存在（通常为
+   `C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\MvProducerU3V.cti`）；
+3. 在当前 Python 环境安装 Harvesters：
+
+```powershell
+python -m pip install harvesters
+```
+
+4. 打开程序的「相机设备」→ 刷新列表，选择 Hikrobot serial，点「设为左 / 设为右」；
+5. 在双目窗检查 `left/right` 已显示 serial，然后检查/标定/录制/实时。
+
+MVS 与 Harvesters 不随安装包一起分发：MVS 是外部系统驱动，Harvesters 是可选
+Python 依赖。缺少它们只影响 `gentl` 后端，不影响现有 OpenCV 相机。

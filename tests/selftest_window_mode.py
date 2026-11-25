@@ -190,11 +190,14 @@ def _tk_first_screen_checks(ck) -> None:
 
     wins: list[tuple[str, object]] = []
     try:
+        from apps._gui_stereo import StereoWindow
         wins = [
             ("hub", app.hub),
             ("mono", app.open_mono()),
-            ("stereo(parallel)", app.open_stereo("parallel")),
-            ("stereo(angled)", app.open_stereo("angled")),
+            # 两个模式窗现在**互斥**；布局判据要同时量两套，直接构造窗口，
+            # 不经过 App.open_stereo（它会把另一个关掉）。
+            ("stereo(parallel)", StereoWindow(app, mode="parallel")),
+            ("stereo(angled)", StereoWindow(app, mode="angled")),
             ("bench", app.open_bench()),
         ]
         app.update_idletasks()
@@ -660,12 +663,14 @@ def _standard_window_chrome(ck) -> None:
 
     targets: list[tuple[str, object]] = []
     try:
+        from apps._gui_stereo import StereoWindow
         targets = [
             ("App 根窗", app),
             ("门厅", app.hub),
             ("单目窗", app.open_mono()),
-            ("平行双目窗", app.open_stereo("parallel")),
-            ("大角度双目窗", app.open_stereo("angled")),
+            # 模式窗互斥：这里直接构造两套用于量标题栏，不经过 open_stereo。
+            ("平行双目窗", StereoWindow(app, mode="parallel")),
+            ("大角度双目窗", StereoWindow(app, mode="angled")),
             ("会话工作台", app.open_bench()),
             ("控制台", app.open_console()),
         ]
@@ -911,6 +916,49 @@ def _gui_test_discipline(ck) -> None:
     ck("相机管理的按钮判据真的点按钮（.invoke() ≥ 5 次）", invokes >= 5)
     ck("反证：把 .invoke() 全部去掉 → 判据会红",
        cam_test.replace(".invoke()", "").count(".invoke()") < 5)
+
+
+def _stereo_window_exclusive_checks(ck) -> None:
+    """平行 / 大角度双目窗只能开一个；切档案后不匹配的窗必须关。
+
+    复现路径（2026-11-25 用户）：平行窗口开着 → 在装置档案里切到 90° → 再进
+    大角度；旧实现两个窗口同时存在，两份几何各算各的。这里同时守两层：
+    open_stereo 自身互斥，以及档案模式变化后的 enforce。
+    """
+    print("----- 15. 双目模式窗互斥（切档案后不许两个窗口）-----")
+    try:
+        from apps._gui_app import App
+        app = App()
+        app.update_idletasks()
+    except Exception as exc:                                # noqa: BLE001
+        print(f"  [跳过] Tk 起不来（{type(exc).__name__}: {exc}）")
+        return
+
+    try:
+        app.open_stereo("parallel")
+        app.open_stereo("angled")
+        ck("进入大角度后平行双目窗已关闭",
+           "stereo_parallel" not in app._windows
+           and "stereo_angled" in app._windows)
+
+        app.open_stereo("parallel")
+        ck("回到平行后大角度双目窗已关闭",
+           "stereo_angled" not in app._windows
+           and "stereo_parallel" in app._windows)
+
+        # 模拟装置档案从 parallel 切到 angled：enforce 必须关掉旧平行窗。
+        app.state.profile = type("P", (), {
+            "name": "test-rig", "stereo_mode": "angled",
+            "calibration_path": ""})()
+        closed = app.enforce_profile_windows()
+        ck("档案切到 angled 后平行窗被 enforce 关闭",
+           "stereo_parallel" not in app._windows
+           and "stereo_parallel" in closed)
+    finally:
+        try:
+            app.destroy()
+        except Exception:                                  # noqa: BLE001
+            pass
 
 
 def _task_lifecycle_checks(ck) -> None:
@@ -1269,6 +1317,9 @@ def _main_impl() -> int:
 
     # ---- 14. 窗口生命周期：关窗不复苏 + 按归属中断任务 ----
     _task_lifecycle_checks(ck)
+
+    # ---- 15. 平行 / 大角度双目模式窗互斥 ----
+    _stereo_window_exclusive_checks(ck)
 
     print()
     ok = all(v for _n, v in results)

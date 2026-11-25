@@ -294,6 +294,9 @@ class _PreviewPane:
                                 foreground=MUTED,
                                 wraplength=PANE_W, anchor="nw", justify="left")
         self.status.pack(fill="both")
+        # 真实采集分辨率（不是缩略图尺寸），第一帧到达后显示。
+        self.resolution = ttk.Label(self.frame, text="", foreground=MUTED)
+        self.resolution.pack(fill="x", padx=4)
         if on_assign_capture is not None:
             cap_btns = ttk.Frame(self.frame)
             cap_btns.pack(fill="x", padx=4, pady=(0, 2))
@@ -318,6 +321,8 @@ class _PreviewPane:
         self.failed = False
         self.warned = False
         self.photo = None
+        #: 真实帧尺寸（不是缩略图尺寸），供卡片显示“宽 × 高 px”。
+        self.source_size = (0, 0)
         #: 当前阶段文案（"正在连接…" / "排队等…"），`_pump` 会在后面追加"已等 N 秒"。
         self.stage = "正在连接（逐档试分辨率）…"
         self.shown_secs = -1
@@ -847,9 +852,36 @@ class CamerasDialog(tk.Toplevel):
         self._say("正在读取设备列表（只枚举，不开相机）…")
         threading.Thread(target=self._enumerate_worker, daemon=True).start()
 
+    def _list_all_devices(self) -> list[cr.DeviceEntry]:
+        """设备表的唯一枚举口：OpenCV/PnP + Hikrobot/GenTL。
+
+        两个入口（首次刷新、1.5s 自动轮询）必须走同一份 —— 只在首次刷新时
+        追加 GenTL，下一次轮询会把整张表替换回纯 PnP，界面就会“出现一下又消失”。
+        """
+        devices = cr.list_devices()
+        try:
+            from sphere_tracker.harvester_camera import list_devices as gentl_list
+            for i, dev in enumerate(gentl_list()):
+                serial = str(dev.serial or "").strip()
+                if not serial:
+                    continue
+                # order 为负 = 不是 PnP 位次；identity 带 gentl: 前缀，
+                # 让角色匹配与 PnP 完全分开，绝不混用编号。
+                devices.append(cr.DeviceEntry(
+                    order=-(i + 1),
+                    name=(f"{dev.model or dev.display_name or 'Hikrobot'}"
+                          f" · {serial}"),
+                    identity=f"gentl:{serial}",
+                    port="GenTL",
+                    present=True,
+                    source="gentl"))
+        except Exception as exc:                              # noqa: BLE001
+            print(f"[相机] Hikrobot/GenTL 枚举失败：{exc}", flush=True)
+        return devices
+
     def _enumerate_worker(self) -> None:
         try:
-            devices = cr.list_devices()
+            devices = self._list_all_devices()
             self._events.put(("devices", devices, cr.device_signature(devices)))
         except Exception as exc:                              # noqa: BLE001
             self._events.put(("error", f"设备列表读不出来：{exc}"))
@@ -867,7 +899,7 @@ class CamerasDialog(tk.Toplevel):
 
     def _poll_worker(self) -> None:
         try:
-            devices = cr.list_devices()
+            devices = self._list_all_devices()
             sig = cr.device_signature(devices)
             if sig != self._device_sig:
                 self._events.put(("devices", devices, sig))
@@ -1021,12 +1053,20 @@ class CamerasDialog(tk.Toplevel):
                 role = ROLE_NONE
             caps = [reg.roles[r].capture_index for r in roles
                     if r in reg.roles and reg.roles[r].capture_index is not None]
-            cap = ("、".join(f"#{c}" for c in dict.fromkeys(caps))
-                   if caps else CAPTURE_UNMEASURED_TEXT)
+            is_gentl = str(d.identity or "").lower().startswith("gentl:")
+            if is_gentl:
+                cap = "serial"
+            else:
+                cap = ("、".join(f"#{c}" for c in dict.fromkeys(caps))
+                       if caps else i18n.t(CAPTURE_UNMEASURED_TEXT))
+            # 枚举是异步回来的，_fill_tree 晚于窗口的 after_idle apply：
+            # 这里现场翻译固定文案（内置/未实测/无关等），设备名/端口是
+            # 用户数据，i18n.t() 查不到会原样返回，不会误伤。
             self.tree.insert(
                 "", "end", iid=str(d.order),
-                values=(f"#{d.order}", d.name or NO_NAME,
-                        d.port or ROLE_NONE, cap, role))
+                values=("GenTL" if is_gentl else f"#{d.order}",
+                        d.name or i18n.t(NO_NAME),
+                        d.port or i18n.t(ROLE_NONE), cap, i18n.t(role)))
         # 2026-11-07 用户质疑「按钮不像真的在执行命令」——复现到了：
         # Treeview 默认**没有任何选中行**，而「预览这台 / 设为左 / 设为右」
         # 全都依赖 `_selected()`，于是点下去只回一句"先在左边选一台设备"，
@@ -1296,6 +1336,7 @@ class CamerasDialog(tk.Toplevel):
                         f"{frame.shape[1]}x{frame.shape[0]}")
                 shown = True
                 frames += 1
+                pane.source_size = (int(frame.shape[1]), int(frame.shape[0]))
                 # 出帧但几乎全黑：镜头被盖/遮住（内置相机就是这样）。必须说，
                 # 否则用户看到一块黑，只会判断成"预览打不开"。
                 #
@@ -1415,6 +1456,22 @@ class CamerasDialog(tk.Toplevel):
         src = None
         last: BaseException | None = None
         try:
+            # GenTL 设备没有 OpenCV 编号，不能走 CameraSource / MSMF。
+            if str(pane.identity or "").lower().startswith("gentl:"):
+                from sphere_tracker.harvester_camera import HarvesterSource
+                serial = str(pane.identity).split(":", 1)[1]
+                self._events.put(("pstatus", index, "正在连接（Harvester/GenTL）…"))
+                try:
+                    src = HarvesterSource(serial, width=0, height=0, fps=0.0)
+                except BaseException as exc:                 # noqa: BLE001
+                    self._events.put(("perror", index, _short_reason(exc),
+                                      str(exc), _camera_hogs_text()))
+                    return
+                self._events.put(("pstatus", index, "已连接，等第一帧…"))
+                self._stream(lambda: src.read()[:2], pane, stop, None,
+                             tag="Harvester/GenTL")
+                return
+
             from sphere_tracker.sources import CameraSource, INDEX_BACKEND
 
             # 预览**只走 INDEX_BACKEND（MSMF）**，不许按索引切 DSHOW ——
@@ -1502,6 +1559,9 @@ class CamerasDialog(tk.Toplevel):
             from PIL import ImageTk
             pane.photo = ImageTk.PhotoImage(img)     # 必须留引用，否则被 GC 掉
             pane.label.configure(image=pane.photo, text="")
+            w, h = pane.source_size
+            if w > 0 and h > 0:
+                pane.resolution.configure(text=f"{w} × {h} px")
             if not pane.got:
                 pane.got = True
                 if "全黑" in pane.stage:
@@ -1633,14 +1693,21 @@ class CamerasDialog(tk.Toplevel):
             cr.unmark_ignored(reg, entry=entry)
             # `set_role` 会把同一台的其它角色摘掉（数据层不变量），
             # 所以连点两次「设为左」「设为右」不会留下"两个角色同一台"。
-            # ⚠️ 这里**不传 capture_index**：本对话框没有"实测过这个号"的证据
-            # （预览开的号是 PnP 位次，不能证明它就是这台设备）。实测只能由
-            # `cameras.py identify` 写，写错的号比没有号更危险。
-            cr.set_role(reg, role, entry=entry,
-                        verified=bool(entry.identity))
+            # gentl 用 serial；OpenCV 仍不传 capture_index（没有实测证据）。
+            if str(entry.identity or "").lower().startswith("gentl:"):
+                serial = str(entry.identity).split(":", 1)[1]
+                model = str(entry.name or "").split(" · ", 1)[0].strip()
+                cr.set_role(reg, role, backend="gentl", serial=serial,
+                            name=model, verified=True)
+            else:
+                cr.set_role(reg, role, entry=entry,
+                            verified=bool(entry.identity))
 
-        note = f"#{entry.order} 现在是 {role}"
-        if role in ("left", "right"):
+        note = (f"{entry.name} 现在是 {role}"
+                if str(entry.identity or "").lower().startswith("gentl:")
+                else f"#{entry.order} 现在是 {role}")
+        if (role in ("left", "right")
+                and not str(entry.identity or "").lower().startswith("gentl:")):
             note += "（采集索引未实测时，请点「自动绑定左右」或在预览卡片点「画面是左/右」）"
         if others:
             note += (f"；它原来是 {'、'.join(sorted(others))}，已一并摘掉"
@@ -1721,6 +1788,11 @@ class CamerasDialog(tk.Toplevel):
         pane = self._previews.get(pane_index)
         if pane is None or not pane.got:
             self._say("还没拿到实时画面，不能确认采集索引；等画面出来后再点", error=True)
+            return
+        if str(pane.identity or "").lower().startswith("gentl:"):
+            self._say(
+                "Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；"
+                "请直接点「设为左 / 设为右」。", error=True)
             return
         try:
             reg = cr.load_registry()

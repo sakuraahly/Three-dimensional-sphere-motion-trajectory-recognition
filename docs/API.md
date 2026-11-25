@@ -257,8 +257,8 @@ class FileSource(VideoSource):   def __init__(self, path: str | Path) -> None
 class ImageSource(VideoSource):  def __init__(self, paths: Sequence[str | Path], fps: float = 30.0) -> None
 def backend_name(api: int | None) -> str;  def open_source(path=None, camera=None, **kwargs) -> VideoSource
 def open_camera_source(*, index=None, identity="", port="", symbolic_link="",
-                       width=1280, height=720, fps=30, backend=None,
-                       optimize=False, capture_api="auto") -> VideoSource
+                       serial="", cti_path="", width=1280, height=720, fps=30,
+                       backend=None, optimize=False, capture_api="auto") -> VideoSource
 CANDIDATE_MODES: tuple[tuple[int, int], ...]     # 自动探测用的候选分辨率
 ```
 **调用顺序 / 前置条件**：app 里的标准用法是 `src = open_source(...)` → 循环 `ok, frame, t = src.read()` → `pipe.process(frame, t)` → 结束 `src.release()`；**`pipeline` 不 import `sources`**（取帧与编排分层）。`open_source` 分派：`path` 是目录 → `ImageSource`（按扩展名过滤 + 文件名排序）；`path` 是图片扩展名 → `ImageSource([单张])`；否则 → `FileSource`；都不给 → `CameraSource(index=camera or 0)`。要"永远处理最新画面"就用 `LatestFrameCamera(CameraSource(...))`（双目分支就是这么用的），循环里用 `latest()`。
@@ -316,12 +316,57 @@ def match_fingerprint(fp, refs, *, min_score=0.45, min_margin=0.10) -> (role, sc
 right 用“唯一另一台外接同型号”排除。OpenCV 索引由 MF 参考帧 + 画面指纹
 自动映射；分数不够/两路同索引就**不写**。`RoleSpec.serial` 持久化锚点。
 
+## 8d. `sphere_tracker/harvester_camera.py` —— Hikrobot / USB3 Vision（Harvesters + GenTL）
+
+```python
+@dataclass(frozen=True) GentlDevice:
+    index; serial; model; vendor; display_name; tl_type; cti_path
+def default_cti_paths() -> list[Path]
+def resolve_cti_path(path="") -> Path
+def list_devices(cti_path="") -> list[GentlDevice]      # 只枚举，不开相机
+def find_device(*, serial="", model="", index=None, cti_path="") -> GentlDevice
+class HarvesterSource(VideoSource):
+    def __init__(self, serial, *, model="", width=0, height=0, fps=0,
+                 exposure_us=0, cti_path="", timeout_s=1.0)
+    # info.backend == "Harvester/GenTL"; info.path == serial
+    # read() -> (ok, BGR frame, perf_counter)
+```
+
+**口径**：Hikrobot USB3 Vision **不经过 OpenCV 的 PnP/MSMF 编号**。角色用
+`backend="gentl"` + `serial` 绑定；`capture_index` 只属于 OpenCV，gentl 角色必须为
+`null`。打开时按 serial 精确匹配，0/多台都拒绝猜。宽高/帧率默认读取相机
+`WidthMax/HeightMax/AcquisitionFrameRateMax`，自由跑最高能力；BayerRG8/Mono8/RGB8/BGR8
+转 BGR，未知格式明确报错。
+
+**依赖**：`harvesters` + Hikrobot MVS 的 `MvProducerU3V.cti`（外部安装，见
+`requirements-mvs.txt`）。缺依赖只影响 gentl，不影响 OpenCV 相机。
+
+**Hikrobot 兼容层（必须保留）**：MVS 5.1.1 的 GenTL producer 返回的 event id /
+`Port.name` / XML URL 含非 UTF-8 字节，genICam Python 绑定会在打开相机时抛
+`UnicodeDecodeError`；模块会：
+1. 设置 `MVCAM_COMMON_RUNENV` 与 runtime DLL 路径；
+2. 用 MVS SDK 的 `MV_XML_GetGenICamXML` 导出 XML，交给 Harvesters；
+3. 把非 UTF-8 的 event/port 名降级为“无事件/固定 port 名”；
+4. 在同一进程共享一个 Harvester（MVS producer 不能同时建两个 producer 开两台相机）。
+这些是本机 MVS 5.1.1 的 producer 限制，不是摄像头参数。
+
+**坑**：① `#N` 不能传给 GenTL，`capture_index` 也不能拿来开 GenTL；② 两路必须
+同一后端且真帧尺寸一致；③ 高帧率会受 USB3 带宽/曝光限制，实际 `ResultingFrameRate`
+才是准的；④ `Buffer` 在 `with` 结束后会回收，BGR/原始数组必须 copy 后再交给下游。
+
+**高帧率（2026-11-25 真机）**：`exposure_us` 会在启动前设
+`ExposureAuto=Off` + `ExposureTime`。只设帧率不压曝光时，5 ms 曝光只能约
+195 fps；720×540 下 Type-C 侧约 526 fps、Type-A 侧约 325 fps。双路统一裁到
+720×300 + 100 µs 曝光后实测各约 522 fps（`--high-speed` 预设）。改变 ROI
+会改变 `image_size`，必须用同一档重新标定。
+
 ## 9. `sphere_tracker/camera_registry.py` —— 相机设备管理
 把"相机身份"从会漂移的 cv2 索引里解耦；配置在 `config/cameras.json`（不入库）。
 ```python
 @dataclass(frozen=True) DeviceEntry:  order: int     # 我们【当作】cv2 索引的枚举位次（启发式）
     name=""; identity=""; port=""; present=True; source="index"     # source: system/registry/index
 @dataclass RoleSpec:  identity=""; port=""; name=""; index: int | None = None; verified=False
+    # capture_index: OpenCV/MSMF 索引；serial/backend: gentl 身份（backend 默认 "opencv"）
 @dataclass Registry:  v=1; roles: dict[str, RoleSpec]; ignored: list[RoleSpec]; settings: dict
 @dataclass(frozen=True) ProbeResult:  index; ok; width=0; height=0; fps=0.0; std=0.0; error=""; entry=None
 @dataclass(frozen=True) ResolvedCamera:  role; index; how; entry=None; warnings=()
