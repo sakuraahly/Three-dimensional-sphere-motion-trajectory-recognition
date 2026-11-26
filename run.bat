@@ -175,6 +175,7 @@ if /i "%MODE%"=="diag"      goto :do_diag
 if /i "%MODE%"=="doctor"    goto :do_doctor
 if /i "%MODE%"=="test"      goto :do_test
 if /i "%MODE%"=="standards" goto :do_standards
+if /i "%MODE%"=="i18n-guard" goto :do_i18n_guard
 if /i "%MODE%"=="gate"      goto :do_gate
 if /i "%MODE%"=="legacy"    goto :ui_legacy
 echo       不认识的参数「%MODE%」，改用图形界面。
@@ -295,17 +296,27 @@ set "DIRECT=apps\tools\check_standards.py"
 set "DTITLE=规范落差自查（引用 / 来源 / 计数 / 待办）"
 goto :direct
 
+:do_i18n_guard
+rem 界面中文登记检查：新增中文没进词典/新系统就退出 1。
+set "DIRECT=apps\tools\i18n_guard.py --check"
+set "DTITLE=中文未纳入多语言系统检查"
+goto :direct
+
 :do_gate
-rem 提交前的自动门（`.githooks/pre-push` 调它）：规范自查 + 回归 fast（并行）。
+rem 提交前的自动门（`.githooks/pre-push` 调它）：规范自查 + 中文登记 + 回归 fast（并行）。
 rem
 rem ⚠️ **这里绝不能 pause**：它是被 git 钩子**非交互**调用的，
 rem    等输入就等于把 push 卡死，而且看起来像"卡住了"而不是"在等回车"。
 rem 形状与 `:direct` 不同（连跑两条、不要标题横幅），所以单独写而不是 goto :direct。
-echo [gate 1/2] 规范落差自查（引用 / 来源 / 计数 / 待办）...
+echo [gate 1/3] 规范落差自查（引用 / 来源 / 计数 / 待办）...
 "%PY%" apps\tools\check_standards.py --quiet
 if errorlevel 1 goto :gate_fail
 echo.
-echo [gate 2/2] 回归测试 fast（-j auto 并行；名单来自实测中位数，不写死）...
+echo [gate 2/3] 中文未纳入多语言系统检查（界面写入点）...
+"%PY%" apps\tools\i18n_guard.py --check
+if errorlevel 1 goto :gate_fail
+echo.
+echo [gate 3/3] 回归测试 fast（-j auto 并行；名单来自实测中位数，不写死）...
 "%PY%" apps\run_tests.py fast -j auto
 if errorlevel 1 goto :gate_fail
 echo.

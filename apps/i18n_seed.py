@@ -82,6 +82,28 @@ SEED: dict[str, str] = {
     "还没拿到实时画面，不能确认采集索引；等画面出来后再点":
         "No live frame yet, so the capture index cannot be confirmed. "
         "Try again after a frame appears.",
+
+    # 2026-11-26 i18n_guard 门禁抓到：这些界面写入点以前没进词典。
+    "旧实例没有窗口": "Old instance has no window",
+    "检测到旧实例 PID {pid} 正在运行，但没有可见窗口。\n\n"
+    "它可能还占着相机，导致新窗口打不开。\n"
+    "结束旧实例并重新启动吗？（会中断旧窗口里的任务）":
+        "An old instance (PID {pid}) is running but has no visible window.\n\n"
+        "It may still hold the camera, which prevents the new window from "
+        "opening.\nEnd the old instance and restart? (Tasks in the old window "
+        "will be interrupted.)",
+    "；这段会话没有点选球心，球种类已复位为纯色塑料球":
+        "; no ball center was picked in this session; the ball kind was reset "
+        "to the solid plastic ball preset",
+    "（没找到录制器写的元数据，实测分辨率/帧数暂时未知）":
+        "(recorder metadata not found; measured resolution/frame rate unknown "
+        "for now)",
+    "\n\n现在开着的、可能占着相机的程序：{hogs}":
+        "\n\nPrograms currently running that may be using the camera: {hogs}",
+    "排队等前一路打开（最多 3 秒）…":
+        "Waiting for the previous camera to finish opening (up to 3 s)…",
+    "前一路还没开完，先并行试一次…":
+        "Previous camera is still opening; trying both in parallel once…",
     "左": "Left", "右": "Right", "双目": "Stereo", "单目": "Monocular",
     "平行": "Parallel", "大角度": "Angled", "装置": "Rig",
     "装置档案": "Rig profiles", "当前装置：": "Active rig: ",

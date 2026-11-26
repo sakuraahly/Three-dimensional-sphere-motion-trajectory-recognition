@@ -275,7 +275,7 @@ python apps\run_tests.py fast -j auto
 
 `fast` 档 24 个回归测试覆盖：合成真值下的检测/跟踪/测深精度、双目标定与三角测量、数据格式、GUI 参数接线、文档事实一致性。全部不需要摄像头。
 
-`run.bat gate` 会同时跑规范自查与 fast 档，适合提交前执行。
+`run.bat gate` 会同时跑规范自查、中文未纳入检查（`i18n-guard`）与 fast 档，适合提交前执行。
 
 ---
 

@@ -62,6 +62,45 @@ def main() -> int:
     root = None
     dlg = None
 
+    # 2026-11-26：i18n_guard 自身的判据（含反向自证，防空判据）。
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "i18n_guard_probe", ROOT / "apps" / "tools" / "i18n_guard.py")
+        guard = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = guard       # dataclass 需要模块先入 sys.modules
+        spec.loader.exec_module(guard)
+        unregistered = "全新未登记提示_guard_probe"
+        checks.append((
+            "guard: set_status 里的新中文会被报出",
+            len(guard.check_source(
+                f'self.status.set_status("{unregistered}", "info")',
+                "apps/_gui_probe.py")) == 1,
+        ))
+        checks.append((
+            "guard: _events.put 状态元组里的新中文会被报出",
+            len(guard.check_source(
+                f'self._events.put(("pstatus", 0, "{unregistered}"))',
+                "apps/cameras_probe.py")) == 1,
+        ))
+        checks.append((
+            "guard: 走 i18n.t 的写入点不误报",
+            not guard.check_source(
+                f'i18n.t("{unregistered}")', "apps/_gui_probe.py"),
+        ))
+        checks.append((
+            "guard: argparse help= 不是 GUI 文案",
+            not guard.check_source(
+                'ap.add_argument("--x", help="命令行帮助")',
+                "apps/_gui_probe.py"),
+        ))
+        checks.append((
+            "guard: 当前仓库无未登记界面中文",
+            not guard.scan_repo(registered=guard._registered()),
+        ))
+    except Exception as exc:                              # noqa: BLE001
+        checks.append((f"guard 判据本身不抛异常（{exc}）", False))
+
     # 2026-11-25：GenTL 按钮触发的状态句/弹窗提取器原先扫不到，编译期
     # 钉住写入点必须走 i18n.t，别再退回裸中文（否则 --check 又会假绿）。
     cam_src = (ROOT / "apps" / "cameras_dialog.py").read_text(encoding="utf-8")

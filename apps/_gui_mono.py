@@ -1113,7 +1113,7 @@ class MonoWindow(tk.Toplevel):
         note = ""
         try:
             if not sync_from_take(sess_dir):
-                note = "（没找到录制器写的元数据，实测分辨率/帧数暂时未知）"
+                note = i18n.t("（没找到录制器写的元数据，实测分辨率/帧数暂时未知）")
         except OSError as exc:
             note = f"（session.json 没写成：{exc}；视频本身不受影响）"
         self._select_session(sess_dir)
@@ -1451,7 +1451,7 @@ class MonoWindow(tk.Toplevel):
         # 复位纯色球"记成标志，在这里追加到最终那条状态文本，用完即清，别串到下次。
         note = ""
         if self._kind_reset_note:
-            note = "；这段会话没有点选球心，球种类已复位为纯色塑料球"
+            note = i18n.t("；这段会话没有点选球心，球种类已复位为纯色塑料球")
             self._kind_reset_note = False
         if cur is None:
             self.status.set_status(

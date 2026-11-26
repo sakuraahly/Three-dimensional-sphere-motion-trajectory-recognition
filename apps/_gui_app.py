@@ -1379,10 +1379,11 @@ def _offer_kill_stale_instance() -> bool:
     try:
         import ctypes
 
-        text = (f"检测到旧实例 PID {pid} 正在运行，但没有可见窗口。\n\n"
-                "它可能还占着相机，导致新窗口打不开。\n"
-                "结束旧实例并重新启动吗？（会中断旧窗口里的任务）")
-        title = "旧实例没有窗口"
+        text = i18n.tf(
+            "检测到旧实例 PID {pid} 正在运行，但没有可见窗口。\n\n"
+            "它可能还占着相机，导致新窗口打不开。\n"
+            "结束旧实例并重新启动吗？（会中断旧窗口里的任务）", pid=pid)
+        title = i18n.t("旧实例没有窗口")
         # MB_YESNO(4) | MB_ICONWARNING(0x30) | MB_TOPMOST(0x40000)
         ret = ctypes.windll.user32.MessageBoxW(
             None, text, title, 0x40034)

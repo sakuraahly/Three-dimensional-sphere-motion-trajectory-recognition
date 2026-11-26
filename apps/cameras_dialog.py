@@ -1298,13 +1298,15 @@ class CamerasDialog(tk.Toplevel):
         """
         if _OPEN_LOCK.acquire(blocking=False):
             return True
-        self._events.put(("pstatus", index, "排队等前一路打开（最多 3 秒）…"))
+        self._events.put(("pstatus", index,
+                          i18n.t("排队等前一路打开（最多 3 秒）…")))
         deadline = time.monotonic() + 3.0
         while not stop.is_set() and time.monotonic() < deadline:
             if _OPEN_LOCK.acquire(timeout=0.2):
                 return True
         if not stop.is_set():
-            self._events.put(("pstatus", index, "前一路还没开完，先并行试一次…"))
+            self._events.put(("pstatus", index,
+                              i18n.t("前一路还没开完，先并行试一次…")))
         return False
 
     def _stream(self, read, pane: _PreviewPane, stop: threading.Event,
