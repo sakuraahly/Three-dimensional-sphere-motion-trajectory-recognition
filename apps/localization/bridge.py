@@ -13,6 +13,8 @@
    接管时还会订阅 ``registry.on_change()``（Unity: StringChanged）：
    无论从旧 UI 的 ``i18n.set_language()`` 还是新系统的
    ``localization.set_language()`` 切语言，已打开的窗口都会重新刷新。
+   ``enable_bridge(other_system)`` 换 system 会先退订/还原再重绑，避免
+   "返回新 resolver、旧 API 却还打在旧系统上"的假接管。
 
 为什么不直接改旧系统：用户明确要求"目前的先不要去除"。
 桥接是单向的、可逆的，新旧可长期并存，迁移可逐模块进行。
@@ -113,14 +115,20 @@ def default_system() -> SimpleNamespace:
 # --------------------------------------------------------------------------- #
 _BRIDGED: list = []                    # [(module, name, original)]，供 disable
 _CHANGE_HOOKS: list = []               # [(registry, listener)]，供 disable 退订
+_ACTIVE_SYSTEM = None                  # 当前真正接管的 system，供换绑判定
 _SUPPRESS_REFRESH = False              # 旧 set_language 已刷新过，别让事件再刷一次
 
 
 def enable_bridge(system: SimpleNamespace | None = None) -> Resolver:
-    """把旧 ``i18n.t/tf/dynamic`` 转发到新 resolver（幂等）。"""
+    """把旧 ``i18n.t/tf/dynamic`` 转发到新 resolver（幂等，换 system 会重绑）。"""
     import apps.i18n as legacy
 
+    global _ACTIVE_SYSTEM
     system = system or default_system()
+    # 不能返回 systemB 的 resolver 却让旧 API 继续打 systemA —— 返回值骗人，
+    # Smart String 也会悄悄失效。换 system 时先完整退订/还原，再重新接管。
+    if _BRIDGED and _ACTIVE_SYSTEM is not system:
+        disable_bridge()
     resolver: Resolver = system.resolver
 
     def sync() -> None:
@@ -193,17 +201,20 @@ def enable_bridge(system: SimpleNamespace | None = None) -> Resolver:
             setattr(module, name, replacement)
         resolver.registry.on_change(on_language_changed)
         _CHANGE_HOOKS.append((resolver.registry, on_language_changed))
+        _ACTIVE_SYSTEM = system
     return resolver
 
 
 def disable_bridge() -> None:
     """还原旧 ``i18n`` 的四个函数，并退订 StringChanged（回到原始行为）。"""
+    global _ACTIVE_SYSTEM
     while _CHANGE_HOOKS:
         registry, listener = _CHANGE_HOOKS.pop()
         registry.off_change(listener)
     while _BRIDGED:
         module, name, original = _BRIDGED.pop()
         setattr(module, name, original)
+    _ACTIVE_SYSTEM = None
 
 
 def is_bridged() -> bool:

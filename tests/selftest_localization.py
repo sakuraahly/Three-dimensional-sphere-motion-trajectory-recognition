@@ -182,6 +182,38 @@ def main() -> int:
                 i18n.refresh_all = old_refresh_all
                 i18n.LANG_FILE = old_lang_file
                 i18n._current = old_lang
+
+            # 重复 enable_bridge(system) 必须真的换绑，不能返回新 resolver
+            # 却让旧 API 继续打旧系统（探针实测：Smart String 也会跟着失效）。
+            sys_a = _fresh_system(tmp_cfg)
+            sys_b = _fresh_system(tmp_cfg)
+
+            def _put(system, entry_id: str, source: str, english: str) -> None:
+                system.collection.catalog.register(
+                    Entry(id=entry_id, source=source), replace=True)
+                system.collection.tables["zh-CN"].values[entry_id] = source
+                system.collection.tables["en-US"].values[entry_id] = english
+
+            loc.enable_bridge(sys_a)
+            _put(sys_b, "probe.rebind", "第二套系统专属", "Second system")
+            _put(sys_b, "probe.smart", "找到 {n:plural:{} 个球|{} 个球}",
+                 "Found {n:plural:{} ball|{} balls}")
+            i18n._current = "en-US"
+            try:
+                ret = loc.enable_bridge(sys_b)
+                checks.append((
+                    "enable_bridge 换 system 时真的重绑旧 API",
+                    ret is sys_b.resolver
+                    and i18n.t("probe.rebind") == "Second system",
+                ))
+                checks.append((
+                    "重绑后 Smart String 仍走新 resolver",
+                    i18n.tf("probe.smart", n=1) == "Found 1 ball"
+                    and i18n.tf("probe.smart", n=3) == "Found 3 balls",
+                ))
+            finally:
+                loc.disable_bridge()
+                i18n._current = old_lang
         finally:
             loc.disable_bridge()
             i18n._current = old_lang
