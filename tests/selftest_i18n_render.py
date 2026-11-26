@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import tkinter as tk
@@ -42,6 +43,13 @@ def _widget_texts(widget) -> list[str]:
         pass
     for c in widget.winfo_children():
         out.extend(_widget_texts(c))
+    return out
+
+
+def _all_widgets(widget) -> list:
+    out = [widget]
+    for child in widget.winfo_children():
+        out.extend(_all_widgets(child))
     return out
 
 
@@ -100,6 +108,62 @@ def main() -> int:
         ))
     except Exception as exc:                              # noqa: BLE001
         checks.append((f"guard 判据本身不抛异常（{exc}）", False))
+
+    # 2026-11-26 启动模式：配置优先级 / 安全默认 / 环境变量。
+    try:
+        import tempfile
+        from apps import _gui_run_mode as run_mode
+
+        old_mode_file = run_mode.MODE_FILE
+        old_env = os.environ.get(run_mode.ENV_VAR)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                probe_file = Path(tmp) / "run_mode.txt"
+                run_mode.MODE_FILE = probe_file
+                os.environ.pop(run_mode.ENV_VAR, None)
+                checks.append(("没有配置文件时默认用户模式",
+                               run_mode.current() == run_mode.USER))
+                probe_file.write_text("乱写的模式", encoding="utf-8")
+                checks.append(("坏配置回落用户模式（不误入开发者模式）",
+                               run_mode.current() == run_mode.USER))
+                probe_file.write_text("developer", encoding="utf-8")
+                checks.append(("有效配置读回开发者模式",
+                               run_mode.current() == run_mode.DEVELOPER))
+                os.environ[run_mode.ENV_VAR] = "user"
+                checks.append(("SM_RUN_MODE 覆盖配置文件",
+                               run_mode.current() == run_mode.USER))
+                checks.append(("SM_RUN_MODE 标记为强制（不写回用户偏好）",
+                               run_mode.is_forced()))
+                os.environ.pop(run_mode.ENV_VAR, None)
+                run_mode.save(run_mode.DEVELOPER)
+                checks.append(("save 能持久化选择供下次预选",
+                               probe_file.read_text(encoding="utf-8")
+                               == "developer"))
+        finally:
+            run_mode.MODE_FILE = old_mode_file
+            if old_env is None:
+                os.environ.pop(run_mode.ENV_VAR, None)
+            else:
+                os.environ[run_mode.ENV_VAR] = old_env
+    except Exception as exc:                              # noqa: BLE001
+        checks.append((f"启动模式判据本身不抛异常（{exc}）", False))
+
+    # 启动入口：每次都弹；guard 只在开发者分支触发（用户模式不加载）。
+    try:
+        app_src = (ROOT / "apps" / "_gui_app.py").read_text(encoding="utf-8")
+        run_body = app_src[app_src.index("def run()"):]
+        guard_body = app_src[app_src.index("def _report_i18n_gaps"):
+                             app_src.index("def run()")]
+        checks.append(("每次启动都调用模式选择窗",
+                       "_gui_run_mode.choose()" in run_body))
+        checks.append(("只有开发者模式才触发 guard",
+                       "if mode == _gui_run_mode.DEVELOPER" in run_body
+                       and "_report_i18n_gaps(app)" in run_body))
+        checks.append(("用户模式路径不导入 i18n_guard",
+                       "i18n_guard" not in run_body
+                       and "from apps.tools import i18n_guard" in guard_body))
+    except Exception as exc:                              # noqa: BLE001
+        checks.append((f"启动入口判据本身不抛异常（{exc}）", False))
 
     # 2026-11-25：GenTL 按钮触发的状态句/弹窗提取器原先扫不到，编译期
     # 钉住写入点必须走 i18n.t，别再退回裸中文（否则 --check 又会假绿）。
@@ -166,6 +230,66 @@ def main() -> int:
                        "Wide-angle stereo" in stereo.title()))
         stereo.destroy()
         app.destroy()
+
+        # 启动模式选择窗：真建窗、真点按钮，英文模式不许有中文残留。
+        from apps import _gui_run_mode as run_mode
+        seen: list[str] = []
+        mapped_ok: list[bool] = []
+
+        def _click_developer() -> None:
+            for w in root.winfo_children():
+                if not isinstance(w, tk.Toplevel):
+                    continue
+                try:
+                    title = w.title()
+                except Exception:                         # noqa: BLE001
+                    continue
+                if title != i18n.t("选择运行模式"):
+                    continue
+                seen.extend(_widget_texts(w))
+                mapped_ok.append(w.winfo_ismapped() == 1
+                                 and w.state() == "normal")
+                for widget in _all_widgets(w):
+                    if (widget.winfo_class() == "TButton"
+                            and widget.cget("text") == i18n.t("开发者模式")):
+                        widget.invoke()
+                        return
+                w.destroy()             # 没找到按钮就关这个窗，避免测试挂死
+                return
+
+        root.after(50, _click_developer)
+        picked = run_mode.choose(parent=root)
+        checks.append(("模式选择窗点开发者按钮返回 developer",
+                       picked == run_mode.DEVELOPER))
+        checks.append(("模式选择窗真可见（不是 withdrawn 的隐形窗）",
+                       bool(mapped_ok) and all(mapped_ok)))
+        cn_pick = [t for t in seen if _CN.search(t)]
+        checks.append((f"英文模式选择窗无中文残留（残留 {len(cn_pick)} 条）",
+                       bool(seen) and not cn_pick))
+
+        # 开发者清单窗：非模态，按钮/标题走词典；清单正文是原文（数据）。
+        finding = guard.Finding("apps/_gui_probe.py", 7,
+                                "未登记的新文案", "原因")
+        notice = run_mode.show_findings(root, [finding])
+        notice.update_idletasks()
+        notice_texts = _widget_texts(notice) + [notice.title()]
+        cn_notice = [t for t in notice_texts if _CN.search(t)]
+        checks.append((f"英文开发者清单窗无中文残留（残留 {len(cn_notice)} 条）",
+                       not cn_notice))
+        checks.append(("开发者清单窗不抢走键盘焦点（非模态）",
+                       notice.grab_current() is None))
+        notice.destroy()
+
+        # 自动化：SM_RUN_MODE 合法时直接返回，不许再弹窗卡住 CI。
+        before = len(root.winfo_children())
+        os.environ[run_mode.ENV_VAR] = "developer"
+        try:
+            env_pick = run_mode.choose(parent=root)
+        finally:
+            os.environ.pop(run_mode.ENV_VAR, None)
+        checks.append(("SM_RUN_MODE 跳过弹窗直接返回指定模式",
+                       env_pick == run_mode.DEVELOPER
+                       and len(root.winfo_children()) == before))
     except Exception as exc:                              # noqa: BLE001
         checks.append((f"渲染级检查本身不抛异常（{exc}）", False))
     finally:

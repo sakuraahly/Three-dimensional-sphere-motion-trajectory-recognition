@@ -17,6 +17,7 @@ from .base import BaseDetector
 from .color import ColorBlobDetector
 from .generic import GenericBallDetector
 from .hough import HoughDetector
+from .metal import MetalBallDetector
 from .motion import MotionDetector
 from .neural import YoloDetector, YoloSamDetector
 from .specular import SpecularBallDetector
@@ -27,6 +28,9 @@ register("detector", "color", ColorBlobDetector,
          summary="颜色阈值分割（最快，默认；球色明显时首选）", default=True)
 register("detector", "specular", SpecularBallDetector,
          summary="高光/镜面定位（金属球，需人工 seed；半径精度依赖种子）")
+register("detector", "metal", MetalBallDetector,
+         summary="金属球自动检测（无种子；按背景均匀度自适应：纯色走色差、"
+                 "纹理走高光+环形边界）")
 register("detector", "hough", HoughDetector,
          summary="霍夫圆（几何线索，约慢 4 倍；颜色不可靠时补充）")
 register("detector", "motion", MotionDetector,

@@ -1565,6 +1565,29 @@ def _explain_already_running() -> None:
         pass
 
 
+def _report_i18n_gaps(app) -> None:
+    """开发者模式：后台跑 guard 门禁档，有 finding 才弹清单（非模态）。
+
+    放在线程里是因为 AST 扫 20 个界面文件会让启动卡一下；Tk 只许主线程操作，
+    所以结果通过 ``app.after`` 回投。guard 读文件失败时静默——开发提示
+    不该把正常启动带崩。
+    """
+    import threading
+
+    def worker() -> None:
+        try:
+            from apps.tools import i18n_guard
+            findings = i18n_guard.scan_repo(
+                registered=i18n_guard._registered())
+        except Exception:                                  # noqa: BLE001
+            return
+        if findings:
+            from apps import _gui_run_mode
+            app.after(0, lambda: _gui_run_mode.show_findings(app, findings))
+
+    threading.Thread(target=worker, name="i18n-guard", daemon=True).start()
+
+
 def run() -> int:
     """启动新界面。返回进程退出码。
 
@@ -1593,6 +1616,15 @@ def run() -> int:
     # 才能区分"窗口关了进程还在"和"进程真的走了"—— 这次就是分不清。
     import atexit
     atexit.register(lambda: _log_launch_context("进程退出"))
+    # 每次启动都问（2026-11-26 用户裁决）；上一次的选择只作预选。
+    # 单实例锁之后才弹，避免"已经有一个实例在跑"时白问一次。
+    from apps import _gui_run_mode
+    mode = _gui_run_mode.choose()
+    if not _gui_run_mode.is_forced():
+        _gui_run_mode.save(mode)      # 自动化强制的选择不覆盖用户偏好
     app = App()
+    if mode == _gui_run_mode.DEVELOPER:
+        # 让门厅先出现再扫，扫描结果窗才不会抢在界面前面。
+        app.after(600, lambda: _report_i18n_gaps(app))
     app.mainloop()
     return 0

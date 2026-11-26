@@ -70,6 +70,13 @@ run.bat                  :: 双击即可：找 Python → 查依赖 → 自动�
 | `i18n-guard` | 中文未纳入多语言系统检查：AST 扫界面写入点，未进词典/新表就报文件:行号（`--strict` 还查"已登记但没调翻译"） |
 | `gate` | **提交前的自动门**：`standards` + `i18n-guard` + `test fast -j auto`（约 45 秒）。`.githooks/pre-push` 调它；**不 pause**，可被非交互调用 |
 
+**启动模式（2026-11-26）**：GUI 每次启动都先弹「开发者模式 / 用户模式」二选一
+（`apps/_gui_run_mode.py`，上次选择只作预选）。开发者模式才在后台跑
+`i18n_guard` 并有 finding 才弹清单；用户模式不加载 guard。配置
+`config/run_mode.txt` 不入库，缺/坏配置回落用户模式；自动化用
+`SM_RUN_MODE=developer|user` 跳过弹窗。方案见
+`docs/planbooks/2026-11-26_启动模式选择.md`。
+
 **Python 必须用绝对路径**：`%USERPROFILE%\miniforge3\envs\myenv\python.exe`。
 裸 `python` 会解析到 msys64 那个没装 opencv 的解释器 —— 但 `run.bat` 已经
 用"真跑一次 `import cv2`"的方式绕开了这个坑，所以**优先用 .bat，不要手敲 python**。
@@ -235,7 +242,7 @@ outputs/chain_frames/
 > **55 处**，搬家要同步改 55 处 —— 拿"目录好看"换"亲手制造一次文档漂移"，
 > 性价比是负的。**分组已在此处写明，够用了**；哪天真的碍事再搬。
 
-### `apps/` 顶层：18 个可执行脚本 + 24 个私有模块
+### `apps/` 顶层：18 个可执行脚本 + 25 个私有模块
 
 `apps/localization/` 是**独立的子包**（Unity 风格的新多语言映射系统，2026-11-24），
 不属于上表的顶层模块：稳定 id 的 Key Registry + 每 Locale 一张表 + Smart String
@@ -251,7 +258,7 @@ outputs/chain_frames/
 | 标定与录制（6） | `record_stereo.py` `record_mono.py` `calibrate_stereo.py` `calibrate_mono.py` `verify_stereo.py` `fov_dialog.py` | 双路录制（含 session.json）/ **单目纯录制（只写原图，不叠标注；带 `.json` 元数据，供"先拍后检"）** / 自动标定 / 单目内参标定（棋盘图 → `config/mono_calibration.json`，带质量判定）/ 标定复检 / **FOV 管理器**（两路固有视差：看/量/清，存进装置档案供标定复用） |
 | 数据与导出（6） | `data_manager.py` `cleanup_dialog.py` `export_visualization.py` `seed_picker.py` `profile_dialog.py` `junk_dialog.py` | 数据管理面板 / 清理回收站 / 导出标准 JSON / 点选球心 seed / **装置档案管理**（多套装置各配一份标定路径，新建/切换）/ **垃圾管理器**（日志 / 临时产物 / 字节码 / 回收站：按项勾选 + 按时间筛，分"删了下次跑就有"与"删了要重拍"两档） |
 | 查看与测试（2） | `view_3d.py` `run_tests.py` | 3D 轨迹查看器 / 回归测试运行器（唯一跑全套的地方） |
-| 私有模块（24） | `i18n.py` `i18n_seed.py` `i18n_data.py` `_common.py` `_window.py` `_workbench.py` `_data_export.py` `_cleanup.py` `_collapsible.py` `_gui_geometry.py` `_task_runner.py` `_gui_widgets.py` `_gui_app.py` `_gui_console.py` `_gui_mono.py` `_gui_stereo.py` `_gui_bench.py` `_mono_sessions.py` `_actions.py` `_fov_store.py` `_stereo_layout.py` `_stereo_sessions.py` `_junk.py` `_open_in_explorer.py` | 不是入口，被上面那些 import（**参数块**与日志 / 窗口与按键 / 会话摘要 / 导出逻辑 / 清理逻辑 / 折叠区 / 布局计算 / **任务进程管理与停树** / **新界面控件层** / **App 与门厅** / **控制台** / **单目窗** / **双目窗** / **会话工作台** / **单目会话** / **动作→命令行（argv 的唯一产地）** / **FOV 记录在标定与档案间的搬运** / **双目会话的磁盘布局（按装置分区：找得到、判得出属于哪套装置）** / **会话管理动作（回收站软删 / 改装置模式并搬分区）** / **垃圾白名单与清理（唯一会主动减少磁盘文件的模块：只删扫描出来的路径）** / **在系统文件管理器中打开或定位路径的共用薄层（纯 stdlib、不弹窗；Windows 运行时取 `os.startfile` 以便自动走查打桩不误弹窗口；失败抛 `OpenInExplorerError` 由调用方呈现）**） |
+| 私有模块（25） | `i18n.py` `i18n_seed.py` `i18n_data.py` `_common.py` `_window.py` `_workbench.py` `_data_export.py` `_cleanup.py` `_collapsible.py` `_gui_geometry.py` `_task_runner.py` `_gui_widgets.py` `_gui_app.py` `_gui_run_mode.py` `_gui_console.py` `_gui_mono.py` `_gui_stereo.py` `_gui_bench.py` `_mono_sessions.py` `_actions.py` `_fov_store.py` `_stereo_layout.py` `_stereo_sessions.py` `_junk.py` `_open_in_explorer.py` | 不是入口，被上面那些 import（**参数块**与日志 / 窗口与按键 / 会话摘要 / 导出逻辑 / 清理逻辑 / 折叠区 / 布局计算 / **任务进程管理与停树** / **新界面控件层** / **App 与门厅** / **启动模式二选一 + 开发者清单（2026-11-26，配置 `config/run_mode.txt`；用户模式不加载 guard）** / **控制台** / **单目窗** / **双目窗** / **会话工作台** / **单目会话** / **动作→命令行（argv 的唯一产地）** / **FOV 记录在标定与档案间的搬运** / **双目会话的磁盘布局（按装置分区：找得到、判得出属于哪套装置）** / **会话管理动作（回收站软删 / 改装置模式并搬分区）** / **垃圾白名单与清理（唯一会主动减少磁盘文件的模块：只删扫描出来的路径）** / **在系统文件管理器中打开或定位路径的共用薄层（纯 stdlib、不弹窗；Windows 运行时取 `os.startfile` 以便自动走查打桩不误弹窗口；失败抛 `OpenInExplorerError` 由调用方呈现）**） |
 
 > ⚠️ **这张表的组名刻意不加粗** —— `sync_facts.py` 只在 `apps/tools/` 的清单上
 > 做计数，但它解析的是 AGENTS.md 里**所有**形如 `| **名字（N）** |` 的行。
@@ -426,7 +433,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_ci_gate.py` | CI 门的自律：显式跳过机制不能被悄悄放宽 |
 | `selftest_gui_budget.py` | GUI 预算自测：防止分窗重做之后又长回"一个窗口装全部" |
 | `selftest_i18n_interactive.py` | **操作级**多语言判据（2026-11-25）：真点按钮、拦弹窗、切下拉、语言来回切 |
-| `selftest_i18n_render.py` | 多语言**渲染级**判据：在 en-US 下真建窗口、注入报错、读控件文本 |
+| `selftest_i18n_render.py` | 多语言**渲染级**判据：在 en-US 下真建窗口、注入报错、读控件文本；2026-11-26 起兼管 `i18n_guard` 反向自证与启动模式（配置安全默认、弹窗可见/双语、开发者才跑 guard） |
 | `selftest_i18n_windows.py` | 全窗口**渲染级**多语言判据（2026-11-25）：12 个窗口在 en-US 下逐个真建、扫控件文本 |
 | `selftest_installer_runtime.py` | 安装程序「内嵌 Python + 解释器选择 + 卸载勾选/停进程」链路的静态判据（CI / 无 GUI 也能跑） |
 | `selftest_localization.py` | 新多语言映射系统（Unity 风格）判据 |

@@ -1278,6 +1278,24 @@ SEED: dict[str, str] = {
     "已从 {name} 读入并写进档案": "Read from {name} and saved to the profile",
     "正在运行（{n}）": "Running ({n})",
     "3D 查看器 {id}": "3D viewer {id}",
+    # 2026-11-26 启动模式选择窗 / 开发者提示清单。
+    "选择运行模式": "Select run mode",
+    "本次启动用哪个模式？": "Which mode should this launch use?",
+    "开发者模式": "Developer mode",
+    "用户模式": "User mode",
+    "开发者模式会在启动时检查未纳入多语言系统的中文，并把清单显示给你；"
+    "用户模式只显示正常界面。":
+        "Developer mode checks for UI text missing from the localization "
+        "system at startup and shows you the list; user mode just shows the "
+        "normal interface.",
+    "关闭窗口 = 沿用上次选择（默认用户模式）":
+        "Closing the window = keep the previous choice (user mode by default)",
+    "开发者提示：中文未纳入多语言系统":
+        "Developer notice: unregistered Chinese text",
+    "扫描到 {n} 处界面中文未纳入多语言系统：":
+        "Found {n} UI strings not registered in the localization system:",
+    "还有 {n} 处未显示；运行 run.bat i18n-guard 查看全部。":
+        "{n} more not shown; run run.bat i18n-guard to see all.",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

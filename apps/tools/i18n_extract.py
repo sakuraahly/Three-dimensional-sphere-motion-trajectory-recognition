@@ -61,6 +61,7 @@ SCAN_DIRS = ("apps",)
 # 有一条判据钉住：`apps/_gui_*.py` 与 `apps/*_dialog.py` 必须都在这里。
 SCAN_NAMES = {
     "gui_main.py", "cli_main.py", "_gui_app.py", "_gui_widgets.py",
+    "_gui_run_mode.py",       # 2026-11-26 启动模式选择窗（guard 自身也要能扫到）
     "_gui_mono.py", "_gui_stereo.py", "_gui_bench.py", "_gui_console.py",
     "_gui_geometry.py", "help_content.py", "help_window.py",
     "data_manager.py", "view_3d.py", "junk_dialog.py", "cleanup_dialog.py",
