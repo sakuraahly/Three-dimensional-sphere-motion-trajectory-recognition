@@ -81,6 +81,7 @@ run.bat                  :: 双击即可：找 Python → 查依赖 → 自动�
 | --- | --- | --- |
 | 启动自检 | 不跑 | 后台跑 `i18n_guard` + `check_standards` + 版本采集，汇总成 `[DEV] Startup report` |
 | 异常提示 | 只显示既有友好句（已登记词条） | 追加异常类型 / 文件:行号，并可展开完整堆栈 |
+| 任务失败提示 | 只说"没跑成功 + 多半是参数不对"，不漏命令与日志路径 | 追加命令 / 退出码 / 完整输出路径（`TaskRunner` 的 `detail_hook` 由 app 层注入，底层不认识模式） |
 | 诊断日志 | 不写 | `logs/misc/<时间片>/dev-session_*.log`（路径唯一来源 `sphere_tracker.paths.log_dir`） |
 | 功能入口 | 门厅工具条原样 | 多一个 `DEV diagnostics`（guard / standards / 打开日志目录） |
 | 身份标识 | 无 | 门厅品牌栏 `[DEV]` 徽标 |
@@ -449,7 +450,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_ci_gate.py` | CI 门的自律：显式跳过机制不能被悄悄放宽 |
 | `selftest_gui_budget.py` | GUI 预算自测：防止分窗重做之后又长回"一个窗口装全部" |
 | `selftest_i18n_interactive.py` | **操作级**多语言判据（2026-11-25）：真点按钮、拦弹窗、切下拉、语言来回切 |
-| `selftest_i18n_render.py` | 多语言**渲染级**判据：在 en-US 下真建窗口、注入报错、读控件文本；2026-11-26 起兼管 `i18n_guard` 反向自证与启动模式（配置安全默认、弹窗可见/双语、开发者才跑 guard）；2026-11-27 起兼管双模式策略矩阵（提示分层反向自证、诊断日志路径、未配置回落用户模式、用户门厅无 DEV 入口） |
+| `selftest_i18n_render.py` | 多语言**渲染级**判据：在 en-US 下真建窗口、注入报错、读控件文本；2026-11-26 起兼管 `i18n_guard` 反向自证与启动模式（配置安全默认、弹窗可见/双语、开发者才跑 guard）；2026-11-27 起兼管双模式策略矩阵（提示分层反向自证、诊断日志路径、未配置回落用户模式、用户门厅无 DEV 入口、真回调异常路由、任务失败提示两档） |
 | `selftest_i18n_windows.py` | 全窗口**渲染级**多语言判据（2026-11-25）：12 个窗口在 en-US 下逐个真建、扫控件文本 |
 | `selftest_installer_runtime.py` | 安装程序「内嵌 Python + 解释器选择 + 卸载勾选/停进程」链路的静态判据（CI / 无 GUI 也能跑） |
 | `selftest_localization.py` | 新多语言映射系统（Unity 风格）判据 |

@@ -579,8 +579,13 @@ class App(tk.Tk):
         self._work: tuple[int, int] | None = None
         self._log_lines: list[str] = []
         self._log_listeners: list = []
-        self.tasks = TaskRunner(self, on_log=self._on_task_log,
-                                on_change=self._on_task_change)
+        from apps import run_policy
+        self.tasks = TaskRunner(
+            self, on_log=self._on_task_log,
+            on_change=self._on_task_change,
+            # 任务失败提示按模式分层：用户看结论，开发者看命令/退出码/日志路径。
+            # App 是 app 层，由它把策略钩子注进底层 runner（底层不认识模式）。
+            detail_hook=run_policy.active().task_failure_verbose)
         self._windows: dict[str, tk.Toplevel] = {}
         #: 正在关闭中的 key。关窗期间 on_close / 回调若再触发 open_window(key)，
         #: 会拿到"还在表里但即将被销毁"的旧窗口去 deiconify —— 或者更糟，

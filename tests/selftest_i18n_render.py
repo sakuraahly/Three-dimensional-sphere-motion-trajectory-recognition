@@ -222,6 +222,40 @@ def main() -> int:
         finally:
             paths.log_dir = orig_log_dir
 
+        # 任务失败提示分层（2026-11-27）：钩子只回答"要不要详细"，
+        # 文案留在 _task_runner.py。用户档不漏命令/日志路径，开发者档保留。
+        from types import SimpleNamespace
+        from apps._task_runner import TaskRunner
+
+        class _FakeTask:
+            tid = 9
+            exit_code = 2
+            stdout_lines = 1
+            elapsed = lambda self: 1.0
+            cmdline = lambda self: "python app.py --secret-flag"
+            log_path = Path("logs/tasks/probe.log")
+
+        for mode, want_detail in (("user", False), ("developer", True)):
+            for case in ("quick", "long"):
+                emitted: list[str] = []
+                runner = TaskRunner(
+                    root=None, on_log=emitted.append,
+                    detail_hook=run_policy.Policy(mode).task_failure_verbose)
+                fake = _FakeTask()
+                if case == "long":       # 跑够久、输出够多 → 走"一般失败"分支
+                    fake.stdout_lines = 10
+                    fake.elapsed = lambda: 20.0
+                runner._report_failure(fake)
+                text = emitted[0] if emitted else ""
+                needle = ("--secret-flag" if case == "quick" else "probe.log")
+                checks.append((f"任务失败提示/{mode}/{case}：细节={want_detail}",
+                               (needle in text) == want_detail))
+                checks.append((f"任务失败提示/{mode}/{case}：保留结论",
+                               "失败" in text))
+            checks.append((f"任务失败提示/{mode}：策略钩子返回档位正确",
+                           run_policy.Policy(mode).task_failure_verbose() is
+                           (mode == "developer")))
+
         # active() 未配置时一律用户模式：测试直接建 App() 不会冒出开发按钮。
         run_policy.reset()
         checks.append(("策略未配置时回落用户模式（测试防污染）",

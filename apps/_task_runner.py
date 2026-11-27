@@ -187,10 +187,15 @@ class TaskRunner:
 
     def __init__(self, root=None, *, on_log: Callable[[str], None] | None = None,
                  on_change: Callable[[], None] | None = None,
-                 log_dir: Path | None = None, poll_ms: int = POLL_MS) -> None:
+                 log_dir: Path | None = None, poll_ms: int = POLL_MS,
+                 detail_hook: Callable[[Task], bool] | None = None) -> None:
         self._root = root
         self._on_log = on_log
         self._on_change = on_change or (lambda: None)
+        # 任务失败提示的"详细档"开关（2026-11-27 双模式）：
+        # 由 app 层注入 run_policy.task_failure_verbose，底层不认识模式概念。
+        # 不给时一律详细 —— 无界面自测 / 既有调用方行为完全不变。
+        self._detail_hook = detail_hook or (lambda _task: True)
         # 默认 logs/tasks/<日期>/：启动器这一层的日志单独一个抽屉，
         # 与各程序自己的日志分开（见 sphere_tracker.paths.log_dir）。
         self._log_dir = log_dir if log_dir is not None else _log_dir("tasks")
@@ -541,14 +546,15 @@ class TaskRunner:
         """
         if task.exit_code in (0, None):
             return
+        verbose = self._detail_hook(task)
         if task.elapsed() < 5.0 and task.stdout_lines <= 2:
-            self._emit(
-                f"[任务 {task.tid}] 启动即失败（返回码 {task.exit_code}，几乎没有输出）"
-                f" —— 多半是参数不对，不是程序坏了。命令：{task.cmdline()}")
+            head = (f"[任务 {task.tid}] 启动即失败（返回码 {task.exit_code}，"
+                    f"几乎没有输出） —— 多半是参数不对，不是程序坏了。")
+            self._emit(head + (f"命令：{task.cmdline()}" if verbose else ""))
         else:
-            self._emit(
-                f"[任务 {task.tid}] 失败：返回码 {task.exit_code}；"
-                f"完整输出：{task.log_path or '（未落盘）'}")
+            head = f"[任务 {task.tid}] 失败：返回码 {task.exit_code}。"
+            self._emit(head + (f"完整输出：{task.log_path or '（未落盘）'}"
+                               if verbose else ""))
 
     def _task_state_signature(self) -> tuple:
         """任务表真正关心的状态签名。

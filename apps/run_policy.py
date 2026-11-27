@@ -187,6 +187,16 @@ class Policy:
         except Exception:                                   # noqa: BLE001
             return ""                     # 写不了日志不该拖垮启动
 
+    # ---------- 任务失败提示分层 ----------
+    def task_failure_verbose(self, _task=None) -> bool:
+        """给 TaskRunner 的钩子：开发者模式保留命令 / 退出码 / 日志路径。
+
+        只回答"要不要详细"，**不生成任何中文文案** —— 文案继续留在
+        `_task_runner.py`（库层既有字面量，i18n 已覆盖），避免并发词典冲突
+        和库 ↔ app 反向依赖。
+        """
+        return self.developer
+
     # ---------- 开发者专属窗口（全部 ASCII 文案，非模态） ----------
     def show_report(self, parent: tk.Misc, rep: StartupReport) -> tk.Toplevel:
         return _text_window(parent, f"{DEV_BADGE} Startup checks",
