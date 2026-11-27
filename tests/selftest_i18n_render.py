@@ -148,22 +148,91 @@ def main() -> int:
     except Exception as exc:                              # noqa: BLE001
         checks.append((f"启动模式判据本身不抛异常（{exc}）", False))
 
-    # 启动入口：每次都弹；guard 只在开发者分支触发（用户模式不加载）。
+    # 启动入口 + 双模式策略：策略只有一处产地，用户模式路径不许加载开发检查。
     try:
         app_src = (ROOT / "apps" / "_gui_app.py").read_text(encoding="utf-8")
+        policy_src = (ROOT / "apps" / "run_policy.py").read_text(encoding="utf-8")
         run_body = app_src[app_src.index("def run()"):]
-        guard_body = app_src[app_src.index("def _report_i18n_gaps"):
-                             app_src.index("def run()")]
         checks.append(("每次启动都调用模式选择窗",
                        "_gui_run_mode.choose()" in run_body))
-        checks.append(("只有开发者模式才触发 guard",
-                       "if mode == _gui_run_mode.DEVELOPER" in run_body
-                       and "_report_i18n_gaps(app)" in run_body))
-        checks.append(("用户模式路径不导入 i18n_guard",
-                       "i18n_guard" not in run_body
-                       and "from apps.tools import i18n_guard" in guard_body))
+        checks.append(("run() 显式配置策略（App 建窗前）",
+                       "policy = run_policy.configure(mode)" in run_body
+                       and "app = App()" in run_body
+                       and run_body.index("policy = run_policy.configure(mode)")
+                       < run_body.index("app = App()")))
+        checks.append(("只有开发者模式才跑启动自检",
+                       "if policy.developer:" in run_body
+                       and "_run_startup_checks(app)" in run_body))
+        checks.append(("开发检查只在 run_policy 里导入（未散进界面）",
+                       "i18n_guard" not in app_src
+                       and "check_standards" not in app_src
+                       and "from apps.tools import i18n_guard" in policy_src
+                       and "from apps.tools import check_standards" in policy_src))
+        checks.append(("异常钩子走策略分层（用户只见友好句）",
+                       "policy.exception_status(" in app_src
+                       and "policy.exception_detail(" in app_src))
     except Exception as exc:                              # noqa: BLE001
         checks.append((f"启动入口判据本身不抛异常（{exc}）", False))
+
+    # 双模式策略矩阵：纯函数判据 + 反向自证（不含中文、不落用户模式日志）。
+    try:
+        import tempfile
+        from apps import run_policy
+
+        class _Boom(Exception):
+            pass
+
+        try:
+            raise _Boom("developer-only detail")
+        except _Boom:
+            et, ev, tb = sys.exc_info()
+
+        base = i18n.t("界面出过一次错（已自动恢复）：详情见 outputs/logs/gui_errors.log")
+        user_p = run_policy.Policy("user")
+        dev_p = run_policy.Policy("developer")
+        checks.append(("用户模式无 [DEV] 徽标、开发者模式有",
+                       user_p.badge == "" and dev_p.badge == "[DEV] "))
+        checks.append(("反向自证：用户模式状态条不含异常类型与堆栈",
+                       user_p.exception_status(base, et, ev, tb) == base
+                       and "_Boom" not in user_p.exception_status(base, et, ev, tb)
+                       and user_p.exception_detail(et, ev, tb) == ""))
+        dev_status = dev_p.exception_status(base, et, ev, tb)
+        checks.append(("开发者模式状态条追加类型 + 文件:行号",
+                       "_Boom" in dev_status and "[DEV]" in dev_status
+                       and f":{tb.tb_lineno}" in dev_status))
+        checks.append(("开发者模式可展开完整堆栈",
+                       "Traceback" in dev_p.exception_detail(et, ev, tb)
+                       and "_Boom" in dev_p.exception_detail(et, ev, tb)))
+        checks.append(("用户模式不写诊断日志",
+                       user_p.write_session_log(
+                           run_policy.StartupReport(mode="user")) == ""))
+
+        # 诊断日志路径唯一来源 log_dir()；用临时目录覆盖，别污染真实 logs/。
+        import sphere_tracker.paths as paths
+        orig_log_dir = paths.log_dir
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                paths.log_dir = lambda _cat: Path(tmp)
+                rep = run_policy.StartupReport(mode="developer", python="3.13")
+                written = dev_p.write_session_log(rep)
+                checks.append(("开发者模式落盘诊断日志（log_dir 唯一产地）",
+                               bool(written) and Path(written).is_file()
+                               and "[DEV] Startup report" in
+                               Path(written).read_text(encoding="utf-8")))
+        finally:
+            paths.log_dir = orig_log_dir
+
+        # active() 未配置时一律用户模式：测试直接建 App() 不会冒出开发按钮。
+        run_policy.reset()
+        checks.append(("策略未配置时回落用户模式（测试防污染）",
+                       not run_policy.active().developer))
+        configured_dev = run_policy.configure("developer").developer
+        run_policy.reset()
+        checks.append(("configure 生效、reset 可还原",
+                       configured_dev and not run_policy.active().developer))
+    except Exception as exc:                              # noqa: BLE001
+        checks.append((f"双模式策略判据本身不抛异常（{exc}）", False))
+        run_policy.reset()
 
     # 2026-11-25：GenTL 按钮触发的状态句/弹窗提取器原先扫不到，编译期
     # 钉住写入点必须走 i18n.t，别再退回裸中文（否则 --check 又会假绿）。
@@ -229,6 +298,23 @@ def main() -> int:
         checks.append(("双目窗标题翻成英文",
                        "Wide-angle stereo" in stereo.title()))
         stereo.destroy()
+
+        # 用户模式真建门厅：不许出现任何开发者专属标识 / 入口。
+        hub_texts = _widget_texts(app.hub)
+        checks.append(("用户模式门厅没有 [DEV] 徽标与 DEV diagnostics 入口",
+                       not any("[DEV]" in t or "DEV diagnostics" in t
+                              for t in hub_texts)))
+
+        # 开发者专属窗口：ASCII 文案、非模态，不给用户模式看到的中文。
+        from apps import run_policy                 # 显式导入，避免前面判据异常时未绑定
+        dev_p = run_policy.Policy("developer")
+        dev_win = dev_p.show_dev_tools(app)
+        dev_win.update_idletasks()
+        dev_texts = _widget_texts(dev_win) + [dev_win.title()]
+        checks.append(("开发者诊断窗是 ASCII 技术文案（无中文残留）",
+                       not [t for t in dev_texts if _CN.search(t)]))
+        checks.append(("开发者诊断窗非模态", dev_win.grab_current() is None))
+        dev_win.destroy()
         app.destroy()
 
         # 启动模式选择窗：真建窗、真点按钮，英文模式不许有中文残留。

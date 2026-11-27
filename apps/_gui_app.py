@@ -625,12 +625,25 @@ class App(tk.Tk):
         except OSError:
             pass
         # 状态条也提一句：不打断操作，但让人知道"出过错、日志在哪"。
+        # 2026-11-27 双模式：用户只看这句友好提示；开发者额外看到异常类型与
+        # 出错位置，并能展开完整堆栈。中文原文留在本文件（提取器扫得到），
+        # 开发者后缀是 ASCII，不新增词条。
+        from apps import run_policy
+        policy = run_policy.active()
         try:
             self.hub.status.set_status(
-                "界面出过一次错（已自动恢复）：详情见 outputs/logs/gui_errors.log",
+                policy.exception_status(
+                    i18n.t("界面出过一次错（已自动恢复）：详情见 outputs/logs/gui_errors.log"),
+                    exc_type, exc_value, tb),
                 "warn")
         except Exception:                                # noqa: BLE001
             pass
+        if policy.developer:
+            try:
+                self.after(0, lambda: policy.show_exception(
+                    self, policy.exception_detail(exc_type, exc_value, tb)))
+            except Exception:                            # noqa: BLE001
+                pass
 
     # ---------- 日志缓冲 ----------
     def _on_task_log(self, text: str) -> None:
@@ -921,8 +934,16 @@ class HubWindow(tk.Toplevel):
         # 语言切换固定在右侧。pack 的分配顺序就是代码顺序：右侧这块必须先占住，
         # 左侧两行标题才能拿剩下的宽度；反过来会被挤成 0 宽。
         from apps import i18n
+        from apps import run_policy
         right = tk.Frame(head, bg=ACCENT)
         right.pack(side="right", padx=(0, 20), pady=12)
+        # 开发者模式常驻身份标识：纯 ASCII，不进词典、不随语言切换变化。
+        # 放在品牌栏而不是窗口标题 —— 标题会被 i18n.apply 按整句翻译覆盖，
+        # 加前缀会让英文模式反而留下中文（2026-11-24 踩过同类坑）。
+        if run_policy.active().developer:
+            tk.Label(right, text=run_policy.DEV_BADGE, bg=ACCENT,
+                     fg="#fde68a", font=(FONT_FAMILY, 10, "bold")).pack(
+                side="left", padx=(0, 12))
         tk.Label(right, text="Lang", bg=ACCENT, fg="white",
                  font=(FONT_FAMILY, 10)).pack(side="left")
         lang_combo = ttk.Combobox(
@@ -1038,6 +1059,12 @@ class HubWindow(tk.Toplevel):
         # 但**不再能从这里启动**。按钮保留，只弹一句说明 —— 直接删按钮会让老用户
         # 以为"功能没了"，留一个只解释"去哪了"的入口更诚实。
         self.surface.secondary(row2, "经典界面（已废止）", self._open_legacy)
+        # 开发者专属入口：用户模式**不创建这个按钮**，工具条与以前完全一致。
+        # 文案用 ASCII，避免新增中文词条撞上并发改动中的双语资源。
+        from apps import run_policy
+        if run_policy.active().developer:
+            self.surface.secondary(row2, "DEV diagnostics",
+                                   self._open_dev_tools)
         # 语言切换在顶部品牌栏，不塞进这一行：action_row 是 shrink-to-fit 的
         # pack 容器，再加一块会把最右边挤出卡片。
 
@@ -1128,6 +1155,11 @@ class HubWindow(tk.Toplevel):
 
         # parent 传 self（门厅，显示中的 Toplevel），理由同 `_open_profiles`。
         FovDialog(self, self.app, on_changed=changed)
+
+    def _open_dev_tools(self) -> None:
+        """开发者模式专属：guard / standards / 诊断日志目录，就地看结果。"""
+        from apps import run_policy
+        run_policy.active().show_dev_tools(self)
 
     def _open_tools(self) -> None:
         """标定与训练工具台：生成标定板 / 取色 / 世界系 / 导出 / 数据集 / 训练。
@@ -1565,27 +1597,47 @@ def _explain_already_running() -> None:
         pass
 
 
-def _report_i18n_gaps(app) -> None:
-    """开发者模式：后台跑 guard 门禁档，有 finding 才弹清单（非模态）。
+def _run_startup_checks(app) -> None:
+    """开发者模式的启动自检：后台跑完整策略矩阵，结果回投主线程。
 
-    放在线程里是因为 AST 扫 20 个界面文件会让启动卡一下；Tk 只许主线程操作，
-    所以结果通过 ``app.after`` 回投。guard 读文件失败时静默——开发提示
-    不该把正常启动带崩。
+    用户模式**不会调用本函数**。后台线程做 AST 扫描 + 规范自查（约 1~2 秒），
+    不阻塞门厅；Tk 只许主线程碰控件，所以弹窗 / 状态条都走 ``app.after``。
+    自检自身失败只记进报告，不把正常启动带崩。
     """
     import threading
+    from apps import run_policy
+
+    policy = run_policy.active()
+
+    def alive() -> bool:
+        try:
+            return bool(app.winfo_exists())
+        except Exception:                                  # noqa: BLE001
+            return False
 
     def worker() -> None:
-        try:
-            from apps.tools import i18n_guard
-            findings = i18n_guard.scan_repo(
-                registered=i18n_guard._registered())
-        except Exception:                                  # noqa: BLE001
-            return
-        if findings:
-            from apps import _gui_run_mode
-            app.after(0, lambda: _gui_run_mode.show_findings(app, findings))
+        rep = policy.startup_report()
+        policy.write_session_log(rep)
+        issues = rep.guard_findings or not rep.standards_ok or bool(rep.errors)
+        summary = (f"{run_policy.DEV_BADGE} startup checks: "
+                   f"guard={rep.guard_findings}, "
+                   f"standards={'PASS' if rep.standards_ok else 'FAIL'}"
+                   + (f", log={rep.log_path}" if rep.log_path else ""))
 
-    threading.Thread(target=worker, name="i18n-guard", daemon=True).start()
+        def deliver() -> None:
+            if not alive():        # 用户在自检跑完前关了窗，别再碰已销毁控件
+                return
+            try:
+                app.hub.status.set_status(summary, "info")
+                if issues:
+                    policy.show_report(app, rep)
+            except Exception:                              # noqa: BLE001
+                pass
+
+        app.after(0, deliver)
+
+    threading.Thread(target=worker, name="dev-startup-checks",
+                     daemon=True).start()
 
 
 def run() -> int:
@@ -1618,13 +1670,15 @@ def run() -> int:
     atexit.register(lambda: _log_launch_context("进程退出"))
     # 每次启动都问（2026-11-26 用户裁决）；上一次的选择只作预选。
     # 单实例锁之后才弹，避免"已经有一个实例在跑"时白问一次。
-    from apps import _gui_run_mode
+    from apps import _gui_run_mode, run_policy
     mode = _gui_run_mode.choose()
     if not _gui_run_mode.is_forced():
         _gui_run_mode.save(mode)      # 自动化强制的选择不覆盖用户偏好
+    # 策略在 App() 之前定死：品牌栏 / 工具条 / 异常钩子建窗时都要读它。
+    policy = run_policy.configure(mode)
     app = App()
-    if mode == _gui_run_mode.DEVELOPER:
+    if policy.developer:
         # 让门厅先出现再扫，扫描结果窗才不会抢在界面前面。
-        app.after(600, lambda: _report_i18n_gaps(app))
+        app.after(600, lambda: _run_startup_checks(app))
     app.mainloop()
     return 0
