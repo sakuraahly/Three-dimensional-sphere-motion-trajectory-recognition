@@ -65,6 +65,7 @@ run.bat                  :: 双击即可：找 Python → 查依赖 → 自动�
 | — | `python apps/tools/cameras.py doctor` —— **真开相机**体检"能不能跑双目"（只报告，不改配置） |
 | — | `python apps/tools/cameras.py modes` —— **逐档真开**报实际分辨率/实测帧率（只报告，不写 config 与 `camera_modes.json`） |
 | — | `python apps/tools/cameras.py autobind` —— serial 锚点 + 排除法 + 画面指纹，自动绑定 left/right（成功才写 config） |
+| `electron` | 启动 **实验性 Electron 界面原型**（`electron/`；不依赖 Python 探测；不替换 Tk 主线） |
 | `test [full]` | 回归测试（默认 fast 档；`test full` 跑全套） |
 | `standards` | 规范落差自查（引用 / 来源 / 计数 / **待办** 四类） |
 | `i18n-guard` | 中文未纳入多语言系统检查：AST 扫界面写入点，未进词典/新表就报文件:行号（`--strict` 还查"已登记但没调翻译"） |
@@ -94,6 +95,13 @@ run.bat                  :: 双击即可：找 Python → 查依赖 → 自动�
 防止回归测试直接建 `App()` 时冒出开发按钮污染判据。方案见
 `docs/planbooks/2026-11-27_双模式运行策略.md`。
 
+**Electron 实验界面（2026-11-27 用户裁决）**：`electron/` 是独立的前端原型，
+用侧边栏 / 顶栏 / 状态栏验证新观感；`run.bat electron` 直接起，**不走 Python 探测**。
+它不接摄像头 / 任务 / 3D，演示数据标 `DEMO`，模式与语言切换只改内存不写配置。
+Tk 主线（`apps/gui_main.py`）与 35 个回归测试均不受影响；本原型不进安装包 / 纯净包。
+旧结论「不换 Electron」只对**迁移主界面**继续有效，见 `docs/界面技术选型论证.md`
+与本轮方案 `docs/planbooks/2026-11-27_Electron实验界面方案.md`。
+
 **Python 必须用绝对路径**：`%USERPROFILE%\miniforge3\envs\myenv\python.exe`。
 裸 `python` 会解析到 msys64 那个没装 opencv 的解释器 —— 但 `run.bat` 已经
 用"真跑一次 `import cv2`"的方式绕开了这个坑，所以**优先用 .bat，不要手敲 python**。
@@ -111,6 +119,7 @@ sphere_tracker/   单目核心库（检测 → 跟踪 → 预测）；discovery.
 calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断
+electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
 tests/            回归测试（35 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物

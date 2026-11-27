@@ -1,0 +1,14 @@
+{
+  "name": "sphere-motion-shell",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Experimental Electron shell prototype for SphereMotion; not a replacement of the Python GUI.",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron . --no-sandbox",
+    "smoke": "electron . --smoke=../outputs/electron_smoke.png"
+  },
+  "devDependencies": {
+    "electron": "37.10.3"
+  }
+}

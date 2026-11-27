@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'none'">
+  <title>SphereMotion · Shell Prototype</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <svg class="svg-defs" aria-hidden="true">
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 8.5h11v9H3z"/><path d="m14 12 6-3.5v9L14 14z"/><circle cx="8" cy="13" r="2"/></symbol>
+    <symbol id="i-record" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M8 5v14M16 5v14"/><circle cx="12" cy="12" r="2.2"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></symbol>
+    <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 3 9 5v8l-9 5-9-5V8z"/><path d="m3 8 9 5 9-5M12 13v8"/></symbol>
+    <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2"/><circle cx="15" cy="17" r="2.2"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></symbol>
+    <symbol id="i-min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-max" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7z"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3 2 20h20L12 3Z"/><path d="M12 9v5M12 17h.01"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 5 14L17 12h4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></symbol>
+  </svg>
+
+  <div class="app" id="app" data-theme="dark">
+    <aside class="rail" aria-label="Primary navigation">
+      <div class="brand-mark" title="SphereMotion">SM</div>
+      <nav class="rail-nav" id="rail-nav">
+        <button class="rail-btn active" data-nav="overview" data-i18n-title="navOverview"><svg><use href="#i-grid"/></svg></button>
+        <button class="rail-btn" data-nav="realtime" data-i18n-title="navRealtime"><svg><use href="#i-camera"/></svg></button>
+        <button class="rail-btn" data-nav="capture" data-i18n-title="navCapture"><svg><use href="#i-record"/></svg></button>
+        <button class="rail-btn" data-nav="calibration" data-i18n-title="navCalibration"><svg><use href="#i-target"/></svg></button>
+        <button class="rail-btn" data-nav="viewer3d" data-i18n-title="navViewer3d"><svg><use href="#i-cube"/></svg></button>
+        <button class="rail-btn" data-nav="data" data-i18n-title="navData"><svg><use href="#i-database"/></svg></button>
+        <button class="rail-btn" data-nav="settings" data-i18n-title="navSettings"><svg><use href="#i-sliders"/></svg></button>
+      </nav>
+      <div class="rail-bottom">
+        <button class="rail-btn" id="rail-theme" data-i18n-title="themeToggle"><svg><use href="#i-moon"/></svg></button>
+      </div>
+    </aside>
+
+    <aside class="sidebar" id="sidebar">
+      <div class="side-head">
+        <div class="side-title">
+          <div class="side-product">SphereMotion</div>
+          <div class="side-sub" data-i18n="sideSubtitle">三维轨迹识别工作台</div>
+        </div>
+        <button class="icon-btn ghost" id="collapse-sidebar" data-i18n-title="collapseSidebar"><svg><use href="#i-chevron"/></svg></button>
+      </div>
+      <label class="side-search">
+        <svg><use href="#i-search"/></svg>
+        <input id="nav-filter" type="search" data-i18n-placeholder="filterNav" autocomplete="off">
+      </label>
+      <div class="side-scroll" id="nav-tree">
+        <div class="tree-group">
+          <div class="group-label" data-i18n="groupWorkspace">工作空间</div>
+          <button class="nav-item active" data-nav="overview"><svg><use href="#i-grid"/></svg><span data-i18n="navOverview">总览</span><em>01</em></button>
+          <button class="nav-item" data-nav="realtime"><svg><use href="#i-camera"/></svg><span data-i18n="navRealtime">实时检测</span><em>02</em></button>
+          <button class="nav-item" data-nav="capture"><svg><use href="#i-record"/></svg><span data-i18n="navCapture">录制会话</span><em>03</em></button>
+        </div>
+        <div class="tree-group">
+          <div class="group-label" data-i18n="groupPipeline">采集与重建</div>
+          <button class="nav-item" data-nav="calibration"><svg><use href="#i-target"/></svg><span data-i18n="navCalibration">双目标定</span><em>04</em></button>
+          <button class="nav-item" data-nav="viewer3d"><svg><use href="#i-cube"/></svg><span data-i18n="navViewer3d">3D 轨迹</span><em>05</em></button>
+        </div>
+        <div class="tree-group">
+          <div class="group-label" data-i18n="groupSystem">系统</div>
+          <button class="nav-item" data-nav="data"><svg><use href="#i-database"/></svg><span data-i18n="navData">数据管理</span><em>06</em></button>
+          <button class="nav-item" data-nav="settings"><svg><use href="#i-sliders"/></svg><span data-i18n="navSettings">设置</span><em>07</em></button>
+        </div>
+      </div>
+      <div class="side-foot">
+        <div class="env-pill"><span class="pulse"></span><span data-i18n="demoData">DEMO DATA</span></div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="crumbs">
+          <button class="icon-btn ghost" id="expand-sidebar" data-i18n-title="expandSidebar"><svg><use href="#i-chevron" class="flip"/></svg></button>
+          <span data-i18n="crumbRoot">工作台</span>
+          <span class="crumb-sep">/</span>
+          <strong id="crumb-current" data-i18n="navOverview">总览</strong>
+        </div>
+        <div class="top-actions">
+          <label class="top-search">
+            <svg><use href="#i-search"/></svg>
+            <input id="global-search" type="search" data-i18n-placeholder="searchGlobal" autocomplete="off">
+            <kbd>Ctrl K</kbd>
+          </label>
+          <div class="segmented" id="lang-switch" aria-label="Language">
+            <button data-lang="zh-CN">中</button>
+            <button data-lang="en-US" class="active">EN</button>
+          </div>
+          <button class="mode-chip" id="mode-chip" data-i18n-title="switchMode">
+            <span class="mode-dot"></span><span id="mode-label">USER</span>
+          </button>
+          <button class="icon-btn" id="top-theme" data-i18n-title="themeToggle"><svg><use href="#i-sun"/></svg></button>
+          <div class="win-buttons">
+            <button id="win-min" data-i18n-title="minimize"><svg><use href="#i-min"/></svg></button>
+            <button id="win-max" data-i18n-title="maximize"><svg><use href="#i-max"/></svg></button>
+            <button id="win-close" class="danger" data-i18n-title="close"><svg><use href="#i-close"/></svg></button>
+          </div>
+        </div>
+      </header>
+
+      <main class="content" id="content">
+        <!-- 总览 -->
+        <section class="page active" data-page="overview">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow"><span data-i18n="eyebrowOverview">SYSTEM OVERVIEW</span><span class="demo-badge">DEMO</span></div>
+              <h1 data-i18n="overviewTitle">工作台总览</h1>
+              <p data-i18n="overviewSubtitle">从采集到三维轨迹重建，一切就绪。</p>
+            </div>
+            <div class="page-actions">
+              <button class="btn primary" data-demo-action="realtime"><svg><use href="#i-play"/></svg><span data-i18n="btnStartRealtime">开始实时检测</span></button>
+              <button class="btn" data-demo-action="capture"><svg><use href="#i-record"/></svg><span data-i18n="btnNewSession">新建录制</span></button>
+            </div>
+          </div>
+
+          <div class="stats">
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon blue"><svg><use href="#i-camera"/></svg></span><span class="stat-trend good" data-i18n="statReady">READY</span></div>
+              <div class="stat-label" data-i18n="statCameraLink">相机链路</div>
+              <div class="stat-value">2 <small>/ 2</small></div>
+              <div class="stat-foot" data-i18n="statCameraFoot">左 / 右 · MSMF</div>
+            </article>
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon cyan"><svg><use href="#i-activity"/></svg></span><span class="stat-trend good" data-i18n="statStable">STABLE</span></div>
+              <div class="stat-label" data-i18n="statFps">采集帧率</div>
+              <div class="stat-value">30.0 <small>FPS</small></div>
+              <div class="stat-foot" data-i18n="statFpsFoot">双路同步 · 偏移 12 ms</div>
+            </article>
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon green"><svg><use href="#i-shield"/></svg></span><span class="stat-trend good" data-i18n="statValid">VALID</span></div>
+              <div class="stat-label" data-i18n="statCalib">标定状态</div>
+              <div class="stat-value">0.770 <small>PX RMS</small></div>
+              <div class="stat-foot" data-i18n="statCalibFoot">基线 199.67 mm</div>
+            </article>
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon purple"><svg><use href="#i-clock"/></svg></span><span class="stat-trend" data-i18n="statRecent">RECENT</span></div>
+              <div class="stat-label" data-i18n="statSession">最近会话</div>
+              <div class="stat-value mono small-value">20261127-2154</div>
+              <div class="stat-foot" data-i18n="statSessionFoot">parallel · 142 帧</div>
+            </article>
+          </div>
+
+          <div class="overview-grid">
+            <section class="panel">
+              <div class="panel-head"><div><h2 data-i18n="quickStart">快速开始</h2><p data-i18n="quickStartSub">常用流程一键直达</p></div><span class="panel-tag">4</span></div>
+              <div class="quick-grid">
+                <button class="quick-card" data-demo-action="realtime"><span class="quick-icon blue"><svg><use href="#i-camera"/></svg></span><strong data-i18n="quickRealtimeTitle">实时检测</strong><span data-i18n="quickRealtimeDesc">单目看见球，实时给坐标</span><svg class="quick-arrow"><use href="#i-arrow-right"/></svg></button>
+                <button class="quick-card" data-demo-action="capture"><span class="quick-icon cyan"><svg><use href="#i-record"/></svg></span><strong data-i18n="quickCaptureTitle">双目录制</strong><span data-i18n="quickCaptureDesc">左右同步，写好会话档案</span><svg class="quick-arrow"><use href="#i-arrow-right"/></svg></button>
+                <button class="quick-card" data-demo-action="calibration"><span class="quick-icon green"><svg><use href="#i-target"/></svg></span><strong data-i18n="quickCalibTitle">双目标定</strong><span data-i18n="quickCalibDesc">按装置档案分别标定</span><svg class="quick-arrow"><use href="#i-arrow-right"/></svg></button>
+                <button class="quick-card" data-demo-action="viewer3d"><span class="quick-icon purple"><svg><use href="#i-cube"/></svg></span><strong data-i18n="quick3dTitle">3D 轨迹</strong><span data-i18n="quick3dDesc">重建、平滑并回放轨迹</span><svg class="quick-arrow"><use href="#i-arrow-right"/></svg></button>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head"><div><h2 data-i18n="systemHealth">系统健康</h2><p data-i18n="systemHealthSub">本次会话运行指标</p></div><svg class="head-icon"><use href="#i-activity"/></svg></div>
+              <div class="health-list">
+                <div class="health-row"><span data-i18n="healthCapture">采集链路</span><div class="bar"><i style="width:92%"></i></div><b>92%</b></div>
+                <div class="health-row"><span data-i18n="healthDetect">检测延迟</span><div class="bar"><i style="width:74%"></i></div><b>8.4 ms</b></div>
+                <div class="health-row"><span data-i18n="healthStereo">双目配对</span><div class="bar"><i style="width:88%"></i></div><b>88%</b></div>
+                <div class="health-row"><span data-i18n="healthStorage">存储空间</span><div class="bar warn"><i style="width:61%"></i></div><b>61%</b></div>
+              </div>
+              <div class="health-note"><svg><use href="#i-warn"/></svg><span data-i18n="healthNote">演示数据，未连接真实设备</span></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head"><div><h2 data-i18n="taskQueue">任务队列</h2><p data-i18n="taskQueueSub">最近三条后台任务</p></div><span class="panel-tag" data-i18n="taskTag">DEMO</span></div>
+              <div class="task-table">
+                <div class="task-row head"><span data-i18n="taskName">任务</span><span data-i18n="taskState">状态</span><span data-i18n="taskProgress">进度</span><span data-i18n="taskTime">用时</span></div>
+                <div class="task-row"><span><i class="dot green"></i>record_stereo --preview</span><span class="pill done" data-i18n="taskDone">完成</span><span class="mini-bar"><i style="width:100%"></i></span><span class="mono">00:42</span></div>
+                <div class="task-row"><span><i class="dot blue"></i>run_stereo_video --method chain</span><span class="pill running" data-i18n="taskRunning">运行中</span><span class="mini-bar"><i style="width:63%"></i></span><span class="mono">01:18</span></div>
+                <div class="task-row"><span><i class="dot gray"></i>export_visualization --all</span><span class="pill queued" data-i18n="taskQueued">排队</span><span class="mini-bar"><i style="width:8%"></i></span><span class="mono">—</span></div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head"><div><h2 data-i18n="recentSessions">最近会话</h2><p data-i18n="recentSessionsSub">按时间倒序</p></div><svg class="head-icon"><use href="#i-layers"/></svg></div>
+              <div class="session-list">
+                <div class="session-item"><span class="session-icon"><svg><use href="#i-folder"/></svg></span><div><strong class="mono">20261127-2154</strong><small data-i18n="sessionParallel">parallel · 142 帧</small></div><span class="session-state" data-i18n="sessionReady">可用</span></div>
+                <div class="session-item"><span class="session-icon"><svg><use href="#i-folder"/></svg></span><div><strong class="mono">20261126-1830</strong><small data-i18n="sessionAngled">angled · 96 帧</small></div><span class="session-state" data-i18n="sessionReady">可用</span></div>
+                <div class="session-item"><span class="session-icon"><svg><use href="#i-folder"/></svg></span><div><strong class="mono">20261125-1206</strong><small data-i18n="sessionDraft">草稿 · 未同步</small></div><span class="session-state warn" data-i18n="sessionDraftState">草稿</span></div>
+              </div>
+            </section>
+          </div>
+
+          <section class="panel dev-panel" id="dev-panel" hidden>
+            <div class="panel-head"><div><h2>DEV diagnostics</h2><p>Startup checks · prototype view</p></div><span class="panel-tag">DEV</span></div>
+            <div class="dev-grid">
+              <div><span>i18n guard</span><b class="ok">0 findings</b></div>
+              <div><span>standards</span><b class="ok">PASS</b></div>
+              <div><span>node</span><b id="dev-node">—</b></div>
+              <div><span>mode</span><b id="dev-mode">user</b></div>
+            </div>
+            <button class="btn small" id="open-logs"><svg><use href="#i-folder"/></svg>Open logs</button>
+          </section>
+        </section>
+
+        <!-- 其余页面：真实导航可达的测试页 -->
+        <section class="page" data-page="realtime">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="demo-badge">DEMO</span></div><h1 data-i18n="navRealtime">实时检测</h1><p data-i18n="pageRealtimeSub">单目检测与双目定位的实时视图</p></div></div>
+          <div class="panel wide-placeholder"><svg><use href="#i-camera"/></svg><h2 data-i18n="placeholderTitle">界面样板 · 未接后端</h2><p data-i18n="placeholderSub">这一页用于验证侧栏导航与布局，不启动相机。真实能力仍在 Python 主界面。</p></div>
+        </section>
+        <section class="page" data-page="capture">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="demo-badge">DEMO</span></div><h1 data-i18n="navCapture">录制会话</h1><p data-i18n="pageCaptureSub">左右同步录制与会话目录</p></div></div>
+          <div class="panel wide-placeholder"><svg><use href="#i-record"/></svg><h2 data-i18n="placeholderTitle">界面样板 · 未接后端</h2><p data-i18n="placeholderSub">这一页用于验证侧栏导航与布局，不启动相机。真实能力仍在 Python 主界面。</p></div>
+        </section>
+        <section class="page" data-page="calibration">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="demo-badge">DEMO</span></div><h1 data-i18n="navCalibration">双目标定</h1><p data-i18n="pageCalibSub">按装置档案管理与复检标定</p></div></div>
+          <div class="panel wide-placeholder"><svg><use href="#i-target"/></svg><h2 data-i18n="placeholderTitle">界面样板 · 未接后端</h2><p data-i18n="placeholderSub">这一页用于验证侧栏导航与布局，不启动相机。真实能力仍在 Python 主界面。</p></div>
+        </section>
+        <section class="page" data-page="viewer3d">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="demo-badge">DEMO</span></div><h1 data-i18n="navViewer3d">3D 轨迹</h1><p data-i18n="page3dSub">三维重建与轨迹回放</p></div></div>
+          <div class="panel wide-placeholder"><svg><use href="#i-cube"/></svg><h2 data-i18n="placeholderTitle">界面样板 · 未接后端</h2><p data-i18n="placeholderSub">这一页用于验证侧栏导航与布局，不启动相机。真实能力仍在 Python 主界面。</p></div>
+        </section>
+        <section class="page" data-page="data">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span><span class="demo-badge">DEMO</span></div><h1 data-i18n="navData">数据管理</h1><p data-i18n="pageDataSub">会话分组与导出</p></div></div>
+          <div class="panel wide-placeholder"><svg><use href="#i-database"/></svg><h2 data-i18n="placeholderTitle">界面样板 · 未接后端</h2><p data-i18n="placeholderSub">这一页用于验证侧栏导航与布局，不启动相机。真实能力仍在 Python 主界面。</p></div>
+        </section>
+        <section class="page" data-page="settings">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span><span class="demo-badge">DEMO</span></div><h1 data-i18n="navSettings">设置</h1><p data-i18n="pageSettingsSub">语言、模式与界面偏好</p></div></div>
+          <div class="settings-grid">
+            <div class="panel setting-panel"><h2 data-i18n="settingLanguage">界面语言</h2><p data-i18n="settingLanguageSub">顶栏可随时切换；本原型不写回配置。</p><div class="segmented large" id="settings-lang"><button data-lang="zh-CN">中文</button><button data-lang="en-US" class="active">English</button></div></div>
+            <div class="panel setting-panel"><h2 data-i18n="settingMode">运行模式</h2><p data-i18n="settingModeSub">点顶栏徽标切换用户 / 开发者模式。</p><button class="btn" id="settings-mode"><span data-i18n="switchModeNow">切换模式</span></button></div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="statusbar">
+        <span class="status-left"><span class="status-dot"></span><span data-i18n="statusReady">就绪</span><span class="status-sep">·</span><span data-i18n="statusPrototype">Electron 原型</span></span>
+        <span class="status-center" id="status-center">DEMO · no backend</span>
+        <span class="status-right mono"><span id="clock">--:--:--</span><span class="status-sep">|</span><span id="version">v0.1.0</span></span>
+      </footer>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

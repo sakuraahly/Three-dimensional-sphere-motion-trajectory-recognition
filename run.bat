@@ -19,6 +19,7 @@ rem    run        直接开始实时检测
 rem    diag       相机画质 / 链路诊断（"某一路不清晰"先跑这个）
 rem    doctor     相机体检（真开一遍：隐私开关/后端/能不能出图；只报告）
 rem    test       跑回归测试
+rem    electron   启动 Electron 实验界面原型（独立前端，不依赖 Python 探测）
 rem
 rem  正文是 UTF-8，所以开头必须 chcp 65001 —— cmd.exe 按当前代码页解析
 rem  .bat 正文，不切码页中文提示会变成乱码。行尾 CRLF。
@@ -33,6 +34,8 @@ if "%MODE%"=="" set "MODE=gui"
 rem 环境安装器单独路由：此刻可能连 Python 都还没配好，不能走下面的探测。
 rem 根目录不新增第四个脚本（AGENTS.md 规则 5）——"只做某一步"就给 bat 加参数。
 if /i "%MODE%"=="install" goto :do_install
+rem Electron 原型不碰 Python 环境：和 install 一样在探测之前就分流。
+if /i "%MODE%"=="electron" goto :do_electron
 
 rem 打印出来的棋盘格量到多少就改成多少（毫米）
 set "SQUARE=25"
@@ -328,6 +331,33 @@ echo.
 echo [gate] 不通过 —— 已拦下。修完再推；确有急事用 `git push --no-verify`，
 echo        并在提交信息里说明为什么跳过（别默认它就是"能用"）。
 exit /b 1
+
+:do_electron
+echo [3/3] 启动 Electron 实验界面原型 ...
+rem WorkBuddy 等宿主会注入下面两个变量：不清掉的话 Electron 会
+rem 退化成普通 Node 进程，或加载宿主 shim 后直接崩溃。
+set "ELECTRON_RUN_AS_NODE="
+set "NODE_OPTIONS="
+where node >nul 2>nul
+if errorlevel 1 (
+    echo   [失败] 没找到 node。先装 Node.js 20+： https://nodejs.org/
+    pause
+    exit /b 1
+)
+cd /d "%~dp0electron"
+if not exist "node_modules\electron\dist\electron.exe" (
+    echo   首次运行：安装 Electron 依赖（约 200 MB），只装一次。
+    call npm install --no-audit --no-fund
+    if errorlevel 1 (
+        echo   [失败] npm install 没成功，先看上面的报错。
+        pause
+        exit /b 1
+    )
+)
+call npm start
+set "RC=%ERRORLEVEL%"
+cd /d "%~dp0"
+exit /b %RC%
 
 :direct
 echo [3/3] %DTITLE%
