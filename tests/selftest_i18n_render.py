@@ -315,6 +315,60 @@ def main() -> int:
                        not [t for t in dev_texts if _CN.search(t)]))
         checks.append(("开发者诊断窗非模态", dev_win.grab_current() is None))
         dev_win.destroy()
+
+        # 2026-11-27 深度探针固化：真回调注入异常，两模式行为必须分叉。
+        # 用户模式只改状态条、不弹窗；开发者模式追加类型并弹非模态堆栈窗。
+        def _status_text() -> str:
+            try:
+                return str(app.hub.status._label.cget("text"))
+            except Exception:                          # noqa: BLE001
+                return ""
+
+        def _boom_info():
+            try:
+                raise ZeroDivisionError("probe dev detail")
+            except ZeroDivisionError as exc:
+                return type(exc), exc, exc.__traceback__
+
+        et2, ev2, tb2 = _boom_info()
+        run_policy.configure("user")
+        before_wins = list(app.winfo_children())
+        app._log_callback_exception(et2, ev2, tb2)
+        app.update_idletasks()
+        user_status = _status_text()
+        checks.append((f"真回调：用户模式状态条不漏异常类型（{user_status[:60]}）",
+                       "ZeroDivisionError" not in user_status
+                       and "[DEV]" not in user_status))
+        checks.append(("真回调：用户模式不弹堆栈窗",
+                       len(app.winfo_children()) == len(before_wins)))
+
+        et2, ev2, tb2 = _boom_info()
+        run_policy.configure("developer")
+        app._log_callback_exception(et2, ev2, tb2)
+        app.update()                     # after(0) 只有完整 update 才投递
+        dev_status = _status_text()
+        checks.append((f"真回调：开发者模式状态条带类型与标记（{dev_status[:80]}）",
+                       "ZeroDivisionError" in dev_status
+                       and "[DEV]" in dev_status))
+        stack_wins = [w for w in app.winfo_children()
+                      if isinstance(w, tk.Toplevel)
+                      and "[DEV]" in w.title()]
+        checks.append(("真回调：开发者模式弹非模态堆栈窗",
+                       bool(stack_wins) and stack_wins[0].grab_current() is None))
+        if stack_wins:
+            stack_body = "\n".join(_widget_texts(stack_wins[0]))
+            for widget in _all_widgets(stack_wins[0]):
+                if widget.winfo_class() == "Text":
+                    try:
+                        stack_body += "\n" + widget.get("1.0", "end")
+                    except Exception:      # noqa: BLE001
+                        pass
+            checks.append(("堆栈窗含完整 Traceback",
+                           "Traceback" in stack_body
+                           and "ZeroDivisionError" in stack_body))
+            stack_wins[0].destroy()
+        del tb2
+        run_policy.reset()
         app.destroy()
 
         # 启动模式选择窗：真建窗、真点按钮，英文模式不许有中文残留。
