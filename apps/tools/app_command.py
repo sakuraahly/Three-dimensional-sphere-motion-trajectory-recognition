@@ -1,0 +1,655 @@
+"""Electron 的动作桥：预检 → 起任务 → 读日志 → 停任务，外加相机/标定/轨迹查询。
+
+和 ``query_app_state.py`` 的分工
+--------------------------------
+- ``query_app_state.py`` 是**只读**：只看磁盘，不启动任何进程、不改任何状态；
+- 本脚本是**受控动作**：只认下面 ``ACTIONS`` 里的四个动作，参数逐个白名单化，
+  最终 argv 仍由 ``apps/_actions.py``（唯一产地）生成。
+
+为什么没有常驻服务
+------------------
+Electron 按需 spawn 本脚本；``start`` 把 spec 交给 ``_task_host.py`` 后立刻返回，
+宿主负责跑工作进程、写日志、写注册表。没有端口、没有长连接，Electron 崩了
+任务也不会被带走，反之亦然。
+
+无控制台
+--------
+本脚本自己 spawn ``cameras.py`` / 任务宿主，全部带 ``CREATE_NO_WINDOW``：
+2026-11-28 用户报的「开发者模式黑色终端一闪」就是漏了这个标志，新桥不能再犯。
+
+输出契约
+--------
+``{"ok": true, "data": ...}`` / ``{"ok": false, "error": "...", "data"?: ...}``。
+``preflight`` 不通过时仍返回 ``ok: true`` + ``data.ok=false`` —— 那是**检查结论**，
+不是桥坏了；``start`` 才会把它升级成 ``ok: false``。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+    ROOT = ROOT.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+APPS = ROOT / "apps"
+TOOLS = APPS / "tools"
+HOST = TOOLS / "_task_host.py"
+DATA = ROOT / "data"
+MAX_POINTS = 600
+MAX_TAIL = 400
+
+
+def _registry() -> Path:
+    """与 ``apps/_task_registry.py`` 同一口径：环境变量优先，便于测试隔离。"""
+    override = os.environ.get("SPHERE_TASK_REGISTRY")
+    return Path(override) if override else ROOT / "logs" / "tasks" / "_registry.jsonl"
+
+
+def _no_console() -> int:
+    if os.name != "nt":
+        return 0
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _run_tool(script: Path, args: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-B", str(script), *args],
+        cwd=str(ROOT), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout,
+        creationflags=_no_console(),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 只读查询
+# --------------------------------------------------------------------------- #
+def _roles() -> dict:
+    """``config/cameras.json`` 里的角色绑定（读不懂就当没绑）。"""
+    path = ROOT / "config" / "cameras.json"
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    roles = loaded.get("roles") if isinstance(loaded, dict) else None
+    return roles if isinstance(roles, dict) else {}
+
+
+def _cameras() -> dict:
+    proc = _run_tool(TOOLS / "cameras.py", ["list", "--json"], timeout=45)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise RuntimeError(f"cameras list failed: {detail[-1] if detail else proc.returncode}")
+    payload = json.loads(proc.stdout)
+    roles = _roles()
+    bound = {}
+    for role, info in roles.items():
+        if isinstance(info, dict) and info.get("identity"):
+            bound[str(role)] = {
+                "identity": info.get("identity", ""),
+                "name": info.get("name", ""),
+                "index": info.get("index"),
+                "verified": bool(info.get("verified")),
+            }
+    return {
+        "devices": payload.get("devices", []),
+        "bound": bound,
+        "auto_bind_ready": len(bound) >= 2,
+    }
+
+
+def _pin_camera(role: str, value: str) -> dict:
+    role = role.strip()
+    value = value.strip()
+    if not role or len(role) > 24 or not all(c.isalnum() or c in "-_" for c in role):
+        raise ValueError("invalid role")
+    if not value or len(value) > 200 or any(c in value for c in "\r\n"):
+        raise ValueError("invalid camera value")
+    proc = _run_tool(TOOLS / "cameras.py", ["pin", role, value], timeout=45)
+    tail = [ln for ln in (proc.stdout or "").strip().splitlines() if ln.strip()]
+    if proc.returncode != 0:
+        raise RuntimeError(tail[-1] if tail else f"pin failed ({proc.returncode})")
+    return {"role": role, "value": value, "tail": tail[-3:], "cameras": _cameras()}
+
+
+def _calib_pairs() -> dict:
+    root = DATA / "calib_pairs"
+    suffixes = {".png", ".jpg", ".jpeg", ".bmp"}
+    items = []
+    if root.is_dir():
+        for path in sorted(root.iterdir(), reverse=True):
+            if not path.is_dir():
+                continue
+            counts = {}
+            for side in ("left", "right"):
+                folder = path / side
+                counts[side] = sum(1 for p in folder.iterdir()
+                                   if p.is_file() and p.suffix.lower() in suffixes) \
+                    if folder.is_dir() else 0
+            items.append({
+                "id": path.name,
+                "rel": path.relative_to(ROOT).as_posix(),
+                "left": counts["left"],
+                "right": counts["right"],
+                "pairs": min(counts["left"], counts["right"]),
+            })
+    return {"items": items, "total": len(items)}
+
+
+def _resolve_session(value: str) -> Path:
+    """接受相对路径或会话 ID；只允许落在 ``data/`` 下。"""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("session is required")
+    candidate = (ROOT / text).resolve()
+    if candidate.is_dir():
+        if DATA.resolve() not in candidate.parents and candidate != DATA.resolve():
+            raise ValueError("session outside data/")
+        return candidate
+    if "/" not in text and "\\" not in text:
+        for path in DATA.rglob(text):
+            if path.is_dir():
+                return path
+    raise FileNotFoundError(f"session not found: {text}")
+
+
+def _trajectory(session: str) -> dict:
+    path = _resolve_session(session)
+    source = path / "derived" / "traj3d.json"
+    if not source.is_file():
+        return {"session": path.name, "rel": path.relative_to(ROOT).as_posix(),
+                "present": False, "points": [], "meta": {}}
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    samples = doc.get("samples") if isinstance(doc, dict) else None
+    samples = samples if isinstance(samples, list) else []
+    points = []
+    for sample in samples:
+        xyz = sample.get("xyz") if isinstance(sample, dict) else None
+        if not (isinstance(xyz, list) and len(xyz) == 3):
+            continue
+        try:
+            points.append([round(float(v), 6) for v in xyz]
+                          + [1 if sample.get("confident") else 0])
+        except (TypeError, ValueError):
+            continue
+    stride = max(1, len(points) // MAX_POINTS)
+    sampled = points[::stride]
+    if points and sampled[-1] is not points[-1]:
+        sampled.append(points[-1])
+    bounds = doc.get("bounds") or {}
+    if not bounds and points:
+        axes = list(zip(*[p[:3] for p in points]))
+        bounds = {"min": [min(a) for a in axes], "max": [max(a) for a in axes]}
+    sync = doc.get("sync") if isinstance(doc.get("sync"), dict) else {}
+    calib = doc.get("calibration") if isinstance(doc.get("calibration"), dict) else {}
+    return {
+        "session": path.name,
+        "rel": path.relative_to(ROOT).as_posix(),
+        "present": True,
+        "points": sampled,
+        "total_points": len(points),
+        "bounds": bounds,
+        "meta": {
+            "created": doc.get("created", ""),
+            "unit": doc.get("unit", ""),
+            "coordinate_system": doc.get("coordinate_system", ""),
+            "n_samples": doc.get("n_samples", len(samples)),
+            "n_matched": doc.get("n_matched", len(points)),
+            "sync": {"method": sync.get("method", ""),
+                     "confidence": sync.get("confidence", None),
+                     "offset": sync.get("offset", None)},
+            "calibration": {"baseline_mm": calib.get("baseline_mm"),
+                            "created": calib.get("created", ""),
+                            "verdict": str(calib.get("verdict", ""))[:160]},
+        },
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 动作定义
+# --------------------------------------------------------------------------- #
+ACTIONS = ("record-stereo", "record-mono", "calibrate-stereo", "reconstruct")
+
+
+def _params(raw: str) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except ValueError as exc:
+        raise ValueError(f"params must be JSON: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError("params must be an object")
+    out = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or len(key) > 40:
+            continue
+        out[key] = str(item)[:200] if not isinstance(item, bool) else item
+    return out
+
+
+def _number(value, *, low: float = 0.0, high: float | None = None) -> bool:
+    """正数校验：空 / 非数字 / ≤low / >high 都是 False。"""
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return False
+    try:
+        num = float(text)
+    except ValueError:
+        return False
+    return num > low and (high is None or num <= high)
+
+
+def _int_in(value, low: int, high: int) -> bool:
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return False
+    try:
+        num = int(text)
+    except ValueError:
+        return False
+    return low <= num <= high
+
+
+def _board(params: dict) -> dict:
+    """原样传用户填的板规格：**不替用户夹到合法区间**。
+
+    以前这里会把 `cols=100` 悄悄改成 40，然后用错误的板规格去标定 ——
+    那比直接报错危险得多。合法性由 preflight 拦住，非法值绝不进命令行。
+    """
+    return {
+        "cols": str(params.get("cols") or "8"),
+        "rows": str(params.get("rows") or "5"),
+        "square": str(params.get("square") or "25"),
+        "target": str(params.get("target") or "40"),
+    }
+
+
+def _without_preview(command: list[str]) -> list[str]:
+    """去掉 Tk 预览相关开关：Electron 不需要再弹一个 Python 窗口。
+
+    ``_actions.record_args`` 为了让**Tk 界面**能看见实时画面，固定带了
+    ``--preview --wait-key space``。这两个参数在 Electron 里等于凭空多出一个
+    Tk 窗口挡住界面，而且 ``--wait-key space`` 会让任务一直等人按键。
+    这里只删这两个开关，其余参数原样保留 —— 参数表仍然只有一份。
+    """
+    out: list[str] = []
+    skip = False
+    for part in command:
+        if skip:
+            skip = False
+            continue
+        if part == "--wait-key":
+            skip = True
+            continue
+        if part in ("--preview", "--no-preview"):
+            continue
+        out.append(part)
+    return out
+
+
+def _build(action: str, params: dict) -> tuple[list[str], str]:
+    """返回 (argv, 任务标题)。argv 的产生方式与 Tk 界面完全一致。"""
+    from apps import _actions
+
+    if action == "record-stereo":
+        duration = params.get("duration") or "10"
+        argv = _actions.record_args(
+            left="left", right="right", duration=duration,
+            out=str(DATA / "stereo"),
+            label=params.get("label", ""),
+            width=params.get("width", ""), height=params.get("height", ""),
+            fps=params.get("fps", ""),
+        )
+        return _without_preview(argv), f"record-stereo · {duration}s"
+
+    if action == "record-mono":
+        duration = params.get("duration") or "10"
+        argv = _actions.record_mono(
+            params.get("camera") or "main", duration, DATA / "mono")
+        if "--no-preview" not in argv:
+            argv = [*argv, "--no-preview"]
+        return argv, f"record-mono · {duration}s"
+
+    if action == "calibrate-stereo":
+        pair = _resolve_session(params.get("pair", ""))
+        left, right = pair / "left", pair / "right"
+        if not left.is_dir() or not right.is_dir():
+            raise FileNotFoundError(f"pair has no left/right images: {pair}")
+        pairs = min(sum(1 for p in left.iterdir() if p.is_file()),
+                    sum(1 for p in right.iterdir() if p.is_file()))
+        argv = [
+            sys.executable, str(APPS / "calibrate_stereo.py"),
+            "--left-dir", str(left), "--right-dir", str(right),
+            *_actions.board_args(_board(params)),
+            "--no-show",
+            # 只按**实际有的**对数设门槛：默认 20 会让 8 对的试标定必然失败，
+            # 而那正是「只想验证通路」的用户最常遇到的假红。
+            "--min-pairs", str(max(4, min(20, pairs))),
+        ]
+        if str(params.get("force") or "").lower() in ("1", "true", "yes"):
+            argv += ["--force-save"]
+        return argv, f"calibrate-stereo · {pair.name}"
+
+    if action == "reconstruct":
+        session = _resolve_session(params.get("session", ""))
+        argv = _actions.run_all(session)
+        return argv, f"reconstruct · {session.name}"
+
+    raise ValueError(f"unknown action: {action}")
+
+
+def _running_titles() -> list[str]:
+    """注册表里仍活着、且没写 end 的任务标题（用于阻止并发抢设备）。"""
+    from apps._task_registry import external_running
+    return [str(row.get("title") or "") for row in external_running()]
+
+
+def _preflight(action: str, params: dict) -> dict:
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str, hint: str = "") -> None:
+        checks.append({"id": name, "ok": bool(ok),
+                       "detail": detail, "hint": hint})
+
+    if action not in ACTIONS:
+        raise ValueError(f"unknown action: {action}")
+
+    roles = _roles()
+    bound = sorted(role for role, info in roles.items()
+                   if isinstance(info, dict) and info.get("identity"))
+    running = _running_titles()
+
+    if action == "record-stereo":
+        missing = [r for r in ("left", "right") if r not in bound]
+        add("cameras-bound", not missing,
+            "left / right bound" if not missing else f"missing: {', '.join(missing)}",
+            "bindStereo")
+        ids = [str((roles.get(role) or {}).get("identity") or "")
+               for role in ("left", "right")]
+        if all(ids):
+            distinct = ids[0] != ids[1]
+            add("cameras-distinct", distinct,
+                "two different devices" if distinct
+                else "left and right point to the same device",
+                "distinctCameras")
+
+    if action in ("record-stereo", "record-mono"):
+        duration = params.get("duration") or "10"
+        add("duration", _number(duration, low=0, high=3600),
+            f"duration={duration}", "positiveNumber")
+        for key in ("fps", "width", "height"):
+            value = str(params.get(key) or "").strip()
+            if value:
+                add(key, _number(value, low=0, high=10000), value, "positiveNumber")
+
+    if action == "calibrate-stereo":
+        # 离线标定读的是图片目录，**不需要**相机此刻在线/已绑定；
+        # 绑定只影响「这些图属于哪套装置」的人为判断，故只提示不拦。
+        add("cameras-optional", True,
+            "offline calibration does not need live cameras",
+            "calibOffline")
+
+    if action == "record-mono":
+        explicit = params.get("camera", "").strip()
+        add("camera-role", "main" in bound or bool(explicit),
+            "main bound" if "main" in bound else
+            (f"explicit camera {explicit}" if explicit else "main role not bound"),
+            "bindMain")
+
+    if action == "record-stereo":
+        add("not-recording", not any(t.startswith("record-") for t in running),
+            "no recording is running" if not any(t.startswith("record-") for t in running)
+            else "another recording is running",
+            "stopRecording")
+
+    if action == "record-mono":
+        add("not-recording", not any(t.startswith("record-") for t in running),
+            "no recording is running" if not any(t.startswith("record-") for t in running)
+            else "another recording is running",
+            "stopRecording")
+
+    if action == "calibrate-stereo":
+        try:
+            pair = _resolve_session(params.get("pair", ""))
+            pairs = _calib_pair_count(pair)
+        except (ValueError, FileNotFoundError) as exc:
+            add("pair", False, str(exc), "pickPair")
+            pairs = 0
+        else:
+            add("pair", pairs >= 4, f"{pairs} pairs",
+                "pairMin")
+            add("pair-quality", pairs >= 20, f"{pairs} pairs",
+                "pairQuality")
+        for key, default, low, high in (("cols", "8", 2, 40), ("rows", "5", 2, 40)):
+            value = str(params.get(key) or default)
+            add(key, _int_in(value, low, high), value, "boardSpec")
+        square = str(params.get("square") or "25")
+        add("square", _number(square, low=0, high=1000), square, "boardSpec")
+        add("not-calibrating", not any(t.startswith("calibrate-") for t in running),
+            "no calibration is running" if not any(t.startswith("calibrate-") for t in running)
+            else "another calibration is running",
+            "calibBusy")
+
+    if action == "reconstruct":
+        try:
+            session = _resolve_session(params.get("session", ""))
+        except (ValueError, FileNotFoundError) as exc:
+            add("session", False, str(exc), "pickSession")
+        else:
+            has_video = any((session / name).is_file()
+                            for name in ("left.mkv", "right.mkv",
+                                         "left.mp4", "right.mp4",
+                                         "left.avi", "right.avi"))
+            add("session", (session / "session.json").is_file() and has_video,
+                "session ready" if has_video else "session.json or videos missing",
+                "sessionVideo")
+        add("not-reconstructing", not any(t.startswith("reconstruct") for t in running),
+            "no reconstruction is running"
+            if not any(t.startswith("reconstruct") for t in running)
+            else "another reconstruction is running",
+            "rebuildBusy")
+
+    blocking = [c for c in checks if not c["ok"] and c["id"] != "pair-quality"]
+    return {"action": action, "ok": not blocking, "checks": checks}
+
+
+def _calib_pair_count(pair: Path) -> int:
+    suffixes = {".png", ".jpg", ".jpeg", ".bmp"}
+    counts = []
+    for side in ("left", "right"):
+        folder = pair / side
+        counts.append(sum(1 for p in folder.iterdir()
+                          if p.is_file() and p.suffix.lower() in suffixes)
+                      if folder.is_dir() else 0)
+    return min(counts) if counts else 0
+
+
+def _start(action: str, params: dict) -> dict:
+    report = _preflight(action, params)
+    if not report["ok"]:
+        return {"ok": False, "error": "preflight failed", "data": report}
+    argv, title = _build(action, params)
+    key = f"electron-{int(time.time() * 1000)}-{os.getpid()}"
+    from sphere_tracker.paths import log_dir
+    log_path = log_dir("tasks") / f"{key}.log"
+    spec_path = ROOT / "logs" / "tasks" / "_specs" / f"{key}.json"
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    started_at = time.time()
+    spec_path.write_text(json.dumps({
+        "key": key, "title": title, "argv": argv,
+        "log": str(log_path), "cwd": str(ROOT),
+        "started_at": started_at, "announced": True,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    flags = _no_console()
+    if os.name == "nt":
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags |= getattr(subprocess, "DETACHED_PROCESS", 0)
+    child = subprocess.Popen(
+        [sys.executable, "-B", str(HOST), "--spec", str(spec_path)],
+        cwd=str(ROOT), stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    # 先在账本里落一行 start：界面紧接着就会轮询 tasklog，晚 0.5 秒都算
+    # 「任务不存在 / 已结束」。宿主拿到 spec 的 announced=True 后不再重复写。
+    try:
+        registry = _registry()
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        with registry.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "key": key, "op": "start", "pid": child.pid, "tid": 1,
+                "title": title, "owner": "electron", "started": started_at,
+                "ended": None, "exit_code": None, "stop_reason": None,
+                "source": "electron",
+            }, ensure_ascii=False) + "\n")
+            fh.flush()
+    except OSError:
+        pass                     # 账本写不进去，宿主自己还会补写
+    return {
+        "key": key, "title": title, "pid": child.pid,
+        "log": log_path.relative_to(ROOT).as_posix(),
+        "argv": argv,
+        "report": report,
+    }
+
+
+def _latest_rows(key: str) -> list[dict]:
+    rows = []
+    try:
+        for line in _registry().read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("key") == key:
+                rows.append(row)
+    except OSError:
+        pass
+    return rows
+
+
+def _kill_tree(pid: int) -> str:
+    """强杀进程树，返回失败原因（成功为空串）。与 `_task_runner` 同口径。"""
+    command = (["taskkill", "/PID", str(pid), "/T", "/F"] if os.name == "nt"
+               else ["kill", "-9", str(pid)])
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=15,
+                              creationflags=_no_console())
+    except Exception as exc:                            # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}"
+    if proc.returncode == 0:
+        return ""
+    detail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()
+    return f"taskkill rc={proc.returncode}" + (f": {detail[0]}" if detail else "")
+
+
+def _stop(key: str) -> dict:
+    from apps._task_registry import pid_alive
+    rows = _latest_rows(key)
+    if not rows:
+        return {"key": key, "stopped": False, "error": "unknown task key"}
+    ended = any(row.get("op") == "end" for row in rows)
+    pid = int(rows[0].get("pid") or 0)
+    if ended and not pid_alive(pid):
+        return {"key": key, "stopped": True, "already": True}
+    reason = _kill_tree(pid)
+    alive = pid_alive(pid)
+    if not alive:
+        if not ended:
+            last = rows[-1]
+            with _registry().open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "key": key, "op": "end", "pid": pid, "tid": 1,
+                    "title": last.get("title", ""), "owner": "electron",
+                    "started": last.get("started") or time.time(),
+                    "ended": time.time(), "exit_code": -9,
+                    "stop_reason": "stopped from Electron", "source": "electron",
+                }, ensure_ascii=False) + "\n")
+        return {"key": key, "stopped": True}
+    return {"key": key, "stopped": False,
+            "error": reason or "process is still alive after kill"}
+
+
+def _task_log(key: str, tail: int) -> dict:
+    if not key or len(key) > 80 or any(c in key for c in "\r\n/\\"):
+        raise ValueError("invalid key")
+    from apps._task_registry import pid_alive
+    matches = sorted((ROOT / "logs" / "tasks").glob(f"*/{key}.log"))
+    lines: list[str] = []
+    if matches:
+        text = matches[-1].read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()[-max(1, min(MAX_TAIL, tail)):]
+    rows = _latest_rows(key)
+    ended = next((row for row in reversed(rows) if row.get("op") == "end"), None)
+    started = next((row for row in rows if row.get("op") == "start"), None)
+    pid = int((started or {}).get("pid") or 0)
+    running = bool(started) and ended is None and pid_alive(pid)
+    return {
+        "key": key,
+        "lines": lines,
+        "running": running,
+        "exit_code": ended.get("exit_code") if ended else None,
+        "stop_reason": ended.get("stop_reason") if ended else None,
+        "title": (started or {}).get("title", ""),
+        "log": matches[-1].relative_to(ROOT).as_posix() if matches else "",
+    }
+
+
+COMMANDS = {
+    "cameras": lambda a: _cameras(),
+    "pin-camera": lambda a: _pin_camera(a.role, a.value),
+    "calib-pairs": lambda a: _calib_pairs(),
+    "trajectory": lambda a: _trajectory(a.session),
+    "preflight": lambda a: _preflight(a.action, _params(a.params)),
+    "start": lambda a: _start(a.action, _params(a.params)),
+    "stop": lambda a: _stop(a.key),
+    "tasklog": lambda a: _task_log(a.key, a.tail),
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("cameras")
+    pin = sub.add_parser("pin-camera")
+    pin.add_argument("--role", required=True)
+    pin.add_argument("--value", required=True)
+    sub.add_parser("calib-pairs")
+
+    traj = sub.add_parser("trajectory")
+    traj.add_argument("--session", required=True)
+
+    for name in ("preflight", "start"):
+        node = sub.add_parser(name)
+        node.add_argument("--action", required=True, choices=ACTIONS)
+        node.add_argument("--params", default="{}")
+
+    stop = sub.add_parser("stop")
+    stop.add_argument("--key", required=True)
+    log = sub.add_parser("tasklog")
+    log.add_argument("--key", required=True)
+    log.add_argument("--tail", type=int, default=200)
+
+    args = parser.parse_args(argv)
+    try:
+        payload = {"ok": True, "data": COMMANDS[args.command](args)}
+        code = 0
+    except Exception as exc:                            # noqa: BLE001
+        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        code = 1
+    print(json.dumps(payload, ensure_ascii=False))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

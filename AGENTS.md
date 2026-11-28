@@ -104,12 +104,14 @@ in-process 调 `check_standards`，它内部的 `git` / 子 Python 若不带
 防止回归测试直接建 `App()` 时冒出开发按钮污染判据。方案见
 `docs/planbooks/2026-11-27_双模式运行策略.md`。
 
-**Electron 实验界面（2026-11-27 用户裁决）**：`electron/` 是独立的前端原型，
-用侧边栏 / 顶栏 / 状态栏验证新观感；`run.bat electron` 直接起，**不走 Python 探测**。
-它不接摄像头 / 任务 / 3D（真机流程仍走 Python GUI）；模式与语言切换只改内存
-不写配置。Tk 主线（`apps/gui_main.py`）与 35 个回归测试均不受影响；本原型不进
-安装包 / 纯净包。旧结论「不换 Electron」只对**迁移主界面**继续有效，见
-`docs/界面技术选型论证.md` 与方案 `docs/planbooks/2026-11-27_Electron实验界面方案.md`。
+**Electron 实验界面（2026-11-27 用户裁决，2026-11-28 扩为可执行）**：`electron/`
+是独立前端，用侧边栏 / 顶栏 / 状态栏验证新观感；`run.bat electron` 直接起，
+**不走 Python 探测**。它已通过 `app_command.py` 接上相机枚举/绑定、离线标定、
+双目/单目录制与三维重建，但**实时预览仍留在 Tk 主线**（需要连续取帧窗口）。
+模式与语言切换仍只改内存；唯一写盘是 `config/electron_ui.json`（启动器的样式
+与功能组合，`config/**` 已忽略）。Tk 主线（`apps/gui_main.py`）与 35 个回归
+测试均不受影响；本原型不进安装包 / 纯净包。旧结论「不换 Electron」只对
+**迁移主界面**继续有效，见 `docs/界面技术选型论证.md`。
 
 **Electron 真数据桥（2026-11-28）**：`electron/src/main.js` 按需 spawn
 `apps/tools/query_app_state.py` 的四个**只读**子命令（`sessions` / `status` /
@@ -119,6 +121,18 @@ in-process 调 `check_standards`，它内部的 `git` / 子 Python 若不带
 `diagnostics` 跑完整 `check_standards`，本机实测 ~84 s（内部大量 git 调用），
 因此后台加载、首屏只等三个快查询；DEV 面板在结果回来前显示 `checking…`。
 方案与验收见 `docs/planbooks/2026-11-28_Electron后端桥接与界面升级.md`。
+
+**Electron 动作桥与启动器（2026-11-28 第二轮）**：`app_command.py` 只认四个动作
+（`record-stereo` / `record-mono` / `calibrate-stereo` / `reconstruct`），每个都先
+`preflight`；预检不通过只返回结论、**绝不 spawn**。`start` 把 spec 交给
+`_task_host.py` 后立刻返回 key，日志落在 `logs/tasks/<日期>/electron-*.log`，
+`logs/tasks/_registry.jsonl` 与 Python 主线共用一份；`stop` 按注册表 PID
+`taskkill /T /F` 整棵树。录制 argv 仍由 `apps/_actions.py` 生成，桥里只摘掉
+Tk 用的 `--preview/--wait-key`；离线标定是唯一例外（`_actions` 没有 dir 分支），
+只补 `--left-dir/--right-dir/--no-show` 三个词。启动器每次启动都出现：
+四种样式预设（主题 + 强调色 + 密度）与八个功能模块开关，写
+`config/electron_ui.json`；自动化（`--smoke`）跳过启动器且**不写**这份配置。
+方案见 `docs/planbooks/2026-11-28_Electron真机流程与启动器.md`。
 
 **Python 必须用绝对路径**：`%USERPROFILE%\miniforge3\envs\myenv\python.exe`。
 裸 `python` 会解析到 msys64 那个没装 opencv 的解释器 —— 但 `run.bat` 已经
@@ -256,7 +270,7 @@ outputs/chain_frames/
   `calibrate_mono.py` 的默认 `--dir` 指向根层（现在是空的），会明确报「没有图像」，
   不会把历史图混进去。GUI 是唯一自动建会话的入口。
 
-### `apps/tools/` 里其实是十组东西
+### `apps/tools/` 里其实是十二组东西
 
 | 组 | 文件 | 用途 |
 | -- | ---- | ---- |
@@ -268,7 +282,7 @@ outputs/chain_frames/
 | **单目 / 对比**（1） | `mono_vs_stereo.py` | 单目按球径先验估深 vs 双目三角测量，逐帧比 Z / X / Y；球径未知时反推等效直径 `D_eff = 2rZ/f` 并看它稳不稳（**不瞎填一个 40 mm 然后下结论**） |
 | **球检测器**（2） | `export_ball_dataset.py` `train_ball_detector.py` | 把"点选 + 跟踪"的结果自举成 YOLO 数据集（**按会话切分**，正/负样本都收），再微调 `yolo11n` 并用**圆心误差**（不是 mAP）验收；训完 `models/ball_yolo.pt` 会被 `YoloDetector` 自动优选 |
 | **界面走查**（1） | `gui_walkthrough.py` | 按真实用户流程走一遍新 GUI：逐步截图、量裁切、**每点一个按钮都留状态条前后对照 + 任务日志尾 + 退出码 + 产物是否出现**（截图只作证据、不作通过依据）；只走不需要硬件的路径，录制/标定/清理只检查不点击 |
-| **Electron 桥接**（1） | `query_app_state.py` | `electron/` 原型的只读查询桥：`sessions` / `status` / `tasks` / `diagnostics` 四个子命令统一吐 JSON；复用 `discover_session_dirs` 唯一枚举口径，不写 config、不启动相机 / 标定 / 录制。Electron 主进程**必须**带 `CREATE_NO_WINDOW` spawn 它（2026-11-28 黑框教训） |
+| **Electron 桥接**（3） | `query_app_state.py` `app_command.py` `_task_host.py` | `query_app_state`：只读查询桥（`sessions` / `status` / `tasks` / `diagnostics`），复用 `discover_session_dirs` 唯一枚举口径，不写 config、不启动相机。`app_command`：受控动作桥（`cameras` / `pin-camera` / `calib-pairs` / `trajectory` / `preflight` / `start` / `stop` / `tasklog`），录制与重建的 argv 仍来自 `apps/_actions.py`，预检不通过绝不 spawn。`_task_host`：一次性任务宿主，把工作进程的 stdout 写进 `logs/tasks/`、把 start/end 写进注册表，被 Electron 停止时整棵树一起结束。三者 **必须带 `CREATE_NO_WINDOW`** 启动（2026-11-28 黑框教训） |
 | **交付 / 打包**（1） | `make_clean_bundle.py` | 按白名单生成**纯净交付 zip**（只含源码与运行必需物）：打包前反查 `.gitignore` 一致性、禁入目录 / 大二进制 / 个人标识，`--no-tests` `--no-assets` 可再瘦身；不读 git 索引，所以已入库的 docs/ 史料不会被打进去 |
 | **多语言 / 文案**（2） | `i18n_extract.py` `i18n_guard.py` | `i18n_extract`：扫描 GUI 源码里**用户看得见**的中文（不收注释 / docstring / 内部日志），自动登记进双语资源并用 `apps/i18n_seed.py` 的领域词典生成英文；`--check` 给 CI 发现漏登记的新文案，`--write` 生成 `apps/i18n_data.py`（保留人工译文），`--stats` 看覆盖率。新增界面文字不用手改两份文件。**扫描口径**：直接字面量 + `t()`/`tf()`/`append()` 首参 + 显示常量 + **局部元组/列表/字典赋值**（`specs = ((标题, 说明, ...), ...)` 循环解包后传给 `card()` 的那种，2026-11-23 补）；f-string 碎片不收，改走 `tf()` 占位符模板。`i18n_guard`：补 `--check` 的盲区——它只问"词典里有没有"，不保证界面写入点真调了 `i18n.t()`；新工具用 AST 扫 `set_status` / `_events.put` / 控件 `text=` 等写入点，中文没进旧词典或新表就报 `文件:行号 原文` 并退出 1，`--strict` 还提示"已登记但没调翻译"；已接进 `run.bat gate` |
 | **界面点按**（1） | `gui_clickthrough.py` | **真实点击**走一遍：启动 GUI → 点「平行双目·进入」→「换相机…」→「预览这台」，每步截图存 `outputs/gui_click/`。用 `pywinauto` 发真实鼠标事件（`conda install -n myenv -c conda-forge pywinauto`）；桌面锁屏（2）、没开窗（4/5）、**目标窗口切不到前台（6）**、**点了但 `camera_preview.log` 没变化（7）**、**点击坐标不在目标窗口上（8）** 一律报"没点过/没证据"并退出，**绝不假装成功**（2026-11-08 抓到过一次"✔ 点完"其实是点在 WorkBuddy 窗口上）。2026-11-09 静态查明 exit 5 的根因是**比例坐标依赖窗口尺寸**：门厅卡片贴顶固定高度，校准截图 996x865 而那次点击落在 y=1615；现在点前用 `WindowFromPoint` 核对坐标归属，并在 exit 5 时打印窗口尺寸诊断。真实鼠标点按仍待实机复验。这是 `AGENTS.md §7.3` 的执行器 |

@@ -10,6 +10,10 @@ contextBridge.exposeInMainWorld('shell', Object.freeze({
   // 只读查询白名单：sessions / status / tasks / diagnostics。
   // 不接受任意命令或参数，渲染层拿不到 shell 执行能力。
   query: (command) => ipcRenderer.invoke('python:invoke', command),
+  // 动作桥：命令与参数都在主进程再校验一遍；渲染层仍拿不到任意执行能力。
+  call: (command, args) => ipcRenderer.invoke('python:call', command, args),
+  getProfile: () => ipcRenderer.invoke('ui:getProfile'),
+  saveProfile: (profile) => ipcRenderer.invoke('ui:saveProfile', profile),
   openPath: (relative) => ipcRenderer.invoke('shell:openPath', relative),
   minimize: () => ipcRenderer.send('window:minimize'),
   maximize: () => ipcRenderer.send('window:maximize'),

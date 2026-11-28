@@ -123,6 +123,104 @@ def _electron_bridge_checks() -> list[tuple[str, bool]]:
     return checks
 
 
+def _electron_action_checks() -> list[tuple[str, bool]]:
+    """动作桥：白名单、预检、录制 argv 无 Tk 预览、任务宿主真的能收尾。"""
+    import json
+    import tempfile
+
+    checks: list[tuple[str, bool]] = []
+    script = ROOT / "apps" / "tools" / "app_command.py"
+    host = ROOT / "apps" / "tools" / "_task_host.py"
+    checks.append(("动作桥与任务宿主都存在", script.is_file() and host.is_file()))
+    if not (script.is_file() and host.is_file()):
+        return checks
+
+    src = script.read_text(encoding="utf-8")
+    for action in ("record-stereo", "record-mono", "calibrate-stereo", "reconstruct"):
+        checks.append((f"动作桥登记了 {action}", f'"{action}"' in src))
+    checks.append(("动作桥 spawn 带 CREATE_NO_WINDOW",
+                   "CREATE_NO_WINDOW" in src))
+    main_js = (ROOT / "electron" / "src" / "main.js").read_text(encoding="utf-8")
+    checks.append(("Electron 动作调用走白名单",
+                   "python:call" in main_js and "APP_COMMANDS" in main_js
+                   and "APP_ARGS" in main_js))
+    checks.append(("Electron 不写任意命令（无 shell 拼接）",
+                   "shell: true" not in main_js and "exec(" not in main_js))
+
+    # 录制 argv 必须摘掉 Tk 预览开关：否则 Electron 会凭空多一个 Python 窗口，
+    # 而且 --wait-key space 会让任务一直等人按键。
+    sys.path.insert(0, str(ROOT))
+    from apps.tools.app_command import _without_preview
+    stripped = _without_preview(["--preview", "--wait-key", "space", "--duration", "5"])
+    checks.append(("录制 argv 不含 Tk 预览开关",
+                   "--preview" not in stripped and "--wait-key" not in stripped
+                   and "space" not in stripped and "--duration" in stripped))
+
+    for command in ("cameras", "calib-pairs"):
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(script), command],
+                cwd=str(ROOT), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=90)
+            payload = json.loads(proc.stdout.strip())
+            ok = proc.returncode == 0 and payload.get("ok") is True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            ok = False
+        checks.append((f"动作桥 {command} 输出合法 JSON", ok))
+
+    # 预检：没有绑定相机时 record-stereo 必须明确挡住（不许假装能录）。
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), "preflight",
+             "--action", "record-stereo", "--params", "{}"],
+            cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=60)
+        payload = json.loads(proc.stdout.strip())
+        report = payload.get("data") or {}
+        roles = {}
+        if (ROOT / "config" / "cameras.json").is_file():
+            roles = json.loads((ROOT / "config" / "cameras.json").read_text(
+                encoding="utf-8")).get("roles") or {}
+        bound = all(isinstance(roles.get(role), dict) and roles[role].get("identity")
+                    for role in ("left", "right"))
+        check = next((c for c in report.get("checks", [])
+                      if c.get("id") == "cameras-bound"), None)
+        checks.append(("录制预检与相机绑定状态一致",
+                       report.get("ok") is bound
+                       and check is not None and check.get("ok") is bound))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        checks.append(("录制预检与相机绑定状态一致", False))
+
+    # 任务宿主：0.1 秒的任务也要有日志 + start/end 两行 + 真实退出码。
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            registry = tmp_path / "registry.jsonl"
+            log = tmp_path / "task.log"
+            spec = tmp_path / "spec.json"
+            spec.write_text(json.dumps({
+                "key": "ci-probe", "title": "ci probe",
+                "argv": [sys.executable, "-c", "print('HOST_PROBE_OK')"],
+                "log": str(log), "cwd": str(ROOT),
+            }), encoding="utf-8")
+            env = {**os.environ, "SPHERE_TASK_REGISTRY": str(registry)}
+            proc = subprocess.run(
+                [sys.executable, "-B", str(host), "--spec", str(spec)],
+                cwd=str(ROOT), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=60, env=env)
+            rows = [json.loads(line) for line in registry.read_text(
+                encoding="utf-8").splitlines() if line.strip()]
+            text = log.read_text(encoding="utf-8") if log.is_file() else ""
+            checks.append(("任务宿主写入 start/end 与退出码",
+                           proc.returncode == 0
+                           and [r.get("op") for r in rows] == ["start", "end"]
+                           and rows[-1].get("exit_code") == 0
+                           and "HOST_PROBE_OK" in text))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        checks.append(("任务宿主写入 start/end 与退出码", False))
+    return checks
+
+
 def main() -> int:
     checks: list[tuple[str, bool]] = []
 
@@ -153,6 +251,7 @@ def main() -> int:
 
     checks.extend(_child_window_checks())
     checks.extend(_electron_bridge_checks())
+    checks.extend(_electron_action_checks())
 
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")

@@ -60,6 +60,19 @@ def _sessions() -> dict:
                 pass                       # 坏 JSON 也要列出来给人修
         rel = path.relative_to(ROOT).as_posix()
         parts = rel.split("/")
+        # 3D 页要挑「点最多」的会话做默认视图：有些历史 traj3d.json 只有 1 个
+        # 有效点（当时跟踪失败），只按 has_traj3d 选会正好落在这种空壳上。
+        traj_points = 0
+        traj_path = path / "derived" / "traj3d.json"
+        if traj_path.is_file():
+            try:
+                doc = json.loads(traj_path.read_text(encoding="utf-8"))
+                samples = doc.get("samples") if isinstance(doc, dict) else []
+                if isinstance(samples, list):
+                    traj_points = sum(1 for s in samples
+                                      if isinstance(s, dict) and s.get("xyz"))
+            except (OSError, ValueError):
+                traj_points = 0
         items.append({
             "id": meta.get("id") or path.name,
             "schema": meta.get("schema") or "unknown",
@@ -70,6 +83,9 @@ def _sessions() -> dict:
             "group": parts[1] if len(parts) > 2 else "mono",
             "rel": rel,
             "has_meta": bool(meta),
+            # 3D 页据此决定「直接加载」还是「可以重建」；不让界面去猜文件路径。
+            "has_traj3d": (path / "derived" / "traj3d.json").is_file(),
+            "traj_points": traj_points,
         })
     return {"items": items, "total": len(items)}
 
