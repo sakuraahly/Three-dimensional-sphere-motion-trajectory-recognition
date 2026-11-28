@@ -7,6 +7,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('shell', Object.freeze({
   getInfo: () => ipcRenderer.invoke('shell:getInfo'),
+  // 只读查询白名单：sessions / status / tasks / diagnostics。
+  // 不接受任意命令或参数，渲染层拿不到 shell 执行能力。
+  query: (command) => ipcRenderer.invoke('python:invoke', command),
   openPath: (relative) => ipcRenderer.invoke('shell:openPath', relative),
   minimize: () => ipcRenderer.send('window:minimize'),
   maximize: () => ipcRenderer.send('window:maximize'),

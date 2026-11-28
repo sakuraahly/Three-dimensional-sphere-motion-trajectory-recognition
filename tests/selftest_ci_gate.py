@@ -89,6 +89,40 @@ def _child_window_checks() -> list[tuple[str, bool]]:
     return checks
 
 
+def _electron_bridge_checks() -> list[tuple[str, bool]]:
+    """Electron 原型的数据桥：白名单子命令 + 合法 JSON + 无黑框 spawn。"""
+    import json
+
+    checks: list[tuple[str, bool]] = []
+    script = ROOT / "apps" / "tools" / "query_app_state.py"
+    checks.append(("Electron 查询桥工具已登记且存在", script.is_file()))
+    if script.is_file():
+        src = script.read_text(encoding="utf-8")
+        commands = ("sessions", "status", "tasks", "diagnostics")
+        checks.append(("桥只实现四个白名单子命令",
+                       all(cmd in src for cmd in commands)))
+        main_js = (ROOT / "electron" / "src" / "main.js").read_text(
+            encoding="utf-8")
+        checks.append(("Electron spawn 隐藏控制台（不闪黑框）",
+                       "windowsHide: true" in main_js
+                       and "python:invoke" in main_js))
+
+        # 三个快命令运行时验证；diagnostics 含 check_standards，本机 ~84s，
+        # 不放在 fast 档里（由手工命令单独验证）。
+        for command in ("sessions", "status", "tasks"):
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(script), command],
+                    cwd=str(ROOT), capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=60)
+                payload = json.loads(proc.stdout.strip())
+                ok = proc.returncode == 0 and payload.get("ok") is True
+            except (OSError, ValueError, subprocess.SubprocessError):
+                ok = False
+            checks.append((f"桥 {command} 输出合法 JSON 且退出 0", ok))
+    return checks
+
+
 def main() -> int:
     checks: list[tuple[str, bool]] = []
 
@@ -118,6 +152,7 @@ def main() -> int:
     checks.append(("CI 没多出任何测试（清单不是被改乱）", not (ci_names - base_names)))
 
     checks.extend(_child_window_checks())
+    checks.extend(_electron_bridge_checks())
 
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")

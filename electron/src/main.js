@@ -1,9 +1,10 @@
 'use strict';
 
-// Electron 实验界面原型的主进程：只做窗口、生命周期与只读配置桥。
-// 不启动 Python、不碰相机、不写回配置——实验界面不得污染 Python 主线。
+// Electron 实验界面原型的主进程：窗口、生命周期、只读配置桥与 Python 查询桥。
+// 查询是按需短命令（不常驻、不开端口）；不碰相机、不写回配置。
 
 const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -53,6 +54,76 @@ function readSetting(fileName, allowed, fallback) {
     return fallback;                 // 缺文件与坏值都回落安全默认
   }
 }
+
+const PY_COMMANDS = new Set(['sessions', 'status', 'tasks', 'diagnostics']);
+const PY_SCRIPT = path.join(ROOT, 'apps', 'tools', 'query_app_state.py');
+// diagnostics 会跑完整 check_standards（本机实测 ~84s，内部大量 git 调用）；
+// 其余三个查询都在 1 秒内。分别给超时，别让慢检查拖死快查询。
+const PY_TIMEOUT_MS = 20000;
+const PY_DIAG_TIMEOUT_MS = 120000;
+
+function registeredPython() {
+  // 唯一权威是 config/python_env.txt（run.bat / 安装器同一份登记）。
+  try {
+    const text = fs.readFileSync(path.join(CONFIG_DIR, 'python_env.txt'), 'utf8');
+    const match = text.match(/^python=(.+)$/m);
+    if (match) {
+      const exe = match[1].trim().replace(/^"|"$/g, '');
+      if (fs.existsSync(exe)) return exe;
+    }
+  } catch {
+    // 缺登记时给界面一个明确的"未连接"状态，不猜解释器。
+  }
+  return '';
+}
+
+ipcMain.handle('python:invoke', async (_event, command) => {
+  if (!PY_COMMANDS.has(command)) {
+    return { ok: false, error: `unknown command: ${command}` };
+  }
+  const exe = registeredPython();
+  if (!exe) {
+    return { ok: false, error: 'Python not registered (config/python_env.txt)' };
+  }
+  trace(`python:invoke ${command} via ${exe}`);
+  return new Promise((resolve) => {
+    const child = spawn(exe, ['-B', PY_SCRIPT, command], {
+      cwd: ROOT,
+      windowsHide: true,               // Windows 等价 CREATE_NO_WINDOW
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '', NODE_OPTIONS: '' },
+    });
+    let out = '';
+    let err = '';
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      trace(`python:invoke ${command} finished ok=${!!value.ok}`);
+      resolve(value);
+    };
+    const limit = command === 'diagnostics' ? PY_DIAG_TIMEOUT_MS : PY_TIMEOUT_MS;
+    const timer = setTimeout(() => {
+      child.kill();
+      finish({ ok: false, error: `timeout after ${limit / 1000}s` });
+    }, limit);
+    child.stdout.on('data', (chunk) => { out += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { err += chunk.toString('utf8'); });
+    child.on('error', (error) => finish({ ok: false, error: error.message }));
+    child.on('close', (code) => {
+      try {
+        const payload = JSON.parse(out.trim());
+        finish({ ...payload, scriptExit: code });
+      } catch {
+        finish({
+          ok: false,
+          error: `bad JSON (exit=${code}): ${err.slice(0, 200) || out.slice(0, 200)}`,
+        });
+      }
+    });
+  });
+});
 
 let mainWindow = null;
 
