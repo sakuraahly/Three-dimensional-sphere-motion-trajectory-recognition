@@ -40,10 +40,24 @@ from __future__ import annotations
 
 import argparse
 import functools
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+
+def _no_console() -> dict:
+    """不给子进程弹控制台窗口（Windows GUI 宿主里会闪黑框）。
+
+    开发者自检在 Tk 进程里 in-process 调本模块；这里的 ``git`` / 子 Python
+    若不带 ``CREATE_NO_WINDOW``，Windows 会为每个子进程新建一个控制台窗口，
+    命令一结束就关掉 —— 用户看到的就是"进入开发者模式一直闪黑框"。
+    输出仍走 PIPE，命令行下跑 ``run.bat standards`` 的行为不变。
+    """
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
 
 ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
@@ -547,7 +561,7 @@ def check_facts(verbose: bool) -> list[str]:
                 f"计数检查没有权威实现可委托"]
     proc = subprocess.run([sys.executable, str(script), "--check"],
                           capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", cwd=str(ROOT))
+                          errors="replace", cwd=str(ROOT), **_no_console())
     out = (proc.stdout or "") + (proc.stderr or "")
     if verbose or proc.returncode != 0:
         for ln in out.splitlines():
@@ -600,7 +614,8 @@ def _git_commits() -> set[str] | None:
     try:
         proc = subprocess.run(["git", "log", "--format=%h", "-2000"],
                               capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", cwd=str(ROOT), timeout=30)
+                              errors="replace", cwd=str(ROOT), timeout=30,
+                              **_no_console())
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -620,7 +635,8 @@ def _git_ignored(rel: str) -> bool:
     """
     try:
         proc = subprocess.run(["git", "check-ignore", "-q", rel],
-                              capture_output=True, cwd=str(ROOT), timeout=10)
+                              capture_output=True, cwd=str(ROOT), timeout=10,
+                              **_no_console())
     except (OSError, subprocess.SubprocessError):
         return False  # 问不到 git → 保守：照常校验存在性
     return proc.returncode == 0
@@ -657,7 +673,8 @@ def _hook_installed() -> bool | None:
     try:
         proc = subprocess.run(["git", "config", "--get", "core.hooksPath"],
                               capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", cwd=str(ROOT), timeout=15)
+                              errors="replace", cwd=str(ROOT), timeout=15,
+                              **_no_console())
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:

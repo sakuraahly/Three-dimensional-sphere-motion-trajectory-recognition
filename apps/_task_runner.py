@@ -285,7 +285,13 @@ class TaskRunner:
                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                         text=True, encoding="utf-8", errors="replace", bufsize=1)
         if os.name == "nt":
-            kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            # CREATE_NEW_PROCESS_GROUP 让 CTRL_BREAK_EVENT 能整组中断；
+            # CREATE_NO_WINDOW 让 GUI（pythonw / SphereMotion.exe）起任务时
+            # 不再闪一个控制台黑框。两者按位或，互不冲突：输出仍走 PIPE。
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                flags |= subprocess.CREATE_NO_WINDOW
+            kw["creationflags"] = flags
         else:
             kw["start_new_session"] = True
         return subprocess.Popen(cmd, **kw)

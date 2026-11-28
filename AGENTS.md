@@ -87,6 +87,15 @@ run.bat                  :: 双击即可：找 Python → 查依赖 → 自动�
 | 功能入口 | 门厅工具条原样 | 多一个 `DEV diagnostics`（guard / standards / 打开日志目录） |
 | 身份标识 | 无 | 门厅品牌栏 `[DEV]` 徽标 |
 
+**GUI 宿主里不许闪控制台黑框（2026-11-28）**：开发者自检会在 Tk 进程里
+in-process 调 `check_standards`，它内部的 `git` / 子 Python 若不带
+`CREATE_NO_WINDOW`，Windows 会为每个子进程新建控制台窗口、命令结束即关，
+用户看到的就是"进入开发者模式一直闪黑框"。`apps/tools/check_standards.py`
+的 4 处 `subprocess.run` 统一走 `_no_console()`；`apps/_task_runner._spawn()`
+按位或上 `CREATE_NO_WINDOW` 且保留 `CREATE_NEW_PROCESS_GROUP`（CTRL_BREAK
+整组中断仍有效）。判据在 `selftest_ci_gate.py`④，实测 `conhost.exe` 计数
+修复前 +1 / 修复后 +0。
+
 **开发者专属文案一律 ASCII**（`[DEV]` / `DEV diagnostics` / `Startup report`）：
 本项目有并发 agent 时，新增中文必须同时改 `i18n_seed.py` + `i18n_data.py` 并过
 提取器门禁；用 ASCII 技术标签既不制造漏译、也不碰别人的文件。用户可见的中文
