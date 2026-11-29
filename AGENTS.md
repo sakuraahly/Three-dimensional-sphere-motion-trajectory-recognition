@@ -80,36 +80,100 @@ run.bat                  :: 双击即可：找 Python → 查依赖 → 自动�
 
 | 维度 | 用户模式 | 开发者模式 |
 | --- | --- | --- |
-| 启动自检 | 不跑 | 后台跑 `i18n_guard` + `check_standards` + 版本采集，汇总成 `[DEV] Startup report` |
+| 启动自检 | 不跑 | **子进程**跑 `i18n_guard` + `check_standards` + 版本采集，汇总成 `[DEV] 开发者自检报告`（中文原文 + 英文词典） |
 | 异常提示 | 只显示既有友好句（已登记词条） | 追加异常类型 / 文件:行号，并可展开完整堆栈 |
 | 任务失败提示 | 只说"没跑成功 + 多半是参数不对"，不漏命令与日志路径 | 追加命令 / 退出码 / 完整输出路径（`TaskRunner` 的 `detail_hook` 由 app 层注入，底层不认识模式） |
 | 诊断日志 | 不写 | `logs/misc/<时间片>/dev-session_*.log`（路径唯一来源 `sphere_tracker.paths.log_dir`） |
-| 功能入口 | 门厅工具条原样 | 多一个 `DEV diagnostics`（guard / standards / 打开日志目录） |
+| 功能入口 | 门厅工具条原样 | 多一个 `开发诊断`（guard / standards / 打开日志目录） |
 | 身份标识 | 无 | 门厅品牌栏 `[DEV]` 徽标 |
 
-**GUI 宿主里不许闪控制台黑框（2026-11-28）**：开发者自检会在 Tk 进程里
-in-process 调 `check_standards`，它内部的 `git` / 子 Python 若不带
-`CREATE_NO_WINDOW`，Windows 会为每个子进程新建控制台窗口、命令结束即关，
-用户看到的就是"进入开发者模式一直闪黑框"。`apps/tools/check_standards.py`
-的 4 处 `subprocess.run` 统一走 `_no_console()`；`apps/_task_runner._spawn()`
+**GUI 宿主里不许闪控制台黑框（2026-11-28）**：`apps/tools/check_standards.py`
+内部的 `git` / 子 Python 若不带 `CREATE_NO_WINDOW`，Windows 会为每个子进程新建
+控制台窗口、命令结束即关，用户看到的就是"进入开发者模式一直闪黑框"。该文件的
+4 处 `subprocess.run` 统一走 `_no_console()`；`apps/_task_runner._spawn()`
 按位或上 `CREATE_NO_WINDOW` 且保留 `CREATE_NEW_PROCESS_GROUP`（CTRL_BREAK
-整组中断仍有效）。判据在 `selftest_ci_gate.py`④，实测 `conhost.exe` 计数
+整组中断仍有效）；开发者自检 spawn `query_app_state.py` 也必须带
+`CREATE_NO_WINDOW`。判据在 `selftest_ci_gate.py`④，实测 `conhost.exe` 计数
 修复前 +1 / 修复后 +0。
 
-**开发者专属文案一律 ASCII**（`[DEV]` / `DEV diagnostics` / `Startup report`）：
-本项目有并发 agent 时，新增中文必须同时改 `i18n_seed.py` + `i18n_data.py` 并过
-提取器门禁；用 ASCII 技术标签既不制造漏译、也不碰别人的文件。用户可见的中文
-原文**继续留在 `_gui_app.py` 等被提取器扫描的文件里**，由调用方 `i18n.t()` 翻好后
-传进策略模块。`run_policy.active()` 未被 `run()` 显式配置时一律回落用户模式，
+**开发者自检必须在子进程里跑（2026-11-28 用户报"打不开 / 卡住"）**：`check_standards`
+是纯 Python 的 AST / 文件扫描，**当时**本机要 87 秒（其中 83 秒是 140 次逐条
+`git check-ignore` 子进程，每次 0.58 s），期间几乎一直占着 GIL；放在 GUI 线程里
+（连后台线程也一样）会让 Tk 主循环拿不到时间片，Windows 直接标记
+"python.exe 停止与 Windows 交互"。现在两件事都做了：
+① `run_policy.Policy.startup_report()` spawn
+`python -B apps/tools/query_app_state.py diagnostics`（180 s 超时、隐藏控制台）
+再解析 JSON；② `check_standards` 的忽略判定改成一次 `git check-ignore --stdin -z -v`
+批量查询（**注意否定规则 `!` 也会被打印，必须排除**），87 s → **5.6 s**。
+实测事件循环最大间隔 0.06 s（修复前 >180 s 不响应）、自检总耗时 6.5 s。
+`开发诊断` 窗里的「运行规范自查」同样走子进程 + `after()` 回主线程。
+
+**开发者专属文案也是中文原文 + i18n（2026-11-28 用户报"只支持英文"）**：
+上一轮为避开并发改词典，把 `[DEV] Startup report` / `DEV diagnostics` 全写成
+ASCII，中文用户看到的是一屏英文技术标签。现在 `apps/run_policy.py` 已进
+`i18n_extract.SCAN_NAMES`，报告与诊断窗的标签都走 `i18n.t()/tf()`：
+中文模式显示中文、英文模式显示整句英文。`[DEV]` 徽标仍是纯 ASCII（身份标记，
+不是自然语言）。`run_policy.active()` 未被 `run()` 显式配置时一律回落用户模式，
 防止回归测试直接建 `App()` 时冒出开发按钮污染判据。方案见
 `docs/planbooks/2026-11-27_双模式运行策略.md`。
+
+**界面主线程不许做长 IO，后台线程不许碰 Tk（2026-11-28 用户报"点按钮卡死"）**：
+两类根因都归这一条。①**清理类按钮**（垃圾清理的 `clean_junk`、回收站的
+`move_to_trash` / `restore_batch` / `purge_batch`）原来在 Tk 主线程同步删文件、
+搬目录 —— 删几十个会话缓存要十几秒，窗口整片变白、标题栏出现"未响应"；
+现在统一走 `apps/_bg.Background`：后台线程执行，结果进 `queue`，
+主线程 `after(60)` 轮询交付，`busy` 单飞防重入。②**开发者诊断与启动自检**
+原来在后台线程里直接调 `widget.after()` 回投 —— tkinter 不是线程安全的，
+两个 worker 同时回投会争 `_tkinter` 的内部锁，偶发整窗无响应；现在同样走
+`Background`，后台线程一行 Tk 都不碰。
+判定标准：**主线程单次阻塞 ≤ 150 ms**。判据：`selftest_ci_gate.py` 静态断言
+（不许写回"主线程同步删除"与 `dlg.after(0)`），`selftest_gui_budget.py` 动态判据
+（把删除打桩成 1.2 秒，实测主线程最大间隔 0.05 秒）。方案见
+`docs/planbooks/2026-11-28_按钮卡死与主线程阻塞.md`。
+
+**图标必须逐窗口设，`default=` 不算设上（2026-11-28 用户报"图标还是羽毛"）**：
+Tk 在 Windows 上 `wm iconbitmap ... -default` 只登记"默认图标"，当前窗口的
+`WM_GETICON` 仍是 0（任务栏显示 Tk 内置羽毛），而且**不会被 Toplevel 继承**。
+`apps/app_identity.apply_all()` 的做法：根窗 + 现有 Toplevel 各设一次
+`iconbitmap(ico)`，再用 `bind_class("Toplevel", "<Map>")` 兜住之后新建的窗口
+（本项目 10+ 个 Toplevel，靠人记必漏）。测量时必须用
+`FindWindowW(None, 标题)` 拿**顶层** HWND —— `winfo_id()` 是 Tk 内部子窗口，
+对它发 `WM_GETICON` 永远是 0，会误判成"没设上"。
+
+**Electron 启动必须由外部传 `--no-sandbox`（2026-11-28 用户报"打不开工作台"）**：
+本机实测不带它时 Chromium 在**执行 main.js 之前**就退出 —— 进程几秒后消失，
+`outputs/electron_main.log` 连文件都不会创建。所以
+`app.commandLine.appendSwitch` 兜不住，`Popen` / `run.bat` 都必须显式传。
+正常启动现在也写 `outputs/electron_main.log`（`--smoke` 另写
+`electron_smoke.log`），并记录 `did-fail-load` / `render-process-gone` /
+`child-process-gone` / `ready-to-show` 5 秒超时兜底。
+
+**交付包不含 `docs/`：规范自查返回 2（跳过），不是 1（不通过）**：
+`docs/待办清单.md` 是开发期台账，`make_clean_bundle` 的公开文档白名单不含它。
+`check_standards.main()` 在 `docs/交接文档.md` 缺失时打印说明并返回 **2**；
+`query_app_state.diagnostics` 带 `skipped`，`run_policy` 摘要显示"规范自查：跳过"。
+**源码仓库里缺它仍然报错** —— 三态是为了区分"没有文档"与"文档不一致"，
+不是给真丢失开后门。「开发诊断」窗的「打开待办清单」会打开它，
+文件不在时说明"只随源码仓库分发、在仓库根目录 docs/ 下"。
+
+**任务管理器必须自己刷新，且跨进程任务要留历史（2026-11-28 用户报"很多新任务没注册"）**：
+`ConsoleWindow` 以前只在打开时 `refresh()` 一次 —— 之后别的窗口起的任务永远
+不出现、跑完还停在"运行中"。现在每 1.2 s 自动刷（`TICK_MS`，只刷任务表，
+不碰用户正在读的日志区）。跨进程任务靠 `_task_registry.external_history()`
+进主表：数据管理导出、Electron 的录制/标定/重建跑完仍留一行，
+`iid` 用 `ext:<key>`；选中外部行时 `_selected_tid()` 必须返回 `None`
+（它没有本进程 tid），「中断」走 `TaskRunner.kill_pid_tree(pid)`。
+**账本时钟只有一个**：`started`/`ended` 都是 wall clock；
+`register_end` 的 `started` 继承 start 行，`ended` 用 `time.time()` ——
+`Task.ended` 是 `monotonic()`，混进来会让耗时算出负数。
+`source == "runner"` 的记录不进历史（本进程已有 `Task` 行，否则同一任务两行）。
 
 **Electron 实验界面（2026-11-27 用户裁决，2026-11-28 扩为可执行）**：`electron/`
 是独立前端，用侧边栏 / 顶栏 / 状态栏验证新观感；`run.bat electron` 直接起，
 **不走 Python 探测**。它已通过 `app_command.py` 接上相机枚举/绑定、离线标定、
 双目/单目录制与三维重建，但**实时预览仍留在 Tk 主线**（需要连续取帧窗口）。
 模式与语言切换仍只改内存；唯一写盘是 `config/electron_ui.json`（启动器的样式
-与功能组合，`config/**` 已忽略）。Tk 主线（`apps/gui_main.py`）与 35 个回归
+与功能组合，`config/**` 已忽略）。Tk 主线（`apps/gui_main.py`）与 36 个回归
 测试均不受影响；本原型不进安装包 / 纯净包。旧结论「不换 Electron」只对
 **迁移主界面**继续有效，见 `docs/界面技术选型论证.md`。
 
@@ -118,7 +182,7 @@ in-process 调 `check_standards`，它内部的 `git` / 子 Python 若不带
 `tasks` / `diagnostics`），stdout JSON 经 preload 白名单进渲染层；无常驻端口、
 不写 `config/`、不启动硬件。解释器取自 `config/python_env.txt` 的 `python=` 行。
 **spawn 必须带 `windowsHide: true`**（等价 `CREATE_NO_WINDOW`），否则重演黑框。
-`diagnostics` 跑完整 `check_standards`，本机实测 ~84 s（内部大量 git 调用），
+`diagnostics` 跑完整 `check_standards`，批量化后本机实测 ~6 s（此前 84 s），
 因此后台加载、首屏只等三个快查询；DEV 面板在结果回来前显示 `checking…`。
 方案与验收见 `docs/planbooks/2026-11-28_Electron后端桥接与界面升级.md`。
 
@@ -134,6 +198,78 @@ Tk 用的 `--preview/--wait-key`；离线标定是唯一例外（`_actions` 没�
 `config/electron_ui.json`；自动化（`--smoke`）跳过启动器且**不写**这份配置。
 方案见 `docs/planbooks/2026-11-28_Electron真机流程与启动器.md`。
 
+**Electron 的应用身份（2026-11-28 第三轮：用户报图标/进程名没改、打不开）**：
+
+- **进程名**：Windows 用 exe 文件名当进程名。`run.bat electron` 在
+  `node_modules/electron/dist/` 里用 `mklink /H` 造一个 `SphereMotion.exe`
+  硬链接（不占额外空间、Electron 升级自动跟随；FAT/exFAT 才退回复制），
+  然后**直接起这个 exe**，不再经 `npm start`（npm 不在 PATH 时旧写法静默无窗口）。
+- **任务栏图标 / 标题**：`BrowserWindow({ icon: assets/icons/app.ico,
+  title: 球形物体三维运动轨迹识别 })` + `app.setName('SphereMotion')` +
+  `app.setAppUserModelId('SphereMotion.Main')`；`package.json` 补 `productName`。
+  `index.html` 的 `<title>` 也是项目中文名（frameless 窗口的任务栏文字取它）。
+- **Tk 主线同源**：`apps/app_identity.py` 给根窗 `iconbitmap/iconphoto` 并设同一
+  个 AppUserModelID；图标母版由 `apps/tools/make_app_icon.py` 生成
+  （`assets/icons/app.ico` 七档、`app.png`），`--check` 只校验。
+- **入口**：门厅工具条在仓库里存在 `electron/src/main.js` 时多一个
+  「Electron 工作台（实验）」按钮（`_open_electron`，清掉宿主注入的
+  `ELECTRON_RUN_AS_NODE` / `NODE_OPTIONS` 后 Popen）；安装包 / 纯净包不带
+  `electron/`，按钮不出现，不会变成死入口。
+- **打不开时必须有话说**：单实例锁拿不到时不再 `app.quit()` 静默退出，
+  弹原生对话框说明"已有实例、已尝试切前台、看不到就结束 SphereMotion.exe"。
+- 判据：`selftest_ci_gate._app_identity_checks()`（图标存在且合法、main.js 真的
+  传 icon / AUMID、run.bat 用 SphereMotion.exe、单实例有提示、Tk 也套用身份）。
+
+**图标必须跟着分发走（2026-11-28 第四轮：用户报"TK 界面的图标没有改"）**：
+根因不是 `iconbitmap` 写错，而是**纯净包白名单漏了 `assets/icons/`**——
+装完的目录里根本没有 `app.ico`，`iconbitmap` 静默失败 → 退回 Tk 的羽毛。
+两条腿一起修：
+
+- `make_clean_bundle.EXTRA_GLOBS` 加 `assets/icons/*.ico` / `*.png`
+  （`ALLOWED_SUFFIX` 本来就有 `.ico`，漏的是收集白名单）；
+- `app_identity.icon_paths()` 在资源缺失时**现场生成**：调用
+  `make_app_icon.build_into(日志目录/icons, sizes=(16,32,48,64))`，实测 0.27 s、
+  只算一次。老包 / 裁剪包也不会退化成羽毛；
+- 安装器 `[Icons]` 显式 `IconFilename: {app}\assets\icons\app.ico`，桌面/开始菜单
+  不再依赖 launcher.exe 里嵌的旧图；`make_app_icon.build()` 同时刷新
+  `native/launcher/icon.ico`（原生启动器与安装器共用同一张母版）。
+- 判据：`selftest_ci_gate._identity_and_preview_discovery_checks()`（纯净包含图标、
+  缺资源时能现场生成、相机管理有空状态）。
+
+**Electron 相机实时预览（2026-11-28 第四轮：用户报"完全没有可以执行的功能"）**：
+`apps/tools/preview_host.py` 是独立进程，一行一个 JSON（`ready` / `frame` /
+`error` / `end`），帧是 base64 JPEG；主进程 `preview:start|stop|snapshot` 转发给
+渲染层，渲染层只换 `<img src>`。每个 slot 一个进程（相机页一个、实时页左/右/主
+各一个），互不影响；**关窗 / 退出 / 切页都会停**，父进程关掉 stdin 时宿主自己
+`os._exit`，不会留下占着相机的孤儿。
+
+> ⚠️ **2026-11-26 本轮实测推翻了下面那条旧结论** —— 先看这条再看旧的：
+>
+> 同一台机器、同两台 aoni 相机都插着，用 node（等价 Electron 主进程）spawn
+> `preview_host.py`：
+>
+> ```
+> node spawn --index 2 → READY 2 960x540，722 行输出，EXIT 0
+> node spawn --index 0 → exit=3，"无法打开摄像头 0，已尝试全部后端与分辨率"
+> Python spawn --index 2 → 同样 READY 960x540，359 行
+> ```
+>
+> 也就是说 **node 父进程 spawn 出来的子进程能正常出帧**，"Chromium 进程树被
+> 安全软件限制"**不成立**。之前那一轮把 `--index 0` 打不开误判成了进程树限制 ——
+> 实际原因是**索引语义错配**：`device.order`（PnP 位次）被当成 OpenCV 采集索引
+> 传下去，而 `order=0` 在 DSHOW 里根本不是那台相机（本机 `order 0` = aoni left，
+> 但 DSHOW 下打不开；`order 2` = 内置相机，能开）。
+>
+> 教训与 §9 那条同型：**弱证据（打不开）撑了一个强结论（系统限制）**，而且
+> 一撑就是一轮。现在这条记录本身成了"别再据此放弃预览"的护栏。
+
+> ⚠️ 旧记录（2026-11-28，**结论已被上面推翻**，保留作历史）：
+> 同一个 `preview_host.py` 直接用命令行跑能出帧（内置相机 800×450 / ~12 fps），
+> 但当时观察到"由 Electron 主进程 spawn 出来的子进程一个后端都打不开"，
+> 于是判定为 Chromium 进程树的设备访问限制。
+
+方案见 `docs/planbooks/2026-11-28_预览与图标分发.md`。
+
 **Python 必须用绝对路径**：`%USERPROFILE%\miniforge3\envs\myenv\python.exe`。
 裸 `python` 会解析到 msys64 那个没装 opencv 的解释器 —— 但 `run.bat` 已经
 用"真跑一次 `import cv2`"的方式绕开了这个坑，所以**优先用 .bat，不要手敲 python**。
@@ -147,12 +283,12 @@ run.bat / install.bat / uninstall.bat         ← 根目录：运行 / 安装 / 
 apps/gui_main.py / apps/cli_main.py          ← 入口壳：默认启动新 GUI（经典界面已废止，2026-11-20；实现仅存档，`--legacy` 已关闭）/ CLI 主程序（已搬出根目录）
 launcher.exe                                ← 编译产物（不是脚本），双击静默起 GUI
 native/launcher/  Go 源码 + 图标 + build.bat ← 重建 launcher.exe 的唯一来源
-sphere_tracker/   单目核心库（检测 → 跟踪 → 预测）；discovery.py = 会话目录枚举（全仓库唯一口径，纯 stdlib，不拉 cv2/scipy）；video_files.py = 原始左右录像文件名唯一产地
+sphere_tracker/   单目核心库（检测 → 跟踪 → 预测）；discovery.py = 会话目录枚举（全仓库唯一口径，纯 stdlib，不拉 cv2/scipy）；video_files.py = 原始左右录像文件名唯一产地；api/ = **新内核契约面**（结构化结果，与现有实现并存）
 calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
-apps/             可执行程序；tools/ 放一次性设置与诊断
+apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（35 个，改动后必跑）
+tests/            回归测试（38 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -162,7 +298,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 35 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 38 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -282,8 +418,8 @@ outputs/chain_frames/
 | **单目 / 对比**（1） | `mono_vs_stereo.py` | 单目按球径先验估深 vs 双目三角测量，逐帧比 Z / X / Y；球径未知时反推等效直径 `D_eff = 2rZ/f` 并看它稳不稳（**不瞎填一个 40 mm 然后下结论**） |
 | **球检测器**（2） | `export_ball_dataset.py` `train_ball_detector.py` | 把"点选 + 跟踪"的结果自举成 YOLO 数据集（**按会话切分**，正/负样本都收），再微调 `yolo11n` 并用**圆心误差**（不是 mAP）验收；训完 `models/ball_yolo.pt` 会被 `YoloDetector` 自动优选 |
 | **界面走查**（1） | `gui_walkthrough.py` | 按真实用户流程走一遍新 GUI：逐步截图、量裁切、**每点一个按钮都留状态条前后对照 + 任务日志尾 + 退出码 + 产物是否出现**（截图只作证据、不作通过依据）；只走不需要硬件的路径，录制/标定/清理只检查不点击 |
-| **Electron 桥接**（3） | `query_app_state.py` `app_command.py` `_task_host.py` | `query_app_state`：只读查询桥（`sessions` / `status` / `tasks` / `diagnostics`），复用 `discover_session_dirs` 唯一枚举口径，不写 config、不启动相机。`app_command`：受控动作桥（`cameras` / `pin-camera` / `calib-pairs` / `trajectory` / `preflight` / `start` / `stop` / `tasklog`），录制与重建的 argv 仍来自 `apps/_actions.py`，预检不通过绝不 spawn。`_task_host`：一次性任务宿主，把工作进程的 stdout 写进 `logs/tasks/`、把 start/end 写进注册表，被 Electron 停止时整棵树一起结束。三者 **必须带 `CREATE_NO_WINDOW`** 启动（2026-11-28 黑框教训） |
-| **交付 / 打包**（1） | `make_clean_bundle.py` | 按白名单生成**纯净交付 zip**（只含源码与运行必需物）：打包前反查 `.gitignore` 一致性、禁入目录 / 大二进制 / 个人标识，`--no-tests` `--no-assets` 可再瘦身；不读 git 索引，所以已入库的 docs/ 史料不会被打进去 |
+| **Electron 桥接**（4） | `query_app_state.py` `app_command.py` `_task_host.py` `preview_host.py` | `query_app_state`：只读查询桥（`sessions` / `status` / `tasks` / `diagnostics`），复用 `discover_session_dirs` 唯一枚举口径，不写 config、不启动相机。`app_command`：受控动作桥（`cameras` / `pin-camera` / `calib-pairs` / `trajectory` / `preflight` / `start` / `stop` / `tasklog`），录制与重建的 argv 仍来自 `apps/_actions.py`，预检不通过绝不 spawn。`_task_host`：一次性任务宿主，把工作进程的 stdout 写进 `logs/tasks/`、把 start/end 写进注册表，被 Electron 停止时整棵树一起结束。`preview_host`：相机预览宿主，一行一个 JSON（`ready`/`frame`/`error`/`end`），帧是 base64 JPEG；**关 stdin 就 `os._exit`**（孤儿保护）；按 identity 找设备，**采集索引必须实测**（`capture_index`），绝不用 PnP 位次 `order` 去开相机。三者 **必须带 `CREATE_NO_WINDOW`** 启动（2026-11-28 黑框教训） |
+| **交付 / 打包**（2） | `make_clean_bundle.py` `make_app_icon.py` | `make_clean_bundle`：按白名单生成**纯净交付 zip**（只含源码与运行必需物）：打包前反查 `.gitignore` 一致性、禁入目录 / 大二进制 / 个人标识，`--no-tests` `--no-assets` 可再瘦身；不读 git 索引，所以已入库的 docs/ 史料不会被打进去。`make_app_icon`：纯标准库画应用图标（深色圆角底 + 靛蓝球 + 青色轨迹环），一次生成 `assets/icons/app.ico`（7 档 16–256）与 `app.png`；Tk 与 Electron 共用同一份，`--check` 只校验不重画（2026-11-28 用户报任务栏图标仍是 Python 羽毛 / Electron 原子） |
 | **多语言 / 文案**（2） | `i18n_extract.py` `i18n_guard.py` | `i18n_extract`：扫描 GUI 源码里**用户看得见**的中文（不收注释 / docstring / 内部日志），自动登记进双语资源并用 `apps/i18n_seed.py` 的领域词典生成英文；`--check` 给 CI 发现漏登记的新文案，`--write` 生成 `apps/i18n_data.py`（保留人工译文），`--stats` 看覆盖率。新增界面文字不用手改两份文件。**扫描口径**：直接字面量 + `t()`/`tf()`/`append()` 首参 + 显示常量 + **局部元组/列表/字典赋值**（`specs = ((标题, 说明, ...), ...)` 循环解包后传给 `card()` 的那种，2026-11-23 补）；f-string 碎片不收，改走 `tf()` 占位符模板。`i18n_guard`：补 `--check` 的盲区——它只问"词典里有没有"，不保证界面写入点真调了 `i18n.t()`；新工具用 AST 扫 `set_status` / `_events.put` / 控件 `text=` 等写入点，中文没进旧词典或新表就报 `文件:行号 原文` 并退出 1，`--strict` 还提示"已登记但没调翻译"；已接进 `run.bat gate` |
 | **界面点按**（1） | `gui_clickthrough.py` | **真实点击**走一遍：启动 GUI → 点「平行双目·进入」→「换相机…」→「预览这台」，每步截图存 `outputs/gui_click/`。用 `pywinauto` 发真实鼠标事件（`conda install -n myenv -c conda-forge pywinauto`）；桌面锁屏（2）、没开窗（4/5）、**目标窗口切不到前台（6）**、**点了但 `camera_preview.log` 没变化（7）**、**点击坐标不在目标窗口上（8）** 一律报"没点过/没证据"并退出，**绝不假装成功**（2026-11-08 抓到过一次"✔ 点完"其实是点在 WorkBuddy 窗口上）。2026-11-09 静态查明 exit 5 的根因是**比例坐标依赖窗口尺寸**：门厅卡片贴顶固定高度，校准截图 996x865 而那次点击落在 y=1615；现在点前用 `WindowFromPoint` 核对坐标归属，并在 exit 5 时打印窗口尺寸诊断。真实鼠标点按仍待实机复验。这是 `AGENTS.md §7.3` 的执行器 |
 
@@ -301,7 +437,7 @@ outputs/chain_frames/
 > **55 处**，搬家要同步改 55 处 —— 拿"目录好看"换"亲手制造一次文档漂移"，
 > 性价比是负的。**分组已在此处写明，够用了**；哪天真的碍事再搬。
 
-### `apps/` 顶层：18 个可执行脚本 + 26 个私有模块
+### `apps/` 顶层：18 个可执行脚本 + 28 个私有模块
 
 `apps/localization/` 是**独立的子包**（Unity 风格的新多语言映射系统，2026-11-24），
 不属于上表的顶层模块：稳定 id 的 Key Registry + 每 Locale 一张表 + Smart String
@@ -317,7 +453,7 @@ outputs/chain_frames/
 | 标定与录制（6） | `record_stereo.py` `record_mono.py` `calibrate_stereo.py` `calibrate_mono.py` `verify_stereo.py` `fov_dialog.py` | 双路录制（含 session.json）/ **单目纯录制（只写原图，不叠标注；带 `.json` 元数据，供"先拍后检"）** / 自动标定 / 单目内参标定（棋盘图 → `config/mono_calibration.json`，带质量判定）/ 标定复检 / **FOV 管理器**（两路固有视差：看/量/清，存进装置档案供标定复用） |
 | 数据与导出（6） | `data_manager.py` `cleanup_dialog.py` `export_visualization.py` `seed_picker.py` `profile_dialog.py` `junk_dialog.py` | 数据管理面板 / 清理回收站 / 导出标准 JSON / 点选球心 seed / **装置档案管理**（多套装置各配一份标定路径，新建/切换）/ **垃圾管理器**（日志 / 临时产物 / 字节码 / 回收站：按项勾选 + 按时间筛，分"删了下次跑就有"与"删了要重拍"两档） |
 | 查看与测试（2） | `view_3d.py` `run_tests.py` | 3D 轨迹查看器 / 回归测试运行器（唯一跑全套的地方） |
-| 私有模块（26） | `i18n.py` `i18n_seed.py` `i18n_data.py` `_common.py` `_window.py` `_workbench.py` `_data_export.py` `_cleanup.py` `_collapsible.py` `_gui_geometry.py` `_task_runner.py` `_gui_widgets.py` `_gui_app.py` `_gui_run_mode.py` `run_policy.py` `_gui_console.py` `_gui_mono.py` `_gui_stereo.py` `_gui_bench.py` `_mono_sessions.py` `_actions.py` `_fov_store.py` `_stereo_layout.py` `_stereo_sessions.py` `_junk.py` `_open_in_explorer.py` | 不是入口，被上面那些 import（**参数块**与日志 / 窗口与按键 / 会话摘要 / 导出逻辑 / 清理逻辑 / 折叠区 / 布局计算 / **任务进程管理与停树** / **新界面控件层** / **App 与门厅** / **启动模式二选一 + 开发者清单（2026-11-26，配置 `config/run_mode.txt`；用户模式不加载 guard）** / **双模式策略唯一产地（2026-11-27：自检 / 异常分层 / 诊断日志 / DEV 入口；`active()` 未配置回落用户模式）** / **控制台** / **单目窗** / **双目窗** / **会话工作台** / **单目会话** / **动作→命令行（argv 的唯一产地）** / **FOV 记录在标定与档案间的搬运** / **双目会话的磁盘布局（按装置分区：找得到、判得出属于哪套装置）** / **会话管理动作（回收站软删 / 改装置模式并搬分区）** / **垃圾白名单与清理（唯一会主动减少磁盘文件的模块：只删扫描出来的路径）** / **在系统文件管理器中打开或定位路径的共用薄层（纯 stdlib、不弹窗；Windows 运行时取 `os.startfile` 以便自动走查打桩不误弹窗口；失败抛 `OpenInExplorerError` 由调用方呈现）**） |
+| 私有模块（28） | `i18n.py` `i18n_seed.py` `i18n_data.py` `_bg.py` `_common.py` `_window.py` `_workbench.py` `_data_export.py` `_cleanup.py` `_collapsible.py` `_gui_geometry.py` `_task_runner.py` `_gui_widgets.py` `_gui_app.py` `_gui_run_mode.py` `run_policy.py` `app_identity.py` `_gui_console.py` `_gui_mono.py` `_gui_stereo.py` `_gui_bench.py` `_mono_sessions.py` `_actions.py` `_fov_store.py` `_stereo_layout.py` `_stereo_sessions.py` `_junk.py` `_open_in_explorer.py` | 不是入口，被上面那些 import（**参数块**与日志 / 窗口与按键 / 会话摘要 / 导出逻辑 / 清理逻辑 / 折叠区 / 布局计算 / **任务进程管理与停树** / **界面长活的后台执行薄层（queue 收集 + 主线程 `after` 轮询；2026-11-28 修"点按钮卡死"）** / **新界面控件层** / **App 与门厅** / **启动模式二选一 + 开发者清单（2026-11-26，配置 `config/run_mode.txt`；用户模式不加载 guard）** / **双模式策略唯一产地（2026-11-27：自检 / 异常分层 / 诊断日志 / DEV 入口；`active()` 未配置回落用户模式；2026-11-28 自检改子进程，避免 check_standards 占满 GIL 让窗口假死）** / **应用身份（窗口图标 + Windows AppUserModelID，Tk 与 Electron 共用同一份图标；2026-11-28）** / **控制台** / **单目窗** / **双目窗** / **会话工作台** / **单目会话** / **动作→命令行（argv 的唯一产地）** / **FOV 记录在标定与档案间的搬运** / **双目会话的磁盘布局（按装置分区：找得到、判得出属于哪套装置）** / **会话管理动作（回收站软删 / 改装置模式并搬分区）** / **垃圾白名单与清理（唯一会主动减少磁盘文件的模块：只删扫描出来的路径）** / **在系统文件管理器中打开或定位路径的共用薄层（纯 stdlib、不弹窗；Windows 运行时取 `os.startfile` 以便自动走查打桩不误弹窗口；失败抛 `OpenInExplorerError` 由调用方呈现）**） |
 
 > ⚠️ **这张表的组名刻意不加粗** —— `sync_facts.py` 只在 `apps/tools/` 的清单上
 > 做计数，但它解析的是 AGENTS.md 里**所有**形如 `| **名字（N）** |` 的行。
@@ -399,6 +535,47 @@ apps / tests                        （只调用，不被调用）
 - **模块划分已经审计过：分层清晰、无循环依赖 → 不做大改。**
   不要为了"整洁"重排目录；`sources.py` 是下一个拆分候选，但**别为了拆而拆**。
 
+### 5.1 两个契约面：`sphere_tracker/api/`（新内核）与 `apps/bridge/`（新桥标准）
+
+> 2026-11-26 用户裁决：「如果有问题（比如强依赖 GUI，而不是 GUI 根据有的模块而建立），
+> 这就是要修改的，**但是不要修覆写目前的，而是重构一个新的内核，和一套新的接口标准**」。
+> 所以这两个包是**纯新增**，旧实现一行未改，两者并存；谁来用由界面择一决定。
+
+**为什么要新内核（三条已被违反的形态，各自带证据）**
+
+| 形态 | 旧位置 | 后果 |
+| --- | --- | --- |
+| 吃 `argparse.Namespace` 并**写回** | `stereo/pair_source.py:1411, 1432-1437` | 库层反向依赖 CLI 形状；新界面想用必须先造 Namespace |
+| 中文枚举当判定结果 | `calib/stereo_calib.py:891, 1474-1484`；`stereo/record_plan.py:130` 用 `"仅链路测试" in verdict` 做**逻辑** | 机器只能字符串匹配；测试把中文钉成了 ABI；i18n 一旦覆盖 `calib/` 逻辑立刻断 |
+| `print` 当输出通道，GUI 正则反解 | `calib/capture.py:325` → `apps/_workbench.py:103`；`apps/_gui_stereo.py:2905` **手工造假 stdout** | 加一个消费方就加一份正则；结构化数据变文本再变回来 |
+
+**新内核的边界（硬规则）**
+
+- 三个入口**全是包装，不重写算法/判定**：`assess_calibration()` 读
+  `calib/stereo_calib.py` 的判定；`check_frame()` 调 `calib/board.detect_board()`
+  的真实测量；`open_pair()` 调 `stereo/pair_source.from_args()` 只把 print 转事件。
+- `sphere_tracker/api/` 里**零 `print`、零 `import argparse`、零 `import apps`**，
+  由 `tests/selftest_api_kernel.py` 的 AST 判据守着（不是约定，是红灯）。
+- 公开名字**只有 `__all__` 一份**（`PUBLIC_NAMES`），并带 `API_VERSION`；
+  破坏性改动必须 +1。
+- **等价性靠对拍证明，不靠"看起来对"**：`CalibQuality.code` 与旧中文 `grade`
+  双向一一对应（映射表互逆 + 真实标定文件逐份对拍）；
+  `check_frame.mean_brightness` 与旧 print 文案里解析出的数字差 < 1e-6。
+- 反向自证是必须的：改映射表一项 / 写非法 code / 删「不可用」三种变异
+  **都必须让判据变红**，恢复后必须复绿。
+
+**新桥标准（`apps/bridge/`）**
+
+- 信封必须带 `schema`（`sphere-bridge`）+ `version` + `ok` + **`code`**；
+  `error` 是人话，`hint` 是可执行的下一步。界面按 `code` 分支，**不按 message 字符串**。
+- 命令/动作清单**导出而非手抄**：`describe.commands()` 的键集合必须恒等于
+  `query_app_state.COMMANDS`，`describe.actions()` 恒等于 `app_command.ACTIONS`。
+  以前是 Python 与 JS **各写一份**（`query_app_state.py:225` vs `main.js:102`；
+  `app_command.py:219` vs `main.js:255`），改一个键名 → JS 拿到 `undefined`、
+  界面显示 0 条、退出码 0、**没有任何报错**。
+- 判据在 `tests/selftest_bridge_contract.py`，含"临时塞一个假命令 → `describe`
+  立刻包含它"的反向自证（证明真的是导出，不是 import 时缓存）。
+
 
 ---
 
@@ -470,11 +647,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：35 个回归测试
+## 7. 质量底线：38 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 35 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 38 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -520,6 +697,9 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_capture_health.py` | 采集健康度：**「相机没了」必须与「球没动」分得开**（`read_errors` / `stalled()`） |
 | `selftest_camera_presence.py` | 没有相机时**必须立刻说清并指对方向**（判定可注入，沙箱里可跑全分支） |
 | `selftest_launcher_params.py` | 启动器标定参数面板：**默认是正式档**（40/20）、留空不传、非法输入被拦住；录制前体检「模式 vs 标定」；**3D 查看器能换任意会话**（切到没视频的会话不许留旧画面、坏源不毁当前视图） |
+| `selftest_api_kernel.py` | **新内核与旧实现逐项等价**（69 项）：`CalibQuality.code` 与旧中文 `grade` **双向一一对应**（建映射表并断言互逆）；中文「不可用」必须映射成 `insufficient` 之外的语义不得混；`check_frame.mean_brightness` 与旧 print 文案里解析出的数字差 < 1e-6；`open_pair` 无相机时不抛未捕获异常且 `on_event` 收到 `failed`；**反向自证** 三条变异（改映射表项 / 写非法 code / 删「不可用」）都必须变红，恢复后必须复绿。另含结构纪律：`sphere_tracker/api/` 里 **零 print、零 argparse.Namespace/from_args、零 import apps.**；公开名字只有 `__all__` 一份 |
+| `selftest_bridge_contract.py` | **桥接契约**（83 项）：`Envelope.to_json()` 必含 `schema`/`version`/`ok`/`code`；`from_exception` 的 code 落进错误码表且 `error` 非空；`describe.commands()` 的键集合 **等于** `query_app_state.COMMANDS`、`actions()` **等于** `app_command.ACTIONS`（**导出而非手抄**）；**反向自证**：临时往 `COMMANDS` 塞一个假命令 → `describe` 立刻包含它、删掉立刻恢复，证明不是 import 时缓存；`spec()` 的 schema/version 与信封同源、命令表与直接调一致；旧实现 6 个关键文件仍在原位（未搬走未删） |
+| `selftest_app_icon.py` | **Tk 图标真的设到窗口上**（不是只看资源存在）：`WM_GETICON` 读**顶层 HWND**（`winfo_id()` 是子窗口，对它发永远 0）；对照组不设时三种句柄全 0、设置后全非 0；并证明 **Toplevel 不继承**根窗图标（这正是以前漏的原因）。另含静态断言：三个独立 Tk root（启动模式窗 / 3D 查看器 / 数据管理）与门厅都调了身份函数 |
 | `selftest_task_manager.py` | 任务管理器：能中断、**子进程树一起收干净**（「看着停了其实还在」是最难发现的） |
 | `selftest_window_mode.py` | 窗口全屏：**所有**视频窗口都接上 `apps/_window.py`；Esc 在全屏时只退全屏、不关程序；不抢已用的键；**每个 Tk 窗口的标准标题栏三按钮**（§7.1）；**内容分区可拖动**（§7.2）；**GUI 验证必须点真按钮**（§7.3） |
 | `selftest_highspeed.py` | 高帧率 / 高分辨率扩容的**不变量**（9 组 72 项）：自动协商梯子 `probe_order(None)` 与扩容前**逐项相同**（5K/8K 不进自动协商）、`DEFAULT`/`RECORD_DEFAULT` 是**对象引用**而非 `PROFILES[下标]`（源码扫描，剥注释后再扫）、`fps_type("29.97")` 不被截成 29、**24/30 fps 下门限逐项等于旧常量**（`default_max_skew_ms` 恒 60 ms、`config_for_fps` 恒 180/30）、带宽按**单路**判、`timestamp_tolerance_s` 固定 0.033 **不按帧率派生** |
