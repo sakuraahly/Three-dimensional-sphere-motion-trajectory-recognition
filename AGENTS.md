@@ -340,7 +340,7 @@ calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（39 个，改动后必跑）
+tests/            回归测试（41 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -350,7 +350,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 39 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 41 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -699,11 +699,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：39 个回归测试
+## 7. 质量底线：41 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 39 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 41 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -755,6 +755,8 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_task_manager.py` | 任务管理器：能中断、**子进程树一起收干净**（「看着停了其实还在」是最难发现的） |
 | `selftest_window_mode.py` | 窗口全屏：**所有**视频窗口都接上 `apps/_window.py`；Esc 在全屏时只退全屏、不关程序；不抢已用的键；**每个 Tk 窗口的标准标题栏三按钮**（§7.1）；**内容分区可拖动**（§7.2）；**GUI 验证必须点真按钮**（§7.3） |
 | `selftest_highspeed.py` | 高帧率 / 高分辨率扩容的**不变量**（9 组 72 项）：自动协商梯子 `probe_order(None)` 与扩容前**逐项相同**（5K/8K 不进自动协商）、`DEFAULT`/`RECORD_DEFAULT` 是**对象引用**而非 `PROFILES[下标]`（源码扫描，剥注释后再扫）、`fps_type("29.97")` 不被截成 29、**24/30 fps 下门限逐项等于旧常量**（`default_max_skew_ms` 恒 60 ms、`config_for_fps` 恒 180/30）、带宽按**单路**判、`timestamp_tolerance_s` 固定 0.033 **不按帧率派生** |
+| `selftest_electron_gentl_render.js` | **Electron 相机页必须渲染工业相机**（12 项，用 `node` 跑）：`renderCameras()` 以前只读 `data.devices`（Windows PnP 枚举），而 GenTL 设备不属于 Camera 设备类、也没有 OpenCV 编号 → **插着 Hikrobot 也一片空白**，用户只能回 Tk 相机管理找。判据用最小 DOM stub 加载**真实的** `electron/src/app.js`（不启动 Electron —— GUI 在无人值守环境起不来，但渲染逻辑可以单独验）：有 GenTL 设备时渲染出行、显示型号与 serial、身份是 `gentl:<serial>`（不伪造编号）、已绑定角色 pill 亮起、下拉框含工业相机、「开始预览」不被 `devices.length` 卡住、后端不可用时说出原因、老后端缺 `gentl` 键不崩 |
+| `selftest_gentl_modes.py` | **工业相机档位决策 + 静默失败消费**（50 项，纯逻辑不需要硬件）：`resolve_request()` 的优先级（高速预设 > 显式宽高 > 标定档 > 档案档 > 相机最大）、只给宽不给高时视为没给、`check_consistency()` 给的是可执行修法（不是笼统的 `--width`）；**反向自证** 旧行为「非高速档丢弃 `--width/--height`」已删除且新行为真生效（用替身捕获 `PairSource` 的实参）；`open_camera_source` 真的透传 `exposure_us`（以前签名里根本没这个参数）；`HarvesterSource.rejected` 在录制/拍图/双目三处都有人读，且库层与 `apps/_gentl_report` 的 critical 节点清单逐项一致 |
 | `selftest_taskbar_icon.py` | **任务栏图标来自 exe 本身**（2026-11-26 用户第三次报还是羽毛）：前两轮修的都是窗口图标（`WM_GETICON` 非 0、抠出像素确实是靛蓝球），但任务栏仍显示 Python 羽毛 —— 因为任务栏优先用 **AUMID 匹配的快捷方式 → 进程 exe 的图标**，窗口图标排在其后。本机是外部 conda（`kind=adopted`），GUI 由 `pythonw.exe` 跑 → 羽毛。判据：① `make_app_exe.py` 真的用 `BeginUpdateResourceW` 写 `RT_GROUP_ICON`；② 「已是最新」按**图标内容**判断（复制出来的 exe 与源同大小同 mtime，用那两个判据会让补丁永不执行）；③ 工具不调 Python 回调的 `EnumResourceNamesW`（Python 3.14 下 `_PyThreadState_Attach` 直接 abort）；④ `run.bat` 用延迟展开 `!SM_DIR!`（`for` 块内 `%SM_DIR%` 会展开成空值）；⑤ **实测** `SphereMotion.exe` 的 `SHGetFileInfo` 中心像素是靛蓝球、`pythonw.exe` 的不是（对照证明判据不空转） |
 | `selftest_mutation_guards.py` | **变异自证总集**：把 13 处"当初的缺陷"逐个放回去，证明对应判据**真的会红**（改源码前有备份/恢复 + SHA256 校验；锚点不唯一就跳过）。**慢**，属 full 档 |
 
