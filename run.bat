@@ -362,7 +362,11 @@ rem 判据必须是**完整性级别**，不是 net session / fltmc：
 rem 这台机器上普通权限下那两条命令也返回 0（实测），拿它们判断会把
 rem "未提权"认成"已提权"，于是静默不开相机。whoami /groups 里的
 rem S-1-16-12288 = High（管理员），S-1-16-8192 = Medium（普通）。
-if /i not "%~1"=="electron-elevated" if /i not "%~1"=="electron-skip-uac" (
+rem
+rem 注意看的是 **%~2**：走到这里时 %~1 已经是 "electron" 本身（它是分流用的），
+rem 提权标记是被 Start-Process 追加在后面的第二个参数。用 %~1 判断会永远
+rem 不成立 —— 那等于每次启动都再弹一次 UAC（本轮实测抓到过）。
+if /i not "%~2"=="electron-elevated" if /i not "%~2"=="electron-skip-uac" (
     setlocal EnableDelayedExpansion
     set "SM_HIGH="
     for /f "tokens=*" %%L in ('whoami /groups ^| findstr /c:"S-1-16-12288"') do set "SM_HIGH=1"

@@ -674,6 +674,11 @@ class RoleHealth:
     expected_name: str = ""
     current_name: str = ""
     capture_index: int | None = None
+    #: 结构化的漂移字段，供界面**翻译**（用语模板填值）。
+    #: 界面不许解析 `detail` 里抠数据 —— 那是 `_workbench.py:103` 的老毛病，
+    #: 一旦 detail 的措辞变了界面就静默出错。键：
+    #: ``old_name`` / ``new_name`` / ``port_changed`` / ``index_old`` / ``index_new``。
+    drift: dict = field(default_factory=dict)
 
 
 def role_health(role: str, *, reg: Registry | None = None,
@@ -709,33 +714,59 @@ def role_health(role: str, *, reg: Registry | None = None,
 
     current = _current()
     cur_name = current.name if current is not None else ""
+
+    def _drift(entry: DeviceEntry | None, name: str) -> tuple[list[str], dict]:
+        """名字 / 端口 / 位次这三项漂移 —— **不依赖**采集索引是否实测。
+
+        2026-11-26：原先这三项只在 `resolve_role()` **成功之后**才算，于是
+        `CaptureIndexNotVerified` 一提前 return，改名信息就整段丢了：
+        界面显示"采集索引未实测"，用户改完设备名后看不到任何"名字变了"的提示
+        （`selftest_window_mode.py` 的改名判据因此在单相机配置下必然红）。
+        这三项都只是"配置 vs 当前枚举"的比对，跟能不能开相机无关，必须独立算。
+
+        返回 ``(人类可读的条目列表, 结构化字段)``。结构化字段供界面**翻译**用 ——
+        界面不许解析中文 detail 抠数据（那正是 `_workbench.py:103` 的老毛病）。
+        """
+        out: list[str] = []
+        data: dict = {"old_name": "", "new_name": "", "port_changed": False,
+                      "index_old": None, "index_new": None}
+        if spec.name and name and spec.name.casefold() != name.casefold():
+            out.append(f"名字 {spec.name} → {name}")
+            data["old_name"], data["new_name"] = spec.name, name
+        if spec.port and entry is not None and entry.port \
+                and spec.port.lower() != entry.port.lower():
+            out.append("端口变了")
+            data["port_changed"] = True
+        if spec.index is not None and entry is not None \
+                and spec.index != entry.order:
+            out.append(f"PnP 位次 {spec.index} → {entry.order}")
+            data["index_old"], data["index_new"] = spec.index, entry.order
+        return out, data
+
     try:
         res = resolve_role(str(role), reg=reg, devices=devices, interactive=False)
     except CaptureIndexNotVerified as exc:
-        return RoleHealth(str(role), "unverified",
-                          (str(exc).splitlines() or ["采集索引未实测"])[0],
-                          spec.name, cur_name)
+        # 采集索引未实测 + 有没有别的漂移，**分开说**：两件事的修法不同
+        # （前者跑 identify，后者去核对设备/端口）。
+        bits, drift = _drift(current, cur_name)
+        detail = "；".join([(str(exc).splitlines() or ["采集索引未实测"])[0]]
+                          + bits)
+        return RoleHealth(str(role), "unverified", detail,
+                          spec.name, cur_name, spec.capture_index, drift)
     except RuntimeError as exc:
-        return RoleHealth(str(role), "missing",
-                          (str(exc).splitlines() or ["不在线"])[0],
-                          spec.name, cur_name)
+        bits, drift = _drift(current, cur_name)
+        detail = "；".join([(str(exc).splitlines() or ["不在线"])[0]] + bits)
+        return RoleHealth(str(role), "missing", detail,
+                          spec.name, cur_name, spec.capture_index, drift)
     if res.entry is not None:
         current = res.entry
         cur_name = current.name
-    bits: list[str] = []
-    if spec.name and cur_name and spec.name.casefold() != cur_name.casefold():
-        bits.append(f"名字 {spec.name} → {cur_name}")
-    if spec.port and current is not None and current.port \
-            and spec.port.lower() != current.port.lower():
-        bits.append("端口变了")
-    if spec.index is not None and current is not None \
-            and spec.index != current.order:
-        bits.append(f"PnP 位次 {spec.index} → {current.order}")
+    bits, drift = _drift(current, cur_name)
     if bits:
         return RoleHealth(str(role), "drift", "；".join(bits),
-                          spec.name, cur_name, spec.capture_index)
+                          spec.name, cur_name, spec.capture_index, drift)
     return RoleHealth(str(role), "ok", "一致", spec.name, cur_name,
-                      spec.capture_index)
+                      spec.capture_index, drift)
 
 
 def camera_privacy_status() -> tuple[str, str]:

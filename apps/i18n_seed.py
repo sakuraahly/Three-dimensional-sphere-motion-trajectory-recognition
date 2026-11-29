@@ -385,6 +385,18 @@ SEED: dict[str, str] = {
     "没保存：{exc}": "Not saved: {exc}",
     "门限没保存：{exc}": "Thresholds not saved: {exc}",
     "自动刷新：{n} 台｜{check}": "Auto-refresh: {n} cameras | {check}",
+    "{role}={label} 一致{drift}": "{role}={label} matches{drift}",
+    "{role}={label} 采集索引未实测{drift}":
+        "{role}={label} capture index not measured{drift}",
+    "{role}={label} 不在线/身份变了{drift}":
+        "{role}={label} offline / identity changed{drift}",
+    "其中 {bits}": " ({bits})",
+    "名字 {old} → {new}": "name {old} -> {new}",
+    "位次 {old} → {new}": "position {old} -> {new}",
+    "端口变了": "port changed",
+    "设备名字变了：{role} 原来是「{old}」，现在是「{new}」（身份没变，配置仍然有效）":
+        "Device name changed: {role} was \"{old}\", now \"{new}\" "
+        "(identity unchanged, the binding is still valid)",
     "已写入 {path}{extra}": "Written to {path}{extra}",
     "已写入 {path}。筛选门限从下一次自动挑相机/成对协商起生效":
         "Written to {path}. Filter thresholds take effect from the next "
@@ -541,6 +553,19 @@ SEED: dict[str, str] = {
         "Use #index only for a measured capture index; a matching role does "
         "not prove the camera can produce frames (it has never been opened). "
         "Confirm with Change camera….",
+    "在这一帧的左图、右图上各点一次球心，存成 derived/seeds.json。金属球可以跳过（metal 自动检测），点了就会改用 specular 跟踪；彩色球不需要它。":
+        "Click the ball centre once in each of the left and right images of this "
+        "frame; they are saved to derived/seeds.json. Metal balls can skip this "
+        "(the metal detector runs automatically); picking switches tracking to "
+        "specular. Color balls do not need it.",
+    "读两路视频，按标定解出三维轨迹，写出 traj3d.json 与 visualization.json。「球种类」决定检测方法：镜面金属球默认 metal（不用点选，自动检测；纯色背景走色差，有纹理的背景走「高光 + 环形边界」）；点过球心则改用 specular 跟踪。纯色塑料球 = color + 取色方式（auto / 颜色预设），球色要和背景分得开。":
+        "Read both videos and solve the 3D trajectory from the calibration, "
+        "writing traj3d.json and visualization.json. Ball kind selects the "
+        "detector: mirror metal ball defaults to metal (automatic, no picking; "
+        "colour difference on plain backgrounds, highlight + circular boundary on "
+        "textured ones), and switches to specular tracking once a centre is "
+        "picked. Solid-color plastic ball = color plus a colour mode (auto or a "
+        "color preset), with the ball color distinct from the background.",
     "读两路视频，按标定解出三维轨迹，写出 traj3d.json 与 visualization.json。「球种类」决定检测方法：镜面金属球 = specular，必须先做第 ② 步点选球心；纯色塑料球 = color + 取色方式（auto / 颜色预设），球色要和背景分得开。点选球心会交给当前方法：specular 用它跟踪，color 用它取色并锚定半径。":
         "Read both videos and solve the 3D trajectory from the calibration, "
         "writing traj3d.json and visualization.json. Ball kind selects the "
@@ -1102,18 +1127,30 @@ SEED: dict[str, str] = {
         "the same D are shared, so the error does not add; but when you change "
         "balls you must update step 2, otherwise fx is computed from the old "
         "diameter (f = 2·r·Z/D, so a wrong D gives a wrong fx).",
-    "球是镜面的（镀铬、反光）时，自动检测会把书架/衣服当球：先录一段，再点「点选球心」——第一点球心、第二点球边（半径不靠自动估），之后「开始识别」用它跟踪，检测器会自动切成 specular。换会话存放目录的入口在「选择…」弹窗里。":
-        "With a mirror-finish (chrome, reflective) ball, automatic detection "
-        "mistakes shelves and clothes for the ball: record a clip, then click "
-        "Pick ball centre - first the centre, then the edge (the radius is not "
-        "estimated automatically). Start detection then tracks from it and the "
-        "detector switches to specular. The session-folder picker is in Select….",
-    "球种类决定检测方法：镜面金属球 = specular，必须先在「点选球心」里人工点一次球心（没有种子多半 0 检出）；纯色塑料球 = color + 颜色预设，球色要和背景分得开；自定义 = 直接用注册表里的某个方法。":
-        "Ball kind selects the detector: mirror metal ball = specular, which "
-        "requires picking the centre once under Pick ball centre (without a "
-        "seed it usually detects 0 frames); solid-color plastic ball = color "
-        "plus a color preset, with the ball color distinct from the background; "
-        "Custom = use a detector from the registry directly.",
+    "球是镜面的（镀铬、反光）时：直接用 metal 自动检测（不用点选）；如果它漏检多、而球在画面里又很显眼，可以先录一段、再点「点选球心」——第一点球心、第二点球边（半径不靠自动估），之后「开始识别」用specular 跟踪。换会话存放目录的入口在「选择…」弹窗里。":
+        "For a mirror-finish (chrome, reflective) ball, use the metal detector "
+        "directly - no manual picking needed. If it misses many frames while the "
+        "ball is clearly visible, record a clip and click Pick ball centre: first "
+        "the centre, then the edge (the radius is not estimated automatically). "
+        "Start detection then tracks it with specular. The session-folder picker "
+        "is in Select….",
+    "球种类决定检测方法：镜面金属球默认 metal（不用点选，自动检测；纯色背景走色差，有纹理的背景走「高光 + 环形边界」）；纯色塑料球 = color + 颜色预设，球色要和背景分得开；自定义 = 直接用注册表里的某个方法。":
+        "Ball kind selects the detector: mirror metal ball defaults to metal "
+        "(automatic, no picking; colour difference on plain backgrounds, "
+        "highlight + circular boundary on textured ones); solid-color plastic "
+        "ball = color plus a color preset, with the ball color distinct from the "
+        "background; Custom = use a detector from the registry directly.",
+    "选了镜面金属球但这段还没有「点选球心」：本次用 metal 自动检测，纯色背景更稳、有纹理的背景可能漏检；漏检多的话可以点一次球心改用 specular 跟踪":
+        "Mirror metal ball selected but no ball centre picked for this clip: this "
+        "run uses the metal auto-detector. Plain backgrounds are more reliable; "
+        "textured backgrounds may miss. If it misses often, pick the centre once "
+        "to switch to specular tracking.",
+    "镜面金属球有两个检测器：metal 自动检测（不用点选，纯色背景走色差、有纹理的背景走「高光 + 环形边界」，不一定每帧都出）；specular 要先用「点选球心」点一次，跟得更稳但不是全自动。":
+        "A mirror metal ball has two detectors: metal runs automatically (no "
+        "picking; colour difference on plain backgrounds, highlight + circular "
+        "boundary on textured ones; not guaranteed on every frame), while "
+        "specular needs one Pick ball centre first - it tracks more steadily but "
+        "is not fully automatic.",
     "「离线」处理当前会话的录像：结果写进 derived/，跑完「看 3D」才会亮；「实时」直接开相机，不落盘，也没有 3D 结果（单目三维靠球径先验，需要落盘的轨迹）。":
         "Offline processes the current session's recording: results go to "
         "derived/ and View 3D enables when done. Live opens the camera directly, "
@@ -1296,6 +1333,80 @@ SEED: dict[str, str] = {
         "Found {n} UI strings not registered in the localization system:",
     "还有 {n} 处未显示；运行 run.bat i18n-guard 查看全部。":
         "{n} more not shown; run run.bat i18n-guard to see all.",
+
+    # ---- 开发者模式自检 / 诊断（2026-11-28）----
+    # 用户报"开发者模式校验只支持英文不支持中文"后，run_policy 的标签
+    # 全部改回中文原文 + i18n；这里是整句英文译文。
+    "开发者自检报告": "Developer startup report",
+    "开发者诊断": "Developer diagnostics",
+    "开发者回调异常": "Developer callback exception",
+    "开发诊断": "Dev diagnostics",
+    "平台": "Platform",
+    "规范自查输出": "Standards output",
+    "自检错误": "Check errors",
+    "多语言门禁：{n} 处": "i18n guard: {n} finding(s)",
+    "规范自查：{result}": "Standards check: {result}",
+    "会话日志：{path}": "Session log: {path}",
+    "日志：{path}": "Log: {path}",
+    "运行多语言门禁": "Run i18n guard",
+    "运行规范自查": "Run standards",
+    "打开日志目录": "Open log folder",
+    "开发者诊断：运行一项检查，或打开日志目录。":
+        "Developer diagnostics. Run a check or open the log folder.",
+    "所有界面中文都已纳入多语言系统。":
+        "All UI strings are registered in the localization system.",
+    "多语言门禁运行失败：{err}": "i18n guard failed: {err}",
+    "规范自查退出码 {rc}": "Standards check exit code {rc}",
+    "规范自查运行失败：{err}": "Standards check failed: {err}",
+    "规范自查运行中……（约 1～2 分钟）":
+        "Standards check running... (about 1-2 minutes)",
+    "已打开 {path}": "Opened {path}",
+    "无法打开日志目录：{err}": "Cannot open the log folder: {err}",
+    "[DEV] 启动自检：多语言门禁 {n} 处，规范自查 {result}":
+        "[DEV] Startup checks: i18n guard {n} finding(s), standards {result}",
+
+    # ---- Electron 工作台入口（2026-11-28）----
+    "Electron 工作台（实验）": "Electron workspace (experimental)",
+    "Electron 工作台还没装依赖：先在命令行运行一次 run.bat electron。":
+        "The Electron workspace dependencies are not installed yet: "
+        "run `run.bat electron` once.",
+    "Electron 工作台已启动（实验）：任务栏里找 SphereMotion。":
+        "Electron workspace started (experimental): look for SphereMotion "
+        "in the taskbar.",
+    "Electron 工作台启动失败：{err}": "Could not start the Electron workspace: {err}",
+
+    # ---- 按钮点击后的即时反馈（2026-11-28 修"点了卡死"）----
+    "正在检查界面中文是否都已登记……":
+        "Checking whether every Chinese UI string is registered…",
+    "上一次检查还没结束，请稍候。":
+        "The previous check is still running, please wait.",
+    "正在打开 Electron 工作台……": "Opening the Electron workspace…",
+    "上一次操作还在进行，请稍候。":
+        "The previous operation is still running, please wait.",
+    "上一次清理还在进行，请稍候。":
+        "The previous cleanup is still running, please wait.",
+    "上一次清理还没结束，请等它跑完":
+        "The previous cleanup has not finished yet, please wait.",
+    "正在移到回收站…": "Moving to the recycle bin…",
+    # ---- 任务管理器：外部任务历史（2026-11-28）----
+    "已停止": "Stopped",
+    "返回码 {n}": "Exit code {n}",
+    "自动绑定左右相机": "Auto-bind left/right cameras",
+    "自动绑定超时（120 秒）": "Auto-bind timed out (120 s)",
+    # data_manager 注册到跨进程账本的固定任务名：英文界面下任务表要跟着翻。
+    "3D 查看器（数据管理打开）": "3D viewer (opened from Data Manager)",
+    # ---- 待办清单入口（2026-11-28：交付包不含 docs/，要给明确位置）----
+    "打开待办清单": "Open the backlog",
+    "无法打开待办清单：{err}": "Could not open the backlog: {err}",
+    "本安装包不含待办清单（docs/待办清单.md）：它是开发期台账，只随源码仓库分发。拿到源码后它在仓库根目录的 docs/ 下。":
+        "This package does not include the development backlog: it is a ledger "
+        "shipped only with the source repository, under docs/ at the repo root.",
+
+    # ---- 相机预览空状态（2026-11-28：右侧一开始是空白画布，看着像"没有预览"）----
+    "还没有打开任何预览": "No preview is open yet",
+    "在左边选中一台相机，点下面的「预览这台」；想一次看全部外接就点「预览全部外接」。":
+        "Select a camera on the left, then click \u201cPreview this one\u201d below; "
+        "to see every external camera at once, click \u201cPreview all external\u201d.",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

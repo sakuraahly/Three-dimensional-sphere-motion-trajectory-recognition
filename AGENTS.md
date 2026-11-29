@@ -148,6 +148,27 @@ Tk 在 Windows 上 `wm iconbitmap ... -default` 只登记"默认图标"，当前
 `electron_smoke.log`），并记录 `did-fail-load` / `render-process-gone` /
 `child-process-gone` / `ready-to-show` 5 秒超时兜底。
 
+**权限：提权只在 `launcher.exe` 那一层，Electron 曾被绕过（2026-11-26 用户问"是不是管理员"）**：
+
+| 入口 | 提权？ | 为什么 |
+| --- | --- | --- |
+| `launcher.exe` | ✅ 强制 | `launcher.manifest` 的 `requireAdministrator`；`icon.rc` 的 `1 24` 把它编进 PE（光有 .manifest 文件不算） |
+| 直接双击 `run.bat` / Tk 主线 | ❌ | 没有提权逻辑；走 `launcher.exe` 时是继承来的令牌 |
+| **`run.bat electron`** | ✅（本轮修） | 自己判完整性级别，未提权就 `Start-Process -Verb RunAs` 重拉自己，带 `electron-elevated` 标记防循环 |
+| **Tk 门厅的「Electron 工作台」** | ✅（本轮修） | 改成走 `run.bat electron`，不再直接 `Popen` exe |
+
+- `electron.exe` / `SphereMotion.exe` 的清单是 `asInvoker`，**继承调用者的令牌** ——
+  所以"从哪个入口进"决定是不是管理员。不要给它们单独加 `requireAdministrator`
+  （那会让 `--version`、`--smoke` 这类自动化也弹 UAC）。
+- **判据只能用完整性级别**：`whoami /groups` 里的 `S-1-16-12288` = High（管理员）、
+  `S-1-16-8192` = Medium（普通）。`net session` / `fltmc` 在本机普通权限下
+  `cmd /c` 包装下也返回 0（实测），拿它们判断会把"未提权"认成"已提权"→ **静默不开相机**。
+- 「必须管理员才能开相机」这条**不是硬前提**：本轮非提权 shell 打开 aoni left
+  成功出帧（MSMF 1920×1080 / 1.1 s）。提权留着当保险，但别拿它当"打不开就是这个原因"
+  的结论 —— 见 `docs/安装包制作与交接.md` §1。
+- 判据：`tests/selftest_ci_gate.py::_elevation_checks()`（清单内容 + 真的编进 exe +
+  run.bat 的提权分支 + 幂等标记 + 逃生门 + 门厅不绕过）。
+
 **交付包不含 `docs/`：规范自查返回 2（跳过），不是 1（不通过）**：
 `docs/待办清单.md` 是开发期台账，`make_clean_bundle` 的公开文档白名单不含它。
 `check_standards.main()` 在 `docs/交接文档.md` 缺失时打印说明并返回 **2**；

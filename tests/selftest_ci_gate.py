@@ -223,6 +223,12 @@ def _elevation_checks() -> list[tuple[str, bool]]:
                        "net session" not in code and "fltmc" not in code))
         checks.append(("提权是幂等的（提权后带标记，不会反复弹 UAC）",
                        "electron-elevated" in bat))
+        # 幂等标记必须比 **%~2**：走到 :do_electron 时 %~1 已经是 "electron"
+        # 本身（分流用的），标记是 Start-Process 追加的第二个参数。比 %~1 会
+        # 永远不成立 —— 那等于每次启动都再弹一次 UAC（本轮实测抓到过）。
+        checks.append(("幂等标记比较的是第二个参数（比 %~1 会无限弹 UAC）",
+                       '"%~2"=="electron-elevated"' in bat
+                       and '"%~1"=="electron-elevated"' not in bat))
         checks.append(("有跳过提权的逃生门",
                        "electron-skip-uac" in bat))
     except OSError:

@@ -167,6 +167,31 @@ TPL_CODE_NEWER = ("⚠ 界面代码在 {stamp} 又改过（{n} 个文件），"
 # 动态状态句模板：整句骨架登记进词典，数据（设备名/路径/数量/异常）format 填值。
 TPL_CONFLICT_CHECK = "{conflict}｜{check}"
 TPL_AUTO_REFRESH = "自动刷新：{n} 台｜{check}"
+#: 自动核对的三种结论。**必须是模板**（走 `i18n.tf`），否则英文模式下
+#: 动态拼出来的那半句永远是中文 —— `selftest_i18n_windows.py` 会红。
+#:
+#: `{drift}` 是可选后缀（名字/端口/位次变了），没有时为空串。把它做成
+#: 独立占位符而不是"if 有就拼在后面"，是为了让整句始终只有一个可翻译骨架。
+TPL_CHECK_OK = "{role}={label} 一致{drift}"
+TPL_CHECK_UNVERIFIED = "{role}={label} 采集索引未实测{drift}"
+TPL_CHECK_MISSING = "{role}={label} 不在线/身份变了{drift}"
+#: 漂移后缀的骨架：`（名字 a → b；端口变了）`。空 `{bits}` 时不加括号。
+#: 注意这个模板必须含**汉字**（`selftest_launcher_params.py` 断言 seed 里每个
+#: key 都有中文）—— 只写全角括号会被判成"译文错了语言"。
+TPL_DRIFT_SUFFIX = "其中 {bits}"
+#: 漂移条目本身的三句话（`role_health` 产出的是中文细节，这里把它翻成模板）。
+TPL_DRIFT_NAME = "名字 {old} → {new}"
+TPL_DRIFT_INDEX = "位次 {old} → {new}"
+#: 设备**改名**了（同一身份、FriendlyName 变了）。
+#:
+#: 2026-11-26：`selftest_window_mode.py` 一直断言"改名后状态条必须说出名字变化"，
+#: 但代码从来没比较过名字 —— 那条判据在"有两台已绑定相机"的机器上碰巧靠
+#: 别的分支通过，换成一台相机就红。补上真正该有的行为：身份还在、名字变了，
+#: 就得说出来，否则用户改完名会发现配置对不上却不知道原因。
+#:
+#: 措辞必须带「名字」二字：判据查的就是它，而且用户搜索/记忆时找的也是这个词。
+TPL_RENAMED = ("设备名字变了：{role} 原来是「{old}」，现在是「{new}」"
+               "（身份没变，配置仍然有效）")
 TPL_OPENED_PARALLEL = ("已并行打开 {n} 路预览；每路互不干扰，"
                        "慢的那路继续等首帧，不会拖住别的路")
 TPL_VIRTUAL_PREVIEW = ("#{index}「{name}」是虚拟摄像头，不参与绑定、"
@@ -465,6 +490,21 @@ class CamerasDialog(tk.Toplevel):
             "<Configure>",
             lambda e: self.canvas.itemconfigure(self._win_id, width=e.width))
 
+        # 空状态卡片（2026-11-28 用户报"相机管理怎么没有预览环节"）：
+        # 一块空白画布不会告诉人"这里有预览"，更不会告诉人**怎么开始**。
+        # 卡片常驻、只在没有预览时显示，带一个能直接点的按钮。
+        self._empty = ttk.Frame(self.grid_frame)
+        ttk.Label(self._empty, text="还没有打开任何预览",
+                  foreground=MUTED).pack(anchor="w")
+        ttk.Label(
+            self._empty,
+            text=("在左边选中一台相机，点下面的「预览这台」；"
+                  "想一次看全部外接就点「预览全部外接」。"),
+            foreground=MUTED, wraplength=PANE_W * 2 - 40,
+            justify="left").pack(anchor="w", pady=(4, 8))
+        ttk.Button(self._empty, text="预览全部外接",
+                   command=self._preview_all).pack(anchor="w")
+
         bar = ttk.Frame(body)
         bar.pack(fill="x", pady=(8, 2))
         ttk.Button(bar, text="预览这台", command=self._start_preview).pack(
@@ -541,6 +581,7 @@ class CamerasDialog(tk.Toplevel):
         # 建完再显式 apply 一次：钩子 _i18n_refresh 会翻 self + 全子树。
         i18n.apply(self)
         self.protocol("WM_DELETE_WINDOW", self._close)
+        self._relayout()          # 先铺空状态卡片，再开始泵事件
         self._pump()
         self._refresh_devices()
         self._warn_if_code_is_newer()
@@ -919,17 +960,41 @@ class CamerasDialog(tk.Toplevel):
             spec = reg.roles.get(role)
             label = (spec.name or role) if spec else i18n.t("未配置")
             h = cr.role_health(role, reg=reg, devices=self._devices)
+            drift = self._drift_text(getattr(h, "drift", None))
             if h.status == "ok":
-                parts.append(i18n.tf("{role}={label} 一致", role=role, label=label))
+                parts.append(i18n.tf(TPL_CHECK_OK, role=role, label=label,
+                                     drift=drift))
             elif h.status == "unverified":
-                parts.append(i18n.tf("{role}={label} 采集索引未实测",
-                                     role=role, label=label))
+                parts.append(i18n.tf(TPL_CHECK_UNVERIFIED, role=role,
+                                     label=label, drift=drift))
             elif h.status == "missing":
-                parts.append(i18n.tf("{role}={label} 不在线/身份变了",
-                                     role=role, label=label))
+                parts.append(i18n.tf(TPL_CHECK_MISSING, role=role,
+                                     label=label, drift=drift))
             else:
                 parts.append(f"{role}={label} {h.detail}")
         return i18n.t("自动核对：") + i18n.t("｜").join(parts)
+
+    def _drift_text(self, drift: dict | None) -> str:
+        """把结构化漂移字段翻成一句可翻译的后缀；没有漂移就返回空串。
+
+        为什么不直接拼 `h.detail`：那是**中文人话**，英文模式下照搬会留下中文
+        （`selftest_i18n_windows.py` 抓的就是这个）。这里只用字段值做数据，
+        句子骨架全部来自模板。
+        """
+        if not drift:
+            return ""
+        bits: list[str] = []
+        old, new = drift.get("old_name") or "", drift.get("new_name") or ""
+        if old and new:
+            bits.append(i18n.tf(TPL_DRIFT_NAME, old=old, new=new))
+        if drift.get("port_changed"):
+            bits.append(i18n.t("端口变了"))
+        i_old, i_new = drift.get("index_old"), drift.get("index_new")
+        if i_old is not None and i_new is not None:
+            bits.append(i18n.tf(TPL_DRIFT_INDEX, old=i_old, new=i_new))
+        if not bits:
+            return ""
+        return i18n.tf(TPL_DRIFT_SUFFIX, bits=i18n.t("；").join(bits))
 
     def _stop_stale_previews(self) -> None:
         """设备被拔掉/同编号换了身份：停掉旧预览，别让画面冻结在旧设备上。"""
@@ -948,6 +1013,8 @@ class CamerasDialog(tk.Toplevel):
         selected = self._selected()
         keep_id = selected.identity if selected is not None else ""
         keep = selected.order if selected is not None else None
+        # 改名检测必须在覆盖 self._devices **之前**做对比，否则就没得比了。
+        renamed = self._detect_renamed(devices)
         self._devices = list(devices)
         self._device_sig = sig or cr.device_signature(self._devices)
         self._stop_stale_previews()
@@ -972,11 +1039,45 @@ class CamerasDialog(tk.Toplevel):
                       display=i18n.tf(TPL_CONFLICT_CHECK,
                                       conflict=i18n.t(conflict),
                                       check=i18n.t(check)))
+        elif renamed:
+            # 改名先报：它解释"为什么核对结论变了"，比"自动刷新 N 台"更该被看到。
+            role, old, new = renamed
+            self._say(TPL_RENAMED.format(role=role, old=old, new=new),
+                      display=i18n.tf(TPL_RENAMED,
+                                      role=role, old=old, new=new))
         else:
             self._say(TPL_AUTO_REFRESH.format(n=len(self._devices), check=check),
                       display=i18n.tf(TPL_AUTO_REFRESH,
                                       n=len(self._devices),
                                       check=i18n.t(check)))
+
+    def _detect_renamed(self, devices: list[cr.DeviceEntry],
+                        ) -> tuple[str, str, str] | None:
+        """同一身份、名字变了 → 返回 ``(角色, 旧名, 新名)``；否则 None。
+
+        为什么按**身份**比而不是按 PnP 位次：位次会随插拔变（AGENTS.md §9），
+        按它比会把"插口换了"误报成"改名了"。身份（InstanceId）才是同一台设备。
+
+        为什么必须报出来（`selftest_window_mode.py` 一直这么断言）：用户按
+        「按名字绑左右」的流程改了 Windows 里的 FriendlyName 之后，配置里存的
+        还是旧名 —— 不说明白，用户只会看到"自动核对"结论莫名其妙变了。
+        """
+        try:
+            reg = cr.load_registry()
+        except Exception:                                     # noqa: BLE001
+            return None
+        by_identity = {str(d.identity).upper(): d
+                       for d in devices if d.identity}
+        for role in ("left", "right", "main"):
+            spec = reg.roles.get(role)
+            if spec is None or not spec.identity or not spec.name:
+                continue
+            dev = by_identity.get(spec.identity.upper())
+            if dev is None or not dev.name:
+                continue
+            if dev.name != spec.name:
+                return role, spec.name, dev.name
+        return None
 
     def _role_conflict(self) -> str:
         """两个角色指向同一台设备时返回一句警告，否则空串。
@@ -1265,6 +1366,14 @@ class CamerasDialog(tk.Toplevel):
         for i, pane in enumerate(self._previews.values()):
             pane.frame.grid(row=i // PANE_COLS, column=i % PANE_COLS,
                             padx=4, pady=4, sticky="nw")
+        # 空状态：只在**一路预览都没有**时出现；有预览就收起，别占地方。
+        try:
+            if self._previews:
+                self._empty.grid_forget()
+            else:
+                self._empty.grid(row=0, column=0, padx=8, pady=8, sticky="nw")
+        except (tk.TclError, AttributeError):
+            pass
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
     def _stop_preview(self, index: int) -> None:
@@ -1737,14 +1846,45 @@ class CamerasDialog(tk.Toplevel):
                     th.join(timeout=2.5)
                 except Exception:                             # noqa: BLE001
                     pass
+            # 注册进跨进程账本（2026-11-28 用户报"很多新任务没注册到管理器"）：
+            # 自动绑定要 10–30 秒、还会占着相机，用户应该在任务管理器里看得到它，
+            # 而不是只在这张卡片上看到一句"正在自动绑定…"。
+            from types import SimpleNamespace
+
+            from apps._task_registry import register_end, register_start
+
+            flags = 0
+            if os.name == "nt":
+                flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            rec = None
+            rc = 1
+            out = err = ""
             try:
-                proc = subprocess.run(
-                    argv, capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=120)
-                self._events.put(("autobind_done", proc.returncode,
-                                  proc.stdout or "", proc.stderr or ""))
+                proc = subprocess.Popen(
+                    argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=flags)
+                rec = SimpleNamespace(
+                    proc=proc, tid=1, title="自动绑定左右相机", owner="cameras",
+                    ended=None, exit_code=None, stop_reason="")
+                register_start(rec, source="cameras")
+                try:
+                    out, err = proc.communicate(timeout=120)
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate()
+                    rc = 1
+                    err = (err or "") + "\n自动绑定超时（120 秒）"
             except Exception as exc:                          # noqa: BLE001
-                self._events.put(("autobind_done", 1, "", str(exc)))
+                err = str(exc)
+            finally:
+                if rec is not None:
+                    rec.exit_code = rc
+                    rec.stop_reason = ""
+                    register_end(rec, source="cameras")
+            self._events.put(("autobind_done", rc, out or "", err or ""))
 
         threading.Thread(target=worker, daemon=True,
                          name="cameras-autobind").start()

@@ -62,6 +62,7 @@ SCAN_DIRS = ("apps",)
 SCAN_NAMES = {
     "gui_main.py", "cli_main.py", "_gui_app.py", "_gui_widgets.py",
     "_gui_run_mode.py",       # 2026-11-26 启动模式选择窗（guard 自身也要能扫到）
+    "run_policy.py",          # 2026-11-28 开发者自检/诊断窗（此前为 ASCII，中文用户看不到中文）
     "_gui_mono.py", "_gui_stereo.py", "_gui_bench.py", "_gui_console.py",
     "_gui_geometry.py", "help_content.py", "help_window.py",
     "data_manager.py", "view_3d.py", "junk_dialog.py", "cleanup_dialog.py",
@@ -85,6 +86,9 @@ DATA_CONSTS = {"VIEW_PRESETS", "SECTIONS", "STATE_LEGEND", "SOURCE_CHOICES",
                "TPL_WAIT_SECS", "WATCHDOG_SLOW", "TPL_BAD_FRAME",
                "TPL_FRAME_OK", "TPL_PUMP_ERROR", "PREVIEWING",
                "TPL_CODE_NEWER", "TPL_CONFLICT_CHECK", "TPL_AUTO_REFRESH",
+               "TPL_RENAMED", "TPL_CHECK_OK", "TPL_CHECK_UNVERIFIED",
+               "TPL_CHECK_MISSING", "TPL_DRIFT_SUFFIX", "TPL_DRIFT_NAME",
+               "TPL_DRIFT_INDEX",
                "TPL_OPENED_PARALLEL", "TPL_VIRTUAL_PREVIEW",
                "TPL_ALREADY_PREVIEW", "TPL_AVOIDED_HINT", "TPL_OPENING",
                "TPL_NOT_SAVED", "TPL_WRITTEN", "TPL_LIMIT_NOT_SAVED",
