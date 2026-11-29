@@ -193,6 +193,35 @@ def _wh(size: tuple[int, int]) -> str:
     return f"{size[0]}x{size[1]}"
 
 
+#: 失效后**直接影响数据正确性**的节点（内参/颜色/曝光）。
+#: 与 `apps/_gentl_report.py` 的 `_CRITICAL` 同口径 —— 两处一致性由
+#: `tests/selftest_gentl_modes.py` 钉住（库层不能 import apps，所以各留一份）。
+_GENTL_CRITICAL_NODES = ("Width", "Height", "PixelFormat",
+                        "ExposureTime", "OffsetX", "OffsetY")
+
+
+def _print_rejected(src, side: str) -> None:
+    """把 `HarvesterSource.rejected` 里"没写进去的设置"说出来。
+
+    2026-11-29 之前这些信息**完全静默**：`_node_set()` 返回 False 但没人看，
+    于是"请求 720×300 ROI、相机给 2448×2048"没有任何提示，用户以为拍的是 ROI。
+
+    只在有内容时输出，避免正常情况刷屏。
+    """
+    rejected = getattr(src, "rejected", None) or {}
+    if not rejected:
+        return
+    critical = [k for k in rejected if k in _GENTL_CRITICAL_NODES]
+    if critical:
+        print(f"[警告] {side}: 相机没有按请求的设置生效（{len(rejected)} 项）；"
+              f"标定/录制会按**实际**尺寸记录", flush=True)
+    else:
+        print(f"[提示] {side}: {len(rejected)} 项设置没生效（不影响使用）",
+              flush=True)
+    for _name, why in rejected.items():
+        print(f"        · {why}", flush=True)
+
+
 def _pair_fps_sample(cams: list["LatestFrameCamera"], budget: float) -> float:
     """采样 `budget` 秒，返回**成对**帧率 = min(两路 seq 增量) / 时长。
 
@@ -481,8 +510,11 @@ class CameraPairReader(FrameReader):
         self._right_role = str(right_role or "").strip()
         self._capture_api = str(capture_api or "auto").strip().lower()
         self._exposure_us = max(float(exposure_us or 0.0), 0.0)
-        # GenTL 的默认契约是“按 serial 打开、用相机最高能力”，普通
-        # --width/--height 不覆盖它（test 钉住）；只有显式高速预设才允许 ROI。
+        # GenTL 的默认契约是"按 serial 打开、用相机最高能力"。`gentl_roi`
+        # 表示**是否采用请求的宽高**（名字沿用旧参数，语义已扩宽）：
+        # 2026-11-29 之前只有 `--high-speed` 会置 True，于是显式 `--width/--height`
+        # 在非高速档被静默丢弃；现在由 `gentl_modes.resolve_request()` 决定，
+        # 只要定出了具体档位就置 True（见 `from_args` 的 gentl 分支）。
         self._gentl_roi = bool(gentl_roi)
         if self._capture_api not in ("auto", "mf", "opencv", "gentl"):
             raise ValueError(
@@ -616,6 +648,11 @@ class CameraPairReader(FrameReader):
                 print(f"[{side}] GenTL serial={spec.serial}  "
                       f"{src.info.width}x{src.info.height} @ {src.info.fps:.1f} fps",
                       flush=True)
+                # 2026-11-29：`rejected` 记录着"哪些节点没写进去"（ROI/曝光/像素格式），
+                # 以前没人读 —— 于是"设了 720×300 拿到全幅"完全静默。这里说出来。
+                # 库层不该依赖 apps（依赖方向），所以输出用库层的 print；
+                # 措辞与 `apps/_gentl_report.py` 同一口径，由测试钉住。
+                _print_rejected(src, side)
             self.cams = [LatestFrameCamera(src) for src in sources]
             frames, why = _probe_real_frames(self.cams)
             if frames is None:
@@ -1456,20 +1493,46 @@ def from_args(args) -> PairSource:
         if not str(left_spec.serial or "").strip() or not str(right_spec.serial or "").strip():
             raise RuntimeError(
                 "Harvester/GenTL 角色缺少 serial；请先在「相机设备」里识别并重新绑定。")
+        # 2026-11-29：档位决策统一走 `sphere_tracker.gentl_modes`。
+        #
+        # 以前这里只在 `--high-speed` 时才传宽高，于是**非高速档下用户显式给的
+        # `--width/--height` 被静默丢弃**。后果是一条死循环：
+        # 实时入口说"相机给的是 A、标定是 B，请加 --width B"，用户照做，
+        # 参数被丢掉，仍然报同一句（`run_realtime_stereo.py:1538-1548`）。
+        #
+        # 现在：`resolve_request()` 决定开多大并**说清来源**；标定档也会自动参与，
+        # 所以"按标定档开"不再需要用户手工传参。
+        from sphere_tracker import gentl_modes
+
+        req = gentl_modes.resolve_request(
+            cli_width=int(getattr(args, "width", 0) or 0),
+            cli_height=int(getattr(args, "height", 0) or 0),
+            cli_fps=float(getattr(args, "fps", 0.0) or 0.0),
+            cli_exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0),
+            high_speed=bool(getattr(args, "high_speed", False)))
+        if req.is_native:
+            print("[GenTL] 没指定档位 → 用相机自身最高分辨率"
+                  "（若要按标定档开，给 --width/--height）", flush=True)
+        else:
+            _src_txt = {
+                gentl_modes.SOURCE_HIGH_SPEED: "高速预设",
+                gentl_modes.SOURCE_CLI: "命令行/界面显式指定",
+                gentl_modes.SOURCE_PROFILE: "装置档案/标定档",
+            }.get(req.source, req.source)
+            print(f"[GenTL] 档位 = {req.width}×{req.height}"
+                  f"（来源：{_src_txt}）", flush=True)
         # 占位编号只用于 CameraPairReader 的既有非空检查；真正打开在
         # _open_gentl_pair() 内按 serial 进行，绝不拿 0/1 去开 OpenCV。
         return PairSource(
             camera=(0, 1),
-            width=(int(getattr(args, "width", 0) or 0)
-                   if getattr(args, "high_speed", False) else 0),
-            height=(int(getattr(args, "height", 0) or 0)
-                    if getattr(args, "high_speed", False) else 0),
-            fps=(float(getattr(args, "fps", 0.0) or 0.0)
-                 if getattr(args, "high_speed", False) else 0.0),
+            width=req.width,
+            height=req.height,
+            fps=req.fps,
             left_role=str(left_raw), right_role=str(right_raw),
             capture_api="gentl",
-            exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0),
-            gentl_roi=bool(getattr(args, "high_speed", False)),
+            exposure_us=req.exposure_us,
+            # 只要决定了具体档位就该用上（以前只有 high_speed 才 True）。
+            gentl_roi=not req.is_native,
             pairing=getattr(args, "pairing", "canary"))
 
     if auto or (left_raw is not None and right_raw is not None):

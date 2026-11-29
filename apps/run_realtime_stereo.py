@@ -340,6 +340,26 @@ def compose_canvas(vis_l: np.ndarray, vis_r: np.ndarray, hud_line: str,
     return canvas
 
 
+def _is_gentl_pair(cams) -> bool:
+    """这对相机是不是 Harvester/GenTL（决定报错该给哪种"怎么办"）。
+
+    判据看底层源的 `info.backend`，不看命令行参数 —— 用户可能用角色名启动，
+    那时参数里没有任何 gentl 痕迹，但两路都是 GenTL。
+
+    `cams` 是 `PairSource.cams`（`LatestFrameCamera` 列表）。取不到就返回 False，
+    走原来的 OpenCV 文案（保守：宁可少说，不误报）。
+    """
+    try:
+        for cam in list(cams or []):
+            src = getattr(cam, "source", None) or getattr(cam, "_source", None)
+            info = getattr(src, "info", None)
+            if info is not None and "GenTL" in str(getattr(info, "backend", "")):
+                return True
+    except Exception:                                     # noqa: BLE001
+        return False
+    return False
+
+
 def _as_detection(res) -> Detection | None:
     """优先用跟踪后的圆心；跟踪在滑行时退回原始检测。
 
@@ -1541,8 +1561,29 @@ def main(argv: list[str] | None = None) -> int:
         # 只是每个点的深度都按比例错 —— 这种错看不出、也查不出，必须当场拦。
         print(f"[错误] 相机给的是 {size[0]}x{size[1]}，标定是 "
               f"{rig.image_size[0]}x{rig.image_size[1]} —— 内参对不上。")
-        print(f"  怎么办：加 --width {rig.image_size[0]} --height {rig.image_size[1]} "
-              "让相机按标定档开；或按当前分辨率重新标定。")
+        # 2026-11-29：这里原来只会说"加 --width/--height"。对 OpenCV 相机那是对的，
+        # 但对 **GenTL 相机在非高速档下那两个参数会被丢弃**（旧实现），于是用户
+        # 照着做也无效、还是报同一句 —— 一条走不出去的死循环。
+        # 现在用标签分流：GenTL 给"改档位"的说明，OpenCV 保留原文案。
+        if _is_gentl_pair(getattr(src, "cams", None)):
+            from sphere_tracker import gentl_modes
+            req = gentl_modes.resolve_request()
+            notes = gentl_modes.check_consistency(
+                request=gentl_modes.GentlRequest(
+                    width=size[0], height=size[1], fps=0.0,
+                    exposure_us=0.0, source=gentl_modes.SOURCE_NATIVE),
+                calibration_size=tuple(rig.image_size))
+            print("  这台是 Harvester/GenTL 相机：不能靠改相机内部分辨率糊过去，"
+                  "要**按同一档**重开。")
+            for line in notes:
+                print(f"  {line}")
+            print(f"  最快的一条：加 --width {rig.image_size[0]} "
+                  f"--height {rig.image_size[1]}（GenTL 现在会采纳这两个参数）。")
+            print(f"  当前请求档位：{req.describe()}")
+        else:
+            print(f"  怎么办：加 --width {rig.image_size[0]} "
+                  f"--height {rig.image_size[1]} 让相机按标定档开；"
+                  "或按当前分辨率重新标定。")
         print("[退出码] 2（标定不可用）")
         src.release()
         return 2

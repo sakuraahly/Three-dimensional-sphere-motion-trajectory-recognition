@@ -298,6 +298,37 @@ def _backend_const(name: str):
     return {"dshow": cv2.CAP_DSHOW, "msmf": cv2.CAP_MSMF}.get(name.lower())
 
 
+def _warn_size_vs_calibration(w: int, h: int) -> None:
+    """拍图前提醒：这次要拍的档位和现有标定不是同一档（只提醒，不拦）。
+
+    为什么要提醒（2026-11-29 全流程审计）：GenTL 相机可以开任意档位，而拍标定图
+    用的是**装置档案**的采集尺寸、标定本体用的是**相机最大档**（历史行为）、
+    录制又用**标定记录的 capture_size** —— 三处互不知情。档位一变，内参就废，
+    而画面看起来完全正常（深度按比例缩放，没有报错）。
+
+    刻意只说事实、不替用户决定：按新档重标是完全合法的流程。
+    """
+    if w <= 0 or h <= 0:
+        return
+    try:
+        from apps._common import current_calibration
+        from calib.params import StereoRig
+        base, why = current_calibration(need_existing=True)
+        if why:
+            return                       # 还没有可用标定 → 没什么可比
+        cal = getattr(StereoRig.load(base), "image_size", None)
+    except Exception:                                       # noqa: BLE001
+        return                           # 读不到标定就别瞎提醒
+    try:
+        cw, ch = int(cal[0]), int(cal[1])
+    except Exception:                                       # noqa: BLE001
+        return
+    if (cw, ch) != (w, h):
+        print(f"[提醒] 这次按 {w}×{h} 拍图，但现有标定是 {cw}×{ch} —— "
+              f"拍完之后要么按 {w}×{h} 重新标定，要么把采集尺寸改回 {cw}×{ch}。"
+              f"（两档混用会让深度整体按比例偏，且看不出异常）", flush=True)
+
+
 def _open_source(source: str | None, camera: str | None, args,
                  side: str | None = None):
     """按 ``video:``/``--source*`` / ``--camera*`` / 角色打开一路输入。
@@ -326,13 +357,24 @@ def _open_source(source: str | None, camera: str | None, args,
         from sphere_tracker.harvester_camera import HarvesterSource
         if not str(_spec.serial or "").strip():
             raise RuntimeError(f"{want!r} 的 gentl 角色缺少 serial")
+        _req_w = int(args.width or 0)
+        _req_h = int(args.height or 0)
+        # 2026-11-29：拍图档必须和**已有标定**的档位一致，否则标出来的内参
+        # 喂给另一档的画面 = 深度按比例错，而且完全看不出。
+        # 这里只**告警**不拦：用户可能就是要按新档重标（那是合法流程）。
+        _warn_size_vs_calibration(_req_w, _req_h)
         src = HarvesterSource(
-            _spec.serial, width=int(args.width or 0), height=int(args.height or 0),
+            _spec.serial, width=_req_w, height=_req_h,
             fps=float(args.fps or 0.0),
             exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0))
         # 采图边车/画布要写真帧尺寸，不能继续用 2560x1440 的名义默认。
         args.width, args.height = int(src.info.width), int(src.info.height)
         args.fps = float(src.info.fps or args.fps)
+        # 相机**没按请求的档位开**时说清楚（GenTL 不支持该档很常见）：
+        # 不说的话，用户会以为拍的是 720×300，实际是全幅，标定档位悄悄变了。
+        # 统一走 `apps/_gentl_report`（与录制/实时同一份措辞）。
+        from apps._gentl_report import report_rejected
+        report_rejected(src, tag=str(want))
         return src
     index = cr.resolve_camera_arg(want, interactive=False)
     if index is None:

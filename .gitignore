@@ -63,6 +63,10 @@
 !/electron/src/**/*.html
 !/electron/src/**/*.css
 
+# 用 node 跑的判据（2026-11-29）。Electron 渲染层是 JS，判据只能写成 .js；
+# 若不入库，换台机器就"判据没了、也没人发现" —— 与 tests/*.py 同等对待。
+!/tests/selftest_*.js
+
 !/stereo/
 /stereo/**
 !/stereo/**/
@@ -139,6 +143,12 @@
 !/assets/boards/
 !/assets/boards/*.png
 !/assets/boards/*.pdf
+
+# 应用图标（2026-11-28）：窗口 / 任务栏 / 安装包都要用，属于运行必需物。
+# 母版由 apps/tools/make_app_icon.py 生成，不是"素材"。
+!/assets/icons/
+!/assets/icons/*.ico
+!/assets/icons/*.png
 
 # 空目录占位 + 放置说明：告诉拿到包的人素材/模型/数据该放哪。
 !/assets/videos/

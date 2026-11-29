@@ -65,6 +65,7 @@ const DICT = {
     moduleData: '数据', moduleSettings: '设置',
     camDevice: '设备', camOrder: '序号', camName: '名称', camIdentity: '身份',
     camRole: '角色', camBindLeft: '绑为左', camBindRight: '绑为右', camBindMain: '绑为主',
+    gentlHint: 'GenTL（工业相机）按 serial 绑定，没有 OpenCV 编号；插上相机后刷新即可看到',
     prevTitle: '实时预览', prevSub: '直接看真实画面，确认左右再绑定',
     prevStart: '开始预览', prevStop: '停止预览', prevSnap: '抓拍',
     prevNone: '选一台相机，再点「开始预览」', prevDevice: '相机',
@@ -179,6 +180,7 @@ const DICT = {
     moduleData: 'Data', moduleSettings: 'Settings',
     camDevice: 'Device', camOrder: '#', camName: 'Name', camIdentity: 'Identity',
     camRole: 'Role', camBindLeft: 'Bind left', camBindRight: 'Bind right', camBindMain: 'Bind main',
+    gentlHint: 'GenTL (industrial) cameras bind by serial and have no OpenCV index; refresh after plugging one in',
     prevTitle: 'Live preview', prevSub: 'See the real frame before binding roles',
     prevStart: 'Start preview', prevStop: 'Stop preview', prevSnap: 'Snapshot',
     prevNone: 'Pick a camera, then Start preview', prevDevice: 'Camera',
@@ -956,10 +958,38 @@ function renderCameras() {
   if (!stage) return;
   const data = state.cameras;
   const devices = data && Array.isArray(data.devices) ? data.devices : [];
+  // 工业相机（Hikrobot / USB3 Vision / GenTL）**不在** devices 里 ——
+  // 那一份是 Windows PnP 枚举，GenTL 设备不属于 Camera 设备类，也没有 OpenCV
+  // 编号。后端已经把它们放在并列的 `gentl` 段（apps/tools/cameras.py）。
+  // 2026-11-29：这里以前只读 devices，于是**插着工业相机也看不到它**，
+  // 用户只能回 Tk 相机管理里找。
+  const gentl = (data && data.gentl) || {};
+  const gentlDevices = Array.isArray(gentl.devices) ? gentl.devices : [];
+  const gentlNote = gentlDevices.length || (gentl.available === false)
+    ? `<div class="empty-line">${esc(gentl.available === false
+        ? (gentl.error || 'GenTL 后端不可用')
+        : t('gentlHint'))}</div>`
+    : '';
   const bound = data && data.bound ? data.bound : {};
   const boundRows = Object.entries(bound).map(([role, info]) =>
-    `<div class="kv-row"><span>${esc(role)}</span><b class="mono">${esc(info.name || info.identity)}</b></div>`).join('')
+    `<div class="kv-row"><span>${esc(role)}</span><b class="mono">${esc(info.serial || info.name || info.identity)}</b></div>`).join('')
     || `<div class="empty-line">${esc(t('unbound'))}</div>`;
+  // GenTL 行：第一列显示 "GenTL"（不是一个编号），身份是 gentl:<serial>。
+  const gentlRows = gentlDevices.map((device) => {
+    const identity = `gentl:${device.serial}`;
+    const role = Object.entries(bound).find(([, info]) => info.serial === device.serial);
+    return `<div class="device-row gentl-row">
+      <span class="mono">GenTL</span>
+      <div><strong>${esc(device.model || device.display_name || '—')}</strong><small class="mono">${esc(device.serial || '')}</small></div>
+      <span class="role-pill ${role ? 'on' : ''}">${role ? esc(role[0]) : '—'}</span>
+      <div class="device-actions">
+        <button class="btn small" data-preview-device="${esc(identity)}">${esc(t('prevStart'))}</button>
+        <button class="btn small" data-bind-role="left" data-bind-value="${esc(identity)}">${esc(t('camBindLeft'))}</button>
+        <button class="btn small" data-bind-role="right" data-bind-value="${esc(identity)}">${esc(t('camBindRight'))}</button>
+        <button class="btn small" data-bind-role="main" data-bind-value="${esc(identity)}">${esc(t('camBindMain'))}</button>
+      </div>
+    </div>`;
+  }).join('');
   const rows = devices.length ? devices.map((device) => {
     const role = Object.entries(bound).find(([, info]) => info.identity === device.identity);
     return `<div class="device-row">
@@ -973,11 +1003,15 @@ function renderCameras() {
         <button class="btn small" data-bind-role="main" data-bind-value="id:${esc(device.identity)}">${esc(t('camBindMain'))}</button>
       </div>
     </div>`;
-  }).join('') : `<div class="empty-line">${esc(t('camNone'))}</div>`;
+  }).join('') : (gentlDevices.length ? '' : `<div class="empty-line">${esc(t('camNone'))}</div>`);
 
   const selected = state.preview.device
     || (devices[0] && devices[0].identity) || '';
   const deviceOptions = devices.map((device) => `<option value="${esc(device.identity)}" ${selected === device.identity ? 'selected' : ''}>#${device.order} ${esc(device.name || '')}</option>`).join('')
+    + gentlDevices.map((device) => {
+      const identity = `gentl:${device.serial}`;
+      return `<option value="${esc(identity)}" ${selected === identity ? 'selected' : ''}>GenTL ${esc(device.model || device.serial || '')}</option>`;
+    }).join('')
     || `<option value="">${esc(t('camNone'))}</option>`;
   const frame = previewFrame('cameras');
   const status = state.preview.status['cameras'];
@@ -988,17 +1022,17 @@ function renderCameras() {
     : err ? t('prevErrTitle') : t('prevNone');
 
   stage.innerHTML = `<div class="panel wide">
-      <div class="panel-head"><div><h2>${esc(t('camDevice'))}</h2><p>${esc(t('camHint'))}</p></div><span class="panel-tag">${devices.length}</span></div>
+      <div class="panel-head"><div><h2>${esc(t('camDevice'))}</h2><p>${esc(t('camHint'))}</p></div><span class="panel-tag">${devices.length + gentlDevices.length}</span></div>
       <div class="device-head"><span>#</span><span>${esc(t('camName'))} / ${esc(t('camIdentity'))}</span><span>${esc(t('camRole'))}</span><span></span></div>
-      <div class="device-list">${rows}</div>
+      <div class="device-list">${rows}${gentlRows}${gentlNote}</div>
     </div>
     <div class="panel">
       <div class="panel-head"><div><h2>${esc(t('prevTitle'))}</h2><p>${esc(t('prevSub'))}</p></div><span class="panel-tag ${err ? 'bad' : ''}">${esc(previewTag('cameras'))}</span></div>
       <div class="viewer-bar cam-bar">
         <label>${esc(t('prevDevice'))}<select id="prev-device">${deviceOptions}</select></label>
-        <button class="btn primary" id="preview-start" ${devices.length ? '' : 'disabled'}><svg><use href="#i-play"/></svg><span>${esc(t('prevStart'))}</span></button>
+        <button class="btn primary" id="preview-start" ${(devices.length + gentlDevices.length) ? '' : 'disabled'}><svg><use href="#i-play"/></svg><span>${esc(t('prevStart'))}</span></button>
         <button class="btn danger" id="preview-stop" ${previewRunning('cameras') ? '' : 'disabled'}><svg><use href="#i-stop"/></svg><span>${esc(t('prevStop'))}</span></button>
-        <button class="btn" id="preview-snap" ${devices.length ? '' : 'disabled'}><svg><use href="#i-camera"/></svg><span>${esc(t('prevSnap'))}</span></button>
+        <button class="btn" id="preview-snap" ${(devices.length + gentlDevices.length) ? '' : 'disabled'}><svg><use href="#i-camera"/></svg><span>${esc(t('prevSnap'))}</span></button>
         <span class="task-state">${esc(state.preview.info['cameras'] || '')}</span>
       </div>
       ${previewErrorHtml('cameras')}

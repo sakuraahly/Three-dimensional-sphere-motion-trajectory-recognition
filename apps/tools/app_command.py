@@ -73,7 +73,11 @@ def _run_tool(script: Path, args: list[str], timeout: int = 60) -> subprocess.Co
 # 只读查询
 # --------------------------------------------------------------------------- #
 def _roles() -> dict:
-    """``config/cameras.json`` 里的角色绑定（读不懂就当没绑）。"""
+    """``config/cameras.json`` 里的角色绑定（读不懂就当没绑）。
+
+    原样返回配置里的字段，**不裁剪** —— 调用方要判断 ``backend``（gentl 还是
+    opencv）与 ``serial``，这两个键一旦在这里被丢掉，下游就只能靠猜。
+    """
     path = ROOT / "config" / "cameras.json"
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -84,6 +88,20 @@ def _roles() -> dict:
 
 
 def _cameras() -> dict:
+    """相机页的数据源：PnP 设备 + 角色绑定 + GenTL 段。
+
+    ## 为什么 GenTL 要单独一段透传（2026-11-29）
+
+    `cameras.py list --json` 的 ``devices`` 是 **PnP 设备**（``order`` 是 PnP
+    枚举位次）；GenTL 相机在另一套世界里（按 serial 打开，没有 cv2 编号），
+    所以它是**并列**的 ``gentl`` 键。界面要能回答"我这台 Hikrobot 为什么不在
+    设备列表里"，就必须看得到这一段 —— 但**绝对不能**把它并进 ``devices``：
+    那会让 ``order`` 同时代表两种编号。
+
+    角色绑定也把 ``backend``/``serial`` 带出来：gentl 角色没有 ``identity``，
+    旧实现用 ``info.get("identity")`` 当过滤器，于是 GenTL 角色**一个都不会出现
+    在「已绑定」里**（界面看着像没绑成功）。
+    """
     proc = _run_tool(TOOLS / "cameras.py", ["list", "--json"], timeout=45)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -92,17 +110,30 @@ def _cameras() -> dict:
     roles = _roles()
     bound = {}
     for role, info in roles.items():
-        if isinstance(info, dict) and info.get("identity"):
-            bound[str(role)] = {
-                "identity": info.get("identity", ""),
-                "name": info.get("name", ""),
-                "index": info.get("index"),
-                "verified": bool(info.get("verified")),
-            }
+        if not isinstance(info, dict):
+            continue
+        backend = str(info.get("backend") or "opencv").strip().lower() or "opencv"
+        serial = str(info.get("serial") or "")
+        identity = str(info.get("identity") or "")
+        # 两条路都算"绑过"：opencv 靠 identity，gentl 靠 serial（它没有 identity）。
+        if not identity and not (backend == "gentl" and serial):
+            continue
+        bound[str(role)] = {
+            "identity": identity,
+            "name": info.get("name", ""),
+            "index": info.get("index"),
+            "verified": bool(info.get("verified")),
+            "backend": backend,
+            "serial": serial,
+        }
+    gentl = payload.get("gentl") if isinstance(payload.get("gentl"), dict) else {}
     return {
         "devices": payload.get("devices", []),
         "bound": bound,
         "auto_bind_ready": len(bound) >= 2,
+        # 原样透传（含 available/error/devices）；缺这个键的老输出当"未就绪"，
+        # 绝不当成"后端正常但没插相机"。
+        "gentl": gentl,
     }
 
 

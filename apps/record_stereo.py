@@ -185,6 +185,13 @@ def _open_one(side: str, value: str, args, api: int, out: dict) -> None:
                 fps=(float(args.fps) if getattr(args, "high_speed", False) else 0.0),
                 exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0),
             )
+            # 2026-11-29：相机**没按请求的档位开**必须说出来。
+            # `HarvesterSource` 对 Width/Height/Exposure 的写入失败是静默的，
+            # 于是"要 720×300 却拿到全幅"没有任何提示 —— 而录制会按**真帧尺寸**
+            # 记 sidecar，标定却按另一档，最后在实时入口才炸（很难追溯到这里）。
+            # 统一走 `apps/_gentl_report`（三处调用点一份措辞）。
+            from apps._gentl_report import report_rejected
+            report_rejected(src, tag=side)
             out[side] = (0 if side == "left" else 1, src)
             return
         idx = resolve_camera_arg(value, reg=reg, interactive=False)
@@ -306,7 +313,40 @@ def _open_pair(args) -> tuple[dict, int]:
         # 录制/写盘必须用**真实相机尺寸**，不能继续拿标定档或 1920x1080
         # 去覆盖 GenTL 实际帧；否则 FOV/输出尺寸会与真帧对不上。
         args.width, args.height = actual_sizes[0]
+        # 2026-11-29：这里是最**划算**的拦截点 —— 录制之前就知道档位和标定不一致，
+        # 比录完一大段、到实时入口才炸（`run_realtime_stereo.py:1538`）省得多。
+        # 只警告不拦：用户可能就是打算录完再按新档重标。
+        try:
+            from sphere_tracker import gentl_modes
+            notes = gentl_modes.check_consistency(
+                request=gentl_modes.GentlRequest(
+                    width=args.width, height=args.height, fps=0.0,
+                    exposure_us=0.0, source=gentl_modes.SOURCE_NATIVE),
+                calibration_size=_calibration_size())
+            for line in notes:
+                print(f"[提醒] {line}", flush=True)
+        except Exception:                                   # noqa: BLE001
+            pass
     return cams, 0
+
+
+def _calibration_size() -> tuple[int, int] | None:
+    """当前装置档案的标定尺寸；读不到就返回 None（不猜）。
+
+    抽成函数是为了让"读不到"这个分支只写一份 —— 上面两处调用点都要它。
+    """
+    try:
+        from apps._common import current_calibration
+        from calib.params import StereoRig
+        base, why = current_calibration(need_existing=True)
+        if why:
+            return None
+        size = getattr(StereoRig.load(base), "image_size", None)
+        if size and len(size) == 2:
+            return (int(size[0]), int(size[1]))
+    except Exception:                                       # noqa: BLE001
+        return None
+    return None
 
 
 def _lossless_selfcheck(width: int, height: int, fps: float, tag: str,

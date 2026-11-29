@@ -15,6 +15,9 @@
     {"type":"error","error":"...","stage":"resolve|open|read"}
     {"type":"end","reason":"..."}
 
+GenTL（Hikrobot / USB3 Vision）那一路把 ``index`` 换成
+``serial`` + ``backend="gentl"`` —— 它**没有** cv2 编号，所以不编造一个。
+
 ``error`` 的正文是给**用户**看的：一行"为什么"，后面跟"下一步做什么"。
 Electron 把它放进相机页的常驻错误条（不自动消失），所以正文不许只写
 ``invalid argument``。
@@ -27,6 +30,15 @@ Electron 把它放进相机页的常驻错误条（不自动消失），所以�
 PnP 枚举位次，仅用于报错正文，**绝不**传给 ``cv2.VideoCapture``。
 没实测过就直接报错（``CaptureIndexNotVerified`` 的正文），绝不猜 ——
 猜的后果是"悄悄开到另一台相机而画面看起来一切正常"。
+
+GenTL 相机走**另一条路**（2026-11-29）
+--------------------------------------
+``backend="gentl"`` 的角色 / ``gentl:<serial>`` 形式的身份**不经过** OpenCV
+索引解析：``resolve_role`` 对 gentl 角色直接抛 RuntimeError（"不能解析成
+OpenCV/MSMF 采集索引"），照原样转给用户就变成"没找到匹配 id:gentl:XXX 的相机
++ 确认插好/没被占用"——**原因和下一步都指错**。所以这里先判身份，是 GenTL
+就用 ``HarvesterSource(serial)`` 打开，失败正文也换成 GenTL 的排查顺序
+（USB3 线/供电 → MVS 驱动 → ``cameras.py check``）。
 
 停止方式
 --------
@@ -47,6 +59,7 @@ import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -76,6 +89,75 @@ class PreviewHostError(RuntimeError):
     """
 
 
+@dataclass(frozen=True)
+class PreviewTarget:
+    """要开的那一路：**后端 + 钥匙**。钥匙是 cv2 编号或 GenTL serial，二选一。
+
+    为什么单独立一个类型（而不是让 `_capture_index_for` 返回 `int | str`）：
+    `0` 与 `"0"` 在 `cv2.VideoCapture` 眼里是同一个东西，但对 GenTL 来说
+    "编号"根本不存在 —— 拿一个联合类型到处传，早晚有人把它喂给错的构造函数。
+    类型里写明 `backend`，`_open()` 就只能按它分支。
+    """
+
+    backend: str                  # "opencv" | "gentl"
+    label: str                    # 给错误正文/日志用的人类可读标识
+    index: int | None = None      # opencv：实测过的 capture_index
+    serial: str = ""              # gentl：producer 报的序列号
+    model: str = ""
+
+
+def _gentl_target_for(role: str, identity: str) -> PreviewTarget | None:
+    """这一路是不是 GenTL 相机？是就返回目标，否则 None（交给 OpenCV 那条路）。
+
+    ## 判据只有两个来源，都不猜
+
+    * **角色**：`config/cameras.json` 里 `spec.backend == "gentl"`。这是配置里的
+      事实（`set_role(backend="gentl", serial=...)` 写的），不是推断。
+    * **身份**：形如 `gentl:<serial>`。GUI 的设备表就是这么造 GenTL 设备的
+      身份（`apps/cameras_dialog.py` 的 `_list_all_devices`），所以 Electron
+      原样传下来时能直接认出来。
+
+    ⚠️ 曾经这里一律走 `resolve_camera_arg()`，而它对 gentl 角色**直接抛**
+    RuntimeError（"不能解析成 OpenCV/MSMF 采集索引"，见
+    `camera_registry.py:2503`），外层再把那句包成"确认这台相机插好、没被别的
+    程序占着" —— 用户拿到的是 OpenCV 的排查话术，而他手上的是一台 GenTL 相机。
+    """
+    from sphere_tracker import camera_registry as cr
+
+    role = (role or "").strip()
+    identity = (identity or "").strip()
+
+    if role:
+        spec = None
+        try:
+            spec = cr.load_registry().roles.get(role)
+        except Exception:                                 # noqa: BLE001
+            spec = None
+        if spec is not None and str(spec.backend or "opencv") == "gentl":
+            serial = str(spec.serial or "").strip()
+            if not serial:
+                # 配置坏了（gentl 角色必须有 serial）：说清楚怎么修，
+                # 绝不去猜一台序列号未知的相机。
+                raise PreviewHostError(
+                    f"角色「{role}」是 GenTL 角色，但配置里**没有 serial**"
+                    f"（config/cameras.json 的 backend=gentl 必须配 serial）。\n"
+                    f"  GenTL 相机按序列号打开，没有序列号就无法确定是哪一台 ——"
+                    f"拿枚举序号去猜会开到另一台。\n"
+                    f"下一步：重新绑定一次，让 tools 写入 serial：\n"
+                    f"  python apps/tools/cameras.py pin {role} serial:<序列号>\n"
+                    f"  序列号在 python apps/tools/cameras.py list 的 GenTL 段。")
+            return PreviewTarget(backend="gentl", serial=serial,
+                                 label=f"GenTL serial={serial}",
+                                 model=str(spec.name or ""))
+
+    if identity.lower().startswith("gentl:"):
+        serial = identity.split(":", 1)[1].strip()
+        if serial:
+            return PreviewTarget(backend="gentl", serial=serial,
+                                 label=f"GenTL serial={serial}")
+    return None
+
+
 def _capture_index_for(role: str, identity: str, pnp_index: int) -> int:
     """把「角色名」或「设备身份」解析成**实测过的采集索引**（``capture_index``）。
 
@@ -94,6 +176,10 @@ def _capture_index_for(role: str, identity: str, pnp_index: int) -> int:
     它是全项目唯一一条"角色/身份 → 采集索引"的路（含 ``CaptureIndexNotVerified``
     与 ``capture_index_error_text()`` 的正文）。这里只把它的正文包成
     ``PreviewHostError``，让 Electron 能把它放进常驻错误条。
+
+    ⚠️ **只处理 OpenCV 那一路**（GenTL 在 `_gentl_target_for` 里提前分流）。
+    万一还有 gentl 角色漏进来，`resolve_camera_arg` 会抛 RuntimeError，本函数
+    会把那句原样带出去 —— 但那种情况现在应当不可达（`_resolve_target` 先判）。
     """
     from sphere_tracker import camera_registry as cr
 
@@ -133,18 +219,21 @@ def _capture_index_for(role: str, identity: str, pnp_index: int) -> int:
             f"没能把 {want!r} 解析成相机索引。\n"
             "下一步：先跑 python apps/tools/cameras.py list 看当前设备。"
         )
-
-    if not role:
-        # 只为让日志/错误正文认得是哪一路；解析失败不影响预览。
-        try:
-            for name, spec in cr.load_registry().roles.items():
-                if spec.identity and spec.identity == identity:
-                    role = str(name)
-                    break
-        except Exception:                                 # noqa: BLE001
-            pass
-
     return int(index)
+
+
+def _resolve_target(role: str, identity: str, pnp_index: int) -> PreviewTarget:
+    """预览请求 → 要开的那一路。**先判 GenTL，再走 OpenCV 索引解析。**
+
+    顺序不能反：`resolve_camera_arg()` 对 gentl 角色会抛一句"不能解析成
+    OpenCV/MSMF 采集索引"，把它包成 OpenCV 的排查话术就是本次要修的那个误导。
+    """
+    gentl = _gentl_target_for(role, identity)
+    if gentl is not None:
+        return gentl
+    index = _capture_index_for(role, identity, pnp_index)
+    return PreviewTarget(backend="opencv", index=index,
+                         label=f"采集索引 {index}")
 
 
 def _open(index: int, width: int, height: int):
@@ -163,6 +252,34 @@ def _open(index: int, width: int, height: int):
     return CameraSource(
         index=index, width=width, height=height, backend=INDEX_BACKEND,
         optimize=False, search_budget_s=14.0, first_frame_timeout_s=7.0)
+
+
+def _open_gentl(serial: str, width: int, height: int, fps: float):
+    """按 **serial** 打开一台 GenTL / USB3 Vision 相机（Harvesters + MVS）。
+
+    这里**故意**没有 `index` 参数：GenTL 相机在 cv2 的编号空间里不存在，
+    传一个进去只会让人误以为"可以按号打开"。`HarvesterSource` 内部按 serial
+    精确匹配（0 台 / 多台都抛错，不猜）。
+    """
+    from sphere_tracker.harvester_camera import HarvesterSource
+    return HarvesterSource(serial, width=width, height=height, fps=fps)
+
+
+def _gentl_open_error(serial: str, exc: BaseException) -> str:
+    """GenTL 打不开时的正文：**这是 GenTL 相机**，排查顺序也是 GenTL 的。"""
+    return (
+        f"这台是 **GenTL / USB3 Vision 相机**（Hikrobot 等），按 serial={serial} "
+        f"由 Harvesters + MVS producer 打开 —— 它不属于 OpenCV 的设备编号体系，"
+        f"所以「被别的程序占着摄像头」那套排查不适用。\n"
+        f"  实际错误：{type(exc).__name__}: {exc}\n"
+        f"下一步（按顺序）：\n"
+        f"  ① 换 **USB3** 线 / 换到机身 USB3 口（别经 HUB / 扩展坞），"
+        f"确认相机供电与指示灯；\n"
+        f"  ② 确认 **Hikrobot MVS** 已安装（它提供 USB3 Vision 驱动与 "
+        f"MvProducerU3V.cti）；MVS 客户端里应当能看到 serial={serial}；\n"
+        f"  ③ 跑 python apps/tools/cameras.py check —— 它会按 serial 核对在线状态；\n"
+        f"  ④ 仍失败就跑 python apps/tools/cameras.py list，看 GenTL 段是否列出"
+        f"这台（列出=驱动 OK，查线；列不出=驱动/producer 没就绪）。")
 
 
 def _encode(frame, out_width: int, quality: int):
@@ -212,10 +329,12 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=_watch_stdin, name="stdin-watch",
                          daemon=True).start()
 
-    # 解析采集索引放在**打开相机之前**，且失败也要走协议发 error：
+    # 解析要开哪一路，放在**打开相机之前**，且失败也要走协议发 error：
     # 否则 Electron 只看到进程退出、拿不到一句可读原因。
+    # 这里先判 GenTL（见 `_gentl_target_for`）：gentl 角色走 `resolve_role`
+    # 会得到一句"不能解析成 OpenCV 采集索引"，包成 OpenCV 的话术就是误导。
     try:
-        index = _capture_index_for(args.role, args.identity, args.index)
+        target = _resolve_target(args.role, args.identity, args.index)
     except PreviewHostError as exc:
         emit(type="error", error=str(exc), stage="resolve",
              role=args.role, identity=args.identity, pnp_index=args.index)
@@ -224,44 +343,77 @@ def main(argv: list[str] | None = None) -> int:
         emit(type="error", error=f"{type(exc).__name__}: {exc}", stage="resolve")
         return 7
 
+    #: 协议里带的"这是哪一路"。OpenCV 照旧报 `index`；GenTL **不编造编号**，
+    #: 改报 `serial` + `backend` —— 两个字段都是增量，既有消费方（只读
+    #: ready/frame/error 的 width/height/jpeg/error）不受影响。
+    ident = ({"index": target.index, "backend": "opencv"}
+             if target.backend == "opencv"
+             else {"serial": target.serial, "backend": "gentl",
+                   "model": target.model})
+    # stderr 一行"这次开了哪一路"：stdout 只走协议，所以只能写这里。
+    # 不加它的话 `PreviewTarget.label` 是个没人读的字段，出问题时日志里
+    # 除了错误正文就再没有别的线索。
+    print(f"[preview_host] 打开 {target.label}", file=sys.stderr, flush=True)
+
     src = None
     try:
-        src = _open(index, args.width, args.height)
+        if target.backend == "gentl":
+            src = _open_gentl(target.serial, args.width, args.height, args.fps)
+        else:
+            src = _open(int(target.index), args.width, args.height)
     except BaseException as exc:                          # noqa: BLE001
-        emit(type="error", index=index,
-             error=(f"按采集索引 {index} 打不开相机：{type(exc).__name__}: {exc}\n"
-                    "  （这个号是配置里**实测过的** capture_index，所以"
-                    "更可能是设备被占用 / 被别的程序（Tk 预览、录制任务）"
-                    "打开着，或相机刚拔掉。）\n"
-                    "下一步：先停掉其它预览与录制任务再重试；"
-                    "仍然失败就跑 python apps/tools/cameras.py identify 重新实测。"))
+        if target.backend == "gentl":
+            emit(type="error", stage="open", **ident,
+                 error=_gentl_open_error(target.serial, exc))
+        else:
+            emit(type="error", stage="open", **ident,
+                 error=(f"按采集索引 {target.index} 打不开相机："
+                        f"{type(exc).__name__}: {exc}\n"
+                        "  （这个号是配置里**实测过的** capture_index，所以"
+                        "更可能是设备被占用 / 被别的程序（Tk 预览、录制任务）"
+                        "打开着，或相机刚拔掉。）\n"
+                        "下一步：先停掉其它预览与录制任务再重试；"
+                        "仍然失败就跑 python apps/tools/cameras.py identify 重新实测。"))
         return 3
+
+    def _no_frame_error(stage_text: str) -> str:
+        """读不到画面时的正文 —— **按后端**给排查顺序，不混用两套话术。"""
+        if target.backend == "gentl":
+            return (f"这台 GenTL 相机（serial={target.serial}）{stage_text}，"
+                    f"但读不到画面。\n"
+                    f"  常见原因：USB3 链路带宽/供电不足、线材劣质、"
+                    f"相机在 MVS 里被别的客户端独占，或 PixelFormat 不是 "
+                    f"Bayer/Mono8。\n"
+                    f"下一步：① 换 USB3 线、换到机身 USB3 口（别经 HUB/扩展坞）；"
+                    f"② 关掉 MVS 客户端等可能独占相机的程序；"
+                    f"③ 跑 python apps/tools/cameras.py check 核对 serial 是否在线。")
+        return (f"相机（采集索引 {target.index}）{stage_text}，但读不到画面。\n"
+                "  常见原因：被别的程序独占（另一个预览 / 录制任务），"
+                "或这台相机只支持特定分辨率 / 后端。\n"
+                "下一步：停掉其它占相机的任务再重试；"
+                "仍然不行跑 python apps/tools/cameras.py probe 看哪台真能出图。")
 
     started = time.monotonic()
     try:
         if args.snapshot:
             ok, frame, _ = src.read()
             if not ok or frame is None:
-                emit(type="error", error="no frame", index=index)
+                emit(type="error", stage="read", **ident, error="no frame")
                 return 4
             w, h, b64 = _encode(frame, args.out_width, args.quality)
-            target = Path(args.snapshot)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(base64.b64decode(b64))
-            emit(type="saved", path=str(target), w=w, h=h, index=index)
+            target_path = Path(args.snapshot)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_bytes(base64.b64decode(b64))
+            emit(type="saved", path=str(target_path), w=w, h=h, **ident)
             return 0
 
         ok, frame, _ = src.read()
         if not ok or frame is None:
-            emit(type="error", index=index,
-                 error=(f"相机（采集索引 {index}）已打开，但读不到画面。\n"
-                        "  常见原因：被别的程序独占（另一个预览 / 录制任务），"
-                        "或这台相机只支持特定分辨率 / 后端。\n"
-                        "下一步：停掉其它占相机的任务再重试；"
-                        "仍然不行跑 python apps/tools/cameras.py probe 看哪台真能出图。"))
+            emit(type="error", stage="read", **ident,
+                 error=_no_frame_error("已打开"))
             return 4
         w, h, b64 = _encode(frame, args.out_width, args.quality)
-        emit(type="ready", index=index, width=w, height=h)
+        emit(type="ready", width=w, height=h, **ident)
         emit(type="frame", w=w, h=h, jpeg=b64, seq=0)
 
         period = 1.0 / max(float(args.fps), 1.0)
@@ -274,11 +426,18 @@ def main(argv: list[str] | None = None) -> int:
             t0 = time.monotonic()
             ok, frame, _ = src.read()
             if not ok or frame is None:
-                emit(type="error", index=index,
-                     error=(f"相机（采集索引 {index}）中途读不到画面："
-                            "设备被占用 / USB 被拔 / 供电掉了。\n"
-                            "下一步：检查线缆与端口，再点「开始预览」重试；"
-                            "经常发生就跑 python apps/tools/cameras.py check。"))
+                if target.backend == "gentl":
+                    extra = (f"相机（serial={target.serial}）中途读不到画面："
+                             "USB3 被拔 / 供电掉了 / 相机被 MVS 等客户端抢走。\n"
+                             "下一步：检查 USB3 线与供电、关掉 MVS 客户端，"
+                             "再点「开始预览」重试；"
+                             "经常发生就跑 python apps/tools/cameras.py check。")
+                else:
+                    extra = (f"相机（采集索引 {target.index}）中途读不到画面："
+                             "设备被占用 / USB 被拔 / 供电掉了。\n"
+                             "下一步：检查线缆与端口，再点「开始预览」重试；"
+                             "经常发生就跑 python apps/tools/cameras.py check。")
+                emit(type="error", stage="read", **ident, error=extra)
                 return 5
             w, h, b64 = _encode(frame, args.out_width, args.quality)
             seq += 1
@@ -289,7 +448,8 @@ def main(argv: list[str] | None = None) -> int:
     except (BrokenPipeError, KeyboardInterrupt):
         return 0
     except BaseException as exc:                          # noqa: BLE001
-        emit(type="error", error=f"{type(exc).__name__}: {exc}")
+        emit(type="error", stage="read", **ident,
+             error=f"{type(exc).__name__}: {exc}")
         return 6
     finally:
         try:

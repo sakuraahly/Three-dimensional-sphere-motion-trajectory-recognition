@@ -1065,6 +1065,7 @@ def open_camera_source(
     optimize: bool = False,
     first_frame_timeout_s: float = 3.0,
     capture_api: str = "auto",
+    exposure_us: float = 0.0,
 ) -> VideoSource:
     """按 `capture_api` 打开相机：MF（按 symlink）、GenTL（按 serial）或 OpenCV（按编号）。
 
@@ -1080,9 +1081,12 @@ def open_camera_source(
             f"capture_api 只能是 auto/mf/opencv/gentl，收到 {capture_api!r}")
     if api in ("auto", "gentl") and str(serial or "").strip():
         from .harvester_camera import HarvesterSource  # 惰性：不用 GenTL 不加载 SDK
+        # 2026-11-29：这里以前**丢掉 exposure_us** —— 于是
+        # `open_camera_source(capture_api="gentl", exposure_us=100)` 静默无效。
+        # `HarvesterSource` 本来就支持它（harvester_camera.py:490），只是没传。
         return HarvesterSource(
             str(serial).strip(), width=width, height=height, fps=fps,
-            cti_path=cti_path)
+            exposure_us=float(exposure_us or 0.0), cti_path=cti_path)
     if api == "gentl":
         raise RuntimeError(
             "capture_api=gentl 需要相机 serial；显式数字编号没有 GenTL 身份。"

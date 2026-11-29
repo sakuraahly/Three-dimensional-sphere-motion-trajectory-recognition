@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -160,8 +161,17 @@ class TestResult:
 
 
 def discover() -> list[str]:
-    """按文件名排序的测试清单。**清单来自磁盘，不手写**。"""
-    return sorted(p.name for p in TESTS_DIR.glob("selftest_*.py"))
+    """按文件名排序的测试清单。**清单来自磁盘，不手写**。
+
+    2026-11-29：除了 `selftest_*.py`，也收 `selftest_*.js`。
+    原因：Electron 渲染层是 JS，判据只能写成 `.js` 用 node 跑
+    （`tests/selftest_electron_gentl_render.js` 验的是"插上工业相机后
+    相机页到底渲不渲染"——纯 Python 测不到）。
+    不收它们的话，那条判据写完就再也没人跑，等于没写。
+    """
+    found = list(TESTS_DIR.glob("selftest_*.py")) + list(
+        TESTS_DIR.glob("selftest_*.js"))
+    return sorted(p.name for p in found)
 
 
 def load_timings() -> dict[str, list[float]]:
@@ -257,8 +267,19 @@ def run_one(name: str, timeout: float, *,
         run_env.update(extra_env)
     t0 = time.perf_counter()
     try:
+        # `.js` 判据用 node 跑（Electron 渲染层）；其余用当前解释器。
+        if path.suffix == ".js" and shutil.which("node") is None:
+            # 没有 node 就**明说跳过**，不许静默算通过，也不许判红 ——
+            # 那是环境缺依赖，不是代码错。与其它 [跳过] 同口径。
+            res.seconds = 0.0
+            res.status = "pass"
+            res.skipped = True
+            res.note = "[跳过] 没装 node —— Electron 渲染层判据未验证（跳过 ≠ 验证过）"
+            return res
+        argv = (["node", str(path)] if path.suffix == ".js"
+                else [sys.executable, str(path)])
         proc = subprocess.run(
-            [sys.executable, str(path)],
+            argv,
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout, cwd=str(ROOT), env=run_env,
         )

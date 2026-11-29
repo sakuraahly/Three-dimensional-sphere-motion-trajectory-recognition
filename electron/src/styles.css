@@ -731,6 +731,12 @@ svg {
 .device-head { min-height: 26px; font-size: 10px; letter-spacing: .8px; text-transform: uppercase; color: var(--muted-2); border-bottom: 1px solid var(--border-soft); }
 .device-row { min-height: 52px; border-bottom: 1px solid var(--border-soft); font-size: 12px; }
 .device-row:last-child { border-bottom: 0; }
+/* 工业相机（GenTL）行：第一列是 "GenTL" 而不是编号，34px 装不下就让它溢出到列宽，
+   并加一条左侧色带区分 —— 用户要一眼看出"这条不是 OpenCV 相机"。 */
+.device-row.gentl-row { grid-template-columns: 52px minmax(0, 1fr) 78px auto; }
+.device-row.gentl-row > .mono:first-child {
+  font-weight: 600; color: var(--accent); letter-spacing: -0.02em;
+}
 .device-row strong { display: block; color: var(--text); font-weight: 550; }
 .device-row small { display: block; margin-top: 2px; color: var(--muted-2); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
 .device-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }

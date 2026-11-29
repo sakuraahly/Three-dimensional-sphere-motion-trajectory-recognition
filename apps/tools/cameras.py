@@ -99,6 +99,67 @@ def positive_seconds(text: str) -> float:
 
 
 # --------------------------------------------------------------------------- #
+# GenTL / Hikrobot 段：`list` 的文本模式与 `--json` 共用的**唯一**枚举口
+# --------------------------------------------------------------------------- #
+#: `available=false` 时必须能照着做的那几步。缺一条用户就卡在"然后呢"——
+#: 这三件事（Python 依赖 / MVS 驱动包 / producer 路径）是本机实测过的全部关卡。
+_GENTL_NEXT_STEPS = (
+    "  下一步（缺哪步补哪步，按顺序）：\n"
+    "    ① 装 Python 侧依赖：python -m pip install harvesters\n"
+    "    ② 装 Hikrobot MVS —— 它提供 USB3 Vision 驱动与 GenTL producer "
+    "MvProducerU3V.cti\n"
+    "    ③ MVS 装在非默认路径时用环境变量指过去：\n"
+    "       set MVS_GENTL_CTI=C:\\Program Files (x86)\\Common Files\\MVS\\Runtime"
+    "\\Win64_x64\\MvProducerU3V.cti\n"
+    "  装好后自检：python apps/tools/cameras.py list（GenTL 段应列出相机）\n"
+    "  注意：GenTL 相机不属于 Windows 的 Camera 设备类，所以它**不会**出现在"
+    "上面的 devices 里。"
+)
+
+
+def _gentl_section() -> tuple[dict, str]:
+    """枚举 GenTL 相机，返回 ``(给 JSON 的段, 文本模式要打的那行说明)``。
+
+    ## 为什么是**并列**的一段，而不是并进 `devices`
+
+    `devices` 的语义是 **PnP 设备**：`order` 是 PnP 枚举位次，而 `capture_index`
+    只在那套编号空间里成立。GenTL 相机按 serial 由 Harvesters 打开，它连
+    Windows 的 Camera 设备类都不属于 —— 混进 `devices` 会让"这个号到底能不能
+    喂给 `cv2.VideoCapture`"这个问题失去答案，而这正是本项目最贵的一类 bug
+    （见 `camera_registry.py` 模块 docstring 的语义表）。
+
+    ## `available` 的判据
+
+    「后端能不能跑」（依赖齐 + producer 能加载），**不是**「有没有插相机」：
+    装了 MVS 但没插相机时 `available=true`、`devices=[]` —— 这时该查线，
+    而不是去装驱动。两者混为一谈会让人反复重装已经装好的东西。
+
+    第二个返回值只服务文本模式：旧行为是**只对**"缺 harvesters / 缺 GenTL
+    producer"这类环境错误多说一行，别的异常不回显。这里保持原样（文本输出
+    不变），而 JSON 的 `error` 一律带可执行的下一步。
+    """
+    try:
+        from sphere_tracker.harvester_camera import list_devices as _gentl_list
+        found = _gentl_list()
+    except Exception as exc:                                  # noqa: BLE001
+        first = _first_line(exc)
+        note = ""
+        if "Harvesters" in str(exc) or "GenTL" in str(exc):
+            note = f"\nGenTL 相机：不可用（{first}）"
+        return ({"available": False,
+                 "error": f"{first}\n{_GENTL_NEXT_STEPS}",
+                 "devices": []}, note)
+    return ({"available": True,
+             "error": "",
+             "devices": [{"serial": d.serial,
+                          "model": d.model,
+                          "display_name": d.display_name,
+                          "tl_type": d.tl_type,
+                          "cti_path": d.cti_path}
+                         for d in found]}, "")
+
+
+# --------------------------------------------------------------------------- #
 # list
 # --------------------------------------------------------------------------- #
 def cmd_list(args) -> int:
@@ -116,10 +177,14 @@ def cmd_list(args) -> int:
             probes[i] = cr.probe_index_with_fallback(i)
 
     if args.json:
+        # `gentl` 是**并列**的一段（不是塞进 devices）：消费端按 `available`
+        # 判断后端就绪、按 `devices[].serial` 绑定角色。见 `_gentl_section()`。
+        gentl_section, _note = _gentl_section()
         payload = {
             "platform": cr.current_platform(),
             "devices": [asdict(d) for d in devices],
             "probes": {str(k): asdict(v) for k, v in probes.items()},
+            "gentl": gentl_section,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -132,19 +197,19 @@ def cmd_list(args) -> int:
     print(cr.format_device_table(devices, probes, settings=reg.settings, reg=reg))
     # Hikrobot / USB3 Vision 不经过 PnP 的 Camera 类，也不该混进上面的
     # `#N`（那是 OpenCV/MSMF 的语义）。单独列出 serial；不自动绑定。
-    try:
-        from sphere_tracker.harvester_camera import list_devices as _gentl_list
-        gentl = _gentl_list()
-    except Exception as exc:                                  # noqa: BLE001
-        gentl = []
-        if "Harvesters" in str(exc) or "GenTL" in str(exc):
-            print(f"\nGenTL 相机：不可用（{_first_line(exc)}）")
+    # 文本模式与 `--json` 走**同一个** `_gentl_section()`：两份枚举迟早漂移，
+    # 而"文本看得见、JSON 看不见"正是本次要修的那个缺陷。
+    _gentl_json, gentl_note = _gentl_section()
+    if gentl_note:
+        print(gentl_note)
+    gentl = _gentl_json["devices"]
     if gentl:
         print("\nGenTL / Hikrobot 相机（按 serial 绑定，不使用 #N）：")
         for i, d in enumerate(gentl, 1):
-            print(f"  [{i}] {d.model or d.display_name or 'Hikrobot'}"
-                  f"  serial={d.serial or '-'}  tl={d.tl_type or '-'}")
-        print("  绑定：在 GUI「相机设备」里选中后点「设为左/右」。")
+            print(f"  [{i}] {d['model'] or d['display_name'] or 'Hikrobot'}"
+                  f"  serial={d['serial'] or '-'}  tl={d['tl_type'] or '-'}")
+        print("  绑定：在 GUI「相机设备」里选中后点「设为左/右」；"
+              "或命令行 cameras.py pin left serial:<serial>")
     virtuals = [d for d in devices if cr.is_virtual(d.name, reg.settings)]
     if virtuals:
         # 虚拟摄像头**必须单独点名**：它们不是物理设备，绑上去等于绑了一个
@@ -1093,6 +1158,9 @@ def cmd_modes(args) -> int:
     names = {d.order: d.name for d in devices}
     reg = cr.load_registry()
     errors: list[str] = []
+    # 「不适用」与「错误」是两件事，必须分两个列表（以前都塞进 errors，
+    # 于是 gentl 角色既打印 `[错误] …` 又 `return 0` —— 自相矛盾）。
+    notes: list[str] = []
     targets: list[dict] = []
     seen: set[int] = set()
 
@@ -1122,9 +1190,12 @@ def cmd_modes(args) -> int:
                 errors.append(f"角色 {role} 不在 config/cameras.json 里")
                 continue
             if spec.backend == "gentl":
-                errors.append(
-                    f"{role}：GenTL 相机自动使用自身最高分辨率/帧率，"
-                    "不需要 --indices/modes 逐档探测")
+                # **不适用 ≠ 错误**：GenTL 相机不接受 OpenCV 的分辨率/帧率档，
+                # 它读自身的 *Max 自由跑。放进 errors 再 return 0 就是自相矛盾
+                # （说错了却报成功）；放进 errors 也进 --json 会被界面当真错误处理。
+                notes.append(
+                    f"{role}：GenTL 相机自动使用自身最高分辨率/帧率"
+                    "（不需要 --indices/modes 逐档探测）")
                 continue
             try:
                 got = cr.resolve_role(role, reg=reg, devices=devices, interactive=False)
@@ -1140,9 +1211,14 @@ def cmd_modes(args) -> int:
     if not targets:
         for e in errors:
             print(f"[错误] {e}")
-        payload = {"backend": args.backend, "roles": [], "errors": errors}
+        for note in notes:
+            print(f"[不适用] {note}")
+        payload = {"backend": args.backend, "roles": [], "errors": errors,
+                   "notes": notes}
         if args.json:
             print(json.dumps(payload, ensure_ascii=False))
+        # 退出码 0：gentl 的「不适用」不是错误（其余 errors 的退出码本次不动，
+        # 保持既有行为 —— 见交接说明，免得改变 GUI 任务的成功/失败判定）。
         return 0
 
     try:
@@ -1202,11 +1278,16 @@ def cmd_modes(args) -> int:
             "best": asdict(best) if best is not None else None,
         })
 
-    payload = {"backend": args.backend, "roles": roles_payload, "errors": errors}
+    payload = {"backend": args.backend, "roles": roles_payload, "errors": errors,
+               "notes": notes}
     if args.json:
         # 必须是**最后一行**：TaskRunner 只保留 tail，界面按最后一行 JSON 解析。
         print(json.dumps(payload, ensure_ascii=False))
     else:
+        if notes:
+            # 「不适用」单独报：它不是错误，也不影响退出码。
+            for note in notes:
+                print(f"[不适用] {note}")
         if errors:
             print("提示：")
             for e in errors:
@@ -1236,14 +1317,58 @@ def cmd_autobind(args) -> int:
       用画面指纹匹配；分不清就不写，绝不猜；
     - `--no-opencv`：只做角色串行绑定，不扫索引；
     - `--dry-run`：照常探测，但不写 `config/cameras.json`。
+
+    ## GenTL 角色**一律跳过**（2026-11-29）
+
+    本命令的产物是一个 `RoleSpec(identity/port/index, capture_index=…)` ——
+    也就是**纯 OpenCV 角色**。如果某个角色已经是 `backend="gentl"`（按 serial
+    打开），拿这份产物去覆盖它等于把一台 GenTL 相机**静默改回 OpenCV 编号**：
+    serial 被抹掉、`identity` 被填成一个跟它无关的 UVC 设备 —— 这是数据损坏，
+    而且下次启动会开到另一台相机（或者直接打不开）。
+
+    所以：
+      · 两路都是 gentl → 什么都不用做，直接说明并返回 0（serial 已经固定，
+        不存在"哪台是左"的歧义）；
+      · 一路是 gentl → **只处理另一路**，并在开头说清跳过了哪一路。
     """
     devices = cr.list_devices()
     reg = cr.load_registry()
     settings = reg.settings
+
+    # ---- 0. GenTL 角色：不许被自动绑定覆盖 ----
+    gentl_roles = [r for r in ("left", "right")
+                   if (reg.roles.get(r) is not None
+                       and reg.roles[r].backend == "gentl")]
+    opencv_roles = [r for r in ("left", "right") if r not in gentl_roles]
+    if len(gentl_roles) == 2:
+        fixed = "；".join(f"{r} serial={reg.roles[r].serial or '(缺失)'}"
+                         for r in gentl_roles)
+        msg = (f"两台都是 GenTL 相机，不需要自动绑定，serial 已经固定（{fixed}）。"
+               "GenTL 按 serial 打开，不存在「哪台在哪个 OpenCV 编号」的问题。")
+        print(msg)
+        for r in gentl_roles:
+            print(f"  {r}: backend=gentl serial={reg.roles[r].serial or '(缺失)'}")
+        print("  自检：python apps/tools/cameras.py check")
+        if args.json:
+            print(json.dumps({"ok": True, "gentl": True,
+                              "roles": {r: {"backend": "gentl",
+                                            "serial": reg.roles[r].serial}
+                                        for r in gentl_roles}},
+                             ensure_ascii=False))
+        return 0
+    if gentl_roles:
+        skipped = gentl_roles[0]
+        print(f"{skipped} 是 GenTL 角色，自动绑定只处理 OpenCV 相机，已跳过那一部"
+              f"（serial={reg.roles[skipped].serial or '(缺失)'} 保持不变）。")
+    need = len(opencv_roles)                       # 两路都 OpenCV 时 = 2
+
     raw = ab.external_candidates(devices, settings=settings)
-    if len(raw) != 2:
-        msg = (f"需要恰好 2 台外接相机，当前 {len(raw)} 台："
+    if len(raw) != need:
+        msg = (f"需要恰好 {need} 台外接 OpenCV 相机，当前 {len(raw)} 台："
                + "；".join(f"#{d.order} {d.name or '(无名字)'}" for d in raw))
+        if gentl_roles:
+            msg += (f"（{gentl_roles[0]} 是 GenTL 角色，已跳过；"
+                    f"另一路需要 1 台 OpenCV 相机）")
         print(f"[错误] {msg}")
         if args.json:
             print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
@@ -1264,23 +1389,29 @@ def cmd_autobind(args) -> int:
     right_serial = (str(args.right_serial or "").strip()
                     or str(reg.roles.get("right").serial
                            if reg.roles.get("right") else ""))
-    try:
-        left, right = ab.choose_roles(
-            candidates, left_serial=left_serial, right_serial=right_serial)
-    except ab.AutobindError as exc:
-        print(f"[错误] {exc}")
-        if args.json:
-            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-        return 2
-    print(f"[角色] left={left.label}；right={right.label}")
+    if gentl_roles:
+        # 只有一路待绑：**没有"选谁"的余地** —— 就是这一台，绑到唯一那个
+        # OpenCV 角色上。这里仍然要求"恰好 1 台"，多一台就不猜。
+        pairs: dict[str, ab.RoleCandidate] = {opencv_roles[0]: candidates[0]}
+    else:
+        try:
+            left, right = ab.choose_roles(
+                candidates, left_serial=left_serial, right_serial=right_serial)
+        except ab.AutobindError as exc:
+            print(f"[错误] {exc}")
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return 2
+        pairs = {"left": left, "right": right}
+    print("[角色] " + "；".join(f"{r}={c.label}" for r, c in pairs.items()))
 
     captures: dict[str, tuple[int, float]] = {}
     refs: dict[str, fp.Fingerprint] = {}
-    scores: dict[str, dict[str, float]] = {"left": {}, "right": {}}
+    scores: dict[str, dict[str, float]] = {r: {} for r in pairs}
     errors: list[str] = []
     if not args.no_opencv:
         from sphere_tracker.mf_camera import MFCameraSource
-        for role, cand in (("left", left), ("right", right)):
+        for role, cand in pairs.items():
             src = None
             try:
                 print(f"[MF] 取 {role} 参考帧：{cand.device.identity}", flush=True)
@@ -1298,7 +1429,7 @@ def cmd_autobind(args) -> int:
                 if src is not None:
                     src.release()
 
-        if len(refs) == 2:
+        if len(refs) == len(pairs):
             for idx in range(int(args.max_index) + 1):
                 src = None
                 print(f"[OpenCV] 扫 #索引 {idx}…", flush=True)
@@ -1312,7 +1443,7 @@ def cmd_autobind(args) -> int:
                         print("        无帧")
                         continue
                     one = fp.make_fingerprint(frame)
-                    for role in ("left", "right"):
+                    for role in pairs:
                         score = fp.similarity(one, refs[role])
                         scores[role][str(idx)] = score
                         print(f"        {role}={score:.3f}")
@@ -1328,32 +1459,42 @@ def cmd_autobind(args) -> int:
                     if src is not None:
                         src.release()
         else:
-            errors.append("MF 参考帧不足两路，跳过 OpenCV 索引扫描")
+            errors.append(f"MF 参考帧不足 {len(pairs)} 路，跳过 OpenCV 索引扫描")
 
     if len(captures) == 2 and captures["left"][0] == captures["right"][0]:
         errors.append("left/right 指纹落到同一个 OpenCV 索引，拒绝写入")
         captures.clear()
 
-    if not args.no_opencv and len(captures) != 2:
-        errors.append("OpenCV 索引没有同时匹配到 left/right；保留原值/不猜")
+    if not args.no_opencv and len(captures) != len(pairs):
+        errors.append(f"OpenCV 索引没有同时匹配到 {'/'.join(pairs)}；保留原值/不猜")
+
+    def _side(role: str) -> dict:
+        """一路的摘要。**没参与本次绑定的一律不带**（免得被当成刚写过的）。"""
+        if role in gentl_roles:
+            spec = reg.roles[role]
+            return {"backend": "gentl", "serial": spec.serial,
+                    "name": spec.name, "capture_index": None,
+                    "skipped": "gentl"}
+        cand = pairs[role]
+        return {"identity": cand.device.identity, "port": cand.device.port,
+                "name": cand.device.name, "index": cand.device.order,
+                "serial": cand.serial, "parent": cand.parent,
+                "capture_index": captures.get(role, (None, 0.0))[0]}
 
     payload = {
-        "ok": len(captures) == 2 or args.no_opencv,
-        "left": {"identity": left.device.identity, "port": left.device.port,
-                 "name": left.device.name, "index": left.device.order,
-                 "serial": left.serial, "parent": left.parent,
-                 "capture_index": captures.get("left", (None, 0.0))[0]},
-        "right": {"identity": right.device.identity, "port": right.device.port,
-                  "name": right.device.name, "index": right.device.order,
-                  "serial": right.serial, "parent": right.parent,
-                  "capture_index": captures.get("right", (None, 0.0))[0]},
+        "ok": len(captures) == len(pairs) or args.no_opencv,
+        "left": _side("left"),
+        "right": _side("right"),
         "scores": scores,
         "errors": errors,
         "dry_run": bool(args.dry_run),
+        "skipped": list(gentl_roles),
     }
 
     if not args.dry_run:
-        for role, cand in (("left", left), ("right", right)):
+        # ⚠️ 只写 `pairs` 里的角色。直接用 `for role in ("left","right")` 会
+        # 把跳过的 GenTL 角色覆盖成 OpenCV（serial 被抹、identity 被填成别台）。
+        for role, cand in pairs.items():
             old = reg.roles.get(role)
             cap = captures.get(role, (None, 0.0))[0]
             reg.roles[role] = cr.RoleSpec(
@@ -1366,13 +1507,14 @@ def cmd_autobind(args) -> int:
                 location=(old.location if old is not None else ""),
                 serial=cand.serial,
             )
-        if left.serial:
-            reg.settings["autobind_left_serial"] = left.serial
-        if right.serial:
-            reg.settings["autobind_right_serial"] = right.serial
+        for role, cand in pairs.items():
+            if cand.serial:
+                reg.settings[f"autobind_{role}_serial"] = cand.serial
         path = cr.save_registry(reg)
         payload["written"] = str(path)
         print(f"[写入] {path}")
+        if gentl_roles:
+            print(f"  未改动：{'、'.join(gentl_roles)}（GenTL 角色，按 serial 打开）")
     else:
         print("[dry-run] 不写 config/cameras.json")
 
@@ -1793,6 +1935,12 @@ def _resolve_device_value(
 _VALUE_HINT = ("取值要写成 索引(0) / port:xxx / id:xxx / name:xxx / "
                "capture-index:N（实测的采集索引，只对已有角色）")
 
+#: `pin` 专用的取值提示：`serial:` **只有 pin 支持**（ignore/unignore 记的是
+#: PnP 设备，而 GenTL 相机压根不在 PnP 列表里，标「无关」对它没有意义）。
+#: 两条提示分开，是为了不让 `ignore` 的报错教用户写一个它不认的写法。
+_PIN_VALUE_HINT = (_VALUE_HINT + " / serial:DB0448677"
+                   "（GenTL/Hikrobot 相机按序列号绑定，没有 OpenCV 编号）")
+
 # `pin <角色> capture-index:N` 的写法（大小写不敏感；下划线/连字符都收）。
 #
 # 为什么需要它：`capture_index`（OpenCV/MSMF 真正的采集编号）**只能实测得到**，
@@ -1812,11 +1960,128 @@ def _split_capture_index(value: str) -> int | None:
     return None
 
 
+#: `pin <角色> serial:DB0448677` 的写法（大小写不敏感）。
+#:
+#: 为什么必须单独一条前缀，而不是让 `_resolve_device_value()` 多认一种：
+#: GenTL 相机不在 PnP 的 `devices` 里（它不属于 Windows Camera 设备类），
+#: 所以那条按 `DeviceEntry` 匹配的路**原理上**永远匹配不到它 —— 落到
+#: `(None, None)` 之后 `cmd_pin` 只会打印"没有匹配"，用户拿到的下一步还是
+#: OpenCV 那一套，而他手里根本没有 OpenCV 编号。这条前缀直接走
+#: `cr.set_role(backend="gentl", serial=...)`，把两套编号彻底分开。
+_SERIAL_PREFIX = "serial:"
+
+
+def _split_serial(value: str) -> str | None:
+    """`serial:DB0448677` -> "DB0448677"；不是这种写法 -> None（空值也算 None）。"""
+    low = (value or "").strip().lower()
+    if not low.startswith(_SERIAL_PREFIX):
+        return None
+    return (value or "").split(":", 1)[1].strip() or None
+
+
+def _gentl_by_serial(serial: str):
+    """按 serial 在当前 GenTL 枚举里找一台；**找不到/枚举失败都返回 None**。
+
+    找不到时调用方要报错，所以这里不抛 —— 但枚举失败的原因要能说清楚：
+    返回的 `None` 与"枚举到 0 台"在下游是两件不同的事（前者该装驱动，后者
+    该查线），所以调用方另外调 `_gentl_section()` 取 `error` 正文。
+    """
+    try:
+        from sphere_tracker.harvester_camera import list_devices as _gentl_list
+        found = _gentl_list()
+    except Exception:                                         # noqa: BLE001
+        return None
+    want = str(serial or "").strip().casefold()
+    if not want:
+        return None
+    return next((d for d in found
+                 if str(d.serial or "").strip().casefold() == want), None)
+
+
+def _gentl_serial_list() -> list[str]:
+    """当前枚举到的 serial 列表（报错时列给用户，0 台也要列成空表而不是省略）。"""
+    try:
+        from sphere_tracker.harvester_camera import list_devices as _gentl_list
+        return [str(d.serial or "").strip() for d in _gentl_list()
+                if str(d.serial or "").strip()]
+    except Exception:                                         # noqa: BLE001
+        return []
+
+
+def _pin_gentl(role: str, serial: str) -> int:
+    """`pin <角色> serial:<S>`：把角色绑成 GenTL 角色（按 serial，不碰 OpenCV 编号）。
+
+    ## 为什么"找不到该 serial"必须**硬报错**
+
+    静默回落到 opencv 是这个工具最贵的一类缺陷：用户以为绑好了，启动时
+    `resolve_role` 拿一个 OpenCV 编号去开 GenTL 相机（根本开不出来），而
+    报错正文会把他引向"查占用/换后端"——与真实原因（serial 打错/相机没插）无关。
+    所以这里**先确认设备存在**，不存在就列出当前枚举到的 serial（空表也要说
+    "一台都没枚举到"，那指向驱动/线缆，而不是打字）。
+    """
+    dev = _gentl_by_serial(serial)
+    if dev is None:
+        listed = _gentl_serial_list()
+        known = "、".join(listed) if listed else "（一台都没枚举到）"
+        section, _note = _gentl_section()
+        print(f"[错误] 没有 serial={serial} 的 GenTL 相机。\n"
+              f"  当前枚举到的 GenTL serial：{known}")
+        if not section["available"]:
+            print(f"  GenTL 后端本身没就绪：\n{section['error']}")
+        else:
+            print("  下一步：① 用 `python apps/tools/cameras.py list` 核对 serial"
+                  "（字母大小写不敏感，但没有前缀）；\n"
+                  "          ② 确认相机已插在 USB3 口、MVS 里能看到它；\n"
+                  "          ③ 不要用 capture-index / 数字去绑 GenTL 相机 —— "
+                  "它没有 OpenCV 编号。")
+        return 1
+
+    model = str(dev.model or dev.display_name or "").strip() or serial
+    reg = cr.load_registry()
+    try:
+        # `verified=True`：serial 是**读出来的**事实（producer 报的），
+        # 不是用户手填的推测 —— 与 OpenCV 那条"没目视确认过就别写 verified"
+        # 的口径不冲突。
+        cr.set_role(reg, role, backend="gentl", serial=serial,
+                    name=model, verified=True)
+    except ValueError as exc:
+        print(f"[错误] 不能把 {role} 绑成 GenTL 角色：{exc}")
+        return 2
+    try:
+        path = cr.save_registry(reg)
+    except OSError as exc:
+        print(f"[错误] 写配置失败：{exc}")
+        return 1
+
+    print(f"[{role}] <- GenTL serial={serial}（{model}）  已写入 {path}")
+    print("  按 serial 打开：GenTL 相机不用 OpenCV 编号，所以 capture_index 为空是正常的；")
+    print("  换 USB 口 / 换机器都不会漂（serial 不编在端口里）。")
+    print(f"  自检：python apps/tools/cameras.py check"
+          f"（应显示「{role}」GenTL serial={serial} 在线）")
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # pin
 # --------------------------------------------------------------------------- #
 def cmd_pin(args) -> int:
     role, value = args.role, args.value
+
+    # ---- `pin <角色> serial:S`：绑定 GenTL 相机（按 serial，不进 OpenCV 编号空间）----
+    #
+    # 放在 `capture-index` 之后、`list_devices()` 之前：它也不需要 PnP 枚举，
+    # 而且**绝不能**走到下面那条按 `DeviceEntry` 匹配的路 —— 那条路找不到
+    # GenTL 设备（它不在 PnP 里），会把"serial 打错"变成"没有匹配"的 OpenCV 文案。
+    serial = _split_serial(value)
+    if serial:
+        return _pin_gentl(role, serial)
+    if (value or "").strip().lower().startswith(_SERIAL_PREFIX):
+        # `serial:` 后面是空的：说清楚要写什么，别让它掉到下面变成"没有匹配"。
+        print(f"serial: 后面要写相机的序列号，例如 serial:DB0448677"
+              f"（收到 {value!r}）。\n"
+              f"  序列号怎么找：python apps/tools/cameras.py list"
+              f"（GenTL 段的 serial=…），或 MVS 客户端里看。")
+        return 1
 
     # ---- `pin <角色> capture-index:N`：只改采集索引，**不碰**身份/位次/无关清单 ----
     #
@@ -1852,7 +2117,7 @@ def cmd_pin(args) -> int:
     entry, index = _resolve_device_value(value, devices)
 
     if index is None:
-        print(f"没有匹配 {value} 的相机。\n{_VALUE_HINT}")
+        print(f"没有匹配 {value} 的相机。\n{_PIN_VALUE_HINT}")
         if devices:
             print(f"检测到的相机：\n{cr.format_device_table(devices)}")
         return 1
@@ -2450,13 +2715,28 @@ def cmd_doctor(args) -> int:
     devices = cr.list_devices()
     want_w, want_h = (args.width, args.height)
 
+    # GenTL 角色**不会**出现在 PnP 枚举里（那是 OpenCV/MSMF 的编号空间），
+    # 所以"枚举到 0 台"根本不等于"没插相机"：只接工业相机的机器上，
+    # `devices` 恰好永远是空的。以前这里直接 return 1（归因错误），
+    # 只有工业相机时整条命令在当前这一行就被判死。
+    gentl_roles = [role for role in ("left", "right")
+                   if reg.roles.get(role) is not None
+                   and reg.roles[role].backend == "gentl"]
+    gentl_pair = len(gentl_roles) == 2
+    mixed = 0 < len(gentl_roles) < 2
+
     print("=" * 68)
     print("相机体检（真开相机；只报告，不改配置）")
     print("=" * 68)
     print(f"目标采集档：{want_w}x{want_h}（来自 video_profiles.DEFAULT）")
-    if not devices:
-        print("枚举不到任何相机设备（非 Windows / 注册表不可读 / 真的没插）。")
+    if not devices and not gentl_roles:
+        print("枚举不到任何相机设备（非 Windows / 注册表不可读 / 真的没插），")
+        print("配置里也没有任何 GenTL 角色（config/cameras.json 的 backend=gentl）。")
+        print("→ 插好相机后重跑本命令；工业相机要先在「相机设备」里按 serial 绑定。")
         return 1
+    if not devices:
+        print("OpenCV/PnP 枚举到 0 台 —— 但配置里有 GenTL 角色，下面按 serial 检查。")
+        print("（GenTL 设备本来就不在 PnP 表里；别把这一行读成「没插相机」。）")
 
     exe = Path(sys.executable)
     print(f"\nPython：{exe}")
@@ -2486,6 +2766,10 @@ def cmd_doctor(args) -> int:
     # ---- ② 角色解析（不开相机）----
     print("\n② 角色解析：")
     resolved: dict[str, int | None] = {}
+    #: GenTL 角色**不走** `resolve_role`（它在 camera_registry.py 里对
+    #: backend=gentl **直接抛 RuntimeError**，那条消息是给"想把它当 OpenCV
+    #: 编号用"的人看的，不是故障），而是走 `role_health` 按 serial 查在线。
+    gentl_state: dict[str, bool] = {}
     fail = False
     for role in ("left", "right"):
         spec = reg.roles.get(role)
@@ -2493,6 +2777,24 @@ def cmd_doctor(args) -> int:
             print(f"    「{role}」：配置里没有这个角色 → 先跑 identify")
             resolved[role] = None
             fail = True
+            continue
+        if spec.backend == "gentl":
+            # ⚠ 这里**必须**先分流：GenTL 相机没有 OpenCV 采集索引，
+            # `resolve_role()` 会抛「不能解析成 OpenCV/MSMF 采集索引」，
+            # 然后被下面的 `except RuntimeError` 套上 `describe_moved_device()`
+            # 那套"换 USB 口了"的 PnP 文案 —— 工业相机就此被报成"解析失败"。
+            resolved[role] = None
+            h = cr.role_health(role, reg=reg, devices=devices)
+            gentl_state[role] = h.status == "ok"
+            if h.status == "ok":
+                print(f"    [一致] {role} GenTL serial={spec.serial}  在线"
+                      f"（{h.current_name or spec.name or '按 serial 打开'}）")
+            else:
+                fail = True
+                print(f"    [危险] {role} GenTL serial={spec.serial or '(空)'} "
+                      f"{h.detail or '不在线'}")
+                print("        GenTL 不走 OpenCV 编号：查 MVS 驱动/USB3 线/供电，"
+                      "再跑 `python apps/tools/cameras.py check`。")
             continue
         try:
             r = cr.resolve_role(role, reg, devices, interactive=False)
@@ -2517,6 +2819,14 @@ def cmd_doctor(args) -> int:
             for line in cr.describe_moved_device(spec, devices, role).splitlines():
                 print(line)
 
+    # GenTL 通路的"双路同时取帧"要真开两台工业相机 —— 那不属于本命令
+    # 已实现的 OpenCV 实测路径。**明确说"跳过 ≠ 验证过"**，不许让结论
+    # 读起来像"已经验过双路了"。
+    if mixed:
+        print("\n⚠ left/right 只有一路是 GenTL、另一路仍是 OpenCV —— 双目要求")
+        print("  两路走**同一套**采集通路（混用会被 pair_source 明确拒绝）。")
+        print("  先用「相机设备」把另一路也绑成 gentl（或两路都改回 OpenCV）。")
+
     # ---- ③ 每台实测：**在唯一可信的后端上**真能出图吗 ----
     #
     # ⚠️ 2026-10-18 修：原来用 `pick_backend_for_device()` 给每个索引单独挑后端 ——
@@ -2527,8 +2837,11 @@ def cmd_doctor(args) -> int:
     from sphere_tracker.sources import INDEX_BACKEND, INDEX_BACKEND_NAME
 
     probe_backend = INDEX_BACKEND
-    print(f"\n③ 逐台实测（后端固定为 **{INDEX_BACKEND_NAME}** —— 唯一与设备位次一致的后端；"
-          f"判据是「真能出图」）：")
+    if any(resolved.values()):
+        print(f"\n③ 逐台实测（后端固定为 **{INDEX_BACKEND_NAME}** —— "
+              f"唯一与设备位次一致的后端；判据是「真能出图」）：")
+    else:
+        print(f"\n③ 逐台实测（{INDEX_BACKEND_NAME}）：没有可实测的 OpenCV 角色 → 跳过")
     usable: dict[str, tuple[int, int, int]] = {}      # role -> (index, api, std)
     for role in ("left", "right"):
         idx = resolved.get(role)
@@ -2548,7 +2861,13 @@ def cmd_doctor(args) -> int:
 
     # ---- ④ 两路能不能凑成一对（同后端 + 同分辨率）----
     print(f"\n④ 两路一致性（双目硬要求：**同一个后端 + 同一个分辨率**）：")
-    if len(usable) < 2:
+    if gentl_pair:
+        # 纯 GenTL 配置：分辨率由相机自身 *Max 决定，不归 OpenCV 管 ——
+        # 这里**不能**因为 `usable` 空就判 fail（那是把"没走这条路"读成"坏了"）。
+        print("    走 GenTL 通路 → OpenCV 分辨率一致性检查**不适用**（跳过）。")
+        print("    GenTL 的分辨率一致性在打开后由 stereo/pair_source.py 核对；"
+              "本次体检**没有**验证它。")
+    elif len(usable) < 2:
         fail = True
         print("    ✘ 不足两路可用，没法组双目。")
     else:
@@ -2593,7 +2912,13 @@ def cmd_doctor(args) -> int:
     # 同一后端同一分辨率同时取帧。设备级失效（-2147483638 / DEVICE_INVALIDATED）
     # **逐台串行测不出来**，只有"两台同时"才暴露 —— 这就是「identify 说两台都好、
     # 标定却取不到成对帧」那个"自相矛盾"的来源（planbook §2/§4.1）。故补这一段。
-    if resolved.get("left") is None or resolved.get("right") is None:
+    if gentl_pair:
+        print("\n双路**同时**取帧（双目同工况）：")
+        print("    左右都是 GenTL 角色 → 本命令的 OpenCV 实测路径**不适用**，跳过。")
+        print("    ⚠ **跳过 ≠ 验证过**：GenTL 的「两路同时取帧」需要真开两台工业")
+        print("      相机，这里没有做。要验它请跑 `run.bat run`（实时）或标定前的")
+        print("      取帧实测 —— 它们才会真的同时持有两台相机句柄。")
+    elif resolved.get("left") is None or resolved.get("right") is None:
         print("\n双路**同时**取帧（双目同工况）：")
         print("    未配置 left/right 角色（缺一个或没解析出来）→ **跳过**双路同时检查。")
         print("    先跑 `python apps/tools/cameras.py identify` 把左右固定下来。")
@@ -2603,15 +2928,30 @@ def cmd_doctor(args) -> int:
             frames=args.pair_frames, first_frame_timeout=args.pair_timeout):
         fail = True
 
-    # ---- ⑤ 结论 ----
+    # ---- ⑤ 结论（三种，不许混成一句）----
     print("\n" + "=" * 68)
+    # 判定顺序：先看"有没有硬件/解析层面的硬故障"（fail），再按**实际可走的
+    # 通路**分档。以前只有两句（还能 / 可以），于是"只有工业相机"会被报成
+    # 「还不能跑双目」，而真正的原因是它压根不走 OpenCV。
     if fail:
         print("结论：**还不能跑双目。** 按上面 ✘ 那几行的指引处理；")
-        print("     换过 USB 口先跑 `identify` 重新确认（InstanceId 里编着端口号）。")
+        if gentl_state:
+            print("     GenTL 角色的下一步：查 MVS 驱动 / USB3 线 / 供电，"
+                  "再跑 `python apps/tools/cameras.py check`。")
+        else:
+            print("     换过 USB 口先跑 `identify` 重新确认（InstanceId 里编着端口号）。")
         return 2
-    print("结论：**可以跑双目。** 下一步：")
+    if gentl_pair:
+        print("结论：**GenTL 通路可用**（两台工业相机都按 serial 在线）。")
+        print("     ⚠ 只验证了「在线」：双路同时取帧**没有**在本次体检里跑过。")
+        print("     下一步：`run.bat run` 真开一次，确认真能同时出图；")
+        print("             两路分辨率一致后再 `run.bat calibrate`。")
+        return 0
+    print("结论：**OpenCV 通路可用。** 下一步：")
     print(f"    run.bat precheck      （举棋盘确认两路都看得到）")
     print(f"    run.bat calibrate     （标定；基线核对记得填你量到的中心距）")
+    if gentl_state:
+        print("     （另有 GenTL 角色在线，但那一路本次**没有**做双路取帧验证。）")
     return 0
 
 
@@ -2646,6 +2986,8 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("role", help="角色名，如 left / right / main")
     pp.add_argument("value",
                     help="0 | port:Port_#0001.Hub_#0003 | id:USB\\... | name:<名字片段> "
+                         "| serial:DB0448677（GenTL/Hikrobot 相机按序列号绑定，"
+                         "没有 OpenCV 编号，用 list 的 GenTL 段查 serial） "
                          "| capture-index:N（已确认的采集索引，只对已有角色生效；"
                          "PnP 位次与采集索引不是一回事）")
     pp.set_defaults(func=cmd_pin)

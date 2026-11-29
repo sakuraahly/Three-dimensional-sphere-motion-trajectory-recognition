@@ -1055,6 +1055,28 @@ def test_gentl_from_args() -> bool:
     checks: list[tuple[str, bool]] = []
     specs = {"left": spec("gentl", "DB0448677"),
              "right": spec("gentl", "DB0448843")}
+
+    # 2026-11-29 行为变更：旧实现在**非高速档也无条件传 0/0**，于是用户显式给的
+    # `--width/--height` 被静默丢弃，实时入口那句"请加 --width"的建议永远无效。
+    # 现在由 `gentl_modes.resolve_request()` 决定：显式给了就用，没给才是 0/0。
+    # 所以原来的一条断言拆成两条，两条都覆盖（不降低强度）：
+    #   ① 没给宽高 → 仍然 0/0（相机最大档，原意保留）
+    #   ② 给了宽高 → 真的传下去（新增，这正是修掉的那个 bug）
+    native = ns()
+    native.width = 0
+    native.height = 0
+    with patch("stereo.pair_source._spec_of_role", side_effect=specs.get), \
+            patch("stereo.pair_source.PairSource") as pair_n, \
+            patch("stereo.pair_source._resolve_arg_noninteractive") as resolve:
+        from_args(native)
+        kw_n = pair_n.call_args.kwargs
+        checks.append(("两侧 gentl -> 不解析 OpenCV 索引",
+                       not resolve.called))
+        checks.append(("没给宽高 -> 传 0/0（用相机最高能力）",
+                       kw_n.get("width") == 0 and kw_n.get("height") == 0))
+        checks.append(("没给宽高 -> gentl_roi=False（不裁 ROI）",
+                       kw_n.get("gentl_roi") is False))
+
     with patch("stereo.pair_source._spec_of_role", side_effect=specs.get), \
             patch("stereo.pair_source.PairSource") as pair, \
             patch("stereo.pair_source._resolve_arg_noninteractive") as resolve:
@@ -1062,10 +1084,10 @@ def test_gentl_from_args() -> bool:
         kw = pair.call_args.kwargs
         checks.append(("两侧 gentl -> capture_api=gentl",
                        kw.get("capture_api") == "gentl"))
-        checks.append(("两侧 gentl -> 不解析 OpenCV 索引",
-                       not resolve.called))
-        checks.append(("GenTL 不使用 1920x1080 请求（要相机最高能力）",
-                       kw.get("width") == 0 and kw.get("height") == 0))
+        checks.append(("显式 1920x1080 -> 真的传下去（以前被丢弃）",
+                       kw.get("width") == 1920 and kw.get("height") == 1080))
+        checks.append(("显式宽高时 gentl_roi=True",
+                       kw.get("gentl_roi") is True))
         checks.append(("GenTL left/right role 原样传给 PairSource",
                        kw.get("left_role") == "left"
                        and kw.get("right_role") == "right"))

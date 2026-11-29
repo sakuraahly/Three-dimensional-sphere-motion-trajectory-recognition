@@ -285,12 +285,58 @@ def verdict(pair: list[Quality]) -> None:
 
 
 # --------------------------------------------------------------------------- #
+class GentlTarget(RuntimeError):
+    """`--left/--right` 指的是 GenTL 角色 —— 本工具不测，也不要偷偷换一台测。"""
+
+
+def _gentl_serial(role_name: str) -> str:
+    """角色名 -> 它在 config 里绑的 serial（读不到就空串，不猜）。"""
+    try:
+        spec = cr.load_registry().roles.get(str(role_name))
+    except Exception:                                        # noqa: BLE001
+        return ""
+    return str(getattr(spec, "serial", "") or "")
+
+
+def gentl_refusal(role: str, value: str) -> str:
+    """角色是 GenTL 相机时，本工具**明确拒绝**的正文（可读原因 + 下一步）。
+
+    为什么必须硬拒、不能继续测：`--left/--right` 的价值全在"测的就是这一路"。
+    GenTL 角色没有 OpenCV 采集索引，`resolve_camera_arg()` 会抛错，而原来的
+    `except RuntimeError` 只打一行警告就继续，最后走 `select_cameras(need=2)`
+    —— **纯 PnP** 的自动挑选。于是"想诊断工业相机"实际测的是笔记本内置摄像头，
+    报告上还看不出区别（分辨率/帧率都是内置相机的）。归因整个错位。
+    """
+    return (
+        f"「{role}」= {value} 是 **Harvester/GenTL 相机**（serial="
+        f"{_gentl_serial(value) or '-'}），本工具**不测它**。\n"
+        f"  为什么：diag 只测 OpenCV 链路 —— 背光/蒙雾/过曝是 OpenCV 特有的画质问题，"
+        f"它靠 `cv2.VideoCapture(index)` 按编号打开；GenTL 相机按 serial 走 Harvesters，"
+        f"两套编号空间不能混用（强行测会静默测到另一台相机，比如笔记本内置）。\n"
+        f"  下一步：GenTL 相机请用 `python apps/tools/cameras.py check` 确认是否在线；"
+        f"要在 OpenCV 链路上诊断画质，请显式给编号（如 --indices 0,1）。")
+
+
 def resolve_targets(args) -> list[tuple[int, str]]:
-    """要测哪些相机？返回 [(索引, 角色名)]。"""
+    """要测哪些相机？返回 [(索引, 角色名)]。
+
+    角色是 GenTL 的场合**直接拒绝**（抛 :class:`GentlTarget`），不许静默回退 ——
+    回退到 `select_cameras()` 会挑到内置相机，报告却写着"诊断完成"。
+    """
     out: list[tuple[int, str]] = []
+    reg = None
+    try:
+        reg = cr.load_registry()
+    except Exception:                                        # noqa: BLE001
+        reg = None
     for role, value in (("left", args.left), ("right", args.right)):
         if not value:
             continue
+        # 先看配置里的 backend：**先分流**，别指望 resolve_camera_arg 的报错正文
+        # （那条消息说的是"请走 Gentl 相机源"，会被误读成本工具能用）。
+        spec = reg.roles.get(str(value)) if reg is not None else None
+        if spec is not None and getattr(spec, "backend", "opencv") == "gentl":
+            raise GentlTarget(gentl_refusal(role, str(value)))
         try:
             idx = cr.resolve_camera_arg(value, interactive=False)
         except RuntimeError as exc:
@@ -302,7 +348,15 @@ def resolve_targets(args) -> list[tuple[int, str]]:
         return out
     if args.indices:
         return [(int(i), "") for i in args.indices.split(",") if i.strip().isdigit()]
-    # 兜底：自动挑两台
+    # 兜底：自动挑两台（**纯 PnP**）。配置里只有 GenTL 角色时，这里挑到的必然
+    # 是别的相机（内置/外接 UVC），所以先把话说明白，别让报告看起来像测过工业相机。
+    gentl_only = sorted(
+        r for r, s in (reg.roles.items() if reg is not None else ())
+        if getattr(s, "backend", "opencv") == "gentl")
+    if gentl_only:
+        print(f"[注意] 配置里的 {'、'.join(gentl_only)} 是 GenTL 相机，本工具**不测**；"
+              f"下面测的是自动挑到的 OpenCV 相机（不是它们）。")
+        print(f"       GenTL 在线与否请用 `python apps/tools/cameras.py check`。")
     picks = cr.select_cameras(need=2)
     return [(p.index, "") for p in picks]
 
@@ -317,7 +371,17 @@ def main() -> int:
                     help="额外测一次'两路同开'，看共用总线时会不会互相抢带宽")
     args = ap.parse_args()
 
-    targets = resolve_targets(args)
+    try:
+        targets = resolve_targets(args)
+    except GentlTarget as exc:
+        # **硬拒绝**：绝不静默回退到内置相机。退出码 2 = "用户指定的东西本工具
+        # 做不了"，与 1（真的没有可测相机）区分开。
+        print("=" * 66)
+        print("[错误] 本工具不测 GenTL 相机")
+        print("=" * 66)
+        for line in str(exc).splitlines():
+            print(f"  {line}")
+        return 2
     if not targets:
         print("[错误] 没有可测的相机。先跑：python apps/tools/cameras.py list --probe")
         return 1

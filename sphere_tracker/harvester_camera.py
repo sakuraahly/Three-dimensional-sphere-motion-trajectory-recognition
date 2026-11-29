@@ -474,6 +474,33 @@ def _convert_frame(data: np.ndarray, data_format: str) -> np.ndarray:
         "BayerRG8 / Mono8 / RGB8 / BGR8 之一")
 
 
+#: `_convert_frame()` 真正能转的格式。报错正文与"打开阶段就校验"共用这一份 ——
+#: 两处各写一遍必然漂移（一处加了格式、另一处还在老清单里）。
+_SUPPORTED_FORMATS: tuple[str, ...] = (
+    *sorted(_BAYER_TO_BGR), "Mono8", "RGB8", "BGR8", "BGR8_Packed")
+
+
+def _format_supported(fmt: str) -> bool:
+    """这个 ``PixelFormat`` 我们能转成 BGR 吗？"""
+    return str(fmt or "") in _SUPPORTED_FORMATS
+
+
+def _unsupported_format_note(fmt: str) -> str:
+    """"像素格式不支持"的统一说法：**为什么会失败 + 下一步改哪个节点**。
+
+    同一句话有两个用处：`HarvesterSource.rejected`（打开阶段就能看到）与
+    `read()` 失败后的 `last_error`。原先它只在 `read()` 的 `except` 里生成、
+    然后被吞进一个全仓库无人读的 `last_error` —— 相机配错格式时用户只看到
+    "一帧都取不到"，没有任何线索。
+
+    与 ``rejected`` 里其它条目同一风格：**值以节点名开头**（``"PixelFormat: …"``），
+    与 ``"Width: 请求 720，相机给 2448…"`` 对齐。
+    """
+    return (f"PixelFormat: 相机给的是 {fmt or '(读不到)'}，本程序只转 "
+            f"{' / '.join(_SUPPORTED_FORMATS)} —— read() 会一直失败；"
+            f"先把相机的 PixelFormat 改成其中之一")
+
+
 class HarvesterSource(VideoSource):
     """一台按 serial 打开的 GenTL 相机。"""
 
@@ -503,6 +530,16 @@ class HarvesterSource(VideoSource):
         self._ia = None
         self._closed = False
         self.last_error = ""
+        #: 打开阶段**真正设上**的节点：``{"Width": "720", ...}``（节点名→值）。
+        self.applied: dict[str, str] = {}
+        #: 打开阶段**设不上**的节点：``{"Width": "请求 720，相机给 2448…"}``。
+        #:
+        #: 为什么必须记：`_node_set()` 失败一律 `return False`，而 6 处调用点
+        #: **全部不看返回值** —— "设了 720x300 却拿到全幅"、"设了 100 us 曝光
+        #: 却还是 5000 us" 在真机上没有任何提示。这不是日志多不多的问题：
+        #: 高帧率（526 fps）完全建立在 ROI + 曝光真的生效之上，静默失效会让
+        #: 用户以为"相机就只能这么慢"。
+        self.rejected: dict[str, str] = {}
         self.camera_limits: dict[str, Any] = {}
         self.info = SourceInfo(
             kind="camera", width=0, height=0, fps=0.0,
@@ -527,14 +564,27 @@ class HarvesterSource(VideoSource):
             return float(default)
 
     def _node_set(self, name: str, value: Any) -> bool:
+        """写一个相机节点；**返回值语义不变**（bool），只是内部多记一份。
+
+        成功 → ``applied[name] = 值``；失败（节点不存在 / 只读 / 档位不支持）
+        → ``rejected[name] = 原因``。调用点照旧可以不看返回值，但
+        ``applied``/``rejected`` 会如实反映到底哪些设置真的生效了 ——
+        "静默失败"变成"打开后马上能查到"。
+        """
         node = self._node(name)
         if node is None:
+            self.rejected[name] = (f"{name}: 相机没有这个节点"
+                                   "（固件/SFNC 未启用？）—— 该项设置未生效")
             return False
         try:
             node.value = value
-            return True
-        except Exception:                                   # noqa: BLE001
+        except Exception as exc:                            # noqa: BLE001
+            self.rejected[name] = (
+                f"{name}: 写入 {value!r} 被相机拒绝（{type(exc).__name__}: {exc}）"
+                " —— 该项设置未生效")
             return False
+        self.applied[name] = str(value)
+        return True
 
     def _open(self, *, width: int, height: int, fps: float,
               cti_path: str | Path) -> None:
@@ -626,6 +676,11 @@ class HarvesterSource(VideoSource):
                 pixel_format = str(node.value)
             except Exception:                               # noqa: BLE001
                 pixel_format = ""
+        # 打开成功后再自查一遍"用户要求的到底生效了没有"：`_node_set()`
+        # 失败不影响打开，于是"设了 720x300 却拿到全幅"以前完全无声。
+        self._audit_open(req_w=int(width or 0), req_h=int(height or 0),
+                         actual_w=w, actual_h=hgt,
+                         pixel_format=pixel_format, req_fps=float(fps or 0.0))
         self.camera_limits = {
             "width_max": max_w,
             "height_max": max_h,
@@ -634,6 +689,10 @@ class HarvesterSource(VideoSource):
             "pixel_format": pixel_format,
             "exposure_us": self._exposure_us,
             "cti_path": self.cti_path,
+            # 设置生效情况的摘要：`applied` 是真正写进去的，`rejected` 是没生效的
+            # （含"请求了 ROI 但相机给了另一档"这种**没有异常**的失效）。
+            "applied": dict(self.applied),
+            "rejected": dict(self.rejected),
         }
         self.info = SourceInfo(
             kind="camera", width=w, height=hgt, fps=actual_fps,
@@ -644,7 +703,52 @@ class HarvesterSource(VideoSource):
                 f"{w}x{hgt}")
 
     # ------------------------------------------------------------------
+    def _audit_open(self, *, req_w: int, req_h: int,
+                    actual_w: int, actual_h: int, pixel_format: str,
+                    req_fps: float) -> None:
+        """把"请求 ≠ 实际"逐项写进 ``rejected``（**打开阶段就可见**）。
+
+        这些失效都**不会抛异常**，所以只能在打开后比对：
+        * 显式要了 ROI（宽高都 > 0）而相机给了另一档 —— 典型是相机不支持
+          720x300 这种裁剪档，于是"设了 720x300 却拿到全幅"，记住这句才查得动；
+        * 要了曝光时间而 ``ExposureTime`` 没写进去（自动曝光没关/节点只读）；
+        * 相机当前像素格式在本程序里转不了 —— 那时 ``read()`` 会一直失败，
+          必须现在就说，不能等用户盯着一片黑画面猜。
+        """
+        def _note(name: str, text: str) -> None:
+            """保留 `_node_set()` 已经记下的原因，再补上"实际拿到了什么"。"""
+            prev = self.rejected.get(name, "")
+            self.rejected[name] = f"{prev}；{text}" if prev else text
+
+        roi_asked = req_w > 0 and req_h > 0
+        if roi_asked and actual_w != req_w:
+            _note("Width", f"Width: 请求 {req_w}，相机给 {actual_w}"
+                           "（相机可能不支持该档）")
+        if roi_asked and actual_h != req_h:
+            _note("Height", f"Height: 请求 {req_h}，相机给 {actual_h}"
+                            "（相机可能不支持该档）")
+        if self._exposure_us > 0 and "ExposureTime" not in self.applied:
+            actual_us = self._node_get("ExposureTime", 0.0)
+            _note("ExposureTime",
+                  f"ExposureTime: 请求 {self._exposure_us:g} us，相机当前 "
+                  f"{actual_us:g} us —— 曝光没设上（检查 ExposureAuto 是否仍为 On）；"
+                  "高帧率会因此上不去")
+        if req_fps > 0 and "AcquisitionFrameRate" not in self.applied:
+            _note("AcquisitionFrameRate",
+                  f"AcquisitionFrameRate: 请求 {req_fps:g} fps 未写入 —— "
+                  "相机按自身档位跑")
+        if pixel_format and not _format_supported(pixel_format):
+            _note("PixelFormat", _unsupported_format_note(pixel_format))
+
+    # ------------------------------------------------------------------
     def read(self) -> tuple[bool, np.ndarray | None, float]:
+        """取一帧。失败时**原因一定同时写进** ``last_error``（可读一句话）。
+
+        ⚠️ `read()` 失败的原因过去只落在 `last_error` 里，而全仓库没人读它 ——
+        等于"相机一帧都取不到"没有任何解释。调用方（尤其是诊断工具）在拿到
+        ``ok is False`` 时必须读 ``last_error``；像素格式不支持这类**配置型**
+        失败还会额外记进 `rejected`，好在打开阶段就被看见。
+        """
         if self._closed or self._ia is None:
             return False, None, time.perf_counter()
         try:
@@ -655,7 +759,15 @@ class HarvesterSource(VideoSource):
                 # 用 component 的宽高恢复成 (h, w)，再交给 _convert_frame。
                 if data.ndim == 1 and component.width > 0 and component.height > 0:
                     data = data.reshape(component.height, component.width)
-                frame = _convert_frame(data, component.data_format)
+                fmt = str(component.data_format or "")
+                try:
+                    frame = _convert_frame(data, fmt)
+                except HarvesterError:
+                    # 配置型失败（不是这一帧的抖动）：记进 rejected，
+                    # 让打开阶段/`camera_limits` 也能看到，而不是只吞进 last_error。
+                    if not _format_supported(fmt):
+                        self.rejected["PixelFormat"] = _unsupported_format_note(fmt)
+                    raise
                 self.last_error = ""
                 return True, frame, time.perf_counter()
         except Exception as exc:                           # noqa: BLE001

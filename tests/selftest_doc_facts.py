@@ -110,9 +110,9 @@ SYNCER = ROOT / "apps" / "tools" / "sync_facts.py"
 # 9 条判据当时写进了 `selftest_launcher_params.py` 第 8d 节，没有新建
 # `selftest_view_3d.py` —— 理由是那只是既有功能的一个 bug 修复，不该顺手把测试
 # 预算扩一格。这条理由**对本次不成立**：本次是新增一层模块，不是修 bug。
-REAL_TEST_COUNT = 35
+REAL_TEST_COUNT = 41
 # 测试命名规范（AGENTS.md §4）
-TEST_NAME_RE = re.compile(r"^selftest_[a-z0-9_]+\.py$")
+TEST_NAME_RE = re.compile(r"^selftest_[a-z0-9_]+\.(py|js)$")
 # 临时探针用的假路径（造一处新漂移用；用完即删）
 PROBE_DOC = ROOT / "docs" / "_zz_tmp_drift_probe.md"
 # ⚠️ 这个假路径**必须拼出来，不能写成完整字面量**。
@@ -130,7 +130,15 @@ CFG_PROBE_REF = "config/zz_" + "phantom.json"
 
 
 def _test_files() -> list[Path]:
-    return sorted((ROOT / "tests").glob("selftest_*.py"))
+    """磁盘上的全部判据。**口径必须与 `apps/run_tests.py::discover()` 一致** ——
+    两处不一致的话，"实际 N 个"会永远对不上，而人只会以为测试数写错了。
+
+    2026-11-29：加入 `selftest_*.js` —— Electron 渲染层判据只能用 node 跑
+    （`selftest_electron_gentl_render.js` 验"插上工业相机后相机页到底渲不渲染"），
+    纯 Python 覆盖不到那层。
+    """
+    return sorted(list((ROOT / "tests").glob("selftest_*.py"))
+                  + list((ROOT / "tests").glob("selftest_*.js")))
 
 
 def _run(script: Path, *args: str) -> tuple[int, str]:
@@ -155,13 +163,14 @@ def test_count_and_naming() -> bool:
     names = [f.name for f in files]
     bad_names = [n for n in names if not TEST_NAME_RE.match(n)]
 
-    print(f"  tests/selftest_*.py 实际 {len(files)} 个（本测试认为应当是 {REAL_TEST_COUNT}）")
+    print(f"  tests/selftest_* 判据 实际 {len(files)} 个"
+          f"（本测试认为应当是 {REAL_TEST_COUNT}）")
     for n in names:
         print(f"    {n}")
 
     checks = [
         (f"数量 = {REAL_TEST_COUNT}（实际 {len(files)}）", len(files) == REAL_TEST_COUNT),
-        ("命名都符合 `selftest_<被守护的模块>.py`（全小写下划线）", not bad_names),
+        ("命名都符合 `selftest_<被守护的模块>.py|.js`（全小写下划线）", not bad_names),
     ]
     if bad_names:
         print(f"  不合规的命名：{bad_names}")
@@ -171,10 +180,15 @@ def test_count_and_naming() -> bool:
 
 
 def test_tests_are_registered_in_agents_md() -> bool:
-    """第 2 节：每个测试都被 `AGENTS.md` §7 的表登记（新加的不能漏写）。"""
+    """第 2 节：每个测试都被 `AGENTS.md` §7 的表登记（新加的不能漏写）。
+
+    2026-11-29：正则同时认 `.py` 与 `.js` —— Electron 渲染层的判据只能写成
+    `.js` 用 node 跑。只认 `.py` 会把那条判据判成"没登记"，
+    而表格里明明写了（假红比漏红更浪费时间）。
+    """
     print("----- 2. 每个测试都在 AGENTS.md §7 登记 -----")
     text = AGENTS_MD.read_text(encoding="utf-8")
-    registered = set(re.findall(r"`(selftest_[a-z0-9_]+\.py)`", text))
+    registered = set(re.findall(r"`(selftest_[a-z0-9_]+\.(?:py|js))`", text))
     actual = {f.name for f in _test_files()}
     missing = sorted(actual - registered)
     extra = sorted(registered - actual)

@@ -59,7 +59,14 @@ def cn_number(n: int) -> str:
 # 事实来源
 # --------------------------------------------------------------------------
 def test_files() -> list[Path]:
-    return sorted((ROOT / "tests").glob("selftest_*.py"))
+    """磁盘上的全部判据。**口径必须与 `apps/run_tests.py::discover()` 一致**。
+
+    2026-11-29：加入 `selftest_*.js` —— Electron 渲染层的判据只能写成 `.js`
+    用 node 跑（`tests/selftest_electron_gentl_render.js`）。只数 `.py` 会让
+    "文档写的数"与"实际会跑的判据数"不一致，而人只会以为文档写错了。
+    """
+    return sorted(list((ROOT / "tests").glob("selftest_*.py"))
+                  + list((ROOT / "tests").glob("selftest_*.js")))
 
 
 def agents_groups() -> tuple[list[tuple[str, int, list[str]]], int]:
@@ -140,7 +147,10 @@ def expected_test_count_strings(n: int) -> list[tuple[tuple[str, ...], str]]:
         ((f"质量底线：{n} 个回归测试",), "AGENTS.md"),
         ((f"全套 {n} 个",), "AGENTS.md"),
         # ---- 开发指南 ----
-        ((f"现有 **{n} 个** `selftest_*.py`",), "docs/开发指南.md"),
+        # 2026-11-29：措辞从"`selftest_*.py`"改成"`selftest_*` 判据" ——
+        # 因为现在也收 `.js`（Electron 渲染层判据）。只认旧写法会让
+        # "文档写对了、检查器说不符"。
+        ((f"现有 **{n} 个** `selftest_*` 判据",), "docs/开发指南.md"),
         ((f"### 2.1 {cn}个测试，各守什么", f"### 2.1 {n} 个测试，各守什么"),
          "docs/开发指南.md"),
         ((f"表里的 {n} 个文件",), "docs/开发指南.md"),
@@ -305,7 +315,7 @@ def fix_agents_registry() -> tuple[list[str], list[str]]:
     path = ROOT / "AGENTS.md"
     text = path.read_text(encoding="utf-8")
     actual = {p.name for p in test_files()}
-    missing = sorted(actual - set(re.findall(r"`(selftest_[a-z0-9_]+\.py)`", text)))
+    missing = sorted(actual - set(re.findall(r"`(selftest_[a-z0-9_]+\.(?:py|js))`", text)))
     if not missing:
         return [], []
 
@@ -327,7 +337,7 @@ def fix_agents_registry() -> tuple[list[str], list[str]]:
         # 第一个"文件名比它大"的行之前插入；没有则追加到表尾
         pos = len(rows)
         for i, ln in enumerate(rows):
-            m = re.search(r"`(selftest_[a-z0-9_]+\.py)`", ln)
+            m = re.search(r"`(selftest_[a-z0-9_]+\.(?:py|js))`", ln)
             if m and m.group(1) > name:
                 pos = i
                 break
@@ -432,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- 3) 测试登记 ----
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    registered = set(re.findall(r"`(selftest_[a-z0-9_]+\.py)`", agents))
+    registered = set(re.findall(r"`(selftest_[a-z0-9_]+\.(?:py|js))`", agents))
     actual = {p.name for p in test_files()}
     if actual - registered:
         problems.append("磁盘上有、AGENTS.md §7 没登记的测试："
