@@ -19,7 +19,9 @@ rem    run        直接开始实时检测
 rem    diag       相机画质 / 链路诊断（"某一路不清晰"先跑这个）
 rem    doctor     相机体检（真开一遍：隐私开关/后端/能不能出图；只报告）
 rem    test       跑回归测试
-rem    electron   启动 Electron 实验界面原型（独立前端，不依赖 Python 探测）
+rem    electron   启动 Electron 实验界面原型（独立前端，不依赖 Python 探测；
+rem               会自动申请管理员权限，相机需要它）
+rem    electron-skip-uac  同上但不提权（提权被取消 / 只想看界面时用）
 rem
 rem  正文是 UTF-8，所以开头必须 chcp 65001 —— cmd.exe 按当前代码页解析
 rem  .bat 正文，不切码页中文提示会变成乱码。行尾 CRLF。
@@ -35,7 +37,10 @@ rem 环境安装器单独路由：此刻可能连 Python 都还没配好，不�
 rem 根目录不新增第四个脚本（AGENTS.md 规则 5）——"只做某一步"就给 bat 加参数。
 if /i "%MODE%"=="install" goto :do_install
 rem Electron 原型不碰 Python 环境：和 install 一样在探测之前就分流。
+rem electron-skip-uac 是"提权被取消 / 确实不需要"时的逃生门（见 :do_electron）。
 if /i "%MODE%"=="electron" goto :do_electron
+if /i "%MODE%"=="electron-skip-uac" goto :do_electron
+if /i "%MODE%"=="electron-elevated" goto :do_electron
 
 rem 打印出来的棋盘格量到多少就改成多少（毫米）
 set "SQUARE=25"
@@ -313,7 +318,15 @@ rem    等输入就等于把 push 卡死，而且看起来像"卡住了"而不�
 rem 形状与 `:direct` 不同（连跑两条、不要标题横幅），所以单独写而不是 goto :direct。
 echo [gate 1/3] 规范落差自查（引用 / 来源 / 计数 / 待办）...
 "%PY%" apps\tools\check_standards.py --quiet
+rem 退出码 2 = 本环境没有 docs/（交付包 / 纯净包），规范自查明确跳过。
+rem 它不是失败：gate 的最后一步 fast 回归仍会跑，但不能把"没有开发文档"
+rem 报成"文档不一致"（2026-11-28 用户报"安装后找不到待办清单就出错"）。
+if errorlevel 2 goto :gate_standards_skip
 if errorlevel 1 goto :gate_fail
+goto :gate_standards_done
+:gate_standards_skip
+echo [跳过] 本环境没有 docs/（交付包），规范自查跳过 —— 不算通过。
+:gate_standards_done
 echo.
 echo [gate 2/3] 中文未纳入多语言系统检查（界面写入点）...
 "%PY%" apps\tools\i18n_guard.py --check
@@ -333,28 +346,84 @@ echo        并在提交信息里说明为什么跳过（别默认它就是"能�
 exit /b 1
 
 :do_electron
-echo [3/3] 启动 Electron 实验界面原型 ...
+echo [启动] Electron 实验界面原型 ...
 rem WorkBuddy 等宿主会注入下面两个变量：不清掉的话 Electron 会
 rem 退化成普通 Node 进程，或加载宿主 shim 后直接崩溃。
 set "ELECTRON_RUN_AS_NODE="
 set "NODE_OPTIONS="
-where node >nul 2>nul
-if errorlevel 1 (
-    echo   [失败] 没找到 node。先装 Node.js 20+： https://nodejs.org/
-    pause
-    exit /b 1
+
+rem ---------- 提权（2026-11-26）----------
+rem 相机需要管理员权限。launcher.exe 带 requireAdministrator 清单，从它进来的
+rem 进程继承提权令牌；但 **run.bat electron / 门厅按钮都不是从 launcher 进来**，
+rem 它们继承的是调用者的普通令牌 —— 于是"用 Electron 就开不了相机"。
+rem 所以只对 Electron 这一条分支自提权：Tk 主线仍由 launcher 负责，不重复弹 UAC。
+rem
+rem 判据必须是**完整性级别**，不是 net session / fltmc：
+rem 这台机器上普通权限下那两条命令也返回 0（实测），拿它们判断会把
+rem "未提权"认成"已提权"，于是静默不开相机。whoami /groups 里的
+rem S-1-16-12288 = High（管理员），S-1-16-8192 = Medium（普通）。
+if /i not "%~1"=="electron-elevated" if /i not "%~1"=="electron-skip-uac" (
+    setlocal EnableDelayedExpansion
+    set "SM_HIGH="
+    for /f "tokens=*" %%L in ('whoami /groups ^| findstr /c:"S-1-16-12288"') do set "SM_HIGH=1"
+    if not defined SM_HIGH (
+        endlocal
+        echo   需要管理员权限才能打开相机，正在申请提权...
+        powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+          "Start-Process -FilePath '%~f0' -ArgumentList 'electron','electron-elevated' -Verb RunAs -WorkingDirectory '%~dp0'"
+        if errorlevel 1 (
+            echo   [失败] 提权被取消。相机在普通权限下可能打不开。
+            echo          要跳过提权直接试，运行：run.bat electron-skip-uac
+            pause
+        )
+        exit /b 0
+    )
+    endlocal
 )
+
 cd /d "%~dp0electron"
-if not exist "node_modules\electron\dist\electron.exe" (
+set "DIST=node_modules\electron\dist"
+
+if not exist "%DIST%\electron.exe" (
     echo   首次运行：安装 Electron 依赖（约 200 MB），只装一次。
+    where npm >nul 2>nul
+    if errorlevel 1 (
+        echo   [失败] 没找到 npm。先装 Node.js 20+： https://nodejs.org/
+        pause
+        cd /d "%~dp0"
+        exit /b 1
+    )
     call npm install --no-audit --no-fund
     if errorlevel 1 (
         echo   [失败] npm install 没成功，先看上面的报错。
         pause
+        cd /d "%~dp0"
         exit /b 1
     )
 )
-call npm start
+
+rem 进程名 / 任务栏身份（2026-11-28）：Windows 用 exe 文件名当进程名。
+rem 直接跑 electron.exe 时，任务管理器里是 "electron"、任务栏图标是 Electron 原子。
+rem 用**硬链接**做一个 SphereMotion.exe：不额外占空间、Electron 升级后自动跟随；
+rem 文件系统不支持硬链接（FAT/exFAT）时才退回一次性复制。
+if not exist "%DIST%\SphereMotion.exe" (
+    mklink /H "%DIST%\SphereMotion.exe" "%DIST%\electron.exe" >nul 2>nul
+)
+if not exist "%DIST%\SphereMotion.exe" (
+    copy /y "%DIST%\electron.exe" "%DIST%\SphereMotion.exe" >nul
+)
+
+rem 两种都失败**也不拦路**：进程名会显示 electron，但界面必须能开
+rem （2026-11-28：有测试在受限目录里跑这条分支，硬链接建不出来就直接退出，
+rem  看起来就是"双击 run.bat electron 什么都不发生"）。能开 > 名字好看。
+set "EL_EXE=%DIST%\electron.exe"
+if exist "%DIST%\SphereMotion.exe" set "EL_EXE=%DIST%\SphereMotion.exe"
+if not exist "%DIST%\SphereMotion.exe" (
+    echo   [提示] 没能创建 SphereMotion.exe（进程名会显示 electron），仍用 electron.exe 启动。
+)
+
+rem 直接起 exe，不再经过 npm：npm 不在 PATH 时旧写法会"什么都不发生"。
+"%EL_EXE%" . --no-sandbox
 set "RC=%ERRORLEVEL%"
 cd /d "%~dp0"
 exit /b %RC%

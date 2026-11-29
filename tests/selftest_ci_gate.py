@@ -181,6 +181,68 @@ def _app_identity_checks() -> list[tuple[str, bool]]:
     return checks
 
 
+def _elevation_checks() -> list[tuple[str, bool]]:
+    """权限：相机要管理员，而**只有 launcher.exe 那条路**以前有提权。
+
+    2026-11-26 用户问"Electron 窗口是不是管理员模式"。查下来：
+    `launcher.exe` 的清单是 `requireAdministrator`，从它进来的一切继承提权令牌；
+    但 `electron.exe` / `SphereMotion.exe` 自己是 `asInvoker`，而
+    `run.bat electron` 与门厅按钮都**不是**从 launcher 进来 —— 于是走 Electron
+    就变成普通权限。这两条判据守住修复，防止有人把提权再摘掉。
+    """
+    checks: list[tuple[str, bool]] = []
+    try:
+        manifest = (ROOT / "native" / "launcher" / "launcher.manifest").read_text(
+            encoding="utf-8")
+        checks.append(("launcher.exe 的清单要求管理员（相机前提）",
+                       "requestedExecutionLevel" in manifest
+                       and "requireAdministrator" in manifest))
+        checks.append(("清单里没有 asInvoker（那是把提权摘掉的样子）",
+                       "asInvoker" not in manifest))
+        # 光有清单文件不算 —— 必须真的嵌进 exe（icon.rc 的 `1 24` = RT_MANIFEST）
+        rc = (ROOT / "native" / "launcher" / "icon.rc").read_text(encoding="utf-8")
+        checks.append(("icon.rc 把 manifest 编进 exe（1 24 = RT_MANIFEST）",
+                       "launcher.manifest" in rc))
+    except OSError:
+        checks.append(("launcher.exe 的清单要求管理员（相机前提）", False))
+
+    try:
+        bat = (ROOT / "run.bat").read_text(encoding="utf-8")
+        # Electron 分支必须自己判完整性级别并申请提权
+        checks.append(("run.bat 的 electron 分支会申请提权",
+                       "-Verb RunAs" in bat))
+        checks.append(("提权判据用完整性级别（S-1-16-12288 = High）",
+                       "S-1-16-12288" in bat))
+        # 反例锁：net session / fltmc 在本机普通权限下也返回 0，不能用来判断。
+        # **必须剥掉注释再查** —— 说明"为什么不用它们"的那段注释里就写着这两个词，
+        # 直接全文匹配会把正确的代码判成错的（本轮就是这么发现的）。
+        code_lines = [ln for ln in bat.splitlines()
+                      if not ln.lstrip().lower().startswith("rem")]
+        code = "\n".join(code_lines)
+        checks.append(("不拿 net session / fltmc 判断提权（实测会误判）",
+                       "net session" not in code and "fltmc" not in code))
+        checks.append(("提权是幂等的（提权后带标记，不会反复弹 UAC）",
+                       "electron-elevated" in bat))
+        checks.append(("有跳过提权的逃生门",
+                       "electron-skip-uac" in bat))
+    except OSError:
+        checks.append(("run.bat 的 electron 分支会申请提权", False))
+
+    try:
+        app = (ROOT / "apps" / "_gui_app.py").read_text(encoding="utf-8")
+        # 门厅按钮不许自己 Popen exe 绕过提权：它必须把 "electron" 交给 run.bat。
+        # 按实际结构匹配（`str(ROOT / "run.bat"), "electron"`），不是猜字面量。
+        via_bat = ('"run.bat"' in app
+                   and '"electron"' in app
+                   and "subprocess.Popen" in app)
+        direct_exe = '["--no-sandbox"]' in app or "[str(exe), \".\"" in app
+        checks.append(("门厅的 Electron 按钮走 run.bat（不绕过提权）",
+                       via_bat and not direct_exe))
+    except OSError:
+        checks.append(("门厅的 Electron 按钮走 run.bat（不绕过提权）", False))
+    return checks
+
+
 def _ui_blocking_checks() -> list[tuple[str, bool]]:
     """界面不得在主线程做长 IO；后台线程不许直接碰 Tk（2026-11-28 卡死）。
 
@@ -566,6 +628,7 @@ def main() -> int:
     checks.extend(_electron_action_checks())
     checks.extend(_electron_execution_checks())
     checks.extend(_identity_and_preview_discovery_checks())
+    checks.extend(_elevation_checks())
     checks.extend(_ui_blocking_checks())
 
     for name, ok in checks:

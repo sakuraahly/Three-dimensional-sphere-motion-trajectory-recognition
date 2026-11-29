@@ -1183,9 +1183,17 @@ class HubWindow(tk.Toplevel):
     def _open_electron(self) -> None:
         """启动 Electron 实验界面（独立进程，不接管 Tk 的生命周期）。
 
-        为什么这里不重复 run.bat 的整套逻辑：界面只负责"点一下能开"，
-        装依赖 / 进程名 / 清宿主注入变量仍在 run.bat（唯一产地）。
-        这里找不到 exe 就明确告诉用户去跑一次，绝不静默失败。
+        ## 为什么不直接 Popen exe（2026-11-26 用户问"是不是管理员模式"）
+
+        以前这里直接起 `SphereMotion.exe`。它的清单是 `asInvoker`，于是
+        **继承的是调用者的令牌**：从 `launcher.exe`（`requireAdministrator`）
+        进来就是管理员，从别处进来就是普通权限 —— 而相机需要管理员。
+
+        `run.bat electron` 现在会自己检查完整性级别并申请提权，所以这个按钮
+        改成**走 run.bat**，不再自己拼一条绕过提权的路。装依赖 / 进程名 /
+        清宿主注入变量也仍然只有 run.bat 一份（AGENTS.md 的 argv 唯一产地）。
+
+        代价是多一个隐藏的 cmd 进程，几乎立刻退出；换来的是一致的权限语义。
         """
         import os
         import subprocess
@@ -1212,12 +1220,9 @@ class HubWindow(tk.Toplevel):
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             flags |= subprocess.CREATE_NO_WINDOW
         try:
-            # `--no-sandbox` 不能省（2026-11-28 用户报"打不开工作台"）：
-            # 本机实测不带它时 Chromium 在加载 main.js **之前**就静默退出 ——
-            # 进程几秒后消失、stdout/stderr 全空，表现就是"点了没反应"。
-            # run.bat 一直带着这个参数，门厅按钮此前漏了，于是只有按钮打不开。
-            subprocess.Popen([str(exe), ".", "--no-sandbox"], cwd=str(electron_dir),
-                             env=env, creationflags=flags)
+            # 走 run.bat（它负责提权判定 + --no-sandbox + 进程名）。
+            subprocess.Popen(["cmd", "/c", str(ROOT / "run.bat"), "electron"],
+                             cwd=str(ROOT), env=env, creationflags=flags)
             self.status.set_status(
                 i18n.t("Electron 工作台已启动（实验）：任务栏里找 SphereMotion。"), "ok")
         except Exception as exc:                          # noqa: BLE001
