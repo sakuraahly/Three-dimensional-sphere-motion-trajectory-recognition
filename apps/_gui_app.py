@@ -561,6 +561,10 @@ class App(tk.Tk):
 
     def __init__(self) -> None:
         super().__init__()
+        # 任务栏图标 / 分组：不设的话 Windows 显示 Python 羽毛图标，
+        # 右键"固定到任务栏"也会固定解释器而不是本程序（2026-11-28 用户报）。
+        from apps import app_identity
+        app_identity.apply(self)
         self.title("球形物体三维运动轨迹识别")
         self.configure(bg=BG)
         init_style(self)
@@ -598,6 +602,10 @@ class App(tk.Tk):
         self.hub = HubWindow(self)
         self.hub.task_owner = "hub"
         self.hub.protocol("WM_DELETE_WINDOW", self.close_app)
+        # **门厅是在 apply() 之后才建的**（上面 :567 → 这里）：apply_all 的
+        # winfo_children() 快照里没有它，`<Map>` 兜底又只对之后才 map 的窗口
+        # 生效。所以门厅必须显式再设一次 —— 它是用户第一眼看到的窗口。
+        app_identity.apply_tk_icon(self.hub)
         self.hub.focus_force()
 
     # ---------- 屏幕可用高度（各窗口按内容算高度时的上限来源） ----------
@@ -1060,15 +1068,26 @@ class HubWindow(tk.Toplevel):
         # 为什么不摊成六个按钮：它们与上面那排「每天都在点」的入口节奏不同，
         # 摊平会变成一排同级按钮；而且门厅当前只剩 19 px 高度余量，加不了第三行。
         self.surface.secondary(row2, "标定与训练…", self._open_tools)
+        # Electron 工作台入口（2026-11-28）：用户报"打不开新界面"——此前只能
+        # 在命令行敲 run.bat electron，没有可点的地方。只在仓库里带 electron/
+        # 时出现：安装包 / 纯净包不带它，按钮不会变成点了没反应的死入口。
+        # 叫「Electron 工作台」而不是「新界面」：本项目里"新界面"已经特指新 Tk
+        # 界面（与已废止的经典界面相对），再复用会让用户以为是当前这个窗口。
+        if (ROOT / "electron" / "src" / "main.js").is_file():
+            self.surface.secondary(row2, i18n.t("Electron 工作台（实验）"),
+                                   self._open_electron)
         # 废止入口（2026-11-20）：旧界面的实现还在（多个回归测试按文本/导入引用它），
         # 但**不再能从这里启动**。按钮保留，只弹一句说明 —— 直接删按钮会让老用户
         # 以为"功能没了"，留一个只解释"去哪了"的入口更诚实。
         self.surface.secondary(row2, "经典界面（已废止）", self._open_legacy)
         # 开发者专属入口：用户模式**不创建这个按钮**，工具条与以前完全一致。
-        # 文案用 ASCII，避免新增中文词条撞上并发改动中的双语资源。
+        # 2026-11-28 起文案走词典（此前是 ASCII 的 DEV diagnostics，
+        # 中文用户看到一屏英文技术标签 —— 用户明确报了这个问题）。
+        # 注意：这里只能 import run_policy；再 import 一次 i18n 会把它变成
+        # 整个方法的局部名，上面的 「Electron 工作台（实验）」 就会 UnboundLocalError。
         from apps import run_policy
         if run_policy.active().developer:
-            self.surface.secondary(row2, "DEV diagnostics",
+            self.surface.secondary(row2, i18n.t("开发诊断"),
                                    self._open_dev_tools)
         # 语言切换在顶部品牌栏，不塞进这一行：action_row 是 shrink-to-fit 的
         # pack 容器，再加一块会把最右边挤出卡片。
@@ -1160,6 +1179,51 @@ class HubWindow(tk.Toplevel):
 
         # parent 传 self（门厅，显示中的 Toplevel），理由同 `_open_profiles`。
         FovDialog(self, self.app, on_changed=changed)
+
+    def _open_electron(self) -> None:
+        """启动 Electron 实验界面（独立进程，不接管 Tk 的生命周期）。
+
+        为什么这里不重复 run.bat 的整套逻辑：界面只负责"点一下能开"，
+        装依赖 / 进程名 / 清宿主注入变量仍在 run.bat（唯一产地）。
+        这里找不到 exe 就明确告诉用户去跑一次，绝不静默失败。
+        """
+        import os
+        import subprocess
+
+        electron_dir = ROOT / "electron"
+        exe = (electron_dir / "node_modules" / "electron" / "dist"
+               / "SphereMotion.exe")
+        if not exe.is_file():                 # 硬链接还没建（没跑过 run.bat）
+            exe = exe.with_name("electron.exe")
+        if not exe.is_file():
+            self.status.set_status(
+                i18n.t("Electron 工作台还没装依赖：先在命令行运行一次 run.bat electron。"),
+                "warn")
+            return
+        # 先给一句即时反馈：真实启动要 0.5～2 秒（杀软扫 200 MB 的 exe），
+        # 期间状态条不动，用户会以为"点了没反应"（2026-11-28 报卡死的一类）。
+        self.status.set_status(
+            i18n.t("正在打开 Electron 工作台……"), "info")
+        self.update_idletasks()
+        # 宿主注入的这两个变量会让 Electron 退化成 Node 进程；子环境必须清掉。
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS")}
+        flags = 0
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            flags |= subprocess.CREATE_NO_WINDOW
+        try:
+            # `--no-sandbox` 不能省（2026-11-28 用户报"打不开工作台"）：
+            # 本机实测不带它时 Chromium 在加载 main.js **之前**就静默退出 ——
+            # 进程几秒后消失、stdout/stderr 全空，表现就是"点了没反应"。
+            # run.bat 一直带着这个参数，门厅按钮此前漏了，于是只有按钮打不开。
+            subprocess.Popen([str(exe), ".", "--no-sandbox"], cwd=str(electron_dir),
+                             env=env, creationflags=flags)
+            self.status.set_status(
+                i18n.t("Electron 工作台已启动（实验）：任务栏里找 SphereMotion。"), "ok")
+        except Exception as exc:                          # noqa: BLE001
+            self.status.set_status(
+                i18n.tf("Electron 工作台启动失败：{err}",
+                        err=f"{type(exc).__name__}: {exc}"), "warn")
 
     def _open_dev_tools(self) -> None:
         """开发者模式专属：guard / standards / 诊断日志目录，就地看结果。"""
@@ -1609,40 +1673,35 @@ def _run_startup_checks(app) -> None:
     不阻塞门厅；Tk 只许主线程碰控件，所以弹窗 / 状态条都走 ``app.after``。
     自检自身失败只记进报告，不把正常启动带崩。
     """
-    import threading
-    from apps import run_policy
+    from apps import i18n, run_policy
+    from apps._bg import Background
 
     policy = run_policy.active()
 
-    def alive() -> bool:
-        try:
-            return bool(app.winfo_exists())
-        except Exception:                                  # noqa: BLE001
-            return False
-
-    def worker() -> None:
+    def work():
         rep = policy.startup_report()
         policy.write_session_log(rep)
-        issues = rep.guard_findings or not rep.standards_ok or bool(rep.errors)
-        summary = (f"{run_policy.DEV_BADGE} startup checks: "
-                   f"guard={rep.guard_findings}, "
-                   f"standards={'PASS' if rep.standards_ok else 'FAIL'}"
-                   + (f", log={rep.log_path}" if rep.log_path else ""))
+        return rep
 
-        def deliver() -> None:
-            if not alive():        # 用户在自检跑完前关了窗，别再碰已销毁控件
-                return
-            try:
-                app.hub.status.set_status(summary, "info")
-                if issues:
-                    policy.show_report(app, rep)
-            except Exception:                              # noqa: BLE001
-                pass
+    def deliver(rep) -> None:
+        issues = (rep.guard_findings or not rep.standards_ok
+                  or bool(rep.errors))
+        summary = i18n.tf(
+            "[DEV] 启动自检：多语言门禁 {n} 处，规范自查 {result}",
+            n=rep.guard_findings,
+            result=i18n.t("通过") if rep.standards_ok else i18n.t("不通过"))
+        if rep.log_path:
+            summary += " · " + i18n.tf("日志：{path}", path=rep.log_path)
+        try:
+            app.hub.status.set_status(summary, "info")
+            if issues:
+                policy.show_report(app, rep)
+        except Exception:                                  # noqa: BLE001
+            pass
 
-        app.after(0, deliver)
-
-    threading.Thread(target=worker, name="dev-startup-checks",
-                     daemon=True).start()
+    # 结果只在主线程画：后台线程**不许**碰 Tk（连 after 也不许）。
+    Background(app.hub).start(work, on_done=deliver,
+                              name="dev-startup-checks")
 
 
 def run() -> int:

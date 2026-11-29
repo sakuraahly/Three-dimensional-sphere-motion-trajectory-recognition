@@ -252,6 +252,13 @@ class DataManager(tk.Tk):
     def __init__(self, root_dir: Path) -> None:
         super().__init__()
         self.root_dir = Path(root_dir)
+        # 数据管理既可独立起（工作台 Popen 另开进程），也可是主窗的子窗；
+        # 独立起时主窗的 apply_all 覆盖不到，图标会退化成羽毛。
+        try:
+            from apps import app_identity
+            app_identity.apply_root(self, title="data-manager")
+        except Exception:                                 # noqa: BLE001
+            pass
         self.title("数据管理 · 脱敏导出")
         self.geometry("1280x860")
         self.minsize(1050, 700)

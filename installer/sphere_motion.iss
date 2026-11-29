@@ -45,7 +45,9 @@ SolidCompression=yes
 ; 免管理员：不写 Program Files、不写 HKLM
 PrivilegesRequired=lowest
 SetupIconFile={#StageDir}\native\launcher\icon.ico
-UninstallDisplayIcon={app}\launcher.exe
+; 用 app.ico 而不是 launcher.exe：launcher.exe 可能是上一版编译的（嵌入旧标志），
+; 快捷方式（[Icons] 三处）已经统一指 app.ico，卸载项必须同口径。
+UninstallDisplayIcon={app}\assets\icons\app.ico
 ShowLanguageDialog=no
 LanguageDetectionMethod=locale
 DisableDirPage=auto
@@ -86,10 +88,12 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 Source: "{#StageDir}\runtime\*"; DestDir: "{localappdata}\SphereMotion\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: WantBundledPython
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\launcher.exe"; Tasks: startmenu
-Name: "{group}\安装环境与依赖"; Filename: "{app}\install.bat"; Tasks: startmenu
+; 快捷方式图标显式指向应用母版：launcher.exe 可能是上一版编译的（嵌入的是旧标志），
+; 不写 IconFilename 就会出现"桌面一个样、窗口另一个样"（2026-11-28 用户报图标没改）。
+Name: "{group}\{#AppName}"; Filename: "{app}\launcher.exe"; IconFilename: "{app}\assets\icons\app.ico"; Tasks: startmenu
+Name: "{group}\安装环境与依赖"; Filename: "{app}\install.bat"; IconFilename: "{app}\assets\icons\app.ico"; Tasks: startmenu
 Name: "{group}\卸载"; Filename: "{uninstallexe}"; Tasks: startmenu
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\launcher.exe"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\launcher.exe"; IconFilename: "{app}\assets\icons\app.ico"; Tasks: desktopicon
 
 [Run]
 ; 完成后可选打开说明书（不强制启动 GUI）。

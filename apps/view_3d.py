@@ -2856,6 +2856,13 @@ def main() -> int:
                 return 1
         return 0
     root = tk.Tk()
+    # 3D 查看器是**独立进程**（工作台用 Popen 起），不在主 Tk 实例树里 ——
+    # 主窗的 apply_all 覆盖不到它，必须自己设一次图标，否则任务栏是羽毛。
+    try:
+        from apps import app_identity
+        app_identity.apply_root(root, title="view-3d")
+    except Exception:                                     # noqa: BLE001
+        pass
     root.geometry("1500x950")
     source = "none" if args.no_video else args.video_source
     Viewer3D(root, data, args.video or None, auto_video=not args.no_video,

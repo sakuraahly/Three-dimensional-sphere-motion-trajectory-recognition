@@ -87,6 +87,13 @@ def choose(parent: tk.Misc | None = None) -> str:
     if modal:
         parent = tk.Tk()
         parent.withdraw()             # type: ignore[union-attr]
+        # 这是**用户看到的第一个窗口**（早于 App() 的门厅）：不设图标的话
+        # 每次启动第一眼都是 Tk 羽毛（2026-11-26 用户第二次报"图标没改"）。
+        try:
+            from apps import app_identity
+            app_identity.apply_root(parent, title="run-mode")
+        except Exception:                             # noqa: BLE001
+            pass
     try:
         chosen = tk.StringVar(value="")
 
@@ -96,6 +103,13 @@ def choose(parent: tk.Misc | None = None) -> str:
 
         dlg = tk.Toplevel(parent)
         dlg.title(i18n.t("选择运行模式"))
+        # 这个 Toplevel 是真正显示给用户的那个（parent 被 withdraw 了），
+        # 所以必须**逐窗口**设一次 —— Toplevel 不继承根窗图标。
+        try:
+            from apps import app_identity
+            app_identity.apply_tk_icon(dlg)
+        except Exception:                             # noqa: BLE001
+            pass
         # §7.1：不许 transient / grab_set / resizable(False) / -toolwindow，
         # 每个窗口都必须保留最小化 / 最大化 / 关闭（tests/selftest_window_mode.py
         # 静态 + Win32 样式位双层判据）。这里是普通小窗，靠 lift + focus 露脸。
