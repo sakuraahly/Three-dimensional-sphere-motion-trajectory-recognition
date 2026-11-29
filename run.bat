@@ -192,19 +192,46 @@ goto :ui_gui
 :ui_gui
 echo [3/3] 启动图形界面 ...
 set "PYRUN=%PY%"
-rem 优先用安装包生成的专用进程名 SphereMotion.exe（与 pythonw.exe 同目录），
-rem 这样任务管理器里看到的是产品名，而不是一堆分不清的 pythonw.exe。
-rem 没有专用副本（例如开发机外部环境）才退回 pythonw / python。
+rem ---------- 进程名 + 任务栏图标（2026-11-26）----------
+rem 为什么要自己造一个 SphereMotion.exe（用户第三次报"图标还是羽毛"）：
+rem
+rem * 窗口图标早就是对的 —— 我实测把窗口 WM_GETICON 句柄里的像素抠出来，
+rem   中心是 RGB(130,139,245)，正是 app.ico 的靛蓝球。
+rem * 但任务栏**不看**窗口图标就回退：设了 AppUserModelID 却找不到匹配的开始菜单
+rem   快捷方式时，它退回**进程 exe 的图标**。而本机是外部 conda 环境
+rem   （config/python_env.txt 的 kind=adopted），GUI 由 pythonw.exe 跑，
+rem   pythonw.exe 里嵌的就是 Python 羽毛。
+rem * 所以：把 pythonw.exe 复制成 SphereMotion.exe，再用 make_app_exe.py
+rem   **把 app.ico 写进它的 PE 资源**。这样任务栏 / Alt-Tab / 任务管理器
+rem   三处同时正确，不再依赖"系统会不会采纳窗口图标"。
+rem
+rem 失败不拦路：图标不好看可以忍，界面打不开不行。
+rem 必须先 enable 延迟展开：`for` 块在执行前就把 %SM_DIR% 展开成空值，
+rem 于是块内 set 之后再读它永远拿不到刚写的值（cmd 的经典坑）。
+set "SM_DIR="
+setlocal EnableDelayedExpansion
 for %%I in ("%PY%") do (
-    if exist "%%~dpISphereMotion.exe" set "PYRUN=%%~dpISphereMotion.exe"
-)
-if /i "%MODE%"=="guiw" (
-    rem 不能先 set PYW 再 if exist "%PYW%"：cmd 在解析整个块时就把
-    rem %PYW% 展开成空值。直接把 %%~dpI 放进 if，展开发生在执行时。
-    for %%I in ("%PY%") do (
-        if not exist "%%~dpISphereMotion.exe" if exist "%%~dpIpythonw.exe" set "PYRUN=%%~dpIpythonw.exe"
+    if exist "%%~dpIpythonw.exe" (
+        set "SM_DIR=%%~dpI"
+        if not exist "%%~dpISphereMotion.exe" (
+            copy /y "%%~dpIpythonw.exe" "%%~dpISphereMotion.exe" >nul 2>nul
+        )
     )
 )
+if defined SM_DIR if exist "!SM_DIR!SphereMotion.exe" (
+    rem 只在图标还不是我们的、或 exe 比源 pythonw 旧时才跑（脚本自己会判）。
+    "%PY%" "%~dp0apps\tools\make_app_exe.py" "!SM_DIR!pythonw.exe" "!SM_DIR!SphereMotion.exe" >nul 2>nul
+    set "PYRUN=!SM_DIR!SphereMotion.exe"
+)
+if /i "%MODE%"=="guiw" (
+    if not exist "!SM_DIR!SphereMotion.exe" (
+        for %%I in ("%PY%") do (
+            if exist "%%~dpIpythonw.exe" set "PYRUN=%%~dpIpythonw.exe"
+        )
+    )
+)
+endlocal & set "PYRUN=%PYRUN%"
+if not defined PYRUN set "PYRUN=%PY%"
 "%PYRUN%" -c "import tkinter" >nul 2>nul
 if errorlevel 1 (
     echo       这台机器没有 tkinter，自动改用命令行界面。

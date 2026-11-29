@@ -93,11 +93,15 @@ def main() -> int:
                    and "Get-CimInstance Win32_Process" in helper))
     br = _read(BUILD_RUNTIME)
     rb = _read(RUN_BAT)
+    # run.bat 现在把 Python 目录先存进 SM_DIR（延迟展开 !SM_DIR!），
+    # 再从中挑 SphereMotion.exe；不再有 `PYRUN=%%~dpISphereMotion.exe` 那种
+    # 直接在 for 块里拼路径的写法（那写法在块内读不到刚 set 的值）。
     checks.append(("运行时生成专用进程名 SphereMotion.exe，run.bat 优先使用",
                    "SphereMotion.exe" in br
                    and "pythonw.exe" in br
                    and "SphereMotion.exe" in rb
-                   and "PYRUN=%%~dpISphereMotion.exe" in rb))
+                   and "PYRUN=!SM_DIR!SphereMotion.exe" in rb
+                   and "!SM_DIR!pythonw.exe" in rb))
     checks.append(("uninstall.bat 兜底路径也调用 stop_app.ps1",
                    "stop_app.ps1" in bat and "call :stop_app" in bat))
 

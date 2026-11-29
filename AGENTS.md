@@ -140,6 +140,37 @@ Tk 在 Windows 上 `wm iconbitmap ... -default` 只登记"默认图标"，当前
 `FindWindowW(None, 标题)` 拿**顶层** HWND —— `winfo_id()` 是 Tk 内部子窗口，
 对它发 `WM_GETICON` 永远是 0，会误判成"没设上"。
 
+**任务栏图标的取值顺序：窗口图标 ≠ 任务栏图标（2026-11-26 第三次报障，前两轮修错了层）**：
+
+任务栏按这个顺序取值，**前面的命中就不看后面的**：
+
+1. 若进程设了 `AppUserModelID`，找**开始菜单里 AUMID 匹配的快捷方式**，用那个 .lnk 的图标；
+2. 找不到 → 回退到**进程 exe 的图标**（`GetClassLongPtr` / exe 资源）；
+3. 最后才是窗口的 `WM_GETICON`。
+
+前两轮修的都是第 3 条：`WM_GETICON` 非 0，把句柄里的像素抠出来也确实是
+`RGB(130,139,245)` 的靛蓝球 —— **但任务栏照旧是羽毛**，因为第 1 条命中了
+（`set_windows_app_id()` 设了 AUMID）却找不到匹配快捷方式，于是落到第 2 条，
+而 GUI 由 `pythonw.exe` 跑（本机 `config/python_env.txt` 的 `kind=adopted`，
+外部 conda），`pythonw.exe` 里嵌的就是 Python 羽毛。
+
+**所以"图标改好了"的判据必须是 `SHGetFileInfo(exe)` 的中心像素**，不是
+`WM_GETICON` 非 0。修法：`run.bat` 的 GUI 分支把 `pythonw.exe` 复制成
+`SphereMotion.exe`，再用 `apps/tools/make_app_exe.py` 把 `app.ico` 写进它的
+PE 资源（`BeginUpdateResource` + `RT_GROUP_ICON`）。现在任务栏 / Alt-Tab /
+任务管理器三处同时正确，顺带解决了"进程名是 pythonw.exe"。
+
+两个坑必须记住：
+- **「已是最新」不能按 mtime/大小判断**：复制出来的 exe 与源 pythonw 同大小同
+  mtime，用那两个判据会让补丁**永不执行**（第一次实测就是这样：跳过成功、图标还是羽毛）。
+  判据要比图标内容的字节。
+- **Python 3.14 下不许从 `EnumResourceNamesW` 的回调里进 Python**：
+  `Fatal Python error: _PyThreadState_Attach: non-NULL old thread state`，
+  进程级 abort，try/except 兜不住。改成盲写资源 id。
+
+判据：`tests/selftest_taskbar_icon.py`（含"pythonw.exe 的图标**不是**我们的"
+这条反向自证，证明判据不空转）。
+
 **Electron 启动必须由外部传 `--no-sandbox`（2026-11-28 用户报"打不开工作台"）**：
 本机实测不带它时 Chromium 在**执行 main.js 之前**就退出 —— 进程几秒后消失，
 `outputs/electron_main.log` 连文件都不会创建。所以
@@ -309,7 +340,7 @@ calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（38 个，改动后必跑）
+tests/            回归测试（39 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -319,7 +350,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 38 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 39 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -440,7 +471,7 @@ outputs/chain_frames/
 | **球检测器**（2） | `export_ball_dataset.py` `train_ball_detector.py` | 把"点选 + 跟踪"的结果自举成 YOLO 数据集（**按会话切分**，正/负样本都收），再微调 `yolo11n` 并用**圆心误差**（不是 mAP）验收；训完 `models/ball_yolo.pt` 会被 `YoloDetector` 自动优选 |
 | **界面走查**（1） | `gui_walkthrough.py` | 按真实用户流程走一遍新 GUI：逐步截图、量裁切、**每点一个按钮都留状态条前后对照 + 任务日志尾 + 退出码 + 产物是否出现**（截图只作证据、不作通过依据）；只走不需要硬件的路径，录制/标定/清理只检查不点击 |
 | **Electron 桥接**（4） | `query_app_state.py` `app_command.py` `_task_host.py` `preview_host.py` | `query_app_state`：只读查询桥（`sessions` / `status` / `tasks` / `diagnostics`），复用 `discover_session_dirs` 唯一枚举口径，不写 config、不启动相机。`app_command`：受控动作桥（`cameras` / `pin-camera` / `calib-pairs` / `trajectory` / `preflight` / `start` / `stop` / `tasklog`），录制与重建的 argv 仍来自 `apps/_actions.py`，预检不通过绝不 spawn。`_task_host`：一次性任务宿主，把工作进程的 stdout 写进 `logs/tasks/`、把 start/end 写进注册表，被 Electron 停止时整棵树一起结束。`preview_host`：相机预览宿主，一行一个 JSON（`ready`/`frame`/`error`/`end`），帧是 base64 JPEG；**关 stdin 就 `os._exit`**（孤儿保护）；按 identity 找设备，**采集索引必须实测**（`capture_index`），绝不用 PnP 位次 `order` 去开相机。三者 **必须带 `CREATE_NO_WINDOW`** 启动（2026-11-28 黑框教训） |
-| **交付 / 打包**（2） | `make_clean_bundle.py` `make_app_icon.py` | `make_clean_bundle`：按白名单生成**纯净交付 zip**（只含源码与运行必需物）：打包前反查 `.gitignore` 一致性、禁入目录 / 大二进制 / 个人标识，`--no-tests` `--no-assets` 可再瘦身；不读 git 索引，所以已入库的 docs/ 史料不会被打进去。`make_app_icon`：纯标准库画应用图标（深色圆角底 + 靛蓝球 + 青色轨迹环），一次生成 `assets/icons/app.ico`（7 档 16–256）与 `app.png`；Tk 与 Electron 共用同一份，`--check` 只校验不重画（2026-11-28 用户报任务栏图标仍是 Python 羽毛 / Electron 原子） |
+| **交付 / 打包**（3） | `make_clean_bundle.py` `make_app_icon.py` `make_app_exe.py` | `make_clean_bundle`：按白名单生成**纯净交付 zip**（只含源码与运行必需物）：打包前反查 `.gitignore` 一致性、禁入目录 / 大二进制 / 个人标识，`--no-tests` `--no-assets` 可再瘦身；不读 git 索引，所以已入库的 docs/ 史料不会被打进去。`make_app_icon`：纯标准库画应用图标（深色圆角底 + 靛蓝球 + 青色轨迹环），一次生成 `assets/icons/app.ico`（7 档 16–256）与 `app.png`；Tk 与 Electron 共用同一份，`--check` 只校验不重画（2026-11-28 用户报任务栏图标仍是 Python 羽毛 / Electron 原子）。`make_app_exe`：把 pythonw.exe 复制成 SphereMotion.exe 并用 `BeginUpdateResource` **把 app.ico 写进 PE 资源**（任务栏优先读 exe 图标，只设窗口图标不够；2026-11-26 第三次报障） |
 | **多语言 / 文案**（2） | `i18n_extract.py` `i18n_guard.py` | `i18n_extract`：扫描 GUI 源码里**用户看得见**的中文（不收注释 / docstring / 内部日志），自动登记进双语资源并用 `apps/i18n_seed.py` 的领域词典生成英文；`--check` 给 CI 发现漏登记的新文案，`--write` 生成 `apps/i18n_data.py`（保留人工译文），`--stats` 看覆盖率。新增界面文字不用手改两份文件。**扫描口径**：直接字面量 + `t()`/`tf()`/`append()` 首参 + 显示常量 + **局部元组/列表/字典赋值**（`specs = ((标题, 说明, ...), ...)` 循环解包后传给 `card()` 的那种，2026-11-23 补）；f-string 碎片不收，改走 `tf()` 占位符模板。`i18n_guard`：补 `--check` 的盲区——它只问"词典里有没有"，不保证界面写入点真调了 `i18n.t()`；新工具用 AST 扫 `set_status` / `_events.put` / 控件 `text=` 等写入点，中文没进旧词典或新表就报 `文件:行号 原文` 并退出 1，`--strict` 还提示"已登记但没调翻译"；已接进 `run.bat gate` |
 | **界面点按**（1） | `gui_clickthrough.py` | **真实点击**走一遍：启动 GUI → 点「平行双目·进入」→「换相机…」→「预览这台」，每步截图存 `outputs/gui_click/`。用 `pywinauto` 发真实鼠标事件（`conda install -n myenv -c conda-forge pywinauto`）；桌面锁屏（2）、没开窗（4/5）、**目标窗口切不到前台（6）**、**点了但 `camera_preview.log` 没变化（7）**、**点击坐标不在目标窗口上（8）** 一律报"没点过/没证据"并退出，**绝不假装成功**（2026-11-08 抓到过一次"✔ 点完"其实是点在 WorkBuddy 窗口上）。2026-11-09 静态查明 exit 5 的根因是**比例坐标依赖窗口尺寸**：门厅卡片贴顶固定高度，校准截图 996x865 而那次点击落在 y=1615；现在点前用 `WindowFromPoint` 核对坐标归属，并在 exit 5 时打印窗口尺寸诊断。真实鼠标点按仍待实机复验。这是 `AGENTS.md §7.3` 的执行器 |
 
@@ -668,11 +699,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：38 个回归测试
+## 7. 质量底线：39 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 38 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 39 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -724,6 +755,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_task_manager.py` | 任务管理器：能中断、**子进程树一起收干净**（「看着停了其实还在」是最难发现的） |
 | `selftest_window_mode.py` | 窗口全屏：**所有**视频窗口都接上 `apps/_window.py`；Esc 在全屏时只退全屏、不关程序；不抢已用的键；**每个 Tk 窗口的标准标题栏三按钮**（§7.1）；**内容分区可拖动**（§7.2）；**GUI 验证必须点真按钮**（§7.3） |
 | `selftest_highspeed.py` | 高帧率 / 高分辨率扩容的**不变量**（9 组 72 项）：自动协商梯子 `probe_order(None)` 与扩容前**逐项相同**（5K/8K 不进自动协商）、`DEFAULT`/`RECORD_DEFAULT` 是**对象引用**而非 `PROFILES[下标]`（源码扫描，剥注释后再扫）、`fps_type("29.97")` 不被截成 29、**24/30 fps 下门限逐项等于旧常量**（`default_max_skew_ms` 恒 60 ms、`config_for_fps` 恒 180/30）、带宽按**单路**判、`timestamp_tolerance_s` 固定 0.033 **不按帧率派生** |
+| `selftest_taskbar_icon.py` | **任务栏图标来自 exe 本身**（2026-11-26 用户第三次报还是羽毛）：前两轮修的都是窗口图标（`WM_GETICON` 非 0、抠出像素确实是靛蓝球），但任务栏仍显示 Python 羽毛 —— 因为任务栏优先用 **AUMID 匹配的快捷方式 → 进程 exe 的图标**，窗口图标排在其后。本机是外部 conda（`kind=adopted`），GUI 由 `pythonw.exe` 跑 → 羽毛。判据：① `make_app_exe.py` 真的用 `BeginUpdateResourceW` 写 `RT_GROUP_ICON`；② 「已是最新」按**图标内容**判断（复制出来的 exe 与源同大小同 mtime，用那两个判据会让补丁永不执行）；③ 工具不调 Python 回调的 `EnumResourceNamesW`（Python 3.14 下 `_PyThreadState_Attach` 直接 abort）；④ `run.bat` 用延迟展开 `!SM_DIR!`（`for` 块内 `%SM_DIR%` 会展开成空值）；⑤ **实测** `SphereMotion.exe` 的 `SHGetFileInfo` 中心像素是靛蓝球、`pythonw.exe` 的不是（对照证明判据不空转） |
 | `selftest_mutation_guards.py` | **变异自证总集**：把 13 处"当初的缺陷"逐个放回去，证明对应判据**真的会红**（改源码前有备份/恢复 + SHA256 校验；锚点不唯一就跳过）。**慢**，属 full 档 |
 
 **判定口径**：每个都打印 `判定结果：全部通过`，且退出码 `0`。
