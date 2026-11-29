@@ -1095,6 +1095,51 @@ Critic 每轮审的都是"代码有没有按 spec 实现"，没有一轮问过"�
 
 ---
 
+
+### 11.8 收尾必须清理自己起的进程（硬条款，2026-11-29 用户当面指出）
+
+> 用户原话：「最近几次，你提交任务之后都没有中断进程，这很不应该。」
+
+**规则**：任何一次回答在结束前，凡是**由我启动的**东西，都要确认已经停掉。
+"提交任务"不等于"收工"——留着一堆后台进程比不做还糟：它们占着相机、
+占着端口、让下一次启动撞会话，而且用户根本不知道这些东西是哪来的。
+
+**必须清理的**（都属于"我起的"）：
+
+| 类型 | 例 |
+| --- | --- |
+| 后台 shell 任务 | `run_in_background=true` 的 run_tests / npm / 长探测 |
+| GUI 实例 | 为验证图标/预览而起的 `run.bat guiw`、`SphereMotion.exe`、Tk 窗口 |
+| Electron | `run.bat electron`、`electron.exe`、`preview_host.py` |
+| 探针脚本 | scratchpad 里的 `probe_*.py` 起的进程、`child_*.py` 窗口 |
+| 一次性服务 | 预览宿主、临时 HTTP 服务 |
+
+**清理要按进程树**，不是只杀父进程 —— 只杀 cmd 会留下 `pythonw` / `conhost`
+孤儿（本轮实测：5 个 `cmd /c run.bat electron` 各带一个 `conhost`）。
+
+**判据（每次收尾都跑一遍）**：
+
+```powershell
+Get-CimInstance Win32_Process |
+  Where-Object { $_.CommandLine -and (
+      $_.CommandLine -match 'run\.bat' -or
+      $_.CommandLine -match 'Three-dimensional-sphere' -or
+      $_.CommandLine -match 'preview_host' -or
+      $_.CommandLine -match '<本次用过的临时脚本名>') } |
+  Select-Object ProcessId, Name, CommandLine
+```
+
+返回空（或只剩这条查询自己）才算干净。**不许说"应该没有了吧"** —— 要看输出。
+
+**为什么写进宪法而不是记在心里**：这条已经连续犯了三次（图标验证、Electron
+提权验证、任务栏图标验证），每次都是"跑完就写总结、忘了还有进程在跑"。
+惯性错误只能靠固定动作拦。
+
+**与"别杀用户进程"的边界**：只杀命令行里**能识别为本项目 / 我的临时脚本**的进程。
+用户自己开的 `cmd /k`、VS Code 扩展的终端、别的程序一律不碰 ——
+误杀别人的东西比留个孤儿进程更严重。
+
+
 ## 附：`.bat` 正文的两条硬约定（踩过，别再来一次）
 
 1. **UTF-8 无 BOM + 开头 `chcp 65001`**：`cmd.exe` 按当前代码页解析 .bat 正文，
