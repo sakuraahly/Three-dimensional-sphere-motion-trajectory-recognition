@@ -123,6 +123,182 @@ def _electron_bridge_checks() -> list[tuple[str, bool]]:
     return checks
 
 
+def _app_identity_checks() -> list[tuple[str, bool]]:
+    """应用身份（2026-11-28）：任务栏图标、进程名、窗口标题不能再是 Electron 默认。
+
+    用户报了三件事：任务栏图标没改、进程名字没改、新界面打不开。这里把
+    "修好之后不能再退回去"钉成判据：图标资源存在、main.js 真的传了 icon、
+    run.bat 走 SphereMotion.exe（而不是 npm start / electron.exe）、
+    单实例失败必须有可见提示。
+    """
+    import json
+
+    checks: list[tuple[str, bool]] = []
+    ico = ROOT / "assets" / "icons" / "app.ico"
+    png = ROOT / "assets" / "icons" / "app.png"
+    checks.append(("应用图标资源存在（ico + png）", ico.is_file() and png.is_file()))
+    if ico.is_file():
+        head = ico.read_bytes()[:6]
+        checks.append(("app.ico 是合法 ICO（含多尺寸）",
+                       len(head) == 6 and head[:4] == b"\x00\x00\x01\x00"
+                       and head[4] > 1))
+
+    main_js = (ROOT / "electron" / "src" / "main.js").read_text(encoding="utf-8")
+    checks.append(("Electron 窗口显式设置图标",
+                   "icon: APP_ICON" in main_js
+                   and "assets" in main_js and "app.ico" in main_js))
+    checks.append(("Electron 设置应用名与 AppUserModelID",
+                   "app.setName(APP_NAME)" in main_js
+                   and "app.setAppUserModelId(APP_ID)" in main_js))
+    checks.append(("单实例冲突不再静默退出（有可见提示）",
+                   "showMessageBoxSync" in main_js))
+    try:
+        pkg = json.loads((ROOT / "electron" / "package.json").read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        pkg = {}
+    checks.append(("package.json 有 productName",
+                   pkg.get("productName") == "SphereMotion"))
+
+    index_html = (ROOT / "electron" / "src" / "index.html").read_text(
+        encoding="utf-8")
+    checks.append(("窗口标题是项目名（不是默认 Workspace）",
+                   "球形物体三维运动轨迹识别" in index_html))
+
+    bat = (ROOT / "run.bat").read_text(encoding="utf-8", errors="replace")
+    checks.append(("run.bat 用 SphereMotion.exe 启动（进程名不再是 electron）",
+                   "SphereMotion.exe" in bat and "mklink /H" in bat))
+    checks.append(("run.bat 不再经 npm start 启动界面",
+                   "npm start" not in bat))
+
+    app_py = (ROOT / "apps" / "_gui_app.py").read_text(encoding="utf-8")
+    ident = (ROOT / "apps" / "app_identity.py")
+    checks.append(("Tk 主界面也套用同一套图标 / AppUserModelID",
+                   ident.is_file()
+                   and "app_identity.apply(self)" in app_py
+                   and "SetCurrentProcessExplicitAppUserModelID" in
+                   ident.read_text(encoding="utf-8")))
+    return checks
+
+
+def _ui_blocking_checks() -> list[tuple[str, bool]]:
+    """界面不得在主线程做长 IO；后台线程不许直接碰 Tk（2026-11-28 卡死）。
+
+    用户报"点新增功能按钮卡死"：清理类按钮在主线程同步删文件/搬目录，
+    开发者诊断与启动自检又在后台线程里调 ``after``。两类都检查一遍 ——
+    静态断言能挡住"又写回去"的回归，真跑一遍由 gui_budget 的动态判据兜。
+    """
+    checks: list[tuple[str, bool]] = []
+    bg = ROOT / "apps" / "_bg.py"
+    checks.append(("后台执行薄层存在（apps/_bg.py）", bg.is_file()))
+    if not bg.is_file():
+        return checks
+    bg_src = bg.read_text(encoding="utf-8")
+    checks.append(("Background 结果走队列、只在主线程轮询交付",
+                   "queue.Queue" in bg_src and "winfo_exists" in bg_src
+                   and "self._w.after(self._poll_ms, self._poll)" in bg_src))
+
+    junk = (ROOT / "apps" / "junk_dialog.py").read_text(encoding="utf-8")
+    checks.append(("垃圾清理的删除不在主线程（走 _job.start）",
+                   "self._job.start(" in junk
+                   and "lambda: clean_junk(" in junk
+                   and "deleted, freed, failures = clean_junk(" not in junk))
+
+    cleanup = (ROOT / "apps" / "cleanup_dialog.py").read_text(encoding="utf-8")
+    checks.append(("回收站的搬/恢复/彻底删除都在后台",
+                   "lambda: move_to_trash(" in cleanup
+                   and "lambda: restore_batch(" in cleanup
+                   and "lambda: purge_batch(" in cleanup))
+
+    policy = (ROOT / "apps" / "run_policy.py").read_text(encoding="utf-8")
+    app_src = (ROOT / "apps" / "_gui_app.py").read_text(encoding="utf-8")
+    checks.append(("诊断窗不跨线程碰 Tk（无 threading + dlg.after(0)）",
+                   "threading.Thread" not in policy
+                   and "dlg.after(0" not in policy))
+    checks.append(("启动自检不跨线程碰 Tk",
+                   "app.after(0, deliver)" not in app_src
+                   and "Background(app.hub).start(" in app_src))
+    return checks
+
+
+def _identity_and_preview_discovery_checks() -> list[tuple[str, bool]]:
+    """图标能不能跟着分发走 + 相机预览有没有"可发现"的入口。
+
+    两条都是 2026-11-28 用户报障的直接回归：
+    * "TK 界面的图标没有改" —— 纯净包白名单漏了 ``assets/icons/``，装完没有 ico；
+    * "相机管理怎么没有预览环节" —— 右侧一开始是空白画布，没有开始预览的指引。
+    """
+    checks: list[tuple[str, bool]] = []
+    sys.path.insert(0, str(ROOT))
+    try:
+        from apps.tools import make_clean_bundle as bundle
+        files = {p.relative_to(bundle.ROOT).as_posix()
+                 for p in bundle.collect(with_tests=False)}
+        checks.append(("纯净包带应用图标（安装后任务栏不是羽毛）",
+                       "assets/icons/app.ico" in files
+                       and "assets/icons/app.png" in files))
+    except Exception:                                     # noqa: BLE001
+        checks.append(("纯净包带应用图标（安装后任务栏不是羽毛）", False))
+
+    try:
+        from apps import app_identity
+        ico, png = app_identity.icon_paths()
+        checks.append(("图标资源可解析（缺资源时现场生成）",
+                       ico.is_file() and png.is_file()))
+        # 真模拟"包被裁掉资源"：指到不存在的路径，必须还能给出可用文件。
+        from pathlib import Path as _Path
+        keep = (app_identity.ICON_ICO, app_identity.ICON_PNG, app_identity._resolved)
+        app_identity.ICON_ICO = _Path("assets/icons/__missing__.ico")
+        app_identity.ICON_PNG = _Path("assets/icons/__missing__.png")
+        app_identity._resolved = None
+        try:
+            fb_ico, fb_png = app_identity.icon_paths()
+            checks.append(("资源缺失时能现场生成图标（老包也不退化成羽毛）",
+                           fb_ico.is_file() and fb_png.is_file()))
+        finally:
+            app_identity.ICON_ICO, app_identity.ICON_PNG, app_identity._resolved = keep
+    except Exception:                                     # noqa: BLE001
+        checks.append(("图标资源可解析（缺资源时现场生成）", False))
+
+    try:
+        dialog = (ROOT / "apps" / "cameras_dialog.py").read_text(encoding="utf-8")
+        checks.append(("相机管理有空状态与一键预览入口",
+                       "还没有打开任何预览" in dialog
+                       and "self._empty.grid_forget()" in dialog
+                       and 'command=self._preview_all' in dialog))
+    except Exception:                                     # noqa: BLE001
+        checks.append(("相机管理有空状态与一键预览入口", False))
+
+    # ---- 图标**真的设到窗口上**了没有（2026-11-26 第二次报障）----
+    # 上面的检查只证明"资源存在、能解析"。用户报的是"图标没改"，而
+    # 资源存在但**没调用 / 调用失败被吞**时，资源检查照样全绿 —— 本轮实测
+    # 就是这种情况（三个独立 Tk root 从没调过身份函数）。所以这里测
+    # 顶层 HWND 的 WM_GETICON：不设时三种句柄全 0，设上后全非 0。
+    checks.append(("图标判据有运行时实测（不是只看资源存在）",
+                   (ROOT / "tests" / "selftest_app_icon.py").is_file()))
+    for rel, needle in (("apps/_gui_run_mode.py", "app_identity.apply_root"),
+                        ("apps/view_3d.py", "app_identity.apply_root"),
+                        ("apps/data_manager.py", "app_identity.apply_root")):
+        try:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            checks.append((f"{rel} 给独立 Tk root 设图标", needle in text))
+        except OSError:
+            checks.append((f"{rel} 给独立 Tk root 设图标", False))
+    try:
+        app_src = (ROOT / "apps" / "_gui_app.py").read_text(encoding="utf-8")
+        checks.append(("门厅（apply 之后才建的主窗）显式补设图标",
+                       "apply_tk_icon(self.hub)" in app_src))
+    except OSError:
+        checks.append(("门厅（apply 之后才建的主窗）显式补设图标", False))
+    try:
+        ident_src = (ROOT / "apps" / "app_identity.py").read_text(encoding="utf-8")
+        checks.append(("图标设置失败不再静默（有失败记录出口）",
+                       "_note_failure" in ident_src and "def failures" in ident_src))
+    except OSError:
+        checks.append(("图标设置失败不再静默（有失败记录出口）", False))
+    return checks
+
+
 def _electron_action_checks() -> list[tuple[str, bool]]:
     """动作桥：白名单、预检、录制 argv 无 Tk 预览、任务宿主真的能收尾。"""
     import json
@@ -146,6 +322,33 @@ def _electron_action_checks() -> list[tuple[str, bool]]:
                    and "APP_ARGS" in main_js))
     checks.append(("Electron 不写任意命令（无 shell 拼接）",
                    "shell: true" not in main_js and "exec(" not in main_js))
+
+    # 相机预览：宿主脚本、IPC 白名单、渲染层入口三件套缺一不可。
+    # 2026-11-28 用户原话"electron 完全没有可以执行的功能"：只有枚举和绑定，
+    # 看不到画面。这里把"能不能出帧"变成可回归的判据。
+    preview_host = ROOT / "apps" / "tools" / "preview_host.py"
+    preload_js = (ROOT / "electron" / "src" / "preload.js").read_text(encoding="utf-8")
+    app_js = (ROOT / "electron" / "src" / "app.js").read_text(encoding="utf-8")
+    checks.append(("预览宿主 preview_host.py 存在", preview_host.is_file()))
+    if preview_host.is_file():
+        host_src = preview_host.read_text(encoding="utf-8")
+        checks.append(("预览宿主只输出 JSON 行协议",
+                       'type="frame"' in host_src and 'type="ready"' in host_src
+                       and "base64" in host_src and "json.dumps" in host_src))
+        checks.append(("预览宿主可整进程停止（stdin 关闭即退出）",
+                       "watch_stdin" in host_src and "os._exit" in host_src))
+    checks.append(("主进程登记 preview:start/stop/snapshot",
+                   "preview:start" in main_js and "preview:stop" in main_js
+                   and "preview:snapshot" in main_js))
+    checks.append(("preload 只暴露预览白名单方法",
+                   "previewStart" in preload_js and "previewSnapshot" in preload_js
+                   and "onPreviewEvent" in preload_js))
+    checks.append(("渲染层相机页有真实预览入口",
+                   'data-preview-slot="cameras"' in app_js
+                   and "startPreview" in app_js))
+    checks.append(("关窗/退出会收掉预览子进程",
+                   "stopAllPreviews" in main_js
+                   and "stopAllPreviews" in main_js.split("mainWindow.on('closed'")[-1]))
 
     # 录制 argv 必须摘掉 Tk 预览开关：否则 Electron 会凭空多一个 Python 窗口，
     # 而且 --wait-key space 会让任务一直等人按键。
@@ -221,6 +424,114 @@ def _electron_action_checks() -> list[tuple[str, bool]]:
     return checks
 
 
+def _electron_execution_checks() -> list[tuple[str, bool]]:
+    """Electron 的"真能执行"判据（只增不减，既有判据原样保留）。
+
+    审计事实（2026-11-28）：用户在 Electron 里点「开始预览」100% 失败，日志是
+    ``RuntimeError: 无法打开摄像头 2`` —— 根因是渲染层把 **PnP 枚举位次**当
+    ``cv2.VideoCapture`` 的编号传下去。项目宪法（``sphere_tracker/camera_registry.py``
+    模块 docstring）明写：**唯一能开相机的是 `capture_index`**。
+
+    这里分两半：
+    * **静态**：`preview_host.py` 里不能再出现"拿 order 当索引"的写法，
+      `main.js` 也不能把 `opts.index` 当采集索引拼进 argv；
+    * **动态**：真的把 `preview_host.py` 起起来，断言"解析失败也走 JSON 协议
+      且退出码非 0"、"没实测 capture_index 就硬拒"。这比"字符串存在"强 ——
+      它证明失败是可读的、有下一步的，不是静默退出。
+    """
+    import json
+
+    checks: list[tuple[str, bool]] = []
+    host = ROOT / "apps" / "tools" / "preview_host.py"
+    main_js = (ROOT / "electron" / "src" / "main.js").read_text(encoding="utf-8")
+    app_js = (ROOT / "electron" / "src" / "app.js").read_text(encoding="utf-8")
+    preload_js = (ROOT / "electron" / "src" / "preload.js").read_text(encoding="utf-8")
+    if not host.is_file():
+        return checks
+    src = host.read_text(encoding="utf-8")
+
+    # ① 静态：预览宿主不许再把 PnP 位次当采集索引。
+    checks.append(("预览宿主不再把 PnP 位次当采集索引（无 order 回退）",
+                   "return int(entry.order)" not in src
+                   and "return fallback" not in src
+                   and "capture_index" in src
+                   and "CaptureIndexNotVerified" in src))
+    # ② 静态：解析走的是全项目唯一那条路，不另写一份语义。
+    checks.append(("预览宿主复用 camera_registry.resolve_camera_arg（不另造语义）",
+                   "resolve_camera_arg" in src))
+    # ③ 静态：主进程不再把 opts.index 当采集索引拼 argv。
+    checks.append(("主进程 previewArgv 不再把 PnP 位次当采集索引",
+                   "clampInt(opts.index" not in main_js))
+
+    # ④ 动态：假身份必须**以 JSON 协议**报错并带"下一步"，且退出码非 0。
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(host), "--identity",
+             r"USB\VID_DEAD&PID_BEEF\ci-gate", "--index", "2"],
+            cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180)
+        line = next((ln for ln in proc.stdout.splitlines() if ln.strip()), "")
+        payload = json.loads(line) if line else {}
+        message = str(payload.get("error") or "")
+        checks.append(("预览宿主解析失败也走 JSON 协议（不静默退出）",
+                       payload.get("type") == "error"
+                       and payload.get("stage") == "resolve"
+                       and proc.returncode != 0))
+        checks.append(("预览失败正文含可读原因 + 下一步",
+                       "下一步" in message and len(message) > 30))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        checks.append(("预览宿主解析失败也走 JSON 协议（不静默退出）", False))
+        checks.append(("预览失败正文含可读原因 + 下一步", False))
+
+    # ⑤ 动态：未实测 capture_index 时必须硬拒（本机 roles 为空 = 典型未实测）。
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(host), "--role", "ci-gate-nosuchrole"],
+            cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180)
+        line = next((ln for ln in proc.stdout.splitlines() if ln.strip()), "")
+        payload = json.loads(line) if line else {}
+        checks.append(("未实测/不存在的角色被硬拒（不猜位次、退出码非 0）",
+                       payload.get("type") == "error" and proc.returncode != 0))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        checks.append(("未实测/不存在的角色被硬拒（不猜位次、退出码非 0）", False))
+
+    # ⑥ 渲染层：失败必须是**常驻**错误条，不是 2.8 秒的 toast。
+    checks.append(("渲染层有常驻预览错误条（渲染层真的读 errors[]）",
+                   "previewErrorHtml" in app_js
+                   and 'data-preview-error=' in app_js
+                   and "state.preview.errors" in app_js.split("previewError")[-1]))
+    checks.append(("预览未 ready 就 exit 也落成错误条（不静默）",
+                   "预览进程在打开相机前就退出了" in app_js))
+
+    # ⑦ 单目录制：UI 入口 + 走后端已有的 record-mono（不是新造动作）。
+    checks.append(("录制页有单目录制入口且走后端 record-mono",
+                   "mono-start" in app_js and "record-mono" in app_js
+                   and "monoParams" in app_js))
+    from apps.tools.app_command import _preflight as _app_preflight
+    report = _app_preflight("record-mono", {"camera": "main", "duration": "5"})
+    checks.append(("后端 record-mono 预检可用（单目真的是可执行动作）",
+                   isinstance(report, dict) and report.get("action") == "record-mono"
+                   and any(c.get("id") == "camera-role" for c in report.get("checks", []))))
+
+    # ⑧ 语言/模式：按钮不是死的，且真的写盘（白名单 + 只动自己那两个键）。
+    checks.append(("语言按钮走统一的 data-lang 委托（顶栏与设置页同一个处理器）",
+                   "closest('button[data-lang]'" in app_js
+                   or "button[data-lang]" in app_js))
+    checks.append(("语言/模式有写盘 IPC（ui:saveSetting）",
+                   "ui:saveSetting" in main_js and "saveSetting" in preload_js))
+    checks.append(("写盘只认 language / mode 两个键（白名单）",
+                   "SETTING_FILES" in main_js and "language.txt" in main_js
+                   and "run_mode.txt" in main_js))
+    checks.append(("写盘是原子写（临时文件 + rename，不留半个文件）",
+                   ".tmp" in main_js and "renameSync" in main_js))
+
+    # ⑨ 死通道：preview:stopAll 必须有真实调用点。
+    checks.append(("preview:stopAll 有真实调用点（不是死通道）",
+                   "previewStopAll()" in app_js and "stopAllPreviews" in app_js))
+    return checks
+
+
 def main() -> int:
     checks: list[tuple[str, bool]] = []
 
@@ -251,7 +562,11 @@ def main() -> int:
 
     checks.extend(_child_window_checks())
     checks.extend(_electron_bridge_checks())
+    checks.extend(_app_identity_checks())
     checks.extend(_electron_action_checks())
+    checks.extend(_electron_execution_checks())
+    checks.extend(_identity_and_preview_discovery_checks())
+    checks.extend(_ui_blocking_checks())
 
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")

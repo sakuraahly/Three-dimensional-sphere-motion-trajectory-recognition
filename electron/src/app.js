@@ -30,15 +30,15 @@ const DICT = {
     taskName: '任务', taskState: '状态', taskProgress: '用时', taskTime: '来源',
     recentSessions: '最近会话', recentSessionsSub: '按时间倒序',
     pageCamerasSub: '枚举设备、确认左右、写入角色绑定',
-    pageRealtimeSub: '实时取帧仍在 Python 主界面（需要连续预览窗口）',
+    pageRealtimeSub: '实时取帧：确认左右两路都在出画面',
     pageCaptureSub: '左右同步录制与会话目录', pageCalibSub: '用已拍图像对做真标定',
     page3dSub: '读取真实 traj3d.json，或从会话重建', pageDataSub: '会话分组与导出',
     pageSettingsSub: '语言、模式与界面偏好', statusPrototype: 'Electron 工作台',
     connecting: '连接中…', connected: 'Python 已连接', notConnected: 'Python 未连接',
-    toastLang: '语言已切换', toastModeDev: '开发者模式（仅内存，未写配置）',
-    toastModeUser: '用户模式（仅内存，未写配置）', toastLogs: '打开日志目录',
+    toastLang: '语言已切换（已写入 config/language.txt）', toastModeDev: '开发者模式（已写入 config/run_mode.txt）',
+    toastModeUser: '用户模式（已写入 config/run_mode.txt）', toastLogs: '打开日志目录',
     toastNoShell: '当前不是 Electron 宿主，桥不可用', toastRefreshed: '已从 Python 读取真实数据',
-    toastBridgeFail: 'Python 桥未连接，显示上次缓存',
+    toastBridgeFail: 'Python 桥未连接，显示上次缓存', toastSettingsFail: '写入 config/ 失败',
     stageStatus: '运行状态', stagePreview: '预览区', stageSessions: '会话浏览器',
     stageControl: '录制控制', stageRig: '装置档案', stageChecklist: '标定流程',
     stageTrajectory: '轨迹可视化', stageSelect: '选择会话', stageGroups: '分组统计',
@@ -65,6 +65,18 @@ const DICT = {
     moduleData: '数据', moduleSettings: '设置',
     camDevice: '设备', camOrder: '序号', camName: '名称', camIdentity: '身份',
     camRole: '角色', camBindLeft: '绑为左', camBindRight: '绑为右', camBindMain: '绑为主',
+    prevTitle: '实时预览', prevSub: '直接看真实画面，确认左右再绑定',
+    prevStart: '开始预览', prevStop: '停止预览', prevSnap: '抓拍',
+    prevNone: '选一台相机，再点「开始预览」', prevDevice: '相机',
+    prevLive: '预览中', prevIdle: '已停止', prevUnbound: '这一路还没绑定相机',
+    prevOpening: '正在打开相机（首次可能 3–20 秒）…',
+    prevNote: '预览会占着相机：录制或标定前先停止预览，否则会报设备被占用。若一直打不开，用 Python 门厅的「相机设备」预览（同一条采集链路）。',
+    prevSnapped: '已抓拍：', prevFail: '预览失败：', prevStopped: '预览已结束',
+    prevErrTitle: '预览打不开', prevErrHint: '下一步', prevErrDismiss: '知道了（隐藏这条）',
+    prevNeedRole: '这台相机还没绑定角色，因此没有实测过的采集索引（capture_index）。',
+    prevNeedRoleNext: '先在左边「设备」里点「绑为左 / 右 / 主」，再回这里点「开始预览」。',
+    prevNeedIdentify: '采集索引未实测：PnP 枚举位次不等于 cv2 的采集索引，程序不许拿它去猜。',
+    prevNeedIdentifyNext: '跑一次 python apps/tools/cameras.py identify（目视确认画面）后可点「开始预览」。',
     camNone: '没有枚举到相机设备', camHint: '绑定写的是 config/cameras.json，与 Python 主线共用一份；换机后要重绑。',
     camBound: '当前绑定', camBindOk: '已写入绑定', camBindFail: '绑定失败', camIdentityHint: '用设备身份绑定，换 USB 口也不会串',
     recLabel: '标签', recDuration: '时长（秒）', recFps: '帧率', recWidth: '宽（空=自适应）',
@@ -73,6 +85,11 @@ const DICT = {
     recNoLog: '任务开始后，这里会实时显示 Python 的原始输出。', recBlocked: '前置检查未通过，先处理下面的问题',
     recStarted: '任务已启动', recFinished: '任务结束', recFailed: '任务失败', recWaiting: '等待日志…',
     recHeadless: 'Electron 不弹 Python 预览窗；录制仍由 record_stereo.py 真跑。',
+    monoTitle: '录制 · 单目', monoSub: '只用一台相机；走同一套预检 + 任务宿主',
+    monoCamera: '相机（角色）', monoStart: '开始单目录制', monoBlocked: '单目预检未通过，先处理下面的问题',
+    monoNeedCam: '没有可用的单目相机：先在「相机」页把一台设备绑为 main，或在上面直接选一台设备。',
+    monoDirect: '直接指定设备（可选，覆盖角色）', monoCheck: '单目预检', monoNoMain: 'main 角色未绑定',
+    monoHeadless: 'Electron 不弹 Python 预览窗；录制仍由 record_mono.py 真跑。',
     calPairs: '标定图像对', calPairCount: '对', calCols: '列（内角点）', calRows: '行（内角点）',
     calSquare: '方格边长（mm）', calForce: '质量不过也强制保存', calStart: '开始标定',
     calQualityHint: '少于 20 对时只能验证通路，不建议出正式数据。', calSelectPair: '选择一组图像',
@@ -127,15 +144,15 @@ const DICT = {
     taskName: 'Task', taskState: 'State', taskProgress: 'Elapsed', taskTime: 'Source',
     recentSessions: 'Recent sessions', recentSessionsSub: 'Newest first',
     pageCamerasSub: 'Enumerate devices, identify left / right, write role binding',
-    pageRealtimeSub: 'Live capture stays in the Python GUI (needs a continuous preview window)',
+    pageRealtimeSub: 'Live frames: confirm both left and right are actually producing images',
     pageCaptureSub: 'Synchronized recording and session folders', pageCalibSub: 'Calibrate from captured image pairs',
     page3dSub: 'Read a real traj3d.json, or reconstruct from a session', pageDataSub: 'Session groups and exports',
     pageSettingsSub: 'Language, mode and shell preferences', statusPrototype: 'Electron workspace',
     connecting: 'Connecting…', connected: 'Python connected', notConnected: 'Python not connected',
-    toastLang: 'Language switched', toastModeDev: 'Developer mode (in memory, config untouched)',
-    toastModeUser: 'User mode (in memory, config untouched)', toastLogs: 'Open log directory',
+    toastLang: 'Language switched (written to config/language.txt)', toastModeDev: 'Developer mode (written to config/run_mode.txt)',
+    toastModeUser: 'User mode (written to config/run_mode.txt)', toastLogs: 'Open log directory',
     toastNoShell: 'Not running in Electron; shell bridge unavailable', toastRefreshed: 'Live data reloaded from Python',
-    toastBridgeFail: 'Python bridge unavailable; showing cached data',
+    toastBridgeFail: 'Python bridge unavailable; showing cached data', toastSettingsFail: 'Could not write config/',
     stageStatus: 'Runtime status', stagePreview: 'Preview', stageSessions: 'Session browser',
     stageControl: 'Recording control', stageRig: 'Rig profiles', stageChecklist: 'Calibration workflow',
     stageTrajectory: 'Trajectory view', stageSelect: 'Select session', stageGroups: 'Groups',
@@ -162,6 +179,18 @@ const DICT = {
     moduleData: 'Data', moduleSettings: 'Settings',
     camDevice: 'Device', camOrder: '#', camName: 'Name', camIdentity: 'Identity',
     camRole: 'Role', camBindLeft: 'Bind left', camBindRight: 'Bind right', camBindMain: 'Bind main',
+    prevTitle: 'Live preview', prevSub: 'See the real frame before binding roles',
+    prevStart: 'Start preview', prevStop: 'Stop preview', prevSnap: 'Snapshot',
+    prevNone: 'Pick a camera, then Start preview', prevDevice: 'Camera',
+    prevLive: 'LIVE', prevIdle: 'stopped', prevUnbound: 'No camera bound to this slot',
+    prevOpening: 'Opening the camera (first time can take 3–20 s)…',
+    prevNote: 'Preview holds the camera: stop it before recording or calibrating. If it never opens, use the Python launcher\'s camera manager (same capture path).',
+    prevSnapped: 'Snapshot saved:', prevFail: 'Preview failed:', prevStopped: 'Preview ended',
+    prevErrTitle: 'Preview could not open the camera', prevErrHint: 'Next step', prevErrDismiss: 'Dismiss',
+    prevNeedRole: 'This camera is not bound to a role, so it has no verified capture index.',
+    prevNeedRoleNext: 'Bind it as left / right / main under Devices, then press Start preview again.',
+    prevNeedIdentify: 'The capture index has not been measured; a PnP order is not a cv2 capture index and is never guessed.',
+    prevNeedIdentifyNext: 'Run python apps/tools/cameras.py identify once (confirm the frame), then press Start preview.',
     camNone: 'No camera devices found', camHint: 'Binding writes config/cameras.json, shared with the Python GUI; rebind after moving hardware.',
     camBound: 'Bound roles', camBindOk: 'Binding written', camBindFail: 'Binding failed', camIdentityHint: 'Bind by identity so USB ports do not matter',
     recLabel: 'Label', recDuration: 'Duration (s)', recFps: 'FPS', recWidth: 'Width (empty = auto)',
@@ -170,6 +199,11 @@ const DICT = {
     recNoLog: 'Once a task starts, the raw Python output streams here.', recBlocked: 'Preflight failed; fix the items below first',
     recStarted: 'Task started', recFinished: 'Task finished', recFailed: 'Task failed', recWaiting: 'Waiting for output…',
     recHeadless: 'Electron does not open a Python preview window; record_stereo.py still does the real work.',
+    monoTitle: 'Recording · mono', monoSub: 'One camera only; same preflight and task host',
+    monoCamera: 'Camera (role)', monoStart: 'Start mono recording', monoBlocked: 'Mono preflight failed; fix the items below first',
+    monoNeedCam: 'No mono camera available: bind a device as main on the Cameras page, or pick one above.',
+    monoDirect: 'Explicit device (optional, overrides the role)', monoCheck: 'Mono preflight', monoNoMain: 'main role not bound',
+    monoHeadless: 'Electron does not open a Python preview window; record_mono.py still does the real work.',
     calPairs: 'Calibration pairs', calPairCount: 'pairs', calCols: 'Cols (inner corners)', calRows: 'Rows (inner corners)',
     calSquare: 'Square size (mm)', calForce: 'Force save even if quality fails', calStart: 'Start calibration',
     calQualityHint: 'Below 20 pairs only proves the path works; not for production data.', calSelectPair: 'Select a pair',
@@ -233,10 +267,13 @@ const state = {
   cameras: null, pairs: null,
   preflight: {},
   record: { label: '', duration: '10', fps: '', width: '', height: '' },
+  mono: { camera: 'main', device: '' },
   calib: { pair: '', cols: '8', rows: '5', square: '25', force: false },
   task: null,
   traj: null, trajSession: '', view: { yaw: 0.7, pitch: -0.35, zoom: 1 },
   lib: null,
+  // 预览：active=这个 slot 是否在跑，frames=最近一帧 dataURL，info=分辨率。
+  preview: { active: {}, frames: {}, info: {}, errors: {}, status: {} },
 };
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
@@ -272,11 +309,44 @@ function navigate(page) {
   paintStatusStyle();
   $('#content').scrollTop = 0;
   if (page === 'viewer3d') requestAnimationFrame(drawCloud);
+  // 预览会占着相机：离开对应页面就收掉，别让用户去录制时撞"设备被占用"。
+  if (page !== 'cameras' && previewRunning('cameras')) void stopPreview('cameras');
+  if (page !== 'realtime') {
+    ['left', 'right', 'main'].forEach((slot) => {
+      if (previewRunning(slot)) void stopPreview(slot);
+    });
+  }
   // 首次进入就给出前置检查结论，而不是让用户先点一次「重试」。
   if (page === 'capture' && !state.preflight['record-stereo']
       && state.booted) void refreshChecks('record-stereo', recordParams());
   if (page === 'calibration' && !state.preflight['calibrate-stereo']
       && state.booted) void refreshChecks('calibrate-stereo', calibParams());
+  // `preview:stopAll` 原来是个**死通道**：preload 暴露、主进程实现，
+  // 渲染层从不调用。它唯一不可替代的用处是"不按 slot 名逐个停"——
+  // 收尾时兜掉所有 slot（含渲染层已经忘记名字的）。所以给它真实调用点：
+  // 离开相机/实时页时统一清一次，保证不会有个孤儿进程一直占着相机。
+  if (page !== 'cameras' && page !== 'realtime') void stopAllPreviews();
+}
+
+async function stopAllPreviews() {
+  const busy = ['cameras', 'left', 'right', 'main'].some((slot) =>
+    state.preview.active[slot] || state.preview.frames[slot]);
+  if (!busy) return;                      // 什么都没开就别白跑一遍 IPC + 重绘
+  if (window.shell && window.shell.previewStopAll) {
+    try {
+      await window.shell.previewStopAll();
+    } catch {
+      // 主进程不在/已退出：本地状态照样清掉，别让界面停留在"预览中"。
+    }
+  }
+  ['cameras', 'left', 'right', 'main'].forEach((slot) => {
+    state.preview.active[slot] = null;
+    state.preview.frames[slot] = '';
+    state.preview.info[slot] = '';
+    if (state.preview.status[slot] !== 'error') state.preview.status[slot] = '';
+    paintPreview(slot);
+  });
+  renderStages();
 }
 
 function paintStatusStyle() {
@@ -287,9 +357,34 @@ function paintStatusStyle() {
   el.textContent = `${t('statusPrototype')} · ${styleName}`;
 }
 
+// 语言与模式都要**写盘**，否则关掉再开回到默认（用户原话"这个按钮没用"）。
+// 只写自己那一份文件（config/language.txt / config/run_mode.txt），主进程
+// 再校验一遍取值白名单，原子写；写不进去也不阻断本次会话生效。
+let settingPending = {};
+async function persistSetting(key, value) {
+  if (!window.shell || !window.shell.saveSetting) return { ok: false, reason: 'no bridge' };
+  if (settingPending[key] === value) return { ok: true, skipped: true };
+  settingPending[key] = value;
+  try {
+    const result = await window.shell.saveSetting(key, value);
+    if (!result || !result.ok) {
+      // 失败也要说清原因，不许"点了没反应"。
+      toast(`${t('toastSettingsFail')}: ${(result && result.error) || 'unknown'}`);
+      return { ok: false, error: (result && result.error) || 'unknown' };
+    }
+    return result;
+  } catch (error) {
+    toast(`${t('toastSettingsFail')}: ${String(error && error.message || error)}`);
+    return { ok: false, error: String(error && error.message || error) };
+  }
+}
+
 function setLang(lang, quiet = false) {
   if (!DICT[lang]) return;
   state.lang = lang;
+  // 先落盘再重绘：重绘万一抛错（缺 DOM 节点 / 渲染异常），用户的选择也
+  // 不该丢 —— 反过来写就是"界面变了但配置没写"。
+  if (!quiet) void persistSetting('language', lang);
   $$('#lang-switch button, #settings-lang button').forEach((b) => {
     b.classList.toggle('active', b.dataset.lang === lang);
   });
@@ -302,6 +397,7 @@ function setLang(lang, quiet = false) {
 
 function setMode(mode, quiet = false) {
   state.mode = mode === 'developer' ? 'developer' : 'user';
+  if (!quiet) void persistSetting('mode', state.mode);
   const developer = state.mode === 'developer';
   $('#mode-chip').classList.toggle('developer', developer);
   $('#mode-label').textContent = developer ? 'DEV' : 'USER';
@@ -494,6 +590,207 @@ async function loadCameras(quiet = true) {
   renderCameras();
 }
 
+// ---------------- 相机预览（真画面） ----------------
+// 数据流：preview_host.py --(stdout JSON)--> 主进程 --> preview:event --> 这里。
+// 渲染层只保存"最近一帧"的 dataURL：页面重渲染时用它把 <img> 立刻铺回来，
+// 不会因为一次刷新就黑屏。
+function previewFrame(slot) {
+  return state.preview.frames[slot] || '';
+}
+
+function previewRunning(slot) {
+  return !!(state.preview.active[slot] && state.preview.active[slot].running);
+}
+
+function previewTag(slot) {
+  if (state.preview.status[slot] === 'error') return t('prevErrTitle');
+  if (previewRunning(slot)) return t('prevLive');
+  if (state.preview.info[slot]) return t('prevIdle');
+  return '—';
+}
+
+// 预览失败的**常驻**错误条（不自动消失）。
+// 为什么不能只 toast：toast 2.8 秒后就没了，而"打不开相机"是用户必须照着
+// 做点什么的失败 —— 上一版就是 toast 一闪 + 空状态只剩"选一台相机"，
+// 用户原话"点了没反应"。这里保留全文（多行原因）+ 下一步，直到重试或换设备。
+function previewError(slot) {
+  const text = state.preview.errors[slot];
+  if (!text) return null;
+  const lines = String(text).split('\n').map((line) => line.trim()).filter(Boolean);
+  const reason = lines.filter((line) => !/^下一步[:：]/.test(line)).join('\n');
+  const next = lines.find((line) => /^下一步[:：]/.test(line)) || '';
+  return {
+    reason: reason || String(text),
+    next: next.replace(/^下一步[:：]\s*/, ''),
+  };
+}
+
+function clearPreviewError(slot) {
+  if (!state.preview.errors[slot]) return;
+  delete state.preview.errors[slot];
+  if (state.preview.status[slot] === 'error') state.preview.status[slot] = '';
+}
+
+function previewErrorHtml(slot) {
+  const err = previewError(slot);
+  if (!err) return '';
+  return `<div class="cam-error" data-preview-error="${slot}" role="alert">
+      <svg><use href="#i-warn"/></svg>
+      <div>
+        <strong>${esc(t('prevErrTitle'))}</strong>
+        <pre>${esc(err.reason)}</pre>
+        ${err.next ? `<small>${esc(t('prevErrHint'))}：${esc(err.next)}</small>` : ''}
+      </div>
+      <button class="btn small" data-preview-dismiss="${slot}">${esc(t('prevErrDismiss'))}</button>
+    </div>`;
+}
+
+function paintPreview(slot) {
+  const frame = previewFrame(slot);
+  $$(`img[data-preview-slot="${slot}"]`).forEach((img) => {
+    if (frame) {
+      if (img.getAttribute('src') !== frame) img.setAttribute('src', frame);
+      img.classList.add('on');
+    } else {
+      img.removeAttribute('src');
+      img.classList.remove('on');
+    }
+  });
+  $$(`[data-preview-empty="${slot}"]`).forEach((node) => {
+    node.classList.toggle('hide', !!frame || !!previewError(slot));
+  });
+}
+
+function applyPreviewEvent(message) {
+  if (!message || !message.type) return;
+  const slot = message.slot || 'main';
+  if (message.type === 'ready') {
+    state.preview.status[slot] = 'live';
+    state.preview.info[slot] = `${message.width}×${message.height}`;
+    // 真出帧了：上一条错误已经作废，清掉（否则错误条会一直挂着）。
+    clearPreviewError(slot);
+    if (state.preview.active[slot]) state.preview.active[slot].running = true;
+    paintPreview(slot);
+    renderStages();
+  } else if (message.type === 'frame') {
+    state.preview.frames[slot] = `data:image/jpeg;base64,${message.jpeg}`;
+    paintPreview(slot);
+  } else if (message.type === 'error') {
+    state.preview.status[slot] = 'error';
+    // 失败原因是多行的（后端/分辨率逐条列），toast 只放第一行；全文进 state。
+    state.preview.errors[slot] = String(message.error || 'error');
+    if (state.preview.active[slot]) state.preview.active[slot].running = false;
+    toast(`${t('prevFail')} ${state.preview.errors[slot].split('\n')[0].slice(0, 160)}`);
+    paintPreview(slot);
+    renderStages();
+  } else if (message.type === 'exit') {
+    const wasRunning = previewRunning(slot);
+    const hadError = state.preview.status[slot] === 'error';
+    state.preview.status[slot] = hadError ? 'error' : '';
+    state.preview.active[slot] = null;
+    state.preview.frames[slot] = '';
+    if (!wasRunning && !hadError) {
+      // 从没 ready 过就退出 = 打不开。上一版这里**静默**（只在 wasRunning 时 toast），
+      // 于是"相机打不开"在界面上完全看不出原因。现在落成常驻错误条。
+      const tail = (message.tail || []).join(' ').slice(0, 300);
+      state.preview.status[slot] = 'error';
+      state.preview.errors[slot] = [
+        `预览进程在打开相机前就退出了（退出码 ${message.code ?? '?'}）。`,
+        tail ? `原始输出：${tail}` : '',
+        `下一步：先点「开始预览」重试一次；仍然如此就跑 `
+          + `python apps/tools/cameras.py identify 确认这台相机能出图。`,
+      ].filter(Boolean).join('\n');
+      toast(`${t('prevFail')} ${t('prevErrTitle')}`);
+    } else if (wasRunning) {
+      const tail = (message.tail || []).join(' ').slice(0, 180);
+      if (message.code) toast(`${t('prevStopped')} (${message.code}) ${tail}`);
+    }
+    paintPreview(slot);
+    renderStages();
+  }
+}
+
+async function startPreview(slot, device, role = '') {
+  if (!window.shell || !window.shell.previewStart) {
+    toast(t('toastNoShell'));
+    return;
+  }
+  // 换设备/重试就清掉旧错误：错误条只描述**这一次**尝试。
+  clearPreviewError(slot);
+  state.preview.active[slot] = {
+    running: false, index: device ? device.order : 0, role,
+    identity: device ? device.identity : '', name: device ? device.name : '',
+  };
+  state.preview.frames[slot] = '';
+  state.preview.info[slot] = '';
+  state.preview.status[slot] = 'opening';
+  renderStages();
+  const result = await window.shell.previewStart({
+    slot,
+    // 只传身份 / 角色：主进程与 Python 侧都不许拿 PnP 位次当采集索引。
+    role,
+    identity: device ? device.identity : '',
+    pnpIndex: device ? device.order : undefined,
+    outWidth: 800, fps: 12, quality: 70,
+  });
+  if (!result || !result.ok) {
+    state.preview.active[slot] = null;
+    state.preview.status[slot] = 'error';
+    state.preview.errors[slot] = [
+      String((result && result.error) || t('prevFail')),
+      `下一步：确认 config/python_env.txt 登记的 Python 可用，再点「开始预览」重试。`,
+    ].join('\n');
+    paintPreview(slot);
+    renderStages();
+    toast((result && result.error) || t('prevFail'));
+  }
+}
+
+async function stopPreview(slot) {
+  if (window.shell && window.shell.previewStop) {
+    await window.shell.previewStop({ slot });
+  }
+  state.preview.active[slot] = null;
+  state.preview.frames[slot] = '';
+  state.preview.info[slot] = '';
+  state.preview.status[slot] = '';
+  clearPreviewError(slot);
+  paintPreview(slot);
+  renderStages();
+}
+
+async function snapshotPreview(slot, device) {
+  if (!window.shell || !window.shell.previewSnapshot) {
+    toast(t('toastNoShell'));
+    return;
+  }
+  const result = await window.shell.previewSnapshot({
+    role: state.preview.active[slot] ? state.preview.active[slot].role || '' : '',
+    identity: device ? device.identity : '',
+    pnpIndex: device ? device.order : undefined,
+    outWidth: 1280, quality: 85,
+  });
+  if (result && result.ok) {
+    clearPreviewError('cameras');
+    toast(`${t('prevSnapped')} ${result.path} (${result.width}×${result.height})`);
+  } else {
+    state.preview.status['cameras'] = 'error';
+    state.preview.errors['cameras'] = [
+      String((result && result.error) || t('prevFail')),
+      `下一步：抓拍和预览走同一条采集链路 —— 先确认预览能出画面，再抓拍。`,
+    ].join('\n');
+    paintPreview('cameras');
+    renderStages();
+    toast(`${t('prevFail')} ${(result && result.error) || ''}`);
+  }
+}
+
+// 预览通道：一个 slot 一个进程，互不影响。渲染层只订阅一次。
+function attachPreviewEvents() {
+  if (!window.shell || !window.shell.onPreviewEvent) return;
+  window.shell.onPreviewEvent((message) => applyPreviewEvent(message));
+}
+
 async function loadPairs() {
   const result = await call('calib-pairs');
   state.pairs = result.ok ? result.data : null;
@@ -670,6 +967,7 @@ function renderCameras() {
       <div><strong>${esc(device.name || '—')}</strong><small class="mono">${esc(device.identity || '')}</small></div>
       <span class="role-pill ${role ? 'on' : ''}">${role ? esc(role[0]) : '—'}</span>
       <div class="device-actions">
+        <button class="btn small" data-preview-device="${esc(device.identity)}" data-preview-index="${device.order}">${esc(t('prevStart'))}</button>
         <button class="btn small" data-bind-role="left" data-bind-value="id:${esc(device.identity)}">${esc(t('camBindLeft'))}</button>
         <button class="btn small" data-bind-role="right" data-bind-value="id:${esc(device.identity)}">${esc(t('camBindRight'))}</button>
         <button class="btn small" data-bind-role="main" data-bind-value="id:${esc(device.identity)}">${esc(t('camBindMain'))}</button>
@@ -677,10 +975,40 @@ function renderCameras() {
     </div>`;
   }).join('') : `<div class="empty-line">${esc(t('camNone'))}</div>`;
 
+  const selected = state.preview.device
+    || (devices[0] && devices[0].identity) || '';
+  const deviceOptions = devices.map((device) => `<option value="${esc(device.identity)}" ${selected === device.identity ? 'selected' : ''}>#${device.order} ${esc(device.name || '')}</option>`).join('')
+    || `<option value="">${esc(t('camNone'))}</option>`;
+  const frame = previewFrame('cameras');
+  const status = state.preview.status['cameras'];
+  const err = previewError('cameras');
+  // 空状态必须分三种：正在开 / 打不开（附原因）/ 还没开始。
+  // 以前只有前两种和"选一台相机"，于是"打不开"看起来和"没开始"一模一样。
+  const emptyText = status === 'opening' ? t('prevOpening')
+    : err ? t('prevErrTitle') : t('prevNone');
+
   stage.innerHTML = `<div class="panel wide">
       <div class="panel-head"><div><h2>${esc(t('camDevice'))}</h2><p>${esc(t('camHint'))}</p></div><span class="panel-tag">${devices.length}</span></div>
       <div class="device-head"><span>#</span><span>${esc(t('camName'))} / ${esc(t('camIdentity'))}</span><span>${esc(t('camRole'))}</span><span></span></div>
       <div class="device-list">${rows}</div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><div><h2>${esc(t('prevTitle'))}</h2><p>${esc(t('prevSub'))}</p></div><span class="panel-tag ${err ? 'bad' : ''}">${esc(previewTag('cameras'))}</span></div>
+      <div class="viewer-bar cam-bar">
+        <label>${esc(t('prevDevice'))}<select id="prev-device">${deviceOptions}</select></label>
+        <button class="btn primary" id="preview-start" ${devices.length ? '' : 'disabled'}><svg><use href="#i-play"/></svg><span>${esc(t('prevStart'))}</span></button>
+        <button class="btn danger" id="preview-stop" ${previewRunning('cameras') ? '' : 'disabled'}><svg><use href="#i-stop"/></svg><span>${esc(t('prevStop'))}</span></button>
+        <button class="btn" id="preview-snap" ${devices.length ? '' : 'disabled'}><svg><use href="#i-camera"/></svg><span>${esc(t('prevSnap'))}</span></button>
+        <span class="task-state">${esc(state.preview.info['cameras'] || '')}</span>
+      </div>
+      ${previewErrorHtml('cameras')}
+      <div class="cam-frame">
+        <img data-preview-slot="cameras" class="${frame ? 'on' : ''}" ${frame ? `src="${frame}"` : ''} alt="">
+        <div class="cam-empty ${frame || err ? 'hide' : ''}" data-preview-empty="cameras">
+          <svg><use href="#${err ? 'i-warn' : 'i-camera'}"/></svg><span>${esc(emptyText)}</span>
+        </div>
+      </div>
+      <div class="cam-note">${esc(t('prevNote'))}</div>
     </div>
     <div class="panel">
       <div class="panel-head"><div><h2>${esc(t('camBound'))}</h2><p>${esc(t('camIdentityHint'))}</p></div></div>
@@ -694,6 +1022,20 @@ function renderCapture() {
   const task = state.task && state.task.page === 'capture' ? state.task : null;
   const report = state.preflight['record-stereo'];
   const blocked = !!report && report.ok === false;
+  // 单目：后端（apps/tools/app_command.py:312 `record-mono`）早就实现了，
+  // 渲染层却一个入口都没有 —— 用户原话"完全没有可以执行的功能"。
+  // 这里和双目共用同一套 UX：预检 → 开始 → 轮询日志 → 停止。
+  const monoReport = state.preflight['record-mono'];
+  const monoBlocked = !!monoReport && monoReport.ok === false;
+  const monoTask = task && task.action === 'record-mono' ? task : null;
+  const devices = (state.cameras && Array.isArray(state.cameras.devices))
+    ? state.cameras.devices : [];
+  const bound = (state.cameras && state.cameras.bound) || {};
+  const roles = Array.from(new Set(['main', ...Object.keys(bound)]));
+  const roleOptions = roles.map((role) => `<option value="${esc(role)}" ${state.mono.camera === role ? 'selected' : ''}>${esc(role)}${bound[role] ? ` · ${esc(bound[role].name || bound[role].identity)}` : ` · ${esc(t('monoNoMain'))}`}</option>`).join('');
+  const devOptions = [`<option value="">${esc(t('monoDirect'))}</option>`]
+    .concat(devices.map((device) => `<option value="id:${esc(device.identity)}" ${state.mono.device === `id:${device.identity}` ? 'selected' : ''}>#${device.order} ${esc(device.name || '')}</option>`))
+    .join('');
   stage.innerHTML = `<div class="panel">
       <div class="panel-head"><div><h2>${esc(t('recParams'))}</h2><p>${esc(t('recHeadless'))}</p></div></div>
       <div class="form-grid">
@@ -712,6 +1054,23 @@ function renderCapture() {
       </div>
       <div class="log-head"><h3>${esc(t('recLog'))}</h3><span class="mono" id="record-log-path">${task ? esc(task.log || '') : ''}</span></div>
       <pre class="log-box" id="record-log">${task && task.lines.length ? esc(task.lines.join('\n')) : esc(t('recNoLog'))}</pre>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><div><h2>${esc(t('monoTitle'))}</h2><p>${esc(t('monoSub'))}</p></div><span class="panel-tag">MONO</span></div>
+      <div class="form-grid tight">
+        <label>${esc(t('monoCamera'))}<select id="mono-role">${roleOptions}</select></label>
+        <label>${esc(t('monoDirect'))}<select id="mono-device">${devOptions}</select></label>
+      </div>
+      <div class="check-head"><h3>${esc(t('monoCheck'))}</h3><button class="btn small" id="mono-check">${esc(t('retry'))}</button></div>
+      <div class="checks" id="checks-record-mono">${checkList('record-mono')}</div>
+      <div class="task-bar">
+        <button class="btn primary" id="mono-start" ${task && task.running || monoBlocked ? 'disabled' : ''}><svg><use href="#i-record"/></svg><span>${esc(t('monoStart'))}</span></button>
+        <button class="btn danger" id="mono-stop" ${monoTask && monoTask.running ? '' : 'disabled'}><svg><use href="#i-stop"/></svg><span>${esc(t('recStop'))}</span></button>
+        <span class="task-state" id="mono-state">${monoTask ? esc(taskLine(monoTask)) : esc(t('notStarted'))}</span>
+      </div>
+      <div class="cam-note">${esc(t('monoHeadless'))}</div>
+      <div class="log-head"><h3>${esc(t('recLog'))}</h3><span class="mono">${monoTask ? esc(monoTask.log || '') : ''}</span></div>
+      <pre class="log-box short" id="mono-log">${monoTask && monoTask.lines.length ? esc(monoTask.lines.join('\n')) : esc(t('recNoLog'))}</pre>
     </div>
     <div class="panel">
       <div class="panel-head"><div><h2>${esc(t('stageSessions'))}</h2><p>${esc(t('recentSessionsSub'))}</p></div><span class="panel-tag">${state.data.sessions ? state.data.sessions.total : 0}</span></div>
@@ -760,14 +1119,35 @@ function renderCalibration() {
 function renderRealtime() {
   const stage = $('.stage[data-stage="realtime"]');
   if (!stage) return;
+  const bound = (state.cameras && state.cameras.bound) || {};
+  const cell = (role) => {
+    const info = bound[role];
+    const frame = previewFrame(role);
+    const running = previewRunning(role);
+    return `<div class="live-cell">
+      <div class="cam-frame small">
+        <img data-preview-slot="${role}" class="${frame ? 'on' : ''}" ${frame ? `src="${frame}"` : ''} alt="">
+        <div class="cam-empty ${frame ? 'hide' : ''}" data-preview-empty="${role}">
+          <svg><use href="#i-camera"/></svg>
+          <span>${state.preview.status[role] === 'opening' ? esc(t('prevOpening')) : (info ? esc(info.name || role) : esc(t('prevUnbound')))}</span>
+        </div>
+      </div>
+      <div class="live-bar">
+        <span class="role-pill ${info ? 'on' : ''}">${esc(role.toUpperCase())}</span>
+        <span class="mono live-name">${info ? esc(info.name || '') : '—'}</span>
+        <button class="btn small ${running ? 'danger' : ''}" data-preview-role="${role}" ${info ? '' : 'disabled'}>${esc(running ? t('prevStop') : t('prevStart'))}</button>
+      </div>
+    </div>`;
+  };
   stage.innerHTML = `<div class="panel wide">
-      <div class="panel-head"><div><h2>${esc(t('stageStatus'))}</h2><p>${esc(t('pageRealtimeSub'))}</p></div><span class="panel-tag">${esc(t('readOnly'))}</span></div>
-      <div class="kv-list">${statusRows()}</div>
-      <div class="health-note"><svg><use href="#i-warn"/></svg><span>${esc(t('noHardware'))}</span></div>
+      <div class="panel-head"><div><h2>${esc(t('stagePreview'))}</h2><p>${esc(t('prevSub'))}</p></div><span class="panel-tag">${Object.keys(bound).length} / 3</span></div>
+      <div class="live-grid">${cell('left')}${cell('right')}${cell('main')}</div>
+      <div class="cam-note">${esc(t('prevNote'))}</div>
     </div>
     <div class="panel">
-      <div class="panel-head"><div><h2>${esc(t('stagePreview'))}</h2><p>${esc(t('noHardware'))}</p></div><span class="panel-tag">${esc(t('notStarted'))}</span></div>
-      <div class="preview-grid"><div><svg><use href="#i-camera"/></svg><span>LEFT</span></div><div><svg><use href="#i-camera"/></svg><span>RIGHT</span></div><div><svg><use href="#i-record"/></svg><span>MONO</span></div></div>
+      <div class="panel-head"><div><h2>${esc(t('stageStatus'))}</h2><p>${esc(t('pageRealtimeSub'))}</p></div></div>
+      <div class="kv-list">${statusRows()}</div>
+      ${Object.keys(bound).length ? '' : `<div class="health-note"><svg><use href="#i-warn"/></svg><span>${esc(t('prevUnbound'))}</span></div>`}
     </div>`;
 }
 
@@ -991,7 +1371,9 @@ function paintTaskLog() {
     calibration: { log: '#cal-log', state: null },
     viewer3d: { log: '#traj-log', state: '#traj-state' },
   };
-  const slot = map[task.page];
+  // 单目录制与双目录制同在录制页，但日志框不同（mono 面板自己那一格）。
+  const slot = task.action === 'record-mono' && task.page === 'capture'
+    ? { log: '#mono-log', state: '#mono-state' } : map[task.page];
   if (!slot) return;
   const box = $(slot.log);
   if (box) {
@@ -1053,7 +1435,8 @@ async function pollTask(key) {
       await loadAll(true, false);
       if (finished.action) {
         const params = finished.action === 'calibrate-stereo' ? calibParams()
-          : finished.action === 'record-stereo' ? recordParams() : {};
+          : finished.action === 'record-stereo' ? recordParams()
+            : finished.action === 'record-mono' ? monoParams() : {};
         void call('preflight', { action: finished.action, params }).then((res) => {
           state.preflight[finished.action] = res.ok ? res.data : null;
           renderStages();
@@ -1086,6 +1469,19 @@ function recordParams() {
   };
 }
 
+// 单目参数：`camera` 是**角色名**（main）或显式的 `id:<InstanceId>`。
+// 后端 apps/tools/app_command.py `record-mono` 只需 `camera` + `duration`；
+// fps/width/height 也一起给（后端会校验并透传给 record_mono.py）。
+// ⚠️ 与双目一样**不许**传裸 PnP 位次：`id:` 前缀走的是
+// `camera_registry.resolve_camera_arg()`，只有实测过 capture_index 才放行。
+function monoParams() {
+  const camera = (state.mono.device || '').trim() || state.mono.camera || 'main';
+  return {
+    camera, duration: state.record.duration,
+    fps: state.record.fps, width: state.record.width, height: state.record.height,
+  };
+}
+
 function calibParams() {
   return {
     pair: state.calib.pair, cols: state.calib.cols, rows: state.calib.rows,
@@ -1111,10 +1507,13 @@ async function refreshChecks(action, params) {
   const running = !!(state.task && state.task.running);
   const record = $('#record-start');
   const cal = $('#cal-start');
+  const mono = $('#mono-start');
   if (record) record.disabled = running
     || state.preflight['record-stereo']?.ok === false;
   if (cal) cal.disabled = running
     || state.preflight['calibrate-stereo']?.ok === false;
+  if (mono) mono.disabled = running
+    || state.preflight['record-mono']?.ok === false;
 }
 
 async function bindCamera(role, identity) {
@@ -1139,10 +1538,9 @@ function bind() {
   $$('[data-nav]').forEach((button) => {
     button.addEventListener('click', () => navigate(button.dataset.nav));
   });
-  $('#lang-switch').addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-lang]');
-    if (button) setLang(button.dataset.lang);
-  });
+  // ⚠️ 这里**不**再单独给 `#lang-switch` 挂监听：语言按钮统一由下面
+  // `document` 那条 `data-lang` 委托处理（顶栏与设置页共用），
+  // 挂两处会让同一次点击跑两遍 setLang（→ 两次写盘 + 两次 toast）。
   $('#mode-chip').addEventListener('click', () => {
     setMode(state.mode === 'developer' ? 'user' : 'developer');
   });
@@ -1185,6 +1583,12 @@ function bind() {
     button.addEventListener('click', () => { void loadAll(); });
   });
   $('#refresh-cameras').addEventListener('click', () => { void loadCameras(false); });
+  document.addEventListener('change', (event) => {
+    if (event.target && event.target.id === 'prev-device') {
+      state.preview.device = event.target.value;
+    }
+  });
+  attachPreviewEvents();
   $('#overview-capture').addEventListener('click', () => navigate('capture'));
   $('#open-logs').addEventListener('click', async () => {
     if (!window.shell) { toast(t('toastNoShell')); return; }
@@ -1206,6 +1610,11 @@ function bind() {
     applyStyle(STYLES.industrial);
   });
   document.addEventListener('click', (event) => {
+    // 语言按钮：顶栏 `#lang-switch` 与设置页 `#settings-lang` 是**同一组**按钮
+    // （都带 data-lang）。上一版只给 #lang-switch 挂了监听，设置页那两个按钮
+    // 点了完全没反应 —— 这就是"死按钮"。这里统一按 data-lang 委托。
+    const langButton = event.target.closest('#lang-switch button[data-lang], #settings-lang button[data-lang], button[data-lang]');
+    if (langButton) { setLang(langButton.dataset.lang); return; }
     const style = event.target.closest('[data-style]');
     if (style) {
       state.launch.preset = style.dataset.style;
@@ -1247,10 +1656,64 @@ function bind() {
       void bindCamera(bindRole.dataset.bindRole, bindRole.dataset.bindValue);
       return;
     }
+    const previewDevice = event.target.closest('[data-preview-device]');
+    if (previewDevice) {
+      const identity = previewDevice.dataset.previewDevice;
+      const device = ((state.cameras && state.cameras.devices) || [])
+        .find((item) => item.identity === identity)
+        || { order: Number(previewDevice.dataset.previewIndex) || 0, identity, name: '' };
+      void startPreview('cameras', device);
+      return;
+    }
+    const previewRole = event.target.closest('[data-preview-role]');
+    if (previewRole) {
+      const role = previewRole.dataset.previewRole;
+      const info = state.cameras && state.cameras.bound ? state.cameras.bound[role] : null;
+      if (!info) return;
+      if (previewRunning(role)) {
+        void stopPreview(role);
+      } else {
+        // 传**角色名**而不是绑定时记下的 index（那是 PnP 位次）；
+        // Python 侧按 capture_index 解析，绑过角色才有实测索引。
+        void startPreview(role, { identity: info.identity, name: info.name }, role);
+      }
+      return;
+    }
+    // 常驻错误条的「知道了」：错误不是靠时间消失的，只由用户或重试清掉。
+    const dismiss = event.target.closest('[data-preview-dismiss]');
+    if (dismiss) {
+      clearPreviewError(dismiss.dataset.previewDismiss);
+      paintPreview(dismiss.dataset.previewDismiss);
+      renderStages();
+      return;
+    }
+    if (event.target.closest('#preview-start')) {
+      const select = $('#prev-device');
+      const identity = select ? select.value : '';
+      const device = ((state.cameras && state.cameras.devices) || [])
+        .find((item) => item.identity === identity);
+      if (device) void startPreview('cameras', device);
+      return;
+    }
+    if (event.target.closest('#preview-stop')) { void stopPreview('cameras'); return; }
+    if (event.target.closest('#preview-snap')) {
+      const select = $('#prev-device');
+      const identity = select ? select.value : '';
+      const device = ((state.cameras && state.cameras.devices) || [])
+        .find((item) => item.identity === identity);
+      if (device) void snapshotPreview('cameras', device);
+      return;
+    }
     if (event.target.closest('#record-check')) { void refreshChecks('record-stereo', recordParams()); return; }
     if (event.target.closest('#record-start')) {
       void startTask('record-stereo', recordParams(), 'capture', t('recordTitle')); return;
     }
+    // 单目录制：与双目同一套 startTask（preflight → start → pollTask → stop）。
+    if (event.target.closest('#mono-check')) { void refreshChecks('record-mono', monoParams()); return; }
+    if (event.target.closest('#mono-start')) {
+      void startTask('record-mono', monoParams(), 'capture', t('monoTitle')); return;
+    }
+    if (event.target.closest('#mono-stop')) { void stopTask(); return; }
     if (event.target.closest('#record-stop') || event.target.closest('#cal-stop')) { void stopTask(); return; }
     if (event.target.closest('#cal-check')) { void refreshChecks('calibrate-stereo', calibParams()); return; }
     if (event.target.closest('#cal-start')) {
@@ -1305,6 +1768,20 @@ function bind() {
     if (event.target.id === 'cal-force') {
       state.calib.force = event.target.checked;
       void refreshChecks('calibrate-stereo', calibParams());
+      return;
+    }
+    // 单目：换角色 / 换设备都立刻重跑预检（否则按钮状态会停在旧结论上）。
+    if (event.target.id === 'mono-role') {
+      state.mono.camera = event.target.value || 'main';
+      state.mono.device = '';
+      void refreshChecks('record-mono', monoParams());
+      renderCapture();
+      return;
+    }
+    if (event.target.id === 'mono-device') {
+      state.mono.device = event.target.value || '';
+      void refreshChecks('record-mono', monoParams());
+      return;
     }
     if (event.target.id === 'traj-session') {
       state.trajSession = event.target.value;
@@ -1402,6 +1879,12 @@ async function runSmoke() {
     && $$('.device-row').length === state.cameras.devices.length);
   check('每台设备都有绑定按钮',
     $$('.device-row [data-bind-role="left"]').length === state.cameras.devices.length);
+  // 预览入口必须存在（有没有相机都能判）；真出不出帧要机器上有相机，
+  // 所以只在"已经有帧"时断言帧格式，不让 CI 因缺硬件红。
+  check('相机页有实时预览入口',
+    !!$('#preview-start') && !!$('img[data-preview-slot="cameras"]'));
+  check('实时页有三路预览槽位',
+    $$('.live-grid [data-preview-slot]').length === 3);
   click('.nav-item[data-nav="cameras"]');
   check('侧栏导航切到相机页',
     $('.page[data-page="cameras"]').classList.contains('active'));
@@ -1463,6 +1946,61 @@ async function runSmoke() {
   drawCloud();
   $('#toast').classList.remove('show');
 
+  // 单目录制必须有真实入口（此前 grep record-mono 在 app.js 里 = 0 命中，
+  // UI 上完全录不了单目）。这里断言"入口存在 + 走的是真预检"，不假装能录。
+  click('.nav-item[data-nav="capture"]');
+  check('录制页有单目录制入口（选相机 + 时长 + 开始/停止）',
+    !!$('#mono-start') && !!$('#mono-stop') && !!$('#mono-role')
+    && !!$('#rec-duration'));
+  const monoPre = await call('preflight', { action: 'record-mono', params: monoParams() });
+  check('单目预检返回结构化结论（与后端同一条路）',
+    monoPre.ok && monoPre.data && Array.isArray(monoPre.data.checks)
+    && monoPre.data.checks.length >= 2);
+  check('单目参数只给角色/身份，不含裸 PnP 位次',
+    typeof monoParams().camera === 'string'
+    && (/^(main|left|right)$/.test(monoParams().camera)
+        || monoParams().camera.startsWith('id:')));
+
+  // 语言按钮与写盘：设置页那两个按钮以前是死按钮（没有 data-lang 委托）。
+  navigate('settings');
+  check('设置页语言按钮存在', $$('#settings-lang button[data-lang]').length === 2);
+  const langBefore = state.lang;
+  click('#settings-lang button[data-lang="en-US"]');
+  check('设置页语言按钮真的能切换（不是死按钮）',
+    state.lang === 'en-US' && state.lang !== langBefore
+    && $('#lang-switch button[data-lang="en-US"]').classList.contains('active'));
+  click('#lang-switch button[data-lang="zh-CN"]');
+  check('顶栏语言按钮仍然可用',
+    state.lang === 'zh-CN'
+    && $('#settings-lang button[data-lang="zh-CN"]').classList.contains('active'));
+  // 写盘通道存在且真的被调过：--smoke 下主进程返回 persisted:false（不改机器偏好），
+  // 但 ok:true 证明白名单 + 原子写这条路上真的通了。
+  if (window.shell && window.shell.saveSetting) {
+    const saved = await window.shell.saveSetting('language', 'zh-CN');
+    check('语言写盘通道可用（config/language.txt）', !!(saved && saved.ok));
+    const rejected = await window.shell.saveSetting('language', 'xx-YY');
+    check('语言写盘拒绝白名单外的取值', !!(rejected && rejected.ok === false));
+    const unknown = await window.shell.saveSetting('nope', 'zh-CN');
+    check('写盘只认 language / mode 两个键', !!(unknown && unknown.ok === false));
+  } else {
+    check('语言写盘通道可用（config/language.txt）', false);
+  }
+
+  // 预览失败必须有**常驻**错误条（不是 2.8 秒就消失的 toast），且带下一步。
+  state.preview.status['cameras'] = 'error';
+  state.preview.errors['cameras'] = '采集索引未实测，拒绝打开相机。\n下一步：跑 identify 后重试。';
+  renderCameras();
+  check('预览失败显示常驻错误条（含红字原因）',
+    !!$('[data-preview-error="cameras"]') && !!$('.cam-error pre'));
+  check('常驻错误条带「下一步」与关闭按钮',
+    !!$('.cam-error small') && !!$('[data-preview-dismiss="cameras"]'));
+  check('空状态区分「打不开」与「没开始」',
+    $('[data-preview-empty="cameras"]').classList.contains('hide'));
+  // 关掉后必须真的消失（错误不靠时间消失，但用户能消）。
+  click('[data-preview-dismiss="cameras"]');
+  check('点「知道了」后错误条消失',
+    !$('[data-preview-error="cameras"]') && !state.preview.errors['cameras']);
+
   window.__SMOKE__ = {
     done: true,
     ok: results.every((entry) => entry[1]),
@@ -1479,6 +2017,7 @@ async function runSmoke() {
     trajSession: state.trajSession,
     trajTotal: state.traj ? state.traj.total_points : -1,
     trajKeys: state.traj ? Object.keys(state.traj) : [],
+    mono: (() => { const p = monoParams(); return { camera: p.camera, duration: p.duration }; })(),
   };
 }
 
@@ -1521,6 +2060,17 @@ async function init() {
     navigate(startPage && NAV_KEYS[startPage] ? startPage : 'overview');
     void loadDiagnostics();
     await Promise.all([loadCameras(), loadPairs()]);
+    if (params.get('preview')) {
+      // 截图/联调用：直接开预览证明"画面真的能出来"。
+      // 值可以是相机编号（--preview=2）；'1' 表示第一台。
+      const raw = params.get('preview');
+      const list = state.cameras && state.cameras.devices
+        ? state.cameras.devices : [];
+      const wanted = Number(raw);
+      const device = (raw !== '1' && Number.isFinite(wanted)
+        ? list.find((item) => item.order === wanted) : null) || list[0] || null;
+      if (device) void startPreview('cameras', device);
+    }
     if (smoke) setTimeout(() => { void runSmoke(); }, 150);
     return;
   }

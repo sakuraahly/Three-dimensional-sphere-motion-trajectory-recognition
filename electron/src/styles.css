@@ -554,6 +554,41 @@ svg {
 .preview-grid > div { min-height: 150px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; border: 1px dashed var(--border); border-radius: 11px; background: var(--panel-2); color: var(--muted-2); font-size: 10px; letter-spacing: 1.2px; }
 .preview-grid svg { width: 28px; height: 28px; color: var(--accent); }
 
+/* 相机实时预览：图像尺寸固定 16:9，画面按 contain 放进来（不裁掉边缘，
+   用户要判断的是"这是不是那台相机、有没有对焦"，不是看图好看）。 */
+.cam-frame { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; border: 1px solid var(--border); border-radius: 11px; background: #070a11; aspect-ratio: 16 / 9; }
+.cam-frame.small { aspect-ratio: 4 / 3; border-radius: 9px; }
+.cam-frame img { display: none; width: 100%; height: 100%; object-fit: contain; }
+.cam-frame img.on { display: block; }
+.cam-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 10px; color: var(--muted-2); font-size: 11px; text-align: center; }
+.cam-empty.hide { display: none; }
+.cam-empty svg { width: 26px; height: 26px; color: var(--accent); }
+.cam-bar { flex-wrap: wrap; gap: 8px; }
+.cam-bar select { max-width: 240px; }
+.cam-note { margin-top: 9px; color: var(--muted-2); font-size: 11px; line-height: 1.5; }
+/* 预览失败的**常驻**错误条：不自动消失，只在用户重试/换设备/点「知道了」后清掉。
+   为什么不用 toast：toast 2.8 秒就没了，而"相机打不开"必须留下原因 + 下一步。 */
+.cam-error {
+  display: flex; align-items: flex-start; gap: 9px; margin: 10px 0;
+  padding: 9px 11px; border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+  border-radius: 9px; background: color-mix(in srgb, var(--danger) 10%, var(--panel-2));
+  color: var(--danger);
+}
+.cam-error > svg { flex: none; width: 15px; height: 15px; margin-top: 2px; }
+.cam-error > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.cam-error strong { font-size: 11.5px; letter-spacing: .3px; }
+.cam-error pre {
+  margin: 0; color: var(--text); font: 11px/1.55 "Cascadia Mono", Consolas, monospace;
+  white-space: pre-wrap; word-break: break-word; user-select: text;
+}
+.cam-error small { color: var(--warn); font-size: 10.5px; line-height: 1.5; }
+.cam-error .btn.small { flex: none; margin-top: 0; }
+.panel-tag.bad { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.live-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.live-cell { display: flex; flex-direction: column; gap: 7px; }
+.live-bar { display: flex; align-items: center; gap: 8px; }
+.live-name { flex: 1; overflow: hidden; color: var(--muted); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+
 .checklist { margin: 0; padding-left: 20px; color: var(--muted); line-height: 2.1; font-size: 12px; }
 .trajectory { width: 100%; height: auto; max-height: 320px; }
 .vis-note { margin-top: 8px; color: var(--warn); font-size: 11px; }

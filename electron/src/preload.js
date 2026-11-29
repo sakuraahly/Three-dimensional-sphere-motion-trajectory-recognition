@@ -12,8 +12,22 @@ contextBridge.exposeInMainWorld('shell', Object.freeze({
   query: (command) => ipcRenderer.invoke('python:invoke', command),
   // 动作桥：命令与参数都在主进程再校验一遍；渲染层仍拿不到任意执行能力。
   call: (command, args) => ipcRenderer.invoke('python:call', command, args),
+  // 相机预览：主进程起 preview_host.py 推 JPEG 帧，渲染层只换 <img src>。
+  // 仍然没有任意执行能力 —— slot / 分辨率 / 帧率都在主进程夹过范围。
+  previewStart: (options) => ipcRenderer.invoke('preview:start', options),
+  previewStop: (options) => ipcRenderer.invoke('preview:stop', options),
+  previewStopAll: () => ipcRenderer.invoke('preview:stopAll'),
+  previewSnapshot: (options) => ipcRenderer.invoke('preview:snapshot', options),
+  onPreviewEvent: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('preview:event', handler);
+    return () => ipcRenderer.removeListener('preview:event', handler);
+  },
   getProfile: () => ipcRenderer.invoke('ui:getProfile'),
   saveProfile: (profile) => ipcRenderer.invoke('ui:saveProfile', profile),
+  // 语言 / 模式写盘：只认 'language' | 'mode' 两个键 + 固定取值白名单，
+  // 主进程再校验一遍并存成 config/language.txt、config/run_mode.txt（原子写）。
+  saveSetting: (key, value) => ipcRenderer.invoke('ui:saveSetting', key, value),
   openPath: (relative) => ipcRenderer.invoke('shell:openPath', relative),
   minimize: () => ipcRenderer.send('window:minimize'),
   maximize: () => ipcRenderer.send('window:maximize'),

@@ -3,7 +3,7 @@
 // Electron 实验界面原型的主进程：窗口、生命周期、只读配置桥与 Python 查询桥。
 // 查询是按需短命令（不常驻、不开端口）；不碰相机、不写回配置。
 
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -13,12 +13,22 @@ const CONFIG_DIR = path.join(ROOT, 'config');
 const ALLOWED_LANGS = new Set(['zh-CN', 'en-US']);
 const ALLOWED_MODES = new Set(['user', 'developer']);
 
+// 任务栏 / 任务管理器里的身份：进程名由 exe 文件名决定（run.bat 会把
+// electron.exe 复制成 SphereMotion.exe），窗口标题与 AppUserModelID 在这里定。
+// 不设的话任务栏显示 "Electron" 原子图标，用户认不出是哪个程序（2026-11-28 报）。
+const APP_NAME = 'SphereMotion';
+const APP_ID = 'SphereMotion.Main';
+const APP_ICON = path.join(ROOT, 'assets', 'icons', 'app.ico');
+app.setName(APP_NAME);
+
 // --smoke[=<path>] 是给自动化用的：真点 DOM 控件 → 截图 → 带结果退出。
 // --shot=<path> 只截图（用于人工核对启动器等静态界面），不做任何断言。
 let smokePath = null;
 let shotPath = null;
 let shotPage = '';
 let shotEnter = false;
+let shotPreview = false;
+let shotPreviewIndex = '';
 for (const arg of process.argv) {
   if (arg === '--smoke') {
     smokePath = path.join(ROOT, 'outputs', 'electron_smoke.png');
@@ -31,17 +41,40 @@ for (const arg of process.argv) {
   } else if (arg === '--enter') {
     // 诊断用：截图前点一次「进入工作台」，验证配置真的落盘。
     shotEnter = true;
+  } else if (arg === '--preview') {
+    // 截图/联调用：目标页若是相机页，就直接开第一台相机的预览。
+    shotPreview = true;
+  } else if (arg.startsWith('--preview=')) {
+    // --preview=2：指定相机编号（同一台机器上可能有黑屏/被遮挡的设备）。
+    shotPreview = true;
+    shotPreviewIndex = arg.slice('--preview='.length);
   }
 }
-if (process.argv.includes('--no-sandbox')) {
+// 无沙箱运行（2026-11-28 用户报"打不开 Electron 工作台"）：
+// 本机实测**不带**这个开关时 Chromium 在创建窗口前就静默退出 —— 进程几秒后
+// 全部消失，stdout/stderr 一个字都没有。加上之后主进程 / GPU / renderer 都正常。
+// 本界面只 loadFile 本地页面、不加载任何远程内容，关沙箱的收益是"能开"；
+// 需要沙箱时可显式传 `--sandbox` 打开。
+if (!process.argv.includes('--sandbox')) {
   app.commandLine.appendSwitch('no-sandbox');
 }
 
 const TRACE_FILE = smokePath
-  ? path.join(ROOT, 'outputs', 'electron_smoke.log') : null;
+  ? path.join(ROOT, 'outputs', 'electron_smoke.log')
+  // 正常启动也要留痕：静默退出最难查（用户只看到"点了没反应"）。
+  : path.join(ROOT, 'outputs', 'electron_main.log');
 function trace(message) {
   if (!TRACE_FILE) return;
   try {
+    // 只在启动时截断一次：日志是"这次为什么没开"的证据，不是历史库。
+    if (!trace.ready) {
+      trace.ready = true;
+      try {
+        if (fs.statSync(TRACE_FILE).size > 512 * 1024) fs.truncateSync(TRACE_FILE, 0);
+      } catch {
+        // 文件还不存在：append 会创建
+      }
+    }
     fs.appendFileSync(TRACE_FILE,
       `${new Date().toISOString()} ${message}\n`);
   } catch {
@@ -130,6 +163,51 @@ function readProfile() {
 }
 
 ipcMain.handle('ui:getProfile', () => readProfile());
+
+// 语言 / 模式的**写盘**通道（2026-11-28）。
+// 上一版只有 `readSetting()`，顶栏切了语言、切了模式，界面上是变了，
+// 关掉再开又回默认 —— 用户看到的就是"这个按钮没用"。
+// 这里只认两个文件、每个文件只允许一份固定取值（白名单），
+// 写入走「同目录临时文件 + rename」，不会留下半个文件。
+const SETTING_FILES = {
+  language: { file: 'language.txt', allowed: ALLOWED_LANGS },
+  mode: { file: 'run_mode.txt', allowed: ALLOWED_MODES },
+};
+
+function writeSettingAtomically(fileName, text) {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  const target = path.join(CONFIG_DIR, fileName);
+  // 同目录临时文件：跨卷 rename 会失败，而且这里要保证"要么旧值要么新值"。
+  const temp = `${target}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temp, `${text}\n`, 'utf8');
+    fs.renameSync(temp, target);
+  } catch (error) {
+    try { fs.unlinkSync(temp); } catch { /* 临时文件没建出来 */ }
+    throw error;
+  }
+}
+
+ipcMain.handle('ui:saveSetting', (_event, key, value) => {
+  const spec = SETTING_FILES[String(key || '')];
+  if (!spec) return { ok: false, error: `unknown setting: ${key}` };
+  const text = String(value ?? '').trim();
+  if (!spec.allowed.has(text)) {
+    return { ok: false, error: `invalid value for ${key}: ${text || '(empty)'}` };
+  }
+  if (smokePath) {
+    // 与 ui:saveProfile 同一条纪律：自动化不改用户的机器偏好。
+    return { ok: true, persisted: false, value: text };
+  }
+  try {
+    writeSettingAtomically(spec.file, text);
+    trace(`ui:saveSetting ${key}=${text}`);
+    return { ok: true, persisted: true, value: text };
+  } catch (error) {
+    trace(`ui:saveSetting failed ${key}: ${error.message}`);
+    return { ok: false, error: error.message };
+  }
+});
 
 ipcMain.handle('ui:saveProfile', (_event, profile) => {
   const preset = profile && Object.prototype.hasOwnProperty.call(
@@ -302,6 +380,203 @@ ipcMain.handle('python:call', async (_event, command, rawArgs) => {
   });
 });
 
+// ---------------- 相机预览（真画面） ----------------
+// 之前 Electron 只有"枚举 + 绑定"，看不到画面，用户原话"完全没有可以执行
+// 的功能"。预览由 apps/tools/preview_host.py 推 JPEG 帧：一行一个 JSON，
+// 主进程原样转给渲染层，渲染层只负责换 <img src>。
+// 每个 slot 一个进程（相机页一个、实时页左右各一个）：互相独立，停一个不影响
+// 另一个；关窗 / 退出时统一收掉，绝不留下占着相机的孤儿进程。
+const PREVIEW_SCRIPT = path.join(ROOT, 'apps', 'tools', 'preview_host.py');
+const PREVIEW_DIR = path.join(ROOT, 'outputs', 'previews');
+const previews = new Map();
+
+function clampInt(value, low, high, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(low, Math.min(high, Math.round(n)));
+}
+
+function slotName(raw) {
+  const text = String(raw || 'main');
+  // slot 只是内部索引，不落到磁盘、不进命令行；仍然限长防脏数据。
+  return /^[a-zA-Z0-9_-]{1,24}$/.test(text) ? text : 'main';
+}
+
+function stopPreview(slot) {
+  const name = slotName(slot);
+  const entry = previews.get(name);
+  if (!entry) return false;
+  previews.delete(name);
+  try {
+    entry.child.stdin.end('quit\n');
+  } catch {
+    // stdin 已关闭：下面照样会 kill
+  }
+  const timer = setTimeout(() => {
+    try { entry.child.kill(); } catch { /* 已退出 */ }
+  }, 1200);
+  entry.child.once('exit', () => clearTimeout(timer));
+  trace(`preview stop slot=${name}`);
+  return true;
+}
+
+function stopAllPreviews() {
+  for (const slot of Array.from(previews.keys())) stopPreview(slot);
+}
+
+// 开哪台相机由**身份/角色**决定，不由编号决定。
+// 理由（2026-11-12 项目宪法，见 sphere_tracker/camera_registry.py 模块 docstring）：
+// 渲染层手里的 `device.order` 是 **PnP 枚举位次**，它和 `cv2.VideoCapture(index)`
+// 的编号只在本机 MSMF 顺序恰好一致时相等。上一版把它当 index 传下去，于是
+// 相机页点「开始预览」后 100% 报 `无法打开摄像头 2`
+// （outputs/electron_main.log:209，:330 里 DSHOW/MSMF 都 can't capture by index）。
+// 所以这里只传 `--role`（已绑定角色，最稳）与 `--identity`（设备身份），
+// PnP 位次仅以 `--index` 形式带上供报错正文引用（Python 侧叫 pnp_index）——
+// Python 侧把它解析成实测过的 `capture_index`，解析不出来就明确报错，绝不回退去猜。
+function previewArgv(options, extra = []) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const argv = [
+    '-B', PREVIEW_SCRIPT,
+    '--width', String(clampInt(opts.width, 160, 3840, 1920)),
+    '--height', String(clampInt(opts.height, 120, 2160, 1080)),
+    '--out-width', String(clampInt(opts.outWidth, 320, 1920, 800)),
+    '--fps', String(clampInt(opts.fps, 1, 30, 12)),
+    '--quality', String(clampInt(opts.quality, 30, 95, 70)),
+  ];
+  const textArg = (value, max) => {
+    const text = typeof value === 'string' ? value.trim() : '';
+    return text && text.length <= max && !text.includes('\0') ? text : '';
+  };
+  const role = textArg(opts.role, 24);
+  if (role && /^[a-zA-Z0-9_-]+$/.test(role)) argv.push('--role', role);
+  const identity = textArg(opts.identity, 200);
+  if (identity) argv.push('--identity', identity);
+  // PnP 位次只进报错正文（"你点的这台是 #2"），绝不当采集索引用。
+  const pnp = Number(opts.pnpIndex ?? opts.index);
+  if (Number.isFinite(pnp)) argv.push('--index', String(Math.round(pnp)));
+  return argv.concat(extra);
+}
+
+ipcMain.handle('preview:start', async (_event, raw) => {
+  const exe = registeredPython();
+  if (!exe) return { ok: false, error: 'Python not registered (config/python_env.txt)' };
+  const slot = slotName(raw && raw.slot);
+  stopPreview(slot);                       // 同一 slot 重开：先收旧的，避免抢相机
+  const child = spawn(exe, previewArgv(raw, ['--watch-stdin']), {
+    cwd: ROOT,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '', NODE_OPTIONS: '' },
+  });
+  previews.set(slot, { child });
+  trace(`preview start slot=${slot} pid=${child.pid}`);
+
+  let buffer = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    let cut = buffer.indexOf('\n');
+    while (cut >= 0) {
+      const line = buffer.slice(0, cut).trim();
+      buffer = buffer.slice(cut + 1);
+      cut = buffer.indexOf('\n');
+      if (!line) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        continue;                          // 半行 / 非协议输出：跳过
+      }
+      if (message.type === 'error') trace(`preview error slot=${slot}: ${message.error}`);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('preview:event', { slot, ...message });
+      }
+    }
+  });
+
+  let errTail = '';
+  child.stderr.on('data', (chunk) => {
+    errTail += chunk.toString('utf8');
+    if (errTail.length > 6000) errTail = errTail.slice(-6000);
+  });
+  child.on('error', (error) => {
+    if (previews.get(slot) && previews.get(slot).child === child) previews.delete(slot);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('preview:event',
+        { slot, type: 'exit', code: -1, tail: [error.message] });
+    }
+  });
+  child.on('exit', (code) => {
+    if (previews.get(slot) && previews.get(slot).child === child) previews.delete(slot);
+    const tail = errTail.split('\n').map((s) => s.trim()).filter(Boolean).slice(-6);
+    if (tail.length) trace(`preview stderr slot=${slot}: ${tail.join(' | ').slice(0, 1500)}`);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('preview:event', { slot, type: 'exit', code, tail });
+    }
+    trace(`preview exit slot=${slot} code=${code}`);
+  });
+  return { ok: true, pid: child.pid };
+});
+
+ipcMain.handle('preview:stop', (_event, raw) => ({
+  ok: true, stopped: stopPreview(raw && raw.slot),
+}));
+
+ipcMain.handle('preview:stopAll', () => {
+  stopAllPreviews();
+  return { ok: true };
+});
+
+// 抓拍：一次性进程抓一帧写盘，进程退出即归还相机（不像预览那样占着）。
+ipcMain.handle('preview:snapshot', async (_event, raw) => {
+  const exe = registeredPython();
+  if (!exe) return { ok: false, error: 'Python not registered (config/python_env.txt)' };
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const target = path.join(PREVIEW_DIR, `snap-${stamp}.jpg`);
+  fs.mkdirSync(PREVIEW_DIR, { recursive: true });
+  return new Promise((resolve) => {
+    const child = spawn(exe, previewArgv(raw, ['--snapshot', target]), {
+      cwd: ROOT,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '', NODE_OPTIONS: '' },
+    });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* 已退出 */ }
+      resolve({ ok: false, error: 'snapshot timeout (90s)' });
+    }, 90000);
+    child.stdout.on('data', (chunk) => { out += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { err += chunk.toString('utf8'); });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: error.message });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const line = out.split('\n').map((s) => s.trim()).filter(Boolean).pop() || '';
+      try {
+        const payload = JSON.parse(line);
+        resolve({
+          ok: payload.type === 'saved',
+          path: path.relative(ROOT, target).split(path.sep).join('/'),
+          width: payload.w,
+          height: payload.h,
+          error: payload.error,
+          tail: err.split('\n').filter(Boolean).slice(-2),
+        });
+      } catch {
+        resolve({
+          ok: false,
+          error: `snapshot failed (exit=${code})`,
+          tail: err.split('\n').filter(Boolean).slice(-2),
+        });
+      }
+    });
+  });
+});
+
 let mainWindow = null;
 
 ipcMain.handle('shell:getInfo', () => ({
@@ -333,6 +608,7 @@ ipcMain.on('window:close', () => mainWindow && mainWindow.close());
 
 function createWindow() {
   trace('createWindow: constructing BrowserWindow');
+  trace(`icon: ${APP_ICON} loaded=${!nativeImage.createFromPath(APP_ICON).isEmpty()}`);
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -341,6 +617,8 @@ function createWindow() {
     frame: false,                    // 自绘顶栏；三个窗口按钮都由 IPC 提供
     backgroundColor: '#0a0e17',
     show: false,
+    title: '球形物体三维运动轨迹识别',
+    icon: APP_ICON,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -353,10 +631,29 @@ function createWindow() {
   const query = {};
   if (smokePath) query.smoke = '1';
   if (shotPage) query.page = shotPage;
+  if (shotPreview) query.preview = shotPreviewIndex || '1';
   mainWindow.loadFile(path.join(__dirname, 'index.html'),
                       Object.keys(query).length ? { query } : undefined);
   mainWindow.once('ready-to-show', () => { trace('ready-to-show'); mainWindow.show(); });
-  mainWindow.on('closed', () => { mainWindow = null; });
+  // 页面加载失败 / 渲染进程消失都要留痕：否则表现就是"窗口没出来"，
+  // 而进程可能还活着（用户以为卡死）。
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    trace(`did-fail-load ${code} ${desc} ${url}`);
+  });
+  mainWindow.on('unresponsive', () => trace('window unresponsive'));
+  // ready-to-show 5 秒没来：先亮窗，让用户看到"至少开了"，再记录异常。
+  setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow.isVisible()) {
+      trace('ready-to-show timeout -> force show');
+      mainWindow.show();
+    }
+  }, 5000);
+  mainWindow.on('closed', () => {
+    // 预览宿主是独立进程：窗口没了必须收掉，否则它一直占着相机。
+    stopAllPreviews();
+    mainWindow = null;
+  });
   if (smokePath) {
     mainWindow.webContents.once('did-finish-load', () => {
       trace('did-finish-load');
@@ -375,14 +672,22 @@ function createWindow() {
           await new Promise((resolve) => setTimeout(resolve, 2500));
         }
         void captureShot();
-      }, shotEnter ? 900 : 6000);
+      }, shotEnter ? 900 : (shotPreview ? 16000 : 6000));
     });
   }
 }
 
 async function captureShot() {
   try {
-    const captured = await mainWindow.webContents.capturePage();
+    // 被别的窗口盖住时 Chromium 会**停止合成**，capturePage 只会拿到旧帧
+    // （2026-11-28 实测：截图里还是 16 秒前的总览页，而实际已经切到相机页
+    // 并开出了预览）。显式抬到最前 + stayAwake，保证拿到当前画面。
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.moveTop();
+      await new Promise((resolve) => setTimeout(resolve, 700));
+    }
+    const captured = await mainWindow.webContents.capturePage({ stayHidden: true, stayAwake: true });
     fs.mkdirSync(path.dirname(shotPath), { recursive: true });
     fs.writeFileSync(shotPath, captured.toPNG());
     console.log(`SHOT_SAVED=${shotPath}`);
@@ -394,7 +699,10 @@ async function captureShot() {
 
 async function runSmoke() {
   trace('runSmoke: start');
-  const deadline = Date.now() + 15000;
+  // 60s：烟雾要真点 DOM 并等 Python 桥（相机枚举本机实测 ~3s/次，
+  // 还要跑 preflight / trajectory）。原来的 15s 在相机多的机器上必超时，
+  // 超时信息只有一句"判定超时"，看着像界面坏了 —— 2026-11-28 实测踩到。
+  const deadline = Date.now() + 60000;
   let result = null;
   while (Date.now() < deadline) {
     try {
@@ -432,19 +740,60 @@ trace('before single-instance lock');
 const gotLock = smokePath || app.requestSingleInstanceLock();
 trace(`single-instance lock=${gotLock}`);
 if (!gotLock) {
+  // 2026-11-28：原来这里直接 app.quit()，用户点第二次时"什么都没发生"
+  // —— 正是"打不开新界面"最容易被误判成崩溃的场景。给一句可执行的说明：
+  // 告诉用户已有实例、已尝试切前台、看不到就结束哪个进程。
+  const zh = readSetting('language.txt', ALLOWED_LANGS, 'en-US') !== 'en-US';
+  try {
+    dialog.showMessageBoxSync({
+      type: 'info',
+      title: zh ? '界面已经在运行' : 'Workspace already running',
+      message: zh
+        ? '已经有一个工作台在运行。\n已尝试把它的窗口切到前台；如果仍然看不到，'
+          + '请在任务管理器结束 SphereMotion.exe 后重试。'
+        : 'A workspace is already running.\nTried to bring its window to the '
+          + 'front. If you still cannot see it, end SphereMotion.exe in Task '
+          + 'Manager and try again.',
+      buttons: [zh ? '好' : 'OK'],
+      noLink: true,
+    });
+  } catch {
+    // 没有图形会话时别因为弹窗失败再崩一次
+  }
   app.quit();
 } else {
   app.on('second-instance', () => {
+    // 第一个实例可能：(a) 窗口还在但被最小化/被别的窗口盖住；(b) 窗口已经
+    // 关了而进程还在。前者提到前台，后者必须**补一个窗口** —— 否则用户点
+    // 第二次得到的仍然是"什么都没发生"（2026-11-28 报障）。
+    trace('second-instance -> focus or recreate');
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
       mainWindow.focus();
+    } else {
+      createWindow();
     }
   });
   trace('before whenReady');
-  app.whenReady().then(() => { trace('whenReady resolved'); createWindow(); });
+  app.whenReady().then(() => {
+    app.setAppUserModelId(APP_ID);
+    trace('whenReady resolved');
+    createWindow();
+  }).catch((error) => {
+    trace(`whenReady failed: ${error && error.stack ? error.stack : error}`);
+  });
+  app.on('render-process-gone', (_event, _contents, details) => {
+    trace(`render-process-gone ${JSON.stringify(details)}`);
+  });
+  app.on('child-process-gone', (_event, details) => {
+    trace(`child-process-gone ${JSON.stringify(details)}`);
+  });
   app.on('window-all-closed', () => {
+    stopAllPreviews();
     if (process.platform !== 'darwin') app.quit();
   });
+  app.on('before-quit', () => { stopAllPreviews(); });
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
