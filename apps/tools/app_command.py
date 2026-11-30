@@ -247,7 +247,8 @@ def _trajectory(session: str) -> dict:
 # --------------------------------------------------------------------------- #
 # 动作定义
 # --------------------------------------------------------------------------- #
-ACTIONS = ("record-stereo", "record-mono", "calibrate-stereo", "reconstruct")
+ACTIONS = ("record-stereo", "record-mono", "calibrate-stereo", "reconstruct",
+           "capture-board")
 
 
 def _params(raw: str) -> dict:
@@ -325,6 +326,46 @@ def _without_preview(command: list[str]) -> list[str]:
     return out
 
 
+def _as_int(value) -> int:
+    """界面传进来的数字是字符串；空/非数字一律当 0（= 不传该参数）。
+
+    不抛异常：拍标定图时"采集尺寸留空"是合法操作（由 `capture_board` 用默认），
+    为它报错只会让用户困惑。
+    """
+    try:
+        return int(str(value or "0").strip() or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _chain_dirs_for(stage: str) -> dict:
+    """取当前链式标定会话的**完整目录表**（`capture_chain_frames` 要它整份）。
+
+    为什么必须"先有会话"：`_actions.chain_dirs()` 的目录是**按会话**建的
+    （`outputs/chain_frames/<时间戳>/left|right|ref_left|...`）。没有当前会话时
+    落盘会退回根层 —— 而那正是 2026-11-09 修掉的缺陷（不同日子/不同相机的图
+    混在一起，相机一移动旧图就是负资产）。所以这里**明确报错**，
+    让界面先去新建会话，绝不替用户猜一个目录。
+    """
+    from apps import _actions
+
+    dirs = _actions.current_chain_dirs()
+    if dirs is None:
+        raise RuntimeError(
+            "还没有链式标定会话。下一步：先在标定页点「新建会话」"
+            "（命令行等价：python apps/calibrate_stereo.py --new-session）。"
+            "没有会话时不允许往根目录拍图 —— 那会把不同日子的图混在一起。")
+    # stage → 该段实际要写的目录键。只用来**提前**确认键存在，
+    # 真正传下去的是整份 dirs（`capture_chain_frames` 会自己取需要的那几个）。
+    key = {"left": "left", "right": "right", "dual_b": "board_b",
+           "ref": "ref_left", "ref_pair": "ref_pair_left"}.get(stage, stage)
+    if key not in dirs:
+        raise RuntimeError(
+            f"当前会话里没有 {stage!r} 对应的目录（要找 {key!r}）。"
+            f"会话现有目录：{', '.join(sorted(dirs))}")
+    return dirs
+
+
 def _build(action: str, params: dict) -> tuple[list[str], str]:
     """返回 (argv, 任务标题)。argv 的产生方式与 Tk 界面完全一致。"""
     from apps import _actions
@@ -347,6 +388,35 @@ def _build(action: str, params: dict) -> tuple[list[str], str]:
         if "--no-preview" not in argv:
             argv = [*argv, "--no-preview"]
         return argv, f"record-mono · {duration}s"
+
+    if action == "capture-board":
+        # 2026-11-29：Electron 的标定页以前**只能**离线标定（选图像对 → 开始），
+        # 而"拍标定板图"这一步根本没有通道 —— 于是从 Electron 走标准流程时
+        # 第一步就断了（必须回 Tk 或命令行）。
+        #
+        # argv 仍由 `_actions.capture_chain_frames()` 生成（argv 唯一产地），
+        # 这里只把界面参数映射成它的形参。
+        board = _board(params)
+        stage = str(params.get("stage") or "left").strip().lower()
+        if stage not in ("left", "right", "ref", "dual_b", "ref_pair"):
+            raise ValueError(
+                f"stage 只能是 left/right/ref/dual_b/ref_pair，收到 {stage!r}")
+        # 取景张数：参考段默认 3（与 GUI 第 ③ 步一致），其它段默认 20。
+        target = str(params.get("target") or
+                     ("3" if stage in ("ref", "ref_pair") else "20"))
+        argv = _actions.capture_chain_frames(
+            stage=stage,
+            cols=str(board.get("cols", "8")), rows=str(board.get("rows", "5")),
+            square=str(board.get("square", "25")),
+            target=target,
+            # `capture_chain_frames` 的 width/height/fps 是 **int/float**
+            # （它在内部判 `> 0` 决定要不要传），不是字符串 —— 传 "" 会 TypeError。
+            width=_as_int(params.get("width")),
+            height=_as_int(params.get("height")),
+            fps=_as_int(params.get("fps")),
+            dirs=_chain_dirs_for(stage),
+        )
+        return argv, f"capture-board · {stage} · {target} 张"
 
     if action == "calibrate-stereo":
         pair = _resolve_session(params.get("pair", ""))
@@ -426,6 +496,26 @@ def _preflight(action: str, params: dict) -> dict:
         add("cameras-optional", True,
             "offline calibration does not need live cameras",
             "calibOffline")
+
+    if action == "capture-board":
+        # 拍标定板图**必须**有相机（与离线标定相反），而且必须是已绑定的角色 ——
+        # `capture_board.py` 按角色名开相机，没有绑定就无从下手。
+        add("cameras-bound", bool(bound), f"bound roles: {bound or '（无）'}",
+            "bindFirst")
+        stage = str(params.get("stage") or "left").strip().lower()
+        add("stage-valid", stage in ("left", "right", "ref", "dual_b",
+                                     "ref_pair"),
+            f"stage={stage}", "pickStage")
+        # 必须有当前链式会话 —— 没有会话时拍图会退回根目录（2026-11-09 的缺陷）。
+        try:
+            from apps import _actions as _a
+            has_session = _a.current_chain_dirs() is not None
+        except Exception:                                 # noqa: BLE001
+            has_session = False
+        add("calib-session", has_session,
+            "current chain session exists" if has_session
+            else "还没有标定会话",
+            "newCalibSession")
 
     if action == "record-mono":
         explicit = params.get("camera", "").strip()

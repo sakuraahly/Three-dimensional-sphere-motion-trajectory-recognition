@@ -160,6 +160,15 @@ def test_command_sets_match() -> bool:
     ok &= ck("每个动作的参数名都读出来了（derivation 不是 unavailable）",
              all(a["derivation"] != "unavailable" for a in actions().values()),
              ", ".join(f"{k}:{v['derivation']}" for k, v in actions().items()))
+    # 2026-11-29：`capture-board` 是本轮新增的动作。它存在的理由很硬 ——
+    # Electron 以前**只能**做离线标定，"拍标定板图"这一步没有通道，
+    # 于是从 Electron 走标准流程第一步就断了。这条判据防止它被顺手删回 4 条。
+    ok &= ck("capture-board 动作存在（否则 Electron 的标定流程第一步走不通）",
+             "capture-board" in want_a)
+    ok &= ck("capture-board 带 stage / target 参数（界面要能选段与张数）",
+             "stage" in (actions().get("capture-board", {}).get("params") or [])
+             and "target" in (actions().get("capture-board", {}).get("params") or []),
+             str(actions().get("capture-board", {}).get("params")))
 
     print("----- ④b 受控动作桥的命令也导出 -----")
     ok &= ck("tool_commands() 键集合 == app_command.COMMANDS",

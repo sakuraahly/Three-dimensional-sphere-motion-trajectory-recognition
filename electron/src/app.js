@@ -66,6 +66,15 @@ const DICT = {
     camDevice: '设备', camOrder: '序号', camName: '名称', camIdentity: '身份',
     camRole: '角色', camBindLeft: '绑为左', camBindRight: '绑为右', camBindMain: '绑为主',
     gentlHint: 'GenTL（工业相机）按 serial 绑定，没有 OpenCV 编号；插上相机后刷新即可看到',
+    capBoardTitle: '拍标定板图',
+    capBoardStage: '拍哪一段',
+    capBoardTarget: '张数',
+    capBoardStart: '开始拍图',
+    capStage_left: '左（内参）',
+    capStage_right: '右（内参）',
+    capStage_ref: '参考段（双路同拍）',
+    capStage_dual_b: '双板 B（右相机）',
+    capStage_ref_pair: '参考对（双路各 3 张）',
     prevTitle: '实时预览', prevSub: '直接看真实画面，确认左右再绑定',
     prevStart: '开始预览', prevStop: '停止预览', prevSnap: '抓拍',
     prevNone: '选一台相机，再点「开始预览」', prevDevice: '相机',
@@ -181,6 +190,15 @@ const DICT = {
     camDevice: 'Device', camOrder: '#', camName: 'Name', camIdentity: 'Identity',
     camRole: 'Role', camBindLeft: 'Bind left', camBindRight: 'Bind right', camBindMain: 'Bind main',
     gentlHint: 'GenTL (industrial) cameras bind by serial and have no OpenCV index; refresh after plugging one in',
+    capBoardTitle: 'Capture calibration board',
+    capBoardStage: 'Stage',
+    capBoardTarget: 'Frames',
+    capBoardStart: 'Start capture',
+    capStage_left: 'Left (intrinsics)',
+    capStage_right: 'Right (intrinsics)',
+    capStage_ref: 'Reference (both at once)',
+    capStage_dual_b: 'Dual-board B (right cam)',
+    capStage_ref_pair: 'Reference pair (3 each)',
     prevTitle: 'Live preview', prevSub: 'See the real frame before binding roles',
     prevStart: 'Start preview', prevStop: 'Stop preview', prevSnap: 'Snapshot',
     prevNone: 'Pick a camera, then Start preview', prevDevice: 'Camera',
@@ -270,7 +288,10 @@ const state = {
   preflight: {},
   record: { label: '', duration: '10', fps: '', width: '', height: '' },
   mono: { camera: 'main', device: '' },
-  calib: { pair: '', cols: '8', rows: '5', square: '25', force: false },
+  // stage / capTarget 是「拍标定板图」用的（2026-11-29 新增）。
+  // 板规格 cols/rows/square 与标定共用 —— 两处不同是最难查的错。
+  calib: { pair: '', cols: '8', rows: '5', square: '25', force: false,
+           stage: 'left', capTarget: '20' },
   task: null,
   traj: null, trajSession: '', view: { yaw: 0.7, pitch: -0.35, zoom: 1 },
   lib: null,
@@ -1194,6 +1215,22 @@ function renderCalibration() {
         <label>${esc(t('calSquare'))}<input id="cal-square" value="${esc(state.calib.square)}"></label>
       </div>
       <label class="switch-row"><input type="checkbox" id="cal-force" ${state.calib.force ? 'checked' : ''}><span>${esc(t('calForce'))}</span></label>
+      <!-- 2026-11-29：拍标定板图。以前 Electron 只能做**离线**标定（选图像对 →
+           开始），而"图从哪来"这一步没有入口 —— 从 Electron 走标准流程第一步
+           就断了，必须回 Tk 或命令行。现在补上：选一段 → 拍。 -->
+      <div class="check-head"><h3>${esc(t('capBoardTitle'))}</h3></div>
+      <div class="form-grid tight">
+        <label>${esc(t('capBoardStage'))}<select id="cap-stage">
+          ${['left', 'right', 'ref', 'dual_b', 'ref_pair'].map((s) =>
+            `<option value="${s}" ${state.calib.stage === s ? 'selected' : ''}>${esc(t('capStage_' + s))}</option>`).join('')}
+        </select></label>
+        <label>${esc(t('capBoardTarget'))}<input id="cap-target" value="${esc(state.calib.capTarget || '20')}"></label>
+      </div>
+      <div class="task-bar">
+        <button class="btn" id="cap-check">${esc(t('recPreflight'))}</button>
+        <button class="btn primary" id="cap-start" ${task && task.running ? 'disabled' : ''}><svg><use href="#i-camera"/></svg><span>${esc(t('capBoardStart'))}</span></button>
+      </div>
+      <div class="checks" id="checks-capture-board">${checkList('capture-board')}</div>
       <div class="check-head"><h3>${esc(t('recPreflight'))}</h3><button class="btn small" id="cal-check">${esc(t('retry'))}</button></div>
       <div class="checks" id="checks-calibrate-stereo">${checkList('calibrate-stereo')}</div>
       <div class="task-bar">
@@ -1585,6 +1622,21 @@ function calibParams() {
   };
 }
 
+/** 拍标定板图的参数（2026-11-29 新增动作，见 app_command._build）。 */
+function capBoardParams() {
+  const stage = $('#cap-stage');
+  const target = $('#cap-target');
+  return {
+    // 阶段决定拍哪一段：left/right 是内参段，ref 是参考段，
+    // dual_b 是双板模式的 B 板，ref_pair 是双板参考对。
+    stage: stage ? stage.value : (state.calib.stage || 'left'),
+    target: target ? target.value : (state.calib.capTarget || '20'),
+    // 板规格与标定共用同一组值 —— 拍图和标定用不同板规格是最难查的错。
+    cols: state.calib.cols, rows: state.calib.rows,
+    square: state.calib.square,
+  };
+}
+
 let preflightTimer = null;
 function schedulePreflight(action, paramsFn) {
   clearTimeout(preflightTimer);
@@ -1807,6 +1859,13 @@ function bind() {
     }
     if (event.target.closest('#mono-stop')) { void stopTask(); return; }
     if (event.target.closest('#record-stop') || event.target.closest('#cal-stop')) { void stopTask(); return; }
+    if (event.target.closest('#cap-check')) {
+      void refreshChecks('capture-board', capBoardParams()); return;
+    }
+    if (event.target.closest('#cap-start')) {
+      void startTask('capture-board', capBoardParams(), 'calibration',
+                     t('capBoardTitle')); return;
+    }
     if (event.target.closest('#cal-check')) { void refreshChecks('calibrate-stereo', calibParams()); return; }
     if (event.target.closest('#cal-start')) {
       void startTask('calibrate-stereo', calibParams(), 'calibration', t('calibrateTitle')); return;
