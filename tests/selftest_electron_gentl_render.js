@@ -71,7 +71,7 @@ global.clearInterval = () => {};
 let probe = null;
 try {
   // 普通脚本：用 new Function 给它隔离作用域，只导出要验的符号。
-  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t };')();
+  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t, findCameraForPreview };')();
   probe = globalThis.__probe;
 } catch (err) {
   console.log(`  [不达标] 加载 electron/src/app.js 失败：` +
@@ -108,7 +108,14 @@ ck('渲染出 GenTL 行（插着工业相机时看得见）', html.includes('gen
 ck('显示型号（用户要能认出是哪台）', html.includes('MV-CS004-10UC'));
 ck('显示 serial（绑定靠它）', html.includes('DB0448677'));
 ck('身份是 gentl:<serial>，不是伪造的 OpenCV 编号',
-   html.includes('data-bind-value="gentl:DB0448677"'));
+   html.includes('data-preview-device="gentl:DB0448677"'));
+// 2026-11-29：绑定必须传 `serial:<S>`。之前传的是 `gentl:<serial>`，
+// 而 `cameras.py pin` 只认 `serial:` 前缀 → 三个「绑定」按钮**永远失败**，
+// 界面还看不出是参数格式错（这是审计抓到的第 1 号假入口）。
+ck('绑定传 serial:<S>（cameras.py pin 认的前缀）',
+   html.includes('data-bind-value="serial:DB0448677"'));
+ck('绑定**不**传 gentl:<serial>（那是预览身份，pin 不认）',
+   !html.includes('data-bind-value="gentl:DB0448677"'));
 ck('已绑定的角色 pill 亮起（能看出绑没绑）', /role-pill on/.test(html));
 ck('设备计数含 GenTL', />2</.test(stage.innerHTML),
    (stage.innerHTML.match(/panel-tag">(\d+)</) || [])[1]);
@@ -140,6 +147,50 @@ try {
 }
 ck('老后端缺 gentl 键时不崩（向后兼容）', threw === null,
    threw ? `${threw.constructor.name}: ${threw.message}` : '');
+
+// ---------------- 场景 5：预览下拉选中工业相机时要能找到它 ----------------
+// 审计抓到的第 2 号假入口：调用点只搜 state.cameras.devices，
+// 选中 GenTL 后 device 为 undefined → 静默 return，点了没反应。
+probe.state.cameras = {
+  devices: [{ order: 0, name: 'aoni left', identity: 'USB\\X' }],
+  bound: {},
+  gentl: { available: true, error: '', devices: [{ serial: 'DB0448677', model: 'MV-CS004-10UC' }] },
+};
+const selectStub = (value) => { global.document.querySelector = (sel) => (sel === '#prev-device' ? { value } : (sel === '.stage[data-stage="cameras"]' ? stage : null)); };
+selectStub('gentl:DB0448677');
+const got = probe.findCameraForPreview();
+ck('预览下拉选工业相机 → 能解析出设备（不再是静默 undefined）',
+   got !== null && got !== undefined, got ? JSON.stringify(got.identity) : 'null');
+ck('解析出的 identity 是 gentl:<serial>（preview_host 认这个）',
+   got && got.identity === 'gentl:DB0448677', got ? got.identity : '');
+ck('不伪造 GenTL 的 order（它没有 OpenCV 编号）',
+   got && got.order === undefined, got ? String(got.order) : '');
+
+selectStub('USB\\X');
+const pnp = probe.findCameraForPreview();
+ck('下拉选 PnP 设备仍然能解析（没被改坏）',
+   pnp && pnp.identity === 'USB\\X', pnp ? pnp.identity : 'null');
+
+selectStub('does-not-exist');
+const miss = probe.findCameraForPreview();
+ck('选了个不存在的值 → 返回 null（调用方会 toast，不再静默）', miss === null);
+
+// 还原 querySelector
+global.document.querySelector = (sel) => (sel === '.stage[data-stage="cameras"]' ? stage : null);
+
+// ---------------- 场景 6：开发者模式要真的 gate 诊断 ----------------
+// 审计发现：`loadDiagnostics()` 在 enterWorkspace() 里**无条件**跑，而那条命令
+// 在主进程是 120 秒超时的 check_standards + i18n_guard。用户模式把结果藏起来
+// 就等于白跑一次长任务，还占 CPU；而且与 Tk 主线（用户模式不跑自检）不一致。
+const appSrcText = src;
+ck('诊断只在开发者模式加载（用户模式不跑那 120 秒子进程）',
+   /function maybeLoadDiagnostics\(/.test(appSrcText)
+   && /state\.mode\s*!==\s*'developer'/.test(appSrcText));
+ck('启动时用 maybeLoadDiagnostics 而不是无条件 loadDiagnostics',
+   /void loadAll\(true, false\);\s*\n[\s\S]{0,700}?maybeLoadDiagnostics\(\);/.test(appSrcText)
+   && !/void loadAll\(true, false\);\s*\n\s*void loadDiagnostics\(\);/.test(appSrcText));
+ck('切到开发者模式会补拉诊断（否则面板空白像坏了）',
+   /if \(developer && state\.booted\) maybeLoadDiagnostics\(\);/.test(appSrcText));
 
 console.log(`\n共 ${results.length} 项，不达标 ${results.filter(r => !r[1]).length} 项`);
 console.log(`判定结果：${okAll ? '全部通过' : '有不达标项'}`);

@@ -85,7 +85,12 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 ; **必须放 C: 盘**：Windows 相机权限在部分机器上会拒绝 D: 等非系统盘上的进程，
 ; MSMF/DSHOW 都会报“can't be used to capture by index”（内置相机也一样）。
 ; 应用本身允许装在其他盘，但 Python 进程固定到 {localappdata}（默认 C:）。
-Source: "{#StageDir}\runtime\*"; DestDir: "{localappdata}\SphereMotion\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: WantBundledPython
+;
+; `uninsneveruninstall`（0.3.4 补，别删）：Inno 默认会删掉自己安装过的**全部**
+; 文件，那条规则会越过 [Code] 的勾选逻辑，让卸载页的「删除内嵌 Python 运行时」
+; 勾了没勾都一样。加了它，安装器不再自动删 runtime，删不删只由
+; CurUninstallStepChanged 里的 DelTree(DeleteRuntime) 决定 —— 勾选语义才成立。
+Source: "{#StageDir}\runtime\*"; DestDir: "{localappdata}\SphereMotion\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall; Check: WantBundledPython
 
 [Icons]
 ; 快捷方式图标显式指向应用母版：launcher.exe 可能是上一版编译的（嵌入的是旧标志），
@@ -141,6 +146,15 @@ var
   PathPage: TInputFileWizardPage;
   ChosenPython: String;
   ChosenKind: String;
+  // 本次向导里用户是否**主动改过**解释器页。默认 False。
+  // 覆盖升级时默认走「自带」；不记这个标志就会把用户上次选的
+  // conda/外部解释器静默改回 bundled（0.3.4 修的就是这个）。
+  InterpTouched: Boolean;
+  // 解释器页是否已按磁盘上的旧选择预选过（只预选一次）。
+  InterpSeeded: Boolean;
+  // 磁盘上已有指针的 kind/python，用于判断"用户到底改了没有"。
+  OldKind: String;
+  OldPython: String;
   DeleteData: Boolean;
   DeleteConfig: Boolean;
   DeleteLogs: Boolean;
@@ -152,8 +166,21 @@ begin
   Result := ActiveLanguage = 'chinesesimplified';
 end;
 
+// 单选页本身在 Inno 6 里**没有** OnClick 事件（那是 TNewCheckBox 等控件的属性），
+// 所以"用户是否动过解释器页"不能靠页面点击事件记。这里用两条标准事件凑出来，
+// 语义等价且都走官方 API：
+//   1. CurPageChanged：解释器页第一次显示时，把磁盘上已有的
+//      config\python_env.txt 预选进向导 —— 于是"默认值"=「用户上次的选择」，
+//      升级时一路 Next 不会改变任何东西；
+//   2. NextButtonClick：对比"向导当前选择"与"磁盘旧值"，只要不同就置位
+//      InterpTouched。删掉/没动过 → 不置位。
+// ssPostInstall 再按这个标志决定写不写，见 CurStepChanged。
 procedure InitializeWizard;
 begin
+  // 默认 False：首次安装、静默安装、一路 Next 都不算"用户改过解释器"。
+  InterpTouched := False;
+  InterpSeeded := False;
+
   // 单选页：绑在"选择安装位置"之后。Exclusive=True → 单选按钮。
   if IsChinese then
   begin
@@ -210,6 +237,85 @@ begin
   Result := ChoicePage.SelectedValueIndex = 0;
 end;
 
+// ---------------------------------------------------------------------------
+// 指针文件读写：覆盖升级必须**保留**用户上次的解释器选择。
+// 协议与 apps/setup_env.py 的 parse_pointer 一致：跳过 # 注释，认 `key=value`。
+// ---------------------------------------------------------------------------
+function PointerPath: String;
+begin
+  Result := ExpandConstant('{app}\' + '{#PointerRel}');
+end;
+
+function ReadPointerKey(const Path, Key: String): String;
+var
+  lines: TStringList;
+  i, eq: Integer;
+  line: String;
+begin
+  Result := '';
+  if not FileExists(Path) then Exit;
+  lines := TStringList.Create;
+  try
+    lines.LoadFromFile(Path);
+    for i := 0 to lines.Count - 1 do
+    begin
+      line := Trim(lines[i]);
+      if (line = '') or (Copy(line, 1, 1) = '#') then Continue;
+      eq := Pos('=', line);
+      if eq < 2 then Continue;
+      if CompareText(Trim(Copy(line, 1, eq - 1)), Key) = 0 then
+      begin
+        Result := Trim(Copy(line, eq + 1, Length(line)));
+        Exit;
+      end;
+    end;
+  finally
+    lines.Free;
+  end;
+end;
+
+// 把磁盘上已有的选择预选进向导 —— 关键一步：升级时"默认值"就等于
+// 用户上次的选择，"一路 Next"因此不会改变任何东西。
+procedure CurPageChanged(CurPageID: Integer);
+var
+  kind, py: String;
+begin
+  if (CurPageID <> ChoicePage.ID) or InterpSeeded then Exit;
+  InterpSeeded := True;
+
+  kind := ReadPointerKey(PointerPath, 'kind');
+  py := ReadPointerKey(PointerPath, 'python');
+  OldKind := kind;
+  OldPython := py;
+
+  if CompareText(kind, 'adopted') = 0 then
+  begin
+    ChoicePage.SelectedValueIndex := 1;
+    if py <> '' then
+      PathPage.Values[0] := py;
+  end
+  else if CompareText(kind, 'bundled') = 0 then
+    ChoicePage.SelectedValueIndex := 0;
+end;
+
+// 向导当前选择是否**不等于**磁盘旧值 —— 不看控件事件，只看结果，
+// 所以键盘、鼠标、静默、脚本跑法都一样算数。
+procedure NoteInterpChanged;
+begin
+  if not InterpSeeded then Exit;            // 没有旧值可保：属首次安装
+  if WantBundledPython then
+  begin
+    if CompareText(OldKind, 'bundled') <> 0 then InterpTouched := True;
+  end
+  else
+  begin
+    if CompareText(OldKind, 'adopted') <> 0 then
+      InterpTouched := True
+    else if CompareText(Trim(PathPage.Values[0]), OldPython) <> 0 then
+      InterpTouched := True;
+  end;
+end;
+
 // 校验用户选的 python.exe：存在 + 能 import cv2/numpy。
 // 静默安装（/VERYSILENT）时也会走到这里，默认值=0 不需要校验路径。
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -218,6 +324,12 @@ var
   rc: Integer;
 begin
   Result := True;
+  // 离开解释器相关页面时结算一次"用户到底改了没有"（见 NoteInterpChanged）。
+  // 放在这里而不是页面事件里：向导页没有点击事件，而"结果是否不同"比
+  // "点没点过"更贴近语义（键盘/鼠标/静默跑法一致）。
+  if (CurPageID = ChoicePage.ID) or (CurPageID = PathPage.ID) then
+    NoteInterpChanged;
+
   if CurPageID <> PathPage.ID then Exit;
   if ChoicePage.SelectedValueIndex = 0 then Exit;
 
@@ -268,6 +380,40 @@ begin
   if WantBundledPython then Result := 'cv2,numpy,scipy,tkinter' else Result := 'cv2,numpy';
 end;
 
+// 是否该写指针（0.3.4 修：升级不再静默改回 bundled）。
+//
+//   - 没有旧文件            → 写（首次安装，默认 bundled 合理）；
+//   - 有旧文件且没动过向导页 → **不写**（保留用户上次选的 conda / 外部解释器）；
+//   - 有旧文件且改过        → 写（用户这次明确要换）。
+//
+// "动过"由 NoteInterpChanged 结算：它比的是"向导当前选择 vs 磁盘旧值"，
+// 而 CurPageChanged 已把向导默认值预选成磁盘旧值 —— 所以一路 Next 必然相等。
+function ShouldWritePointer: Boolean;
+var
+  kind, py: String;
+begin
+  if not FileExists(PointerPath) then
+  begin
+    Result := True;                       // 首次安装
+    Exit;
+  end;
+
+  if InterpTouched then
+  begin
+    Result := True;                       // 用户明确换了
+    Exit;
+  end;
+
+  // 兜底再比一次：老版本安装器/手写指针可能缺 kind 行，逐项比。
+  kind := ReadPointerKey(PointerPath, 'kind');
+  py := ReadPointerKey(PointerPath, 'python');
+  if WantBundledPython then
+    Result := CompareText(kind, 'bundled') <> 0
+  else
+    Result := (CompareText(kind, 'adopted') <> 0)
+              or (CompareText(py, Trim(PathPage.Values[0])) <> 0);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   lines: TStringList;
@@ -284,6 +430,13 @@ begin
   begin
     ChosenPython := Trim(PathPage.Values[0]);
     ChosenKind := 'adopted';
+  end;
+
+  // 覆盖升级：用户没主动改解释器页就保留原文件，别把 conda 静默改回 bundled。
+  if not ShouldWritePointer then
+  begin
+    Log('保留既有 config\python_env.txt（本次向导未改变解释器选择）');
+    Exit;
   end;
 
   lines := TStringList.Create;

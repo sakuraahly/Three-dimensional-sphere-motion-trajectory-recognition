@@ -57,6 +57,9 @@ ROOT_FILES = (
 #: 其余运行必需物：标定板（拍标定图要打印）+ 空目录占位 / 放置说明
 EXTRA_GLOBS = (
     "assets/boards/*.png", "assets/boards/*.pdf",
+    # 应用图标：窗口 / 任务栏 / 安装包快捷方式共用这一份母版。漏了它的后果
+    # 不是"少一个文件"，而是安装后任务栏显示 Tk 的羽毛（2026-11-28 用户报）。
+    "assets/icons/*.ico", "assets/icons/*.png",
     "assets/videos/README.md", "models/README.md", "data/README.md",
     "config/.gitkeep",
 )

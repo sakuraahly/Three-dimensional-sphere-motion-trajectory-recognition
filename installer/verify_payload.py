@@ -33,6 +33,12 @@ REQUIRED = (
     "runtime/python/SphereMotion.exe",
     "apps/gui_main.py", "apps/cli_main.py", "README.md", "LICENSE",
     "requirements.txt", "assets/boards/chessboard_8x5_20mm_a4-portrait.png",
+    # 2026-11-29：`[Icons]` 三处 + `UninstallDisplayIcon` 都引用这两个文件。
+    # 它们曾经**没被打进 payload**，于是装完快捷方式还是白纸/羽毛
+    # （正是 2026-11-28「图标还是没改」的复发形态），而没有任何检查会红。
+    # 缺这两个不是"少两个文件"，是"用户看到的图标就是错的"。
+    "assets/icons/app.ico",
+    "assets/icons/app.png",
 )
 
 

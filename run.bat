@@ -390,10 +390,23 @@ rem 这台机器上普通权限下那两条命令也返回 0（实测），拿�
 rem "未提权"认成"已提权"，于是静默不开相机。whoami /groups 里的
 rem S-1-16-12288 = High（管理员），S-1-16-8192 = Medium（普通）。
 rem
-rem 注意看的是 **%~2**：走到这里时 %~1 已经是 "electron" 本身（它是分流用的），
-rem 提权标记是被 Start-Process 追加在后面的第二个参数。用 %~1 判断会永远
-rem 不成立 —— 那等于每次启动都再弹一次 UAC（本轮实测抓到过）。
-if /i not "%~2"=="electron-elevated" if /i not "%~2"=="electron-skip-uac" (
+rem 注意：两个标记参数的位置不一样，**必须两个都看**：
+rem   * `electron-elevated` 是 Start-Process 追加的**第二个**参数（%~2）；
+rem   * `electron-skip-uac` 是用户直接敲的**第一个**参数（%~1）——
+rem     入口路由 `if /i "%MODE%"=="electron-skip-uac" goto :do_electron` 把 MODE 设成它，
+rem     所以走到这里时 %~1 就是 `electron-skip-uac`。
+rem
+rem 2026-11-29 修复：此前只判 %~2，于是用户按提示敲 `run.bat electron-skip-uac`
+rem （单参数）时 %~2 为空 → 仍然弹 UAC，**逃生门形同虚设**。
+rem 而旧判据只 grep 字符串是否存在，抓不到这个错。
+rem
+rem 仍要判 %~1=electron-elevated 之外的情况：直接 `run.bat electron-elevated`
+rem 没有意义（那是内部标记），所以只把 skip-uac 认在 %~1。
+set "SM_NO_ELEVATE="
+if /i "%~1"=="electron-skip-uac" set "SM_NO_ELEVATE=1"
+if /i "%~2"=="electron-elevated" set "SM_NO_ELEVATE=1"
+if /i "%~2"=="electron-skip-uac" set "SM_NO_ELEVATE=1"
+if not defined SM_NO_ELEVATE (
     setlocal EnableDelayedExpansion
     set "SM_HIGH="
     for /f "tokens=*" %%L in ('whoami /groups ^| findstr /c:"S-1-16-12288"') do set "SM_HIGH=1"
@@ -403,10 +416,14 @@ if /i not "%~2"=="electron-elevated" if /i not "%~2"=="electron-skip-uac" (
         powershell -NoProfile -ExecutionPolicy Bypass -Command ^
           "Start-Process -FilePath '%~f0' -ArgumentList 'electron','electron-elevated' -Verb RunAs -WorkingDirectory '%~dp0'"
         if errorlevel 1 (
-            echo   [失败] 提权被取消。相机在普通权限下可能打不开。
+            echo   [失败] 提权被取消，Electron 没有启动。
             echo          要跳过提权直接试，运行：run.bat electron-skip-uac
             pause
+            rem 2026-11-29：以前这里 `exit /b 0` —— UAC 取消却报成功，
+            rem 而 Tk 门厅已经先显示了"已启动"。调用方以为起来了，其实什么都没有。
+            exit /b 3
         )
+        rem 提权请求已发出（新进程会带 electron-elevated 标记重新进来）。
         exit /b 0
     )
     endlocal

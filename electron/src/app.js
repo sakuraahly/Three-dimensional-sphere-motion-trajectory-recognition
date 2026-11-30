@@ -407,6 +407,10 @@ function setMode(mode, quiet = false) {
   $('#dev-mode').textContent = state.mode;
   $('#status-center').textContent = developer ? 'DEVELOPER · action bridge' : 'LIVE · action bridge';
   renderAll();
+  // 切到开发者模式时补拉一次诊断 —— 启动时用户模式没拉（省那 120 秒），
+  // 现在切过来面板是空的，不补会让人以为"诊断坏了"。
+  // 只在**已经进入工作台**之后补（启动器还开着时不必跑）。
+  if (developer && state.booted) maybeLoadDiagnostics();
   if (!quiet) toast(developer ? t('toastModeDev') : t('toastModeUser'));
 }
 
@@ -514,10 +518,29 @@ async function enterWorkspace() {
     state.booted = true;
     state.launcherMandatory = false;
     void loadAll(true, false);
-    void loadDiagnostics();
+    // 2026-11-29：诊断**只在开发者模式跑**。
+    //
+    // 以前无条件 `loadDiagnostics()` —— 那个命令在主进程里是 120 秒超时的
+    // `check_standards` + `i18n_guard`（`main.js` 的 `PY_DIAG_TIMEOUT_MS`），
+    // 而用户模式把结果藏起来就等于**白花一次长任务**，还占着 CPU。
+    // 这与 Tk 主线的语义也对不上：那边用户模式根本不跑自检
+    //（`apps/_gui_app.py` 里 `if policy.developer: app.after(600, ...)`）。
+    // 两个前端共用同一个 `config/run_mode.txt`，行为必须一致。
+    maybeLoadDiagnostics();
     void loadCameras();
     void loadPairs();
   }
+}
+
+/**
+ * 只有开发者模式才拉诊断（用户模式跳过那 120 秒的子进程）。
+ *
+ * 切到开发者模式时也会由 `setMode()` 调一次 —— 否则用户切过去看到的是空面板，
+ * 会以为"诊断坏了"。
+ */
+function maybeLoadDiagnostics() {
+  if (!state.mode || state.mode !== 'developer') return;
+  void loadDiagnostics();
 }
 
 // ---------- 桥 ----------
@@ -953,6 +976,38 @@ function checkList(action) {
     </div>`).join('');
 }
 
+/**
+ * 按预览下拉当前选中的值，找出对应的相机对象（PnP 或 GenTL）。
+ *
+ * ## 为什么需要它（2026-11-29 全流程审计）
+ *
+ * 预览下拉本来只列 PnP 设备，所以调用点直接搜 `state.cameras.devices`。
+ * 加上工业相机后，GenTL 项也进了下拉，但搜索仍只在 PnP 列表里 ——
+ * 选中工业相机后点「开始预览」/「抓拍」会 **`device === undefined` → 静默 return**，
+ * 界面上什么都不发生，也没有 toast。用户只会觉得"按钮坏了"。
+ *
+ * 这里把两路并起来按 identity 找：PnP 的 identity 是 InstanceId，
+ * GenTL 的是 `gentl:<serial>`，两种都能命中。
+ */
+function findCameraForPreview() {
+  const select = $('#prev-device');
+  const identity = select ? select.value : '';
+  if (!identity) return null;
+  const data = state.cameras || {};
+  const pnp = (data.devices || []).find((item) => item.identity === identity);
+  if (pnp) return pnp;
+  const gentl = ((data.gentl && data.gentl.devices) || [])
+    .find((item) => `gentl:${item.serial}` === identity);
+  if (!gentl) return null;
+  // 造一个与 PnP 设备同形的对象：order 留空（GenTL 没有编号，不许伪造 0），
+  // identity 用 gentl:<serial>（preview_host 认这个前缀）。
+  return {
+    order: undefined,
+    identity: `gentl:${gentl.serial}`,
+    name: gentl.model || gentl.display_name || gentl.serial || 'GenTL',
+  };
+}
+
 function renderCameras() {
   const stage = $('.stage[data-stage="cameras"]');
   if (!stage) return;
@@ -977,6 +1032,13 @@ function renderCameras() {
   // GenTL 行：第一列显示 "GenTL"（不是一个编号），身份是 gentl:<serial>。
   const gentlRows = gentlDevices.map((device) => {
     const identity = `gentl:${device.serial}`;
+    // ⚠ 绑定时必须传 `serial:<S>` —— `cameras.py pin` 只认这个前缀
+    // （`cameras.py:_PIN_VALUE_HINT`）。2026-11-29 之前这里传的是
+    // `gentl:<serial>`，于是三个「绑定」按钮**永远失败**
+    //（"没有匹配 gentl:DB0448677 的相机"），而界面上看不出是参数格式错。
+    // 预览用的 identity 仍是 `gentl:<serial>`（preview_host 认这个），
+    // 两者刻意不同：一个是"谁"，一个是"按什么绑"。
+    const bindValue = `serial:${device.serial}`;
     const role = Object.entries(bound).find(([, info]) => info.serial === device.serial);
     return `<div class="device-row gentl-row">
       <span class="mono">GenTL</span>
@@ -984,9 +1046,9 @@ function renderCameras() {
       <span class="role-pill ${role ? 'on' : ''}">${role ? esc(role[0]) : '—'}</span>
       <div class="device-actions">
         <button class="btn small" data-preview-device="${esc(identity)}">${esc(t('prevStart'))}</button>
-        <button class="btn small" data-bind-role="left" data-bind-value="${esc(identity)}">${esc(t('camBindLeft'))}</button>
-        <button class="btn small" data-bind-role="right" data-bind-value="${esc(identity)}">${esc(t('camBindRight'))}</button>
-        <button class="btn small" data-bind-role="main" data-bind-value="${esc(identity)}">${esc(t('camBindMain'))}</button>
+        <button class="btn small" data-bind-role="left" data-bind-value="${esc(bindValue)}">${esc(t('camBindLeft'))}</button>
+        <button class="btn small" data-bind-role="right" data-bind-value="${esc(bindValue)}">${esc(t('camBindRight'))}</button>
+        <button class="btn small" data-bind-role="main" data-bind-value="${esc(bindValue)}">${esc(t('camBindMain'))}</button>
       </div>
     </div>`;
   }).join('');
@@ -1722,20 +1784,16 @@ function bind() {
       return;
     }
     if (event.target.closest('#preview-start')) {
-      const select = $('#prev-device');
-      const identity = select ? select.value : '';
-      const device = ((state.cameras && state.cameras.devices) || [])
-        .find((item) => item.identity === identity);
+      const device = findCameraForPreview();
       if (device) void startPreview('cameras', device);
+      else toast(t('camNone'));
       return;
     }
     if (event.target.closest('#preview-stop')) { void stopPreview('cameras'); return; }
     if (event.target.closest('#preview-snap')) {
-      const select = $('#prev-device');
-      const identity = select ? select.value : '';
-      const device = ((state.cameras && state.cameras.devices) || [])
-        .find((item) => item.identity === identity);
+      const device = findCameraForPreview();
       if (device) void snapshotPreview('cameras', device);
+      else toast(t('camNone'));
       return;
     }
     if (event.target.closest('#record-check')) { void refreshChecks('record-stereo', recordParams()); return; }

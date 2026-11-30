@@ -229,8 +229,13 @@ def _elevation_checks() -> list[tuple[str, bool]]:
         checks.append(("幂等标记比较的是第二个参数（比 %~1 会无限弹 UAC）",
                        '"%~2"=="electron-elevated"' in bat
                        and '"%~1"=="electron-elevated"' not in bat))
-        checks.append(("有跳过提权的逃生门",
-                       "electron-skip-uac" in bat))
+        # 2026-11-29：逃生门必须查 **%~1**。用户按提示敲的是单参数
+        # `run.bat electron-skip-uac`，那时 %~2 为空 —— 只判 %~2 的写法
+        # 会让逃生门形同虚设（仍然弹 UAC）。下面两条一起把两个位置都钉住。
+        checks.append(("逃生门认第一个参数（单参数 electron-skip-uac 才有效）",
+                       '"%~1"=="electron-skip-uac"' in bat))
+        checks.append(("逃生门也认第二个参数（向后兼容两参数写法）",
+                       '"%~2"=="electron-skip-uac"' in bat))
     except OSError:
         checks.append(("run.bat 的 electron 分支会申请提权", False))
 

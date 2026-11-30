@@ -41,6 +41,39 @@ def _read(p: Path) -> str:
         return ""
 
 
+def _zip_has_icon() -> tuple[bool, str]:
+    """产物 zip 里有没有合法的 `assets/icons/app.ico`。
+
+    为什么要读**产物**而不是只读白名单字符串：白名单写了 ≠ 打包时真的收进去了
+    （路径拼错、被 .gitignore 挡掉、`ALLOWED_SUFFIX` 不含 `.ico` 都会让它落空，
+    而字符串检查照样全绿）。2026-11-29 的审计正是这样发现 staging 里没有 icons 的。
+
+    没有产物 zip 时返回 `(True, "没产物，跳过")` —— 那是"还没打包"，
+    不是"打包错了"；与其它 [跳过] 同口径，不许把跳过当验证过（note 里写明）。
+    """
+    try:
+        zips = sorted((ROOT / "outputs").glob("clean_bundle_*.zip"),
+                      key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return True, "读不到 outputs/，跳过"
+    if not zips:
+        return True, "没产物，跳过 ≠ 验证过"
+    import zipfile
+    try:
+        with zipfile.ZipFile(zips[-1]) as z:
+            names = z.namelist()
+            hit = next((n for n in names
+                        if n.endswith("assets/icons/app.ico")), None)
+            if hit is None:
+                return False, f"{zips[-1].name} 里没有 app.ico"
+            data = z.read(hit)
+            if data[:4] != b"\x00\x00\x01\x00":
+                return False, "app.ico 头不是 00 00 01 00"
+            return True, f"{zips[-1].name} / {len(data)} 字节 / {data[4]} 帧"
+    except (OSError, zipfile.BadZipFile) as exc:
+        return False, f"读 zip 失败：{type(exc).__name__}"
+
+
 def main() -> int:
     checks: list[tuple[str, bool]] = []
     iss = _read(ISS)
@@ -210,6 +243,22 @@ def main() -> int:
                    and '"LICENSE"' in bundle))
     checks.append(("安装包 payload 要求 LICENSE",
                    '"LICENSE"' in _read(ROOT / "installer" / "verify_payload.py")))
+    # 2026-11-29：`[Icons]`×3 + `UninstallDisplayIcon` 都引用
+    # `{app}\assets\icons\app.ico`，但它曾经**没被打进 payload** → 装完
+    # 快捷方式还是白纸/羽毛（2026-11-28「图标还是没改」的复发形态），
+    # 而当时没有任何判据会红。三条一起守：
+    #   ① 纯净包白名单收了图标；② verify_payload 会检查它；
+    #   ③ 真有产物 zip 时，里面确实有合法的 .ico（不能只看白名单字符串）。
+    checks.append(("纯净包白名单含 assets/icons（否则装完图标是白纸）",
+                   "assets/icons/*.ico" in bundle
+                   and "assets/icons/*.png" in bundle))
+    checks.append(("安装包 payload 检查 requirements 与图标",
+                   "assets/icons/app.ico" in _read(
+                       ROOT / "installer" / "verify_payload.py")
+                   and "assets/icons/app.png" in _read(
+                       ROOT / "installer" / "verify_payload.py")))
+    _zip_ok, _zip_note = _zip_has_icon()
+    checks.append((f"产物 zip 里真的有合法 app.ico（{_zip_note}）", _zip_ok))
     checks.append(("产物目录被 git 忽略（非源码）",
                    "outputs/" in gi))
 

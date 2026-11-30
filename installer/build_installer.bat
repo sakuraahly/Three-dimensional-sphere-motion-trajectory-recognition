@@ -42,7 +42,7 @@ if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" (
 
 rem 找 Python：优先外部传入的 PY 环境变量，其次 PATH 里的 python
 if not defined PY set "PY=python"
-echo [1/4] 生成纯净源码包（用 %PY%）...
+echo [1/5] 生成纯净源码包（用 %PY%）...
 "%PY%" apps\tools\make_clean_bundle.py --out outputs\release_payload_src.zip
 if errorlevel 1 (
     echo [失败] 生成源码包失败。若 python 不在 PATH，请先设 PY，例如：
@@ -50,14 +50,14 @@ if errorlevel 1 (
     goto :fail
 )
 
-echo [2/4] 构建内嵌 Python 运行时（下载+依赖+精简，已有则跳过）...
+echo [2/5] 构建内嵌 Python 运行时（下载+依赖+精简，已有则跳过）...
 "%PY%" installer\build_runtime.py
 if errorlevel 1 (
     echo [失败] 内嵌运行时构建失败（网络/sha256/依赖安装）。
     goto :fail
 )
 
-echo [3/4] 展开到 staging 并放入 launcher.exe...
+echo [3/5] 展开到 staging 并放入 launcher.exe...
 if not exist "launcher.exe" (
     echo [失败] 根目录没有 launcher.exe，请先编译：
     echo        cd native\launcher ^&^& build.bat
@@ -77,7 +77,18 @@ if not exist outputs\release_stage\runtime\python\python.exe (
     goto :fail
 )
 
-echo [4/4] 编译 setup.exe...
+echo [4/5] 校验 staging（关键文件齐全 + 图标真的在）...
+rem 2026-11-29：这一步以前只在文档里写"请手跑 verify_payload.py"，脚本从不调用。
+rem 于是 `assets/icons/app.ico` 漏出 payload 时没人发现 —— 装完快捷方式是白纸，
+rem 而构建脚本一路"成功"。现在把它变成硬门：不齐就不再往下编译。
+"%PY%" installer\verify_payload.py
+if errorlevel 1 (
+    echo [失败] staging 校验没通过（上面列出了缺什么）。
+    echo        常见原因：make_clean_bundle 的白名单漏了某个 glob。
+    goto :fail
+)
+
+echo [5/5] 编译 setup.exe...
 rem .iss 里的相对路径已带 ..\ 回退到仓库根（ISCC 以脚本所在目录为基准）
 "%ISCC%" installer\sphere_motion.iss
 if errorlevel 1 goto :fail

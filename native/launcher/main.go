@@ -71,13 +71,21 @@ func showConsole(c *exec.Cmd) {
 }
 
 // launchRunBat 用 run.bat 的 guiw 分支：
-//   cmd（隐藏） -> run.bat guiw -> pythonw.exe -> apps/gui_main.py
+//   cmd（隐藏） -> run.bat guiw -> SphereMotion.exe -> apps/gui_main.py
 // launcher 的 manifest 请求管理员权限，子进程继承同一提升令牌；相机需要
 // 这个权限。cmd 用 CREATE_NO_WINDOW，pythonw 不创建控制台，所以没有终端窗口。
+//
+// 必须注入 SPHERE_LAUNCHED_BY=launcher：这条是**主路径**（双击 exe 走的就是它），
+// 而 `launch.log` / 相机失败诊断里"从哪个入口进来的"全靠这个标记区分
+// （`apps/_gui_app.py` 的 entry 字段）。
+// 2026-11-29 审计发现这里漏了：`batCommand()` / `markLauncher()` 都注了，
+// 唯独主路径没注 → 所有从 launcher.exe 起的进程在日志里都记成 `direct`，
+// 而那正是这套日志存在的理由。
 func launchRunBat(root string) error {
 	bat := filepath.Join(root, "run.bat")
 	c := exec.Command("cmd", "/c", bat, "guiw")
 	c.Dir = root
+	c.Env = append(os.Environ(), "SPHERE_LAUNCHED_BY=launcher")
 	c.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
@@ -209,25 +217,21 @@ func findPython(root string) (string, int) {
 	return "", tried
 }
 
-// findGuiScript 优先精确名字，兜底沿用 bat 的做法：
-// 扫描根目录 .py，取第一个含 "tkinter" 的（不把中文文件名写死在两处）。
+// findGuiScript 只认**精确路径** apps/gui_main.py。
+//
+// ## 为什么去掉了 glob 兜底（2026-11-29 审计）
+//
+// 旧实现找不到 gui_main.py 时会扫 apps/*.py，取**第一个含 "tkinter" 的**。
+// 那在 lib 里排第一的可能是 `help_window.py` / `cameras_dialog.py` / `_gui_*.py`
+// —— 于是程序"启动了"，但起来的是个孤儿组件，用户看到的是一个空窗口或者
+// 一个没有主界面的对话框，而日志里一切正常。
+//
+// 宁可明确报"找不到图形界面脚本"，也不要猜对一个"看起来像"的文件：
+// 后者是**静默起错程序**，比失败难查得多。
 func findGuiScript(root string) string {
 	exact := filepath.Join(root, "apps/gui_main.py")
 	if st, err := os.Stat(exact); err == nil && !st.IsDir() {
 		return exact
-	}
-	// 兜底扫 apps/ 下含 tkinter 的脚本（正常走不到，留给旧布局）。
-	// 不能扫根目录：两个启动脚本搬进 apps/ 后，根目录已经没有 .py 了。
-	entries, _ := os.ReadDir(filepath.Join(root, "apps"))
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".py") {
-			continue
-		}
-		p := filepath.Join(root, "apps", e.Name())
-		b, err := os.ReadFile(p)
-		if err == nil && strings.Contains(string(b), "tkinter") {
-			return p
-		}
 	}
 	return ""
 }

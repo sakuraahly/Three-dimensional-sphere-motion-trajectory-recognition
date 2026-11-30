@@ -1296,9 +1296,14 @@ class _SessionRecorder:
 
     def __init__(self, *, root: str | Path, mode: str,
                  image_size: tuple[int, int], fps: float,
-                 calib_base: str = "", rig=None, stamp: str | None = None) -> None:
+                 calib_base: str = "", rig=None, stamp: str | None = None,
+                 detector_method: str = "") -> None:
         self.root = Path(root)
         self.mode = str(mode)
+        # 本次实际用的检测器名（color/motion）。写 `seeds.json` 的 `ball_kind`
+        # 时要用它 —— 不带的话离线重跑会改判检测器（见 `_write_seeds`）。
+        # 存在这里而不是读全局：录制器不该知道 `cfg` 的形状。
+        self.detector_method = str(detector_method or "")
         self.image_size = (int(image_size[0]), int(image_size[1]))
         self.fps = float(fps) if fps and fps > 1.0 else 30.0
         self.calib_base = str(calib_base or "")
@@ -1476,9 +1481,26 @@ class _SessionRecorder:
             return
         from stereo.visualization import write_seeds
         ul, vl, rl, ur, vr, rr, frame = stats.seed
+        # ⚠ 必须写 `ball_kind`（2026-11-29 多端一致性审计的第 1 号问题）。
+        #
+        # 离线入口 `run_stereo_video._pick_detector()` 的判据是"seeds 的
+        # `ball_kind` 是什么就用什么检测器"；**空值被当作旧文件，按 metal 兼容
+        # 处理**。实时以前不写这个字段 → 实时跑出来的会话，再用离线重跑时
+        # 检测器会被改判，同一段轨迹必然不同 —— 而且两边各自都没有报错。
+        #
+        # 写入的必须是 `ball_kind` 的**合法值**（metal / plastic），不是检测器名：
+        # 实时允许的检测器是 color/motion，直接写 `color` 会让离线打
+        # "[警告] ball_kind='color' 不认识"（虽然不改判，但那是噪音，
+        # 而且说明语义没对齐）。映射规则与 GUI 点选一致：
+        #   color  → plastic（纯色球，color 检测器就是为它服务的）
+        #   motion → plastic（同上：不用镜面反射，属于"非镜面"一类）
+        # 其它（理论上进不来）→ 留空，离线会按旧会话兼容并给出可见警告。
+        _method = str(getattr(self, "detector_method", "") or "").strip()
+        _kind = {"color": "plastic", "motion": "plastic"}.get(_method, "")
         write_seeds(d, (ul, vl, rl), (ur, vr, rr), seed_frame=int(frame),
                     image_size=self.image_size, source="realtime",
-                    note="实时自动取第一对匹配点，不是人工点选")
+                    note="实时自动取第一对匹配点，不是人工点选",
+                    ball_kind=_kind)
 
 
 # ---------------------------------------------------------------------------
@@ -1649,7 +1671,8 @@ def main(argv: list[str] | None = None) -> int:
             recorder = _SessionRecorder(
                 root=root, mode=rig_stereo_mode(rig), image_size=rig.image_size,
                 fps=getattr(src, "pair_fps", None) or args.fps,
-                calib_base=base, rig=rig)
+                calib_base=base, rig=rig,
+                detector_method=str(getattr(cfg.detector, "method", "") or ""))
             print(f"[会话] 退出时会存到 {_display_path(root)}/"
                   f"<时间戳>/（三维点 < {MIN_SESSION_POINTS} 不落盘）")
     elif args.save_session and rec is None:
