@@ -846,6 +846,15 @@ class StereoWindow(tk.Toplevel):
         # 所以关窗时和板参数一起存（不存"当前会话"，那是磁盘现状）。
         self.var_preset = tk.StringVar(
             value=prefs.get_str("stereo.preset", PRESET_NONE) or PRESET_NONE)
+        # 高速档（2026-11-30，B-217）：以前只有命令行能传 --high-speed，
+        # 界面上的录制/实时**进不去**高速档 —— 用户只能手敲，而那就绕开了
+        # 这里的前置检查（绑定/标定档）。默认关：它不是常用档，
+        # 且**改变高度后必须用同一档重新标定**，不能替用户默认打开。
+        # 存 "1"/"" 沿用本窗口其它 prefs 的口径（不直接存 bool）。
+        self.var_high_speed = tk.StringVar(
+            value=prefs.get_str("stereo.high_speed", ""))
+        self.var_exposure_us = tk.StringVar(
+            value=prefs.get_str("stereo.exposure_us", ""))
         self.var_min_radius = tk.StringVar(
             value=prefs.get_str("stereo.min_radius", ""))
         self.var_max_radius = tk.StringVar(
@@ -1157,6 +1166,14 @@ class StereoWindow(tk.Toplevel):
         ttk.Label(line, text="fps").pack(side="left", padx=(8, 0))
         ttk.Entry(line, textvariable=self.var_cap_fps, width=5).pack(
             side="left", padx=(6, 0))
+        # 高速档（2026-11-30，B-217）：以前只有命令行能传 --high-speed。
+        # 放在**录制这一行**而不是新起一行：它影响的是"怎么开相机"，
+        # 与左边的宽/高/fps 是同一族参数（勾了会覆盖它们，见后端预设）。
+        # 文案带"须重标"：720x300 会改变 image_size，旧标定立刻作废。
+        ttk.Checkbutton(
+            line, text="高速档（须按该档重标）",
+            variable=self.var_high_speed,
+            onvalue="1", offvalue="").pack(side="left", padx=(14, 0))
         actions = self.surface.action_row(box)
         self.btn_record = self.surface.primary(actions, "开始录制", self._start_record)
         # 「实时 3D」放在这里而不是门厅（2026-11-16 用户裁决）：实时与离线是
@@ -1483,7 +1500,9 @@ class StereoWindow(tk.Toplevel):
                 left=self.var_left.get(), right=self.var_right.get(),
                 width=_w, height=_h,
                 fps=(f"{_cfps:g}" if _cfps is not None else ""),
-                method=method, preset=preset),
+                method=method, preset=preset,
+                high_speed=self._high_speed_on(),
+                exposure_us=self.var_exposure_us.get().strip()),
             "双目实时三维检测", owner=self.task_owner)
         # 底部状态条只放**一句话**（2026-11-17 用户：长句会被截断，宽度不够）。
         # 按键说明常驻在实时窗口的顶栏第二行（`REALTIME_HINT`），详细解释在「操作说明」。
@@ -2648,6 +2667,16 @@ class StereoWindow(tk.Toplevel):
         except Exception:                                    # noqa: BLE001
             return ""
 
+    def _high_speed_on(self) -> bool:
+        """用户勾了「高速档」没有（2026-11-30，B-217）。
+
+        为什么不直接在调用点写 `bool(self.var_high_speed.get())`：
+        `StringVar` 里存的是 `"1"` / `"0"` / `""`（prefs 口径），
+        而 `"0"` 在 Python 里是**真值** —— 直接 bool 会把"关"读成"开"。
+        这种错不会报错，只会让人莫名其妙进高速档、然后画面尺寸对不上标定。
+        """
+        return self.var_high_speed.get().strip() == "1"
+
     def _start_record(self) -> None:
         # 录制仍走 `--stereo-mode auto`（= 按标定），所以不会出现"模式选错"
         # 那种必然失败；但**标定本身与本窗模式不匹配**时录出来也是白录
@@ -2691,7 +2720,9 @@ class StereoWindow(tk.Toplevel):
                           container=self.var_container.get(),
                           width=self.var_cap_width.get(),
                           height=self.var_cap_height.get(),
-                          fps=self.var_cap_fps.get())
+                          fps=self.var_cap_fps.get(),
+                          high_speed=self._high_speed_on(),
+                          exposure_us=self.var_exposure_us.get().strip())
         if forced:
             cmd = [*cmd, "--allow-forced"]
         self.app.tasks.start(cmd, "双目录制",
@@ -3036,6 +3067,13 @@ class StereoWindow(tk.Toplevel):
         p.set("stereo.preset", self.var_preset.get().strip() or PRESET_NONE)
         p.set("stereo.min_radius", self.var_min_radius.get().strip())
         p.set("stereo.max_radius", self.var_max_radius.get().strip())
+        # 高速档也是**用户的选择**：经常拍高速的人不该每次开窗重勾一遍。
+        # 同样只在真的变了才写（理由同上：走查器会记"只开窗就改配置"）。
+        for key, var in (("stereo.high_speed", self.var_high_speed),
+                         ("stereo.exposure_us", self.var_exposure_us)):
+            want = var.get().strip()
+            if p.get_str(key, "") != want:
+                p.set(key, want)
         # 只在值真的变了才落盘：默认开时若也写一遍 `config/gui_state.json`，
         # 走查器会把"只开窗、配置就被改写"记成缺陷（2026-11-08 实测）。
         want = "1" if self.var_radius_auto.get() else "0"

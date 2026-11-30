@@ -479,7 +479,8 @@ def offline_stereo(session: str | Path, *, mode: str = "",
     重复传会让 argparse 取最后一个，读起来却像有两处来源。
 
     ``method`` / ``preset`` / 半径范围来自「球种类与检测参数」那一块控件
-    （2026-11-03 增）：纯色球用 ``color`` + 颜色预设、镜面球用 ``specular``。
+    （2026-11-03 增）：纯色球用 ``color`` + 颜色预设、镜面球用 ``metal``
+    （无种子的自动检测）或 ``specular``（带人工种子时跟踪更稳）。
     空串 = 这项不传（脚本按注册表默认 color 走），**不在这里替用户写死** ——
     写死一处就等于界面上的下拉白摆。
 
@@ -522,7 +523,8 @@ def offline_args(session: str, mode: str, *, anchor: bool = False) -> list[str]:
 def record_args(*, left: str = "left", right: str = "right", duration: str = "10",
                 out: str, mode: str | None = None,
                 label: str = "", container: str = "",
-                width: str = "", height: str = "", fps: str = "") -> list[str]:
+                width: str = "", height: str = "", fps: str = "",
+                high_speed: bool = False, exposure_us: str = "") -> list[str]:
     """双目录制的 argv。
 
     ``mode`` 现在**会传**（2026-11-04 改，之前是"故意不传"）
@@ -579,6 +581,13 @@ def record_args(*, left: str = "left", right: str = "right", duration: str = "10
     cmd += _positive("--width", width)
     cmd += _positive("--height", height)
     cmd += _positive("--fps", fps)
+    # 高速档（2026-11-30，B-217）：只传**开关**，不在这里展开成 720/300/526/100 ——
+    # 预设的唯一定义在 `stereo/pair_source.py`，两处各写一份迟早漂。
+    # 改了高度必须用同一档重新标定，界面上要有这句提醒（由调用方负责文案）。
+    if high_speed:
+        cmd.append("--high-speed")
+    if str(exposure_us or "").strip():
+        cmd += ["--exposure-us", str(exposure_us).strip()]
     return cmd
 
 
@@ -698,6 +707,8 @@ def stereo_realtime_args(
     calib: str = "",
     method: str = "color",
     preset: str = "",
+    high_speed: bool = False,
+    exposure_us: str = "",
 ) -> list[str]:
     """双目实时三维检测的 argv（`apps/run_realtime_stereo.py`）。
 
@@ -709,6 +720,19 @@ def stereo_realtime_args(
     角色解析报错）。检测方法只允许 `color` / `motion`（hough 4.4 s/帧、
     fusion 3.7 s/帧，见 `docs/待办清单.md` B-16）—— 这一层不校验，
     由后端给出带可用项的明确报错，避免两处各写一份白名单。
+
+    ## `--high-speed` 与 `--exposure-us`（2026-11-30，B-217）
+
+    这两个参数以前**只有命令行能传** —— GUI 的录制/实时/标定都不带，于是
+    "高速档"在界面上根本进不去（`--high-speed` 会展开成 100 µs / 720×300 /
+    526 fps 一整套，见 `stereo/pair_source.py` 的 `HIGH_SPEED_*`）。
+
+    **不要**在这里展开成具体数字：预设的唯一定义在 `pair_source.from_args` 里，
+    这里只传开关。两边各写一份 720/300/526/100 迟早漂（而且改了高度必须重标，
+    界面要能靠 `--high-speed` 这个关键字判断"用户主动选了高速档"）。
+
+    `exposure_us` 传空串时不拼：那表示"不改曝光"，与 `--exposure-us 0` 不同
+    （后者会让后端显式设 0，相机可能拒绝）。
     """
     cmd = _argv(
         _APPS / "run_realtime_stereo.py",
@@ -723,7 +747,10 @@ def stereo_realtime_args(
         *_flag("--calib", calib),
         *_flag("--method", method),
         *_flag("--preset", preset),
+        *_flag("--exposure-us", exposure_us),
     )
+    if high_speed:
+        cmd.append("--high-speed")
     return cmd
 
 

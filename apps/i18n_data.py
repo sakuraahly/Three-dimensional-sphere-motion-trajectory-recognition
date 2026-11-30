@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1198 条界面文案。
+扫描到 1199 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1198/1198 条已有译文
+# EN_US: 1199/1199 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -1179,6 +1179,7 @@ EN_US: dict[str, str] = {
     '高级（仅单目实时 / 离线视频）': 'Advanced (live monocular / offline video only)',
     '高级：半径与直径': 'Advanced: radius and diameter',
     '高级：采集门限与相机': 'Advanced: capture thresholds and cameras',
+    '高速档（须按该档重标）': 'High-speed mode (recalibrate at this size)',
     '默认不含视频；视频画面未打码，勾选前确认授权。': 'Video is not included by default; the video screen is not coded, please confirm authorization before checking.',
     '默认质量差只旁路保存、绝不覆盖正式标定路径；此按钮需二次确认，产物标为不可用，不得用于数据结论。': 'The default quality is only bypassed and saved, and the official calibration path will never be overwritten; this button requires secondary confirmation, the product is marked as unavailable, and cannot be used for data conclusions.',
     '鼠标怎么用': 'How to use the mouse',

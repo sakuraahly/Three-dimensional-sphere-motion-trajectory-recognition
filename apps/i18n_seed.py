@@ -620,6 +620,11 @@ SEED: dict[str, str] = {
     "紫球": "Purple ball", "白球": "White ball", "黑球": "Black ball",
     "开始录制（先看状态条）": "Start recording (check the status bar first)",
     "实时 3D（先看状态条）": "Live 3D (check the status bar first)",
+    # 高速档勾选框（2026-11-30，B-217）。英文刻意保留"must recalibrate"：
+    # 勾了会改开 720x300，image_size 一变旧标定立刻作废 —— 这是这个
+    # 开关最容易被忽略的后果，不能翻成轻描淡写的 "high speed mode"。
+    "高速档（须按该档重标）":
+        "High-speed mode (recalibrate at this size)",
     "高级：棋盘尺寸与替代标定":
         "Advanced: checkerboard size and alternative calibration",
     "五步分别做什么": "What the five steps do",
