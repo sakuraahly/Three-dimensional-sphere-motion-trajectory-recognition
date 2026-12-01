@@ -459,7 +459,7 @@ goto :direct
 :do_standards
 rem 规范落差自查：文档引用 / 规范来源 / 派生事实计数 / 待办清单 是否与磁盘一致。
 set "DIRECT=apps\tools\check_standards.py"
-set "DTITLE=规范落差自查（引用 / 来源 / 计数 / 待办）"
+set "DTITLE=规范落差自查（引用 / 来源 / 计数 / 待办 / 文档事实）"
 goto :direct
 
 :do_i18n_guard
@@ -474,7 +474,7 @@ rem
 rem ⚠️ **这里绝不能 pause**：它是被 git 钩子**非交互**调用的，
 rem    等输入就等于把 push 卡死，而且看起来像"卡住了"而不是"在等回车"。
 rem 形状与 `:direct` 不同（连跑两条、不要标题横幅），所以单独写而不是 goto :direct。
-echo [gate 1/3] 规范落差自查（引用 / 来源 / 计数 / 待办）...
+echo [gate 1/3] 规范落差自查（引用 / 来源 / 计数 / 待办 / 文档事实）...
 "%PY%" apps\tools\check_standards.py --quiet
 rem 退出码 2 = 本环境没有 docs/（交付包 / 纯净包），规范自查明确跳过。
 rem 它不是失败：gate 的最后一步 fast 回归仍会跑，但不能把"没有开发文档"

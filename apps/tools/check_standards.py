@@ -586,6 +586,50 @@ def check_facts(verbose: bool) -> list[str]:
             + ("：\n" + "\n".join(f"    {x}" for x in fails) if fails else "")]
 
 
+def check_claims(verbose: bool) -> list[str]:
+    """E 类：文档**声称的值**与代码**实际的值** —— 同样委托，不重写。
+
+    ## 为什么这一类存在（B-25，2026-12-01）
+
+    A–D 四类都是**结构性**检查：引用指向的文件在不在、计数对不对、待办登记没登记。
+    它们全都查不出真正危险的那种漂移：
+
+    > `docs/API.md` 说检测器默认是 `fusion`，而代码默认是 `color`。
+
+    这类漂移每条单独看都"文档写得很清楚"，但读者照着写就会用错，
+    而症状是"结果看着还行但不对" —— 与项目最贵的教训同型。
+
+    第一次跑就抓到两处真漂移：`detector` 的成员表少了 `metal` / `generic`
+    （文档 7 个、代码 9 个），`CameraConfig.ball_diameter_m` 文档写 `0.04`
+    而代码是 `None`（那个值**有意**不给默认数，写死会让单目深度按 1:1 错掉）。
+    """
+    print("----- E. 文档事实（声称的值 vs 代码的值） -----")
+    script = ROOT / "apps" / "tools" / "check_doc_claims.py"
+    if not script.exists():
+        return [f"找不到 {script.relative_to(ROOT).as_posix()} —— "
+                f"文档事实检查没有权威实现可委托"]
+    proc = subprocess.run([sys.executable, str(script)],
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=str(ROOT), **_no_console())
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if verbose or proc.returncode != 0:
+        for ln in out.splitlines():
+            # 跳过横幅（check_standards 自己已经打了一层）
+            if ln.startswith("=====") or ln.startswith("文档事实的可执行断言"):
+                continue
+            print(f"    {ln}")
+    else:
+        for ln in out.splitlines():
+            if ln.strip().startswith("[") or "判定结果" in ln:
+                print(f"    {ln}")
+    if proc.returncode == 0:
+        return []
+    fails = [ln.strip() for ln in out.splitlines()
+             if ln.strip().startswith(("1)", "2)", "3)", "4)", "5)"))]
+    return ["文档事实检查未通过（详见上面 check_doc_claims.py 的输出）"
+            + ("：\n" + "\n".join(f"    {x}" for x in fails) if fails else "")]
+
+
 # ------------------------------------------------------------------ #
 # D 类：待办清单
 # ------------------------------------------------------------------ #
@@ -889,6 +933,8 @@ def main(argv: list[str] | None = None) -> int:
     print()
     problems += check_backlog(verbose)
     print()
+    problems += check_claims(verbose)
+    print()
 
     print("=" * 78)
     if problems:
@@ -898,7 +944,7 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print("判定结果：有不达标项")
         return 1
-    print("四类检查全部通过：引用、来源、计数、待办都与磁盘一致。")
+    print("五类检查全部通过：引用、来源、计数、待办、文档事实都与磁盘一致。")
     print("判定结果：全部通过")
     return 0
 

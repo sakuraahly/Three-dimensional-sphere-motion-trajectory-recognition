@@ -120,7 +120,7 @@ ck("standards 不提权", "本程序需要管理员权限" not in out)
 ck("standards 打印了普通权限提示", "普通权限" in out,
    "（本 shell 是 Medium；若恰好是管理员则本条不适用）")
 ck("standards 正常跑完（没有被关口拦下）",
-   "四类检查" in out or "判定结果" in out)
+   "五类检查" in out or "判定结果" in out)
 
 # ---- 4) 逃生门真的跳过提权 ----
 print("\n----- 4. --no-elevate 跳过提权 -----")

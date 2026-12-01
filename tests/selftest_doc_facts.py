@@ -113,7 +113,7 @@ BACKLOG = ROOT / "docs" / "待办清单.md"
 # 9 条判据当时写进了 `selftest_launcher_params.py` 第 8d 节，没有新建
 # `selftest_view_3d.py` —— 理由是那只是既有功能的一个 bug 修复，不该顺手把测试
 # 预算扩一格。这条理由**对本次不成立**：本次是新增一层模块，不是修 bug。
-REAL_TEST_COUNT = 46
+REAL_TEST_COUNT = 47
 # 测试命名规范（AGENTS.md §4）
 TEST_NAME_RE = re.compile(r"^selftest_[a-z0-9_]+\.(py|js)$")
 # 临时探针用的假路径（造一处新漂移用；用完即删）
@@ -213,7 +213,7 @@ def test_tests_are_registered_in_agents_md() -> bool:
 
 
 def test_authoritative_checker_passes() -> bool:
-    """第 3 节：权威实现存在、可跑、四类检查都做了。
+    """第 3 节：权威实现存在、可跑、五类检查都做了。
 
     ⚠️ **2026-10-15 改了一条断言，记在这里**：原来有一条
 
@@ -245,7 +245,7 @@ def test_authoritative_checker_passes() -> bool:
     print(f"  退出码 = {code}")
     _show(out)
     checks += [
-        ("退出码 0（四类检查全过）", code == 0),
+        ("退出码 0（五类检查全过）", code == 0),
         ("确实跑了 A 类：路径引用", "A. 文档里的仓库路径引用" in out),
         ("确实跑了 B 类：派生事实（委托 sync_facts）", "B. 派生事实" in out),
         ("确实跑了 C 类：规范来源", "C. 规范来源是否存在" in out),
