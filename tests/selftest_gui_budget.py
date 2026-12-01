@@ -35,6 +35,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -748,6 +749,87 @@ def _regression_2026_11_06_static() -> list[tuple[str, bool]]:
     return out
 
 
+def _background_delete_check(app) -> list[tuple[str, bool]]:
+    """删文件必须在后台：打桩成 1.2 秒，量主线程最大间隔（2026-11-28）。
+
+    用户报"点新增功能按钮卡死"：清理类按钮原来在主线程同步删文件/搬目录，
+    窗口整片变白、标题栏"未响应"。这里**不真删** —— 真删会破坏工作区，
+    而 sleep 与 unlink 对事件循环是同一件事：都占着调用它的那个线程。
+    """
+    import time
+    from tkinter import messagebox
+
+    import apps.junk_dialog as jd
+
+    orig_clean = jd.clean_junk
+    orig_ask, orig_info = messagebox.askyesno, messagebox.showinfo
+
+    def slow_clean(plan, root):
+        time.sleep(1.2)                 # 模拟删几百个会话缓存的真实耗时
+        return (3, 4096, [])
+
+    gaps: list[float] = []
+    last = [time.monotonic()]
+    checks: list[tuple[str, bool]] = []
+    dlg = None
+    try:
+        jd.clean_junk = slow_clean
+        messagebox.askyesno = lambda *a, **k: True
+        messagebox.showinfo = lambda *a, **k: "ok"
+
+        dlg = jd.JunkDialog(app.hub)
+        dlg._reload = lambda: None      # 重扫另有约 1.5 秒，这里只量删除阶段
+        item = jd.JunkItem(key="probe", label="探针项", detail="",
+                           danger=jd.DANGER_SAFE)
+        dlg.plan = jd.JunkPlan(items=[item])
+        dlg._picked = {"probe"}
+        app.update()
+
+        button = next((w for w in walk(dlg)
+                       if w.winfo_class() == "TButton"
+                       and str(w.cget("text")) == "清理选中项"), None)
+        checks.append(("垃圾清理窗口有「清理选中项」按钮", button is not None))
+        if button is None:
+            return checks
+
+        def beat() -> None:
+            now = time.monotonic()
+            gaps.append(now - last[0])
+            last[0] = now
+            app.after(30, beat)
+
+        # 先把积压的首次布局 / idle 排空：那是建窗成本，不是"删除卡住主线程"。
+        for _ in range(3):
+            app.update()
+        last[0] = time.monotonic()
+        app.after(30, beat)
+        started = time.monotonic()
+        button.invoke()
+        invoke_cost = time.monotonic() - started
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.update()
+            time.sleep(0.01)
+
+        worst = max(gaps) if gaps else 99.0
+        checks.append(("删除 1.2 秒期间界面仍响应（主线程间隔 < 0.4 s）",
+                       worst < 0.4))
+        checks.append(("点「清理选中项」立即返回（不等待删除完成）",
+                       invoke_cost < 0.3))
+        checks.append(("删除结果回到界面（完成提示已写出）",
+                       "已删除 3 个文件" in str(dlg.lbl_note.cget("text"))))
+    finally:
+        jd.clean_junk = orig_clean
+        messagebox.askyesno, messagebox.showinfo = orig_ask, orig_info
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except Exception:                               # noqa: BLE001
+                pass
+    return checks
+
+
 def _summary(results: list[tuple[str, bool]]) -> int:
     print()
     ok = 0
@@ -885,9 +967,11 @@ def _ball_settings_checks() -> list[tuple[str, bool]]:
     print("\n----- 球种类 → 检测参数（BallSettings → argv）-----")
 
     # ---- 三档的定义值 ----
+    # 镜面金属球默认走 `metal`（**不需要点选球心**的自动检测）；
+    # 只有带人工种子时才切到 `specular`（跟踪更稳，见 `SEED_DETECTOR`）。
     ck("球种类的三档：镜面金属球 / 纯色塑料球 / 自定义",
        (method_for_kind(BALL_METAL), method_for_kind(BALL_PLASTIC),
-        method_for_kind(BALL_CUSTOM)) == ("specular", "color", ""),
+        method_for_kind(BALL_CUSTOM)) == ("metal", "color", ""),
        f"{method_for_kind(BALL_METAL)} / {method_for_kind(BALL_PLASTIC)} / "
        f"{method_for_kind(BALL_CUSTOM)!r}")
 
@@ -904,18 +988,19 @@ def _ball_settings_checks() -> list[tuple[str, bool]]:
     ck("同一档在实时入口也带 --preset（两个入口同一套规则）",
        _has_seq(rt, ["--method", "color", "--preset", "red_ball"]), " ".join(rt))
 
-    # ---- ② 镜面金属球：--method specular，且**不许**带 --preset ----
+    # ---- ② 镜面金属球：--method metal（自动检测），且**不许**带 --preset ----
     m, p = BallSettings.resolve(BALL_METAL, "hough", red)
     argv = run_video("clip.mkv", diameter_m="0.0216", method=m, preset=p)
-    ck("镜面金属球 → --method specular（即便别处填了别的方法）",
-       m == "specular" and _has_seq(argv, ["--method", "specular"]), " ".join(argv))
+    ck("镜面金属球 → --method metal（自动检测，即便别处填了别的方法）",
+       m == "metal" and _has_seq(argv, ["--method", "metal"]), " ".join(argv))
     ck("镜面金属球不传 --preset（那是颜色分割的参数，传了等于换了个检测器）",
        p == "" and "--preset" not in argv, " ".join(argv))
     ck("自定义 + 真选了颜色 → --preset 仍然传（只有金属球才禁用它）",
        _has_seq(run_video("c.mkv", diameter_m="0.0216", method="hough",
                           preset=red), ["--preset", "red_ball"]))
-    ck("自定义档里手动落到 specular → 同样不传 --preset（这条跟方法走，不跟档位走）",
-       BallSettings.resolve("自定义", "specular", red)[1] == "")
+    ck("自定义档里手动落到 specular / metal → 都不传 --preset（跟方法走，不跟档位走）",
+       BallSettings.resolve("自定义", "specular", red)[1] == ""
+       and BallSettings.resolve("自定义", "metal", red)[1] == "")
     ck("预设选「不使用」= 不传 --preset（与经典界面同一个哨兵词）",
        BallSettings.resolve(BALL_PLASTIC, "", "不使用")[1] == "")
 
@@ -1012,8 +1097,8 @@ def _ball_settings_checks() -> list[tuple[str, bool]]:
 
         # 行为没变的证据（搬迁不是顺手改命令）：老写法是
         # `offline_stereo(path)` 之后在 GUI 里手工追加 `--method/--seed-json`；
-        # 新写法把这两段交给 `_actions`。**没给方法**时仍是老行为（specular），
-        # 两条 argv 必须逐字相等（连顺序）。
+        # 新写法把这两段交给 `_actions`。**没给方法**时的默认仍是
+        # "有种子 = specular 跟踪"，两条 argv 必须逐字相等（连顺序）。
         old_seeded = _actions.offline_stereo(sess) + [
             "--method", "specular",
             "--seed-json", str(sess / "derived" / "seeds.json")]
@@ -1595,10 +1680,16 @@ def _legacy_deprecation_checks() -> list[tuple[str, bool]]:
                        "        return 2\n", "        Launcher().mainloop()\n", 1))
     bat_start = bat_body.index(":ui_legacy")
     bat_end = bat_body.index("\n:ui_cli", bat_start)
-    broken_bat = (bat_body[:bat_start]
-                  + bat_body[bat_start:bat_end].replace(
-                      "exit /b 0", '"%PY%" apps\\gui_main.py --legacy', 1)
-                  + bat_body[bat_end:])
+    legacy_block = bat_body[bat_start:bat_end]
+    # ⚠ 不要写死 `exit /b 0`：2026-12-01（B-244）把 legacy 的退出码改成 4
+    # （0 让脚本分不清"成功"与"已废止"），写死 0 会让替换落空、反向自证失效。
+    # 用正则抓那一行，不管现在是几。
+    # ⚠ 替换串里含 `%PY%`，`re.sub` 会把它当组引用（`missing <`）——
+    # 用函数式替换，不做模板解析。
+    mutated = re.sub(r"exit /b \d+",
+                     lambda _m: '"%PY%" apps\\gui_main.py --legacy',
+                     legacy_block, count=1)
+    broken_bat = bat_body[:bat_start] + mutated + bat_body[bat_end:]
     results += [
         ("反向：把 tasks.start 加回 _open_legacy → 判据会红",
          not hub_ok(broken_hub)),
@@ -1650,6 +1741,9 @@ def main() -> int:
         raise
 
     try:
+        app.update_idletasks()
+        # ---- 2026-11-28：删除类动作必须在后台（用户报"点按钮卡死"）----
+        results += _background_delete_check(app)
         app.update_idletasks()
         from apps._gui_stereo import StereoWindow
         # 两个双目模式窗互斥（App.open_stereo 会关另一个）；预算判据要同时
@@ -2129,16 +2223,17 @@ def main() -> int:
 
                 captured.clear()
                 # 镜面球 + 种子：必须用 specular（种子初始化 CSRT）。
+                # 下拉框**不写回**（B-150：那是持久化偏好，不能被一次点选改掉），
+                # 所以这里只断言命令行，不断言 var_detector。
                 mono.ball.set_kind(BALL_METAL)
                 mono._start_video()
                 cmd = captured[0] if captured else []
                 got_seed = cmd[cmd.index("--seed") + 1] if "--seed" in cmd else ""
                 got_m = cmd[cmd.index("--method") + 1] if "--method" in cmd else ""
-                ok_seed = (got_seed == "812,530,91" and got_m == "specular"
-                           and mono.var_detector.get() == "specular")
+                ok_seed = (got_seed == "812,530,91" and got_m == "specular")
                 print(f"  [{'通过' if ok_seed else '不达标'}] 镜面球 + seed.json → 命令行 "
                       f"--seed {got_seed or '(缺失)'} 且 --method "
-                      f"{got_m or '(缺失)'}（下拉也同步成 {mono.var_detector.get()!r}）")
+                      f"{got_m or '(缺失)'}（下拉偏好保持 {mono.var_detector.get()!r} 不变）")
                 results.append(("镜面球有种子时命令行带 --seed 且检测器 specular", ok_seed))
 
                 # 纯色球 + 种子：**不许**换成 specular；种子交给 color 取色/锚半径。
@@ -2244,7 +2339,9 @@ def main() -> int:
 
                 mono.ball.set_kind(BALL_METAL)
                 cmd = _argv_of()
-                ok_metal = (_val(cmd, "--method") == "specular"
+                # 镜面金属球**无种子**时走 `metal`（自动检测）；带种子才切 specular
+                # （见上面那条）。这里没有种子，所以期望 metal。
+                ok_metal = (_val(cmd, "--method") == "metal"
                             and "--preset" not in cmd)
                 ok_keep = (mono.var_diameter.get().strip() == "30"
                            and _val(cmd, "--ball-diameter") == "0.03")
@@ -2254,7 +2351,7 @@ def main() -> int:
                 print(f"  [{'通过' if ok_keep else '不达标'}] 切球种类不动球直径："
                       f"框里仍是 {mono.var_diameter.get()!r}，命令行 "
                       f"{_val(cmd, '--ball-diameter') or '(缺失)'}（mm→m 换算是 0.03）")
-                results.append(("球种类：镜面球 → specular 且不带 preset", ok_metal))
+                results.append(("球种类：镜面球（无种子）→ metal 且不带 preset", ok_metal))
                 results.append(("切球种类不改动球直径", ok_keep))
 
                 # 镜面球时「颜色预设」下拉必须显示「不使用」：只把值留成 red_ball、

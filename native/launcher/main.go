@@ -108,49 +108,6 @@ func rootDir() string {
 	return filepath.Dir(exe)
 }
 
-// pythonCandidates 与 `run.bat` 的 :probe 候选集合一致：
-// 用户级 miniforge/anaconda 的 myenv、系统级位置，以及 PATH 里的 python。
-// 光看路径不算数 —— msys64 那个 python 在 PATH 里但没装 opencv。
-func pythonCandidates() []string {
-	var out []string
-	add := func(base string, parts ...string) {
-		if base == "" {
-			return
-		}
-		out = append(out, filepath.Join(append([]string{base}, parts...)...))
-	}
-	for _, base := range []string{
-		os.Getenv("USERPROFILE"),
-		os.Getenv("LOCALAPPDATA"),
-		os.Getenv("ProgramData"),
-	} {
-		for _, distro := range []string{"miniforge3", "anaconda3"} {
-			add(base, distro, "envs", "myenv", "python.exe")
-		}
-	}
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" {
-			continue
-		}
-		out = append(out, filepath.Join(dir, "python.exe"))
-		out = append(out, filepath.Join(dir, "python3.exe"))
-	}
-	return out
-}
-
-// probe 真的跑一次 `import cv2, numpy`，通过才算数（与 bat 的 :probe 同口径）。
-func probe(py string) bool {
-	if py == "" {
-		return false
-	}
-	if st, err := os.Stat(py); err != nil || st.IsDir() {
-		return false
-	}
-	c := exec.Command(py, "-c", "import cv2, numpy")
-	hideWindow(c)
-	return c.Run() == nil
-}
-
 // pointerPython 读安装器登记的环境指针（config/python_env.txt）。
 // 纯文本 key=value 而不是 JSON：此刻可能连 Python 都还没配好，不能靠
 // Python 来解析；bat 用 for /f、Go 按行切分、安装器用 partition，三方同读一份。
@@ -200,18 +157,45 @@ func runInstaller(root string) bool {
 	return c.Run() == nil
 }
 
+// findPython 问 `run.bat env`「当前该用哪个 Python」，**不再自己探测**。
+//
+// ## 为什么（2026-12-01，B-244）
+//
+// 这里原来有一份 `pythonCandidates()` + `probe()`，与 `run.bat` 的候选表
+// **各写一遍**，而且已经不一致了：Go 那份有 `ProgramData\anaconda3`、
+// bat 那份没有；bat 还多试 `python3`。同一台机器于是可能
+// 「exe 说没环境、双击 run.bat 却启动成功」—— 而用户没有任何办法判断该信谁。
+//
+// 现在唯一的产地是 `run.bat`：它先看安装器登记的指针、再按 conda 位置、
+// 最后看 PATH，每个候选都真跑一次 `import cv2, numpy`。
+// exe 只读它的结论（`PY=<路径>` 一行），不再重复第二套语义。
+//
+// 拿不到 `PY=` 就返回空 —— 调用方据此弹"要不要装环境"，
+// **不要**在这里再猜一遍（猜错就会去用一个没装 opencv 的解释器）。
 func findPython(root string) (string, int) {
-	tried := 0
-	if p := pointerPython(root); p != "" {
-		tried++
-		if probe(p) {
-			return p, tried
-		}
+	bat := filepath.Join(root, "run.bat")
+	if _, err := os.Stat(bat); err != nil {
+		return "", 0
 	}
-	for _, py := range pythonCandidates() {
-		tried++
-		if probe(py) {
-			return py, tried
+	c := exec.Command("cmd", "/c", bat, "env")
+	c.Dir = root
+	hideWindow(c)
+	out, err := c.Output()
+	if err != nil {
+		// `exit /b 1` 表示"没找到环境" —— 那是正常分支，不是异常。
+		// 但仍是零输出的情况（bat 缺失 / cmd 起不来）也走这里，一并返回空。
+		return "", 0
+	}
+	tried := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "PY=") {
+			continue
+		}
+		tried = 1
+		value := strings.TrimSpace(strings.TrimPrefix(line, "PY="))
+		if value != "" {
+			return value, tried
 		}
 	}
 	return "", tried

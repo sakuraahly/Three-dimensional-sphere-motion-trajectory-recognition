@@ -2707,9 +2707,16 @@ def _check_env_installer() -> list[tuple[str, bool]]:
         ("bat 优先读安装器登记的环境",
          "config\\python_env.txt" in bat_src
          and "安装器登记的环境" in bat_src),
-        ("Go 启动器优先读环境指针",
-         "pointerPython(root)" in go_src
-         and 'if p := pointerPython(root); p != ""' in go_src),
+        # 2026-12-01（B-244）：Go 侧**不再自己探测**，改成问 `run.bat env` ——
+        # 两份候选表已经漂了（Go 有 ProgramData\anaconda3、bat 有 python3），
+        # 同机器会「exe 说没环境、bat 却启动成功」。
+        # 所以这条现在验的是"它问了"，不是"它有自己一份指针逻辑"。
+        ("Go 启动器问 run.bat env（不再自己探测）",
+         'bat, "env"' in go_src or "run.bat env" in go_src),
+        ("Go 启动器解析 PY= 行",
+         'HasPrefix(line, "PY=")' in go_src),
+        ("Go 侧不再有第二份候选表",
+         "func pythonCandidates" not in go_src),
         ("Go 启动器找不到环境时会询问并自动安装",
          "runInstaller(root)" in go_src and "ask(" in go_src),
         ("项目内解释器写相对路径",

@@ -123,23 +123,40 @@ if defined PY set "PY=%PY:/=\%"
 if defined PY if exist "%PY%" (
     "%PY%" -c "import cv2,numpy" >nul 2>nul
     if not errorlevel 1 (
+        set "PY_SOURCE=pointer"
         echo       找到：%PY%（安装器登记的环境）
         echo.
         goto :launch
     )
+    rem 指针在、但那个解释器跑不起来（被删了 / 仓库搬过机器 / 依赖坏了）。
+    rem 2026-12-01（B-244）：以前这里是**静默跳过**，用户只会看到"换了一个
+    rem Python"却不知道为什么 —— 而"登记的环境坏了"正是最该说出来的事。
+    echo       [警告] config\python_env.txt 登记的 Python 跑不起来：%PY%
+    echo              可能已删除、或当前账户无权访问。下面改用自动探测。
+    echo              修好之后跑：run.bat install（会重新登记）
+    echo.
+    set "PY="
 )
-set "PY="
 
 rem ---------- 1) 找一台真的能 import cv2 的 Python ----------
 rem 光看路径不算数：msys64 那个 python 在 PATH 里但没装 opencv，
 rem 所以每个候选都必须真跑一次 import 才算通过。
-set "PY="
+rem
+rem ⚠ 候选表是**唯一产地**（2026-12-01，B-244）。`native/launcher/main.go`
+rem 以前自己有一份 `pythonCandidates()`，与这里不一致（Go 多
+rem `ProgramData\anaconda3`、这里多一行重复、还试 `python3`），
+rem 同机器会"exe 说没环境、bat 说找到了"。现在 exe 改成问 `run.bat env`。
+rem **加候选只改这里。**
+rem
+rem 顺序有讲究：先用户级（装在自己目录里的，权限最省），再系统级，
+rem 最后才是 PATH —— PATH 里的东西可能是 msys64 / Windows Store 的假货。
+set "PY_SOURCE="
 call :probe "%USERPROFILE%\miniforge3\envs\myenv\python.exe"
 call :probe "%LOCALAPPDATA%\miniforge3\envs\myenv\python.exe"
-call :probe "%USERPROFILE%\miniforge3\envs\myenv\python.exe"
 call :probe "%ProgramData%\miniforge3\envs\myenv\python.exe"
 call :probe "%USERPROFILE%\anaconda3\envs\myenv\python.exe"
 call :probe "%LOCALAPPDATA%\anaconda3\envs\myenv\python.exe"
+call :probe "%ProgramData%\anaconda3\envs\myenv\python.exe"
 for /f "delims=" %%I in ('where python 2^>nul') do call :probe "%%I"
 for /f "delims=" %%I in ('where python3 2^>nul') do call :probe "%%I"
 
@@ -232,6 +249,7 @@ if /i "%MODE%"=="verify"    goto :do_verify
 if /i "%MODE%"=="run"       goto :do_run
 if /i "%MODE%"=="diag"      goto :do_diag
 if /i "%MODE%"=="doctor"    goto :do_doctor
+if /i "%MODE%"=="env"       goto :do_env
 if /i "%MODE%"=="test"      goto :do_test
 if /i "%MODE%"=="standards" goto :do_standards
 if /i "%MODE%"=="i18n-guard" goto :do_i18n_guard
@@ -242,6 +260,12 @@ goto :ui_gui
 
 :ui_gui
 echo [3/3] 启动图形界面 ...
+rem 日志在哪：以前只有 install 分支会提，主 GUI 路径从不提 ——
+rem 用户报"出问题了"时，第一句往往是"日志呢"，而答案从没出现过（B-244）。
+rem 只在 `gui`（非 guiw）下说一次：guiw 是双击入口，不该有终端输出。
+if /i not "%MODE%"=="guiw" (
+    echo       日志： logs\  （按来源分目录；界面异常另见 outputs\logs\gui_errors.log）
+)
 set "PYRUN=%PY%"
 rem ---------- 进程名 + 任务栏图标（2026-11-26）----------
 rem 为什么要自己造一个 SphereMotion.exe（用户第三次报"图标还是羽毛"）：
@@ -294,7 +318,21 @@ rem 来猜哪个是 GUI —— 两个启动脚本搬进 apps/ 之后根目录没
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
     echo.
-    echo       启动器异常退出（返回码 %RC%）。请看上面的报错。
+    rem 2026-12-01（B-244）：退出码 2 **不是**"启动器异常" ——
+    rem `gui_main` 用它表示"已有实例在跑"（`apps/_gui_app.py` 的 run()）。
+    rem 以前这里一律报"启动器异常退出"，用户完全看不出真实原因，
+    rem 于是反复双击、以为是程序坏了。
+    if "%RC%"=="2" (
+        echo       已经有一个窗口在运行了（同一个程序只能开一个，否则两个进程抢相机）。
+        echo       如果找不到它：看任务管理器里有没有 SphereMotion，或稍等它自己跳到前面。
+    ) else (
+        if "%RC%"=="3" (
+            echo       没有拿到管理员权限，程序没有启动（这不是故障，是权限）。
+            echo       想用普通权限调试：run.bat gui --no-elevate
+        ) else (
+            echo       启动器异常退出（返回码 %RC%）。请看上面的报错。
+        )
+    )
     if /i not "%MODE%"=="guiw" pause
 )
 exit /b %RC%
@@ -305,7 +343,10 @@ rem 保留这个参数只为给老用户一句明确解释，**不再启动任�
 echo.
 echo [已废止] 经典界面不再提供。
 echo       新界面是唯一入口：直接运行 run.bat（它打开门厅 + 三个模式窗）。
-exit /b 0
+rem 2026-12-01（B-244）：以前这里 `exit /b 0`，于是**脚本无法区分**
+rem 「正常启动成功」与「你点的是已废止入口」—— 批处理里两者都是 0。
+rem 用 4 表示"明确拒绝执行"，与 1（真失败）、3（提权被拒）互不混淆。
+exit /b 4
 
 :ui_cli
 echo [3/3] 启动命令行界面 ...
@@ -358,6 +399,45 @@ goto :direct
 set "DIRECT=apps\tools\cameras.py doctor"
 set "DTITLE=相机体检（隐私开关 / 后端 / 逐台能不能出图；只报告）"
 goto :direct
+
+:do_env
+rem 只读：当前会用哪个 Python，以及它的版本/依赖。
+rem
+rem ## 为什么要有这个子命令（2026-12-01，B-244）
+rem
+rem 之前 **Python 探测有两份产地**：`run.bat` 自己的候选表，和
+rem `native/launcher/main.go` 的 `pythonCandidates()`。两边候选集不一样
+rem （Go 有 `ProgramData\anaconda3`、bat 没有；bat 多一行重复、还试 `python3`），
+rem 于是同一台机器可能"exe 说没环境、bat 说找到了"。
+rem
+rem 现在 `launcher.exe` 改成**问这个子命令**，不再自己探测 —— 探测逻辑只有一份。
+rem
+rem 输出格式对机器友好（`KEY=VALUE` 一行一个），人也能直接看：
+rem   PY=<解释器绝对路径>      找不到就不打印这一行
+rem   VERSION=3.14.7           解释器版本（拿不到就 UNKNOWN）
+rem   OPENCV=5.0.0  NUMPY=2.x  （同上）
+rem   SOURCE=pointer|conda|path
+rem
+rem 找不到时打印 `PY=`（空值）并 **exit /b 1** —— 调用方靠这个区分
+rem "没环境"与"有环境但版本旧"，不要只靠输出文本。
+echo   [环境] 当前使用的 Python：
+if defined PY (
+    echo   PY=%PY%
+) else (
+    echo   PY=
+)
+echo   SOURCE=%PY_SOURCE%
+if defined PY (
+    "%PY%" -c "import sys;print('   VERSION='+sys.version.split()[0])" 2>nul || echo   VERSION=UNKNOWN
+    "%PY%" -c "import cv2;print('   OPENCV='+cv2.__version__)" 2>nul || echo   OPENCV=UNKNOWN
+    "%PY%" -c "import numpy;print('   NUMPY='+numpy.__version__)" 2>nul || echo   NUMPY=UNKNOWN
+)
+if not defined PY (
+    echo   找不到能 import cv2+numpy 的 Python。
+    echo   下一步：run.bat install（或 run.bat env --verbose 看试过哪些路径）
+    exit /b 1
+)
+exit /b 0
 
 :do_test
 rem 回归测试统一走 apps\run_tests.py（项目里**唯一**跑全套测试的地方）。
@@ -601,12 +681,21 @@ rem ==========================================================================
 rem  子过程
 rem ==========================================================================
 :probe
-rem 这个候选存在、而且真的能 import cv2+numpy 吗？通过就定为 %PY%
+rem 这个候选存在、而且真的能 import cv2+numpy 吗？通过就定为 %PY%。
+rem
+rem 顺手记下**来源**（`run.bat env` 要打印它）：候选表里前 6 条是 conda 的
+rem 固定位置，后面两条来自 PATH。判据用"路径里有没有 envs\myenv"区分 ——
+rem 不另开一个参数，免得调用点各写一遍。
 if defined PY exit /b 0
 if not exist "%~1" exit /b 0
 "%~1" -c "import cv2, numpy" >nul 2>nul
 if errorlevel 1 exit /b 0
 set "PY=%~1"
+rem ⚠ 不用 `findstr ... && set A || set B`：`&&`/`||` 与块内展开的组合
+rem 会误判（2026-12-01 在提权逃生门上刚踩过）。拆成两句都一样结果。
+set "PY_SOURCE=path"
+echo %~1 | findstr /i /c:"\envs\myenv\" >nul
+if not errorlevel 1 set "PY_SOURCE=conda"
 exit /b 0
 
 :probe_base
