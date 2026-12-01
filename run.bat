@@ -45,6 +45,53 @@ if /i "%MODE%"=="electron-elevated" goto :do_electron
 rem 打印出来的棋盘格量到多少就改成多少（毫米）
 set "SQUARE=25"
 
+rem ---------- 统一提权关口（2026-12-01 用户裁决）----------
+rem
+rem 用户明确：**提权是设计需要，不是缺陷** —— 它省掉"权限不足导致的意外失败"
+rem 这类最难查的问题（相机打不开、写盘被拒、驱动/注册表读不到，症状都一样，
+rem 但真实原因差很远）。所以不要试图论证"其实不需要管理员"。
+rem
+rem 之前的问题是**权限取决于入口**：
+rem   launcher.exe（requireAdministrator）→ 管理员
+rem   run.bat electron / 门厅按钮        → 自提权（本轮之前只这一条）
+rem   run.bat gui / run / calibrate …    → **普通权限**（同一台机器！）
+rem 于是"相机能不能开"取决于用户点了哪里，而报错完全不提这件事。
+rem
+rem 现在统一：**凡是会开相机的模式**都在探测 Python **之前**过这一关。
+rem 不开相机的（install / test / standards / gate / i18n-guard / cli / legacy）
+rem 一律不提权 —— 它们不该因为提权而多弹一次 UAC。
+rem
+rem 判据只用**完整性级别**（whoami 的 S-1-16-12288 = High）。
+rem `net session` / `fltmc` 在本机普通权限下 cmd 包装也返回 0（实测），
+rem 拿它们判断会把"未提权"认成"已提权" → 静默不开相机。
+rem
+rem 与 electron 分支的区别：那边是"提权后要重新拼参数"，这边是"同一个 mode
+rem 重放一遍"，所以用 `%*` 原样转发，并追加 `--elevated` 标记防循环。
+rem
+rem `--no-elevate` 是逃生门：排障时想确认"某件事是不是权限导致的"，
+rem 或者在没有 UAC 的自动化环境里跑，都用它。命中就不再提权，
+rem 但**照常提示**当前不是管理员（见 :warn_not_elevated）。
+if /i not "%SM_ELEVATED%"=="1" (
+    if /i not "%~1"=="--elevated" (
+        rem 逃生门：参数里出现 --no-elevate 就跳过提权判定。
+        rem ⚠ 不能用 `echo %* | findstr ... && set` 的写法：块内 `&&` 与
+        rem errorlevel 的组合会误判（实测：没有该参数时也会置 1，
+        rem 于是**所有**模式都不提权）。拆成两句，先执行再查 errorlevel。
+        set "SM_SKIP_ELEV="
+        echo %* | findstr /i /c:"--no-elevate" >nul 2>nul
+        if not errorlevel 1 set "SM_SKIP_ELEV=1"
+        if not defined SM_SKIP_ELEV (
+            call :needs_elevation "%MODE%"
+            if errorlevel 1 (
+                call :ensure_elevated
+                if errorlevel 1 goto :elevation_failed
+                rem 提权请求已发出（新进程带 --elevated 重新进来）。
+                exit /b 0
+            )
+        )
+    )
+)
+
 rem 有固定好的角色就用角色名（换 USB 口也不漂），否则自动挑两台。
 rem 不能只看 cameras.json 是否存在：文件里 roles 被清空/没有绑定是正常状态，
 rem 这时必须回落 --auto-cameras，否则会拿不存在的 left/right 去开相机。
@@ -170,6 +217,10 @@ echo.
 
 rem ---------- 3) 启动 ----------
 :launch
+rem 走到这里说明提权关口已经过了（或本来就不需要 / 用户用了 --no-elevate）。
+rem 如果不是管理员，就在这里**说一句** —— 不拦，但要让"相机打不开"的
+rem 下一步有据可查：用户至少知道自己是在普通权限下跑的。
+call :warn_not_elevated
 if /i "%MODE%"=="gui"       goto :ui_gui
 if /i "%MODE%"=="guiw"      goto :ui_gui
 if /i "%MODE%"=="cli"       goto :ui_cli
@@ -566,3 +617,81 @@ if not exist "%~1" exit /b 0
 if errorlevel 1 exit /b 0
 set "BASE=%~1"
 exit /b 0
+
+rem ==========================================================================
+rem 提权关口用的子过程（2026-12-01 用户裁决：提权是设计需要，不是缺陷）
+rem
+rem 为什么必须放在文件**最末**：`run.bat` 用 `goto` 分流，子过程要是不在
+rem `exit /b` 之后，主流程会顺着往下"掉"进子过程里执行一遍。
+rem ==========================================================================
+
+:needs_elevation
+rem 这个模式要不要管理员？要就 errorlevel=1，不要就是 0。
+rem
+rem 分类依据是"**会不会开相机**"，不是"重不重要"：
+rem   * 要相机 → UAC 一次，换掉"相机打不开但不知道为什么"这类最难查的错；
+rem   * 纯离线/纯文本（install / test / standards / gate / i18n-guard）→ 不提权。
+rem     `install` 尤其不能提权：它可能往用户级 conda 里装包，
+rem     提权装出来的环境归 Administrators，普通账户之后反而用不了。
+rem
+rem ⚠ `endlocal` 会把变量一起销毁，所以必须**先把答案抄到外面**再 endlocal。
+setlocal EnableDelayedExpansion
+set "M=%~1"
+set "NEED="
+for %%X in (gui guiw run setup check precheck calibrate verify diag doctor) do (
+    if /i "!M!"=="%%X" set "NEED=1"
+)
+endlocal & set "SM_NEED=%NEED%"
+if defined SM_NEED (exit /b 1) else (exit /b 0)
+
+:ensure_elevated
+rem 已经是管理员就 errorlevel=0；否则拉起提权副本并 errorlevel=1。
+rem
+rem 标记用 `--elevated` 参数（而不是环境变量）：`Start-Process -Verb RunAs`
+rem 会**继承**环境变量，子进程一看"已提权"就跳过检查，于是普通权限下
+rem 永远进不了提权分支。参数不会被继承，所以可靠。
+setlocal EnableDelayedExpansion
+set "SM_HIGH="
+for /f "tokens=*" %%L in ('whoami /groups ^| findstr /c:"S-1-16-12288"') do set "SM_HIGH=1"
+if defined SM_HIGH (
+    endlocal & exit /b 0
+)
+endlocal
+echo.
+echo   本程序需要管理员权限（相机 / 驱动 / 写盘都依赖它），正在申请...
+echo   若取消，程序不会启动 —— 这不是错误，是没拿到权限。
+echo   确实想用普通权限调试，运行：run.bat %MODE% --no-elevate
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "Start-Process -FilePath '%~f0' -ArgumentList '%*','--elevated' -Verb RunAs -WorkingDirectory '%~dp0'"
+if errorlevel 1 exit /b 1
+exit /b 1
+
+:warn_not_elevated
+rem 不是管理员就提示一句（**不拦**）。
+rem
+rem 为什么不拦：用户可能就是想用普通权限跑（`--no-elevate`），
+rem 或者在没有 UAC 的自动化环境里。拦下来会让那些场景无法工作。
+rem 但要**说出来** —— 否则相机打不开时，用户不会想到是权限。
+if /i not "%SM_ELEVATED%"=="1" (
+    setlocal EnableDelayedExpansion
+    set "SM_HIGH="
+    for /f "tokens=*" %%L in ('whoami /groups ^| findstr /c:"S-1-16-12288"') do set "SM_HIGH=1"
+    if not defined SM_HIGH (
+        echo   [提示] 当前是**普通权限**。相机/驱动/写盘可能需要管理员，
+        echo          若出现「打不开 / 被占用 / 拒绝访问」，先用管理员重开。
+    )
+    endlocal
+)
+exit /b 0
+
+:elevation_failed
+rem 提权没成功（用户点了「否」或 UAC 被策略拦掉）。
+rem
+rem 用 3 而不是 1：调用方（`launcher.exe` / 门厅）要能区分
+rem   「用户主动拒绝提权」与「程序本身出错」—— 前者不该报"程序坏了"。
+echo.
+echo   [未启动] 没有拿到管理员权限，程序没有运行。
+echo             这不是错误：本程序需要管理员（相机/驱动/写盘）。
+echo             想用普通权限调试：run.bat %MODE% --no-elevate
+if /i not "%MODE%"=="guiw" pause
+exit /b 3
