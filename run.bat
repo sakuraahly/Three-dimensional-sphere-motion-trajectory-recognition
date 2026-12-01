@@ -457,7 +457,7 @@ if /i "%TIER%"=="full" (
 goto :direct
 
 :do_standards
-rem 规范落差自查：文档引用 / 规范来源 / 派生事实计数 / 待办清单 是否与磁盘一致。
+rem 规范落差自查：文档引用 / 规范来源 / 派生事实计数 / 待办清单 / 文档事实 是否与磁盘一致。
 set "DIRECT=apps\tools\check_standards.py"
 set "DTITLE=规范落差自查（引用 / 来源 / 计数 / 待办 / 文档事实）"
 goto :direct
