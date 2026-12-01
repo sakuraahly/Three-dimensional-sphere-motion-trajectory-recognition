@@ -340,7 +340,7 @@ calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（45 个，改动后必跑）
+tests/            回归测试（46 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -350,7 +350,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 45 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 46 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -699,11 +699,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：45 个回归测试
+## 7. 质量底线：46 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 45 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 46 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -756,6 +756,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_window_mode.py` | 窗口全屏：**所有**视频窗口都接上 `apps/_window.py`；Esc 在全屏时只退全屏、不关程序；不抢已用的键；**每个 Tk 窗口的标准标题栏三按钮**（§7.1）；**内容分区可拖动**（§7.2）；**GUI 验证必须点真按钮**（§7.3） |
 | `selftest_highspeed.py` | 高帧率 / 高分辨率扩容的**不变量**（9 组 72 项）：自动协商梯子 `probe_order(None)` 与扩容前**逐项相同**（5K/8K 不进自动协商）、`DEFAULT`/`RECORD_DEFAULT` 是**对象引用**而非 `PROFILES[下标]`（源码扫描，剥注释后再扫）、`fps_type("29.97")` 不被截成 29、**24/30 fps 下门限逐项等于旧常量**（`default_max_skew_ms` 恒 60 ms、`config_for_fps` 恒 180/30）、带宽按**单路**判、`timestamp_tolerance_s` 固定 0.033 **不按帧率派生** |
 | `selftest_electron_gentl_render.js` | **Electron 相机页必须渲染工业相机**（12 项，用 `node` 跑）：`renderCameras()` 以前只读 `data.devices`（Windows PnP 枚举），而 GenTL 设备不属于 Camera 设备类、也没有 OpenCV 编号 → **插着 Hikrobot 也一片空白**，用户只能回 Tk 相机管理找。判据用最小 DOM stub 加载**真实的** `electron/src/app.js`（不启动 Electron —— GUI 在无人值守环境起不来，但渲染逻辑可以单独验）：有 GenTL 设备时渲染出行、显示型号与 serial、身份是 `gentl:<serial>`（不伪造编号）、已绑定角色 pill 亮起、下拉框含工业相机、「开始预览」不被 `devices.length` 卡住、后端不可用时说出原因、老后端缺 `gentl` 键不崩 |
+| `selftest_launcher_env.py` | **Python 探测只有一份产地**（20 项；B-244）：`run.bat env` 输出机器可读的 `PY=`/`SOURCE=`/`VERSION=`/`OPENCV=`；`run.bat` 候选表**无重复行**且含 `ProgramData\anaconda3`（以前只有 Go 侧有）、bat 有 `python3` 而 Go 没有 —— 两边不一致会导致「exe 说没环境、bat 却启动成功」；**`main.go` 的 `pythonCandidates`/`probe` 已删除**（否则又是一份产地），`findPython` 改成读 `run.bat env` 的 `PY=` 行。另守失败语义：`legacy` 返回 **4**（以前恒 0，分不清成功与已废止）、`gui` 的 rc=2（单实例冲突）与 rc=3（提权被拒）各有专门说明 ——以前一律报「启动器异常退出」，用户看不出真实原因；登记环境失效时给警告与下一步（以前静默跳过）；主 GUI 路径提示日志位置 |
 | `selftest_elevation.py` | **统一提权关口**（15 项；2026-12-01 用户裁决「提权是设计需要」）：`run.bat` 的模式按「**会不会开相机**」分两类 —— `gui/guiw/run/setup/check/precheck/calibrate/verify/diag/doctor` 必须申请提权，`install/test/standards/gate/i18n-guard/cli/legacy` 一律不提（`install` 尤其不能提：提权装出来的 conda 环境归 Administrators，普通账户之后反而用不了）；关口必须在 **Python 探测之前**；`--elevated` 幂等、`--no-elevate` 逃生门（排障时确认「是不是权限导致的」）；**与 electron 分支不重叠**（后者在关口之前就 `goto :do_electron`，否则会两次 UAC）。**验的是真实输出**：会提权的模式打印「本程序需要管理员权限」、不提权的打印「普通权限」提示 —— 比替换脚本片段可靠（那种探针两次都没插对位置）。**不验**「提权后真的是管理员」（那要 UAC 交互） |
 | `selftest_single_instance.py` | **GUI 单实例锁真的挡得住**（10 项；B-147）：起三个进程实测「首个拿到锁 / 第二个被挡 / 前一个退出后能重拿」——只验实现存在是不够的，锁要真能互斥才有意义；并断言 `_claim_single_instance` 里**没有** `bind`/`socket`（**必须剥掉注释再查**：那段注释本身在解释「为什么不用端口」，全文匹配会命中它）；被挡住时 `run()` 必须返回 2 而不是 0（返 0 会让 `run.bat` 以为启动成功直接收工，用户只看到「打不开、自动退出」） |
 | `selftest_gui_highspeed.py` | **GUI 能进高速双目档**（21 项；B-217）：`_actions.record_args` / `stereo_realtime_args` 接受 `high_speed` / `exposure_us`，且**只传开关、不抄数字**（预设唯一定义在 `stereo/pair_source.py`）；**默认 argv 逐字不变**（加功能不许悄悄改旧路径）；`--high-speed` / `--exposure-us` 是在**共享参数块** `_common.add_stereo_source_args()` 里声明的，判据必须查那里 + 确认入口调了它（只 grep 脚本正文会得到假红）；**反向自证** `calibrate_stereo.py` 是离线读图、从不读 `args.high_speed`，`_actions.calibrate_args` 也不许传它 —— 防止有人照待办描述给离线工具加无意义开关 |
