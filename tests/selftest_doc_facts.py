@@ -68,6 +68,9 @@ AGENTS_MD = ROOT / "AGENTS.md"
 CHECKER = ROOT / "apps" / "tools" / "check_standards.py"
 SBOM_TOOL = ROOT / "apps" / "tools" / "build_sbom.py"
 SYNCER = ROOT / "apps" / "tools" / "sync_facts.py"
+#: 待办清单的绝对路径。第 8 节要往里临时塞一条假条目再还原（B-245 反向自证），
+#: 所以必须有一个具名常量，不能各处现拼 `ROOT / "docs" / ...`。
+BACKLOG = ROOT / "docs" / "待办清单.md"
 
 # 本测试自己也是测试，也要被数进去。
 #
@@ -621,6 +624,56 @@ def test_sbom_builder() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_stale_ticket_hint() -> bool:
+    """第 8 节：`open` 却没有可核验指向时，检查器**必须提示**（B-245）。
+
+    ## 为什么是"提示"而不是"错误"
+
+    2026-12-01 对账发现 72 条未完成里大量是过时的（单实例锁、走查指纹、
+    算法项……抽查 14 条全部"代码早已实现、状态还写 open"）。
+    但**状态是人的判断**，脚本没法知道"这件事到底做没做"。
+    能判的只有一件事：这条从没被任何证据支持过。
+
+    所以 `check_standards` 只打印提示、不进 `problems` ——
+    如果判红，90+ 条存量会一次性变红，等于把这个检查器关掉。
+
+    ## 本节守什么
+
+    1. 塞一条**故意无指向**的 open → 提示里必须出现它的 ID；
+    2. 它**不能**让判定变成不通过（提示 ≠ 错误）；
+    3. 恢复后条目数一致（证明本节没留下副作用）。
+
+    这是**反向自证**：没有它，那条提示可能永远不触发而没人发现（空转）。
+    """
+    print("----- 8. 过时待办提示真的会触发（B-245） -----")
+    checks: list[tuple[str, bool]] = []
+    if not CHECKER.exists() or not BACKLOG.exists():
+        print("  [跳过] 缺 check_standards.py 或待办清单")
+        return True
+
+    original = BACKLOG.read_text(encoding="utf-8")
+    try:
+        fake = ("| B-999 | open    | **测试用假待办** | 还不清楚 | 以后再说 |\n")
+        BACKLOG.write_text(original.rstrip("\n") + "\n" + fake,
+                           encoding="utf-8", newline="")
+        proc = subprocess.run([sys.executable, str(CHECKER)], cwd=str(ROOT),
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=600)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        checks.append(("无指向的 open 会触发提示", "没有可核验指向" in out))
+        checks.append(("提示点名了那条待办（不是笼统一句）", "B-999" in out))
+        checks.append(("提示不算错误（判定仍是全部通过）",
+                       "判定结果：全部通过" in out))
+    finally:
+        BACKLOG.write_text(original, encoding="utf-8", newline="")
+        checks.append(("假条目已还原（本节无副作用）",
+                       "B-999" not in BACKLOG.read_text(encoding="utf-8")))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
 def main() -> int:
     print("=" * 70)
     print("文档事实自测（外壳：调用 check_standards.py 这个权威实现）")
@@ -632,7 +685,8 @@ def main() -> int:
                test_checker_catches_a_brand_new_drift,
                test_whitelist_vanish_and_outside_repo,
                test_handover_section_13_claims,
-               test_sbom_builder):
+               test_sbom_builder,
+               test_stale_ticket_hint):
         results.append(fn())
         print()
     ok = all(results)

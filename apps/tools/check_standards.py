@@ -352,6 +352,7 @@ def collect_refs() -> tuple[dict[str, str], dict[str, str], dict[str, str], dict
     outside_absent: dict[str, str] = {}
     runtime_repro: dict[str, str] = {}
     outside_tree = ROOT.parent / OUTSIDE_REPO_MARK
+    pending: list[tuple[str, str, str, tuple]] = []
     for rel, raw, lineno, line, cand, parts in _iter_refs():
         key = f"{rel}:{raw}"
         detail = f"L{lineno}: {line.strip()[:100]}"
@@ -376,12 +377,17 @@ def collect_refs() -> tuple[dict[str, str], dict[str, str], dict[str, str], dict
         # 文件不在磁盘上（干净 checkout / CI）：先问 git 它是不是被 .gitignore
         # 明确排除的本机资产（planbooks / outputs 报告 / 散落产物）—— 这类文件
         # 本就不入库，不构成"承诺存在的仓库文件"，归入可再生产物不进 stale。
-        # 顺序很关键：本地存在时上面已 continue，绝不走到这里 —— 否则每个引用
-        # 都要 spawn 一次 git（实测 3 分钟），CI 上只有少量缺失路径才需判断。
-        if _git_ignored(cand):
+        # **攒起来一次问**（2026-11-28）：逐条 `git check-ignore` 每次 0.58 秒，
+        # 一次 standards 140 条 = 83 秒；批量后同样的集合 1 秒级。
+        pending.append((key, cand, detail, parts))
+
+    ignored = _git_ignored_many(tuple(sorted({c for _, c, _, _ in pending})))
+    basenames = _repo_basenames()
+    for key, cand, detail, parts in pending:
+        if cand in ignored:
             runtime_repro[key] = cand
             continue
-        if len(parts) == 1 and parts[0] in _repo_basenames():
+        if len(parts) == 1 and parts[0] in basenames:
             continue
         found[key] = detail
     return found, outside_present, outside_absent, runtime_repro
@@ -425,14 +431,16 @@ def dead_whitelist_entries(stale: dict[str, str]) -> list[str]:
               f"指向它的条目无从命中，不算「死条目」）")
     elif not (ROOT.parent / OUTSIDE_REPO_MARK).is_dir():
         outside_keys = []  # 树不在但白名单里没有 STC 条目：别误伤
-    def _real_doc_entry(k: str) -> bool:
+    candidates = [k for k in dead if k not in outside_keys]
+    refs: dict[str, str] = {}
+    for k in candidates:
+        doc, _, ref = k.partition(":")
         # 测试会就地注入一条假白名单（源文档根本不存在）来探 vanished 检测是否
         # 还活着；对那种假 key 不做任何豁免，否则反向自证失效。
-        doc, _, ref = k.partition(":")
-        return (ROOT / doc).exists() and _git_ignored(ref)
-
-    ignored_keys = [
-        k for k in dead if k not in outside_keys and _real_doc_entry(k)]
+        if (ROOT / doc).exists():
+            refs[k] = ref
+    ignored_refs = _git_ignored_many(tuple(sorted(set(refs.values()))))
+    ignored_keys = [k for k in candidates if refs.get(k) in ignored_refs]
     if ignored_keys:
         print(f"  （白名单里 {len(ignored_keys)} 条指向被 .gitignore 排除的本机资产，"
               f"已归入「不入库产物」，不算「死条目」）")
@@ -623,6 +631,39 @@ def _git_commits() -> set[str] | None:
     return {ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()}
 
 
+@functools.lru_cache(maxsize=8)
+def _git_ignored_many(paths: tuple[str, ...]) -> frozenset[str]:
+    """批量问 `git check-ignore`：一次进程拿到一批路径的忽略结果。
+
+    为什么需要它（2026-11-28 实测）：逐条 `git check-ignore -q` 每调用一次要
+    0.58 秒（Windows CreateProcess + git 启动），一次 standards 跑 140 次 =
+    83 秒 / 85 秒总耗时。开发者模式的自检、`selftest_doc_facts`（连跑 8 次）
+    都因此慢到超时。`--stdin -z -v` 一次问完，同样的 140 条降到 1 秒级。
+
+    返回被 .gitignore 明确排除的路径集合。问不到 git 时返回空集 —— 与逐条
+    版本"返回 False"同口径：保守地当作没被忽略，照常校验存在性。
+    """
+    if not paths:
+        return frozenset()
+    try:
+        proc = subprocess.run(
+            ["git", "check-ignore", "--stdin", "-z", "-v"],
+            input="\0".join(paths) + "\0",
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=str(ROOT), timeout=60, **_no_console())
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    # `-z -v` 每条命中是四个 NUL 分隔字段：source / linenum / pattern / pathname。
+    # **否定规则（pattern 以 ! 开头）也会被打印**——它表示"明确不忽略"，
+    # 不能算进结果，否则 assets/icons、boards 这些白名单例外会被误判（2026-11-28 实测）。
+    fields = (proc.stdout or "").split("\0")
+    ignored = set()
+    for i in range(0, len(fields) - 3, 4):
+        if not fields[i + 2].startswith("!"):
+            ignored.add(fields[i + 3])
+    return frozenset(ignored)
+
+
 @functools.lru_cache(maxsize=None)
 def _git_ignored(rel: str) -> bool:
     """该路径是否被 .gitignore 明确排除 —— 用于区分「文件丢失」与「本就不入库」。
@@ -632,14 +673,10 @@ def _git_ignored(rel: str) -> bool:
     上没有」判失败，CI 必然红 —— 这是环境差异，不是文档漂移。用 git 自己
     的 check-ignore 判断（单一真相，不另写一份前缀黑名单），被忽略就跳过
     磁盘存在性检查；没被忽略却丢了，仍照常报错。
+
+    单条版本保留给零散调用；成批判断走 `_git_ignored_many()`（否则每次 0.6 秒）。
     """
-    try:
-        proc = subprocess.run(["git", "check-ignore", "-q", rel],
-                              capture_output=True, cwd=str(ROOT), timeout=10,
-                              **_no_console())
-    except (OSError, subprocess.SubprocessError):
-        return False  # 问不到 git → 保守：照常校验存在性
-    return proc.returncode == 0
+    return rel in _git_ignored_many((rel,))
 
 
 @functools.lru_cache(maxsize=16)
@@ -747,6 +784,44 @@ def check_backlog(verbose: bool) -> list[str]:
         if n > 1:
             problems.append(f"{bid}：ID 重复出现 {n} 次")
 
+    # ---- 「open 却没有任何可核验依据」只提醒、不判红（B-245） ----
+    #
+    # 2026-12-01 对账发现：72 条未完成里有大量"代码早已实现、状态还写 open"。
+    # 抽查 14 条，**全部**是这样（单实例锁、走查指纹、算法项……）。
+    # 过时待办的危害不是多几行字，而是下一个人照它重复造一遍（两套锁互相不认），
+    # 或者删掉现有实现重写。
+    #
+    # 为什么只提醒不判红：状态是人的判断，脚本没法知道"这件事到底做没做"。
+    # 能判的只有一件事 —— **这条从没被任何证据支持过**。所以这里退一步：
+    # `open` 且「卡在什么」列里既没有 `文件:行号`、也没有 `§章节`、也没有
+    # `判据名`（`selftest_*`）时，打一行提示让人回头看一眼。
+    # 不写进 `problems`：那会让 90+ 条存量一次性变红，等于把检查器关掉。
+    vague: list[str] = []
+    for cells in rows:
+        if len(cells) < 5:
+            continue
+        bid, state, why = cells[0], cells[1], cells[3]
+        if state != "open":
+            continue
+        blob = " ".join(cells[2:5])
+        has_pointer = bool(
+            re.search(r"`[^`]*\.(?:py|bat|iss|js|md|json)(?::\d+)?`", blob)
+            or re.search(r"§\d", blob)
+            or re.search(r"selftest_[a-z0-9_]+", blob)
+            or re.search(r"\bB-\d+\b", blob)      # 依赖另一条待办也算有指向
+        )
+        if not has_pointer:
+            vague.append(f"{bid}  {why.strip()[:40]!r}")
+    if vague:
+        print(f"    [提示] {len(vague)} 条 open 的「卡在什么」没有可核验指向"
+              f"（文件:行号 / §章节 / 判据名）：")
+        for line in vague[:8]:
+            print(f"           · {line}")
+        if len(vague) > 8:
+            print(f"           …另有 {len(vague) - 8} 条")
+        print("           不是错误：只是提醒回头确认「这件事真没做吗」（见 B-245）")
+
+
     # ---- 反向：文档里每个"待办章节"都必须被本表引用 ----
     doc = ROOT / "docs" / "交接文档.md"
     uncited: list[str] = []
@@ -792,6 +867,18 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 78)
     print(f"仓库：{ROOT.name}")
     print()
+
+    # 交付包（纯净包 / 安装器产物）不带 docs/ 与 AGENTS.md：这两类检查的
+    # **对象**根本不存在，跑下去只会把"没有文档"报成"文档不一致"。
+    # 明确返回 2（跳过）而不是 0（通过）—— 项目原则是"跳过不算验证过"；
+    # 但不能让最终用户看到一条红（2026-11-28 用户报"找不到待办清单就出错"）。
+    if not (ROOT / "docs" / "交接文档.md").is_file():
+        print("    [跳过] 本环境没有 docs/交接文档.md —— 交付包 / 纯净包不含开发文档。")
+        print("           待办清单（docs/待办清单.md）是开发期台账，只随源码仓库分发；")
+        print("           拿到源码后运行 `run.bat gate` 才是完整检查。")
+        print()
+        print("判定结果：跳过（未验证，不算通过）")
+        return 2
 
     problems: list[str] = []
     problems += check_refs(verbose)
