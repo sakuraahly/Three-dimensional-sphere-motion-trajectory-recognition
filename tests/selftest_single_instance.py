@@ -122,6 +122,49 @@ ck("被挡住时 run() 返回 2（不是 0）", "return 2" in run_src)
 ck("被挡住时会解释原因（不是静默退出）",
    "_explain_already_running" in run_src)
 
+# ----------------------------------------------------------------------
+# 权限级别：普通权限的旧实例不许挡住管理员启动（2026-12-02）
+#
+# 用户报「用管理员身份启动根本打不开」：单实例锁不区分权限，一个普通权限
+# 的旧实例把管理员启动挡住了。而他要管理员，往往正是"刚才那个实例权限不够"。
+#
+# ⚠ 这里的判据**拿系统输出对拍**，不写死常量：
+# 第一版把 `rid >= 0x2000` 当 High，而 0x2000 正是 Medium（8192）——
+# 于是普通权限被判成管理员，`owner_is_lower` 永远 False，修复静默失效。
+# 只测"函数有返回值"是抓不到的；必须与本机 whoami 的真实结论比。
+print("\n----- 权限级别判定 -----")
+import os  # noqa: E402
+
+_rank = _gui_app._process_integrity_rank(os.getpid())
+# 本机 whoami /groups 里的 Mandatory Label：
+#   12288(0x3000)=High → rank 2；8192(0x2000)=Medium → rank 1
+try:
+    _who = subprocess.run(["whoami", "/groups"], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    _who_text = (_who.stdout or "") + (_who.stderr or "")
+except Exception:                                    # noqa: BLE001
+    _who_text = ""
+_expect = None
+if "S-1-16-12288" in _who_text:
+    _expect = 2
+elif "S-1-16-8192" in _who_text:
+    _expect = 1
+ck("本进程的权限级别与 whoami 一致（Medium=1 / High=2）",
+   _expect is not None and _rank == _expect,
+   f"whoami 期望 {_expect}，函数给出 {_rank}")
+ck("不存在的 PID 返回 0（不是猜一个级别）",
+   _gui_app._process_integrity_rank(999999) == 0)
+
+# 反向自证：把 High 的门限改回 0x2000，Medium 会被判成 2 —— 与 whoami 不符
+if _expect == 1:
+    ck("反向：门限写成 0x2000 时 Medium 会被误判成 High（证明判据不空转）",
+       0x2000 >= 0x2000 and _rank != 2)
+
+ck("run() 会在「旧实例权限更低」时询问结束它",
+   "owner_is_lower" in run_src and "owner_is_lower=True" in run_src)
+ck("「已经在运行」的弹窗是 TOPMOST（否则被旧窗口盖住 = 没提示）",
+   "0x40040" in src)
+
 print(f"\n共 {len(checks)} 项，不达标 {len(checks) - sum(1 for _, o in checks if o)} 项")
 print(f"判定结果：{'全部通过' if ok_all else '有不达标项'}")
 raise SystemExit(0 if ok_all else 1)

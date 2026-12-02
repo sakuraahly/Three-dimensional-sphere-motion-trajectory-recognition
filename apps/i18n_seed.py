@@ -85,6 +85,24 @@ SEED: dict[str, str] = {
 
     # 2026-11-26 i18n_guard 门禁抓到：这些界面写入点以前没进词典。
     "旧实例没有窗口": "Old instance has no window",
+    # 2026-12-02「普通权限的旧实例挡住管理员启动」：用户报"用管理员身份启动
+    # 根本打不开"。锁不区分权限，所以必须把这件事说出来并给出口。
+    "旧实例权限更低": "Old instance runs with lower privileges",
+    "已经有一个「普通权限」的实例在运行（PID {pid}）。\n\n"
+    "本次是用管理员权限启动的，但单实例锁不分权限，"
+    "所以它把这次启动挡住了 —— 现在窗口里那个仍是普通权限。\n\n"
+    "结束它并用管理员权限重新启动吗？（会中断旧窗口里的任务）":
+        "An instance with normal privileges is already running (PID {pid}).\n\n"
+        "This launch requested administrator rights, but the single-instance "
+        "lock ignores privilege level, so that instance blocked it. "
+        "The window you see is still the normal-privilege one.\n\n"
+        "End it and restart with administrator rights? "
+        "(Tasks in the old window will be interrupted.)",
+    "⚠ 代码在 {stamp} 更新过（{n} 个文件），"
+    "本窗口跑的还是旧的 —— 关掉程序重开才会生效":
+        "⚠ Code was updated at {stamp} ({n} file(s)); "
+        "this window is still running the old version. "
+        "Close the program and reopen it for the changes to take effect.",
     "检测到旧实例 PID {pid} 正在运行，但没有可见窗口。\n\n"
     "它可能还占着相机，导致新窗口打不开。\n"
     "结束旧实例并重新启动吗？（会中断旧窗口里的任务）":

@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1214 条界面文案。
+扫描到 1217 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1214/1214 条已有译文
+# EN_US: 1217/1217 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -131,6 +131,7 @@ EN_US: dict[str, str] = {
     '○ 已录制': '○ Recorded',
     '◐ 已点选': '◐ Centres picked',
     '◑ 三维点过少': '◑ Too few 3D points',
+    '⚠ 代码在 {stamp} 更新过（{n} 个文件），本窗口跑的还是旧的 —— 关掉程序重开才会生效': '⚠ Code was updated at {stamp} ({n} files); this window is still running the old version. Close the program and reopen it for the changes to take effect.',
     '⚠ 界面代码在 {stamp} 又改过（{n} 个文件），当前窗口还是旧版 —— **关掉程序重开**才会生效': 'Warning: UI code changed again at {stamp} ({n} files); this window is still the old version - close and reopen the app to apply',
     '⚠ 这里只把目录移到回收站，不会直接永久删除。': '⚠ Here we only move the directory to the recycle bin and will not directly delete it permanently.',
     '✓ 有3D': '✓ 3D available',
@@ -511,6 +512,7 @@ EN_US: dict[str, str] = {
     '已清除当前装置（回落默认标定路径）': 'The current device has been cleared (returned to the default calibration path)',
     '已清除；应用开关已一并关闭': 'Cleared; the application switch has also been turned off',
     '已移到回收站': 'Moved to trash',
+    '已经有一个「普通权限」的实例在运行（PID {pid}）。\n\n本次是用管理员权限启动的，但单实例锁不分权限，所以它把这次启动挡住了 —— 现在窗口里那个仍是普通权限。\n\n结束它并用管理员权限重新启动吗？（会中断旧窗口里的任务）': 'An instance with normal privileges is already running (PID {pid}).\n\nThis launch requested administrator rights, but the single-instance lock ignores privilege level, so that instance blocked it. The window you see is still the normal-privilege one.\n\nEnd it and restart with administrator rights? (Tasks in the old window will be interrupted.)',
     '已跳过标定': 'Calibration skipped',
     '已连接，等第一帧…': 'Connected, waiting for the first frame…',
     '已选 {chosen} / {total} 个会话\n预计原始数据 {size}': 'Selected {chosen} / {total} sessions\nEstimated raw data: {size}',
@@ -696,6 +698,7 @@ EN_US: dict[str, str] = {
     '无法打开日志目录：{err}': 'Cannot open the log folder: {err}',
     '日志：{path}': 'Log: {path}',
     '日期可下拉选，或手填 YYYY-MM-DD': 'The date can be selected from the drop-down list or filled in by hand YYYY-MM-DD',
+    '旧实例权限更低': 'Old instance runs with lower privileges',
     '旧实例没有窗口': 'Old instance has no window',
     '旧扁平层': 'old flat layout',
     '时长 秒': 'Duration seconds',

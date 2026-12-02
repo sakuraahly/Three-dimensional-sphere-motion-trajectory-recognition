@@ -1465,6 +1465,85 @@ def _raise_existing_window() -> bool:
     return False
 
 
+def _process_integrity_rank(pid: int) -> int:
+    """进程的完整性级别等级：0 = 读不到，1 = Medium(普通)，2 = High(管理员)。
+
+    ## 为什么需要（2026-12-02 用户报"用管理员身份启动根本打不开"）
+
+    单实例锁不区分权限。于是**一个普通权限的旧实例能挡住管理员启动** ——
+    而用户"用管理员启动"的动机，往往正是"刚才那个实例权限不够、相机打不开"。
+    结果他越是需要管理员，越起不来。
+
+    有了等级就能判断：占用者比当前进程低时，值得问一句"要不要结束它重开"。
+
+    用 `GetTokenInformation(TokenIntegrityLevel)`，不解析 `whoami` 文本：
+    后者要起子进程（~0.5 s）、还受语言影响。
+    """
+    if sys.platform != "win32" or pid <= 0:
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        # SID 结构：rev / count / 6 字节 authority / count 个 DWORD 子权威。
+        # 完整性级别的 SID 形如 S-1-16-8192，最后一个子权威就是 8192。
+        class _SID(ctypes.Structure):
+            _fields_ = [("Revision", ctypes.c_ubyte),
+                        ("SubAuthorityCount", ctypes.c_ubyte),
+                        ("IdentifierAuthority", ctypes.c_ubyte * 6),
+                        ("SubAuthority", ctypes.c_ulong * 1)]
+
+        k32 = ctypes.windll.kernel32
+        adv = ctypes.windll.advapi32
+        # PROCESS_QUERY_LIMITED_INFORMATION：权限受限也能查，不必完全访问
+        handle = k32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return 0
+        try:
+            TOKEN_QUERY = 0x0008
+            tok = wintypes.HANDLE()
+            if not adv.OpenProcessToken(handle, TOKEN_QUERY, ctypes.byref(tok)):
+                return 0
+            try:
+                info_class = 25                     # TokenIntegrityLevel
+                size = wintypes.DWORD(0)
+                adv.GetTokenInformation(tok, info_class, None, 0,
+                                        ctypes.byref(size))
+                if size.value <= 0:
+                    return 0
+                buf = ctypes.create_string_buffer(size.value)
+                if not adv.GetTokenInformation(tok, info_class, buf, size,
+                                               ctypes.byref(size)):
+                    return 0
+                # TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES { PSID Sid; ...} }
+                sid_ptr = ctypes.cast(
+                    buf, ctypes.POINTER(ctypes.c_void_p)).contents.value
+                if not sid_ptr:
+                    return 0
+                sid = ctypes.cast(ctypes.c_void_p(sid_ptr),
+                                  ctypes.POINTER(_SID)).contents
+                count = int(sid.SubAuthorityCount)
+                if count <= 0:
+                    return 0
+                rid = int(sid.SubAuthority[count - 1])
+                # 完整性级别 SID 的取值（**别记错**）：
+                #   S-1-16-4096  Low     0x1000
+                #   S-1-16-8192  Medium  0x2000  ← 普通用户
+                #   S-1-16-12288 High    0x3000  ← 管理员令牌
+                #   S-1-16-16384 System  0x4000
+                # ⚠ 第一版写成 `rid >= 0x2000`，于是 Medium 被判成 High ——
+                # 自己也是 2，`owner_is_lower` 永远 False，整个修复静默失效。
+                # 判据：`tests/selftest_single_instance.py` 会拿真实
+                # `whoami /groups` 的输出对拍这个函数。
+                return 2 if rid >= 0x3000 else 1
+            finally:
+                k32.CloseHandle(tok)
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:                                     # noqa: BLE001
+        return 0
+
+
 def _lock_owner_pid() -> int:
     """单实例锁持有者 PID；读不到/已死返回 0。"""
     try:
@@ -1488,11 +1567,15 @@ def _lock_owner_pid() -> int:
         return 0
 
 
-def _offer_kill_stale_instance() -> bool:
+def _offer_kill_stale_instance(*, owner_is_lower: bool = False) -> bool:
     """旧实例没有可见窗口时，询问是否结束它并重开。
 
     这不是默认行为：只有用户明确点了「是」才会杀进程树。旧实例可能正占着
-    相机，用户看到的不是“相机坏了”，而是新实例永远被单实例锁挡掉。
+    相机，用户看到的不是"相机坏了"，而是新实例永远被单实例锁挡掉。
+
+    ``owner_is_lower``：旧实例**权限更低**（比如普通权限的实例挡住了管理员
+    启动）。这种情况即使它有窗口也值得问 —— 把旧窗口叫到前面只会让用户
+    以为"新实例开了"，而管理员权限始终没拿到手（2026-12-02 用户报障）。
     """
     if sys.platform != "win32":
         return False
@@ -1502,11 +1585,20 @@ def _offer_kill_stale_instance() -> bool:
     try:
         import ctypes
 
-        text = i18n.tf(
-            "检测到旧实例 PID {pid} 正在运行，但没有可见窗口。\n\n"
-            "它可能还占着相机，导致新窗口打不开。\n"
-            "结束旧实例并重新启动吗？（会中断旧窗口里的任务）", pid=pid)
-        title = i18n.t("旧实例没有窗口")
+        if owner_is_lower:
+            text = i18n.tf(
+                "已经有一个「普通权限」的实例在运行（PID {pid}）。\n\n"
+                "本次是用管理员权限启动的，但单实例锁不分权限，"
+                "所以它把这次启动挡住了 —— 现在窗口里那个仍是普通权限。\n\n"
+                "结束它并用管理员权限重新启动吗？（会中断旧窗口里的任务）",
+                pid=pid)
+            title = i18n.t("旧实例权限更低")
+        else:
+            text = i18n.tf(
+                "检测到旧实例 PID {pid} 正在运行，但没有可见窗口。\n\n"
+                "它可能还占着相机，导致新窗口打不开。\n"
+                "结束旧实例并重新启动吗？（会中断旧窗口里的任务）", pid=pid)
+            title = i18n.t("旧实例没有窗口")
         # MB_YESNO(4) | MB_ICONWARNING(0x30) | MB_TOPMOST(0x40000)
         ret = ctypes.windll.user32.MessageBoxW(
             None, text, title, 0x40034)
@@ -1682,8 +1774,12 @@ def _explain_already_running() -> None:
         if os.environ.get("SPHERE_NO_DIALOG"):   # 自动化/脚本：只要文字，不要模态框
             return
         if not ctypes.windll.kernel32.GetConsoleWindow():
+            # MB_ICONINFORMATION(0x40) | MB_TOPMOST(0x40000)：**必须 TOPMOST**
+            # （2026-12-02）。旧实例的窗口可能盖在上面，而这个提示恰恰是
+            # 用来告诉用户"新实例没开起来"——被盖住等于没说，用户看到的是
+            # "双击了，什么都没发生"。
             ctypes.windll.user32.MessageBoxW(
-                None, msg, "已经在运行（本次没有开窗口）", 0x00000040)
+                None, msg, "已经在运行（本次没有开窗口）", 0x40040)
     except Exception:                                     # noqa: BLE001
         pass
 
@@ -1737,9 +1833,27 @@ def run() -> int:
     if not _claim_single_instance():
         _log_launch_context("被单实例锁挡掉，本次没有开窗口")
         # 先尝试把旧窗口叫到前面；如果旧进程连可见窗口都没有（常见于
-        # 关窗后任务线程仍在/相机仍被占着），只弹“已经在运行”会让用户卡死。
-        # 只有用户明确点击“是”才结束旧进程树并重试，绝不自动杀。
-        if not _raise_existing_window() and _offer_kill_stale_instance():
+        # 关窗后任务线程仍在/相机仍被占着），只弹"已经在运行"会让用户卡死。
+        # 只有用户明确点击"是"才结束旧进程树并重试，绝不自动杀。
+        raised = _raise_existing_window()
+
+        # 占用者**权限比当前进程低**时，也要问（2026-12-02 用户报
+        # "用管理员身份启动根本打不开"）：锁不区分权限，一个普通权限的
+        # 旧实例能挡住管理员启动 —— 而用户要管理员，往往正是"刚才那个
+        # 实例权限不够、相机打不开"。越需要管理员越起不来，死结。
+        # 这种情况下把旧窗口叫到前面反而是**误导**（用户以为新实例开了）。
+        owner_pid = _lock_owner_pid()
+        my_rank = _process_integrity_rank(os.getpid())
+        owner_rank = _process_integrity_rank(owner_pid)
+        owner_is_lower = (my_rank == 2 and owner_rank == 1)
+
+        if owner_is_lower and _offer_kill_stale_instance(owner_is_lower=True):
+            if _claim_single_instance():
+                _log_launch_context("结束低权限旧实例后正常启动")
+            else:
+                _explain_already_running()
+                return 2
+        elif not raised and _offer_kill_stale_instance():
             if _claim_single_instance():
                 _log_launch_context("结束旧实例后正常启动")
             else:

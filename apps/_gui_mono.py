@@ -32,6 +32,7 @@ from pathlib import Path
 from tkinter import ttk
 
 from apps._collapsible import CollapsibleSection
+from apps import _stale
 from apps._gui_widgets import (BALL_METAL, BALL_PLASTIC, PRESET_NONE, BG, INK,
                                MUTED, OK, PARAM_HINT_WRAP, WARN, BallSettings,
                                ScrollPage, StatusBar, Surface, kind_key)
@@ -1810,7 +1811,17 @@ class MonoWindow(tk.Toplevel):
         参数默认是空串，所以走查工具与 gui_budget 的桩（``start(cmd, title,
         on_done=None, **kw)``）仍照常工作；这里显式传 ``OWNER`` 才算真的
         登记了归属，关单目窗时 ``close_window`` 才能只停本窗的任务。
+
+        ## 起任务前先查"代码是不是比本进程新"（2026-12-02）
+
+        用户第五次报"还是没修好"，实际原因是：GUI 在 16:32 启动、修复在 16:37
+        写进磁盘、他 16:43 点按钮 —— 跑的仍是启动时加载的旧模块。
+        Python 不会重载改过的文件，而界面**没有任何提示**，于是"改好了"和
+        "没改好"在用户眼里完全一样。`apps/_stale.py` 把这件事说出来。
         """
+        note = _stale.staleness_note()
+        if note:
+            self.status.set_status(note, "warn")
         return self.app.tasks.start(cmd, title, on_done=on_done, owner=OWNER)
 
     def _log_hint(self, task) -> str:
