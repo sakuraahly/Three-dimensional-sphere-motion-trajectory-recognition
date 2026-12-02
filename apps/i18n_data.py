@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1238 条界面文案。
+扫描到 1244 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1238/1238 条已有译文
+# EN_US: 1244/1244 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -327,6 +327,8 @@ EN_US: dict[str, str] = {
     '刷新预览': 'Refresh preview',
     '前一路还没开完，先并行试一次…': 'Previous camera is still opening; trying both in parallel once…',
     '前视（相机看到的）': 'Forward view (what the camera sees)',
+    '加载其他内参文件…': 'Load other intrinsics…',
+    '加载单目内参失败：{exc}': 'Failed to load mono intrinsics: {exc}',
     '勾上「半径锚点门」后，程序用左右各一次人工点选的球心三角测出深度 Z，再按真实球直径换算出这颗球此刻该有多大的视半径，据此拒掉半径离谱的假配对。\n前提是会话里先点过球心（derived/seeds.json），没点过就勾会直接报错，所以默认关。\n「球直径（mm）」填的就是这颗球的真实物理直径，下传 --anchor-diameter-mm；留空用内置默认 21.6 mm。它只喂半径锚定门，不控制尺寸门。': 'After checking the "Radius Anchor Gate", the program uses the manually selected sphere center triangles on the left and right to measure the depth Z, and then converts the actual ball diameter to calculate the apparent radius of the ball at the moment, and rejects false matches with outrageous radii.\nThe premise is that you have clicked on the center of the ball (derived/seeds.json) first in the session. If you check it without clicking, an error will be reported directly, so it is turned off by default.\n"Ball diameter (mm)" is filled with the real physical diameter of the ball, download --anchor-diameter-mm; leave it blank and use the built-in default of 21.6 mm. It only feeds radius anchored gates and does not control size gates.',
     '勾选会话 → 选类别 → 自动去标识 → 打成有目录的 zip': 'Check the session → select the category → automatically de-identify → make a zip with a directory',
     '勾选的会话本来就不在任何目录里。': 'The checked session is not originally in any directory.',
@@ -502,6 +504,7 @@ EN_US: dict[str, str] = {
     '已写入 {path}{extra}': 'Written to {path}{extra}',
     '已写入 {path}。筛选门限从下一次自动挑相机/成对协商起生效': 'Written to {path}. Filter thresholds take effect from the next auto camera selection / pair negotiation',
     '已删除': 'Deleted',
+    '已加载单目内参 {name}（{size}，fx={fx:.1f} px）': 'Loaded mono intrinsics {name} ({size}, fx={fx:.1f} px)',
     '已勾选视频：点「开始导出」会弹一次确认，需选『是』才会导出。画面未打码，先确认授权。': 'Checked video: Click "Start Export" and a confirmation message will pop up. You need to select "Yes" to export. The screen is not coded, please confirm authorization first.',
     '已取消': 'Canceled',
     '已取消：按默认旁路处理（不加 --force-save，质量差时另存旁路、不覆盖正式标定）；要普通标定请点「开始标定」': "Cancelled: falling back to the default side-file behaviour (no --force-save; a poor result is saved aside and the formal calibration is not overwritten). For a normal calibration click 'Start calibration'.",
@@ -579,6 +582,7 @@ EN_US: dict[str, str] = {
     '当前会话里没有视频：先「录制视频」，或点「选择…」挑一段已录好的': 'There is no video in the current session: "Record video" first, or click "Select..." to select a recorded video',
     '当前会话：': 'Current session:',
     '当前已有标定（{mode}）': 'existing calibration ({mode})',
+    '当前标定文件仅含内参（外参为占位值），不能直接录制或三维重建；请先完成双目外参标定': 'Current calibration contains intrinsics only (extrinsics are placeholders) and cannot be used for recording or 3D reconstruction; run stereo extrinsics calibration first',
     '当前标定是**大角度**（{a}）—— 这份结果请用「大角度双目」窗口，选这里会用错几何': 'This calibration is **angled** ({a}) - use the Angled stereo window; choosing this one would apply the wrong geometry',
     '当前标定是**平行**（{a}，基线 {b}）—— 请用「平行双目」窗口': 'This calibration is **parallel** ({a}, baseline {b}) - use the Parallel stereo window',
     '当前正式标定路径：{path}；本次判定 rot_max_deg={rot}° / trans_max_mm={trans} mm；会先把旧标定备份到同目录（_before_force_时间戳，.npz/.json 两份）再写入。': 'Formal calibration path: {path}; this run judged rot_max_deg={rot}° / trans_max_mm={trans} mm; the old calibration is backed up into the same folder first (_before_force_<timestamp>, both .npz and .json) before writing.',
@@ -1156,6 +1160,7 @@ EN_US: dict[str, str] = {
     '选择会话 · {kind}': 'Choose session · {kind}',
     '选择会话目录（含 derived/visualization.json）': 'Select the session directory (including derived/visualization.json)',
     '选择单目会话的存放位置（每段录制在下面建一个时间戳目录）': 'Select the storage location of the monocular session (create a timestamp directory below for each recording)',
+    '选择单目内参文件（JSON）': 'Select mono intrinsics file (JSON)',
     '选择双目会话目录（含 session.json）': 'Select the binocular session directory (including session.json)',
     '选择数据目录（放会话的直接父目录，默认 data/stereo）': 'Select the data directory (the direct parent directory of the session, default data/stereo)',
     '选择标定文件（留空 = 当前装置档案）': 'Select calibration file (leave blank = active rig profile)',
@@ -1228,6 +1233,7 @@ EN_US: dict[str, str] = {
     '（全局单目内参，与双目档案无关；{when}，camera={cam}）': '(Global mono intrinsics, independent of stereo rig; {when}, camera={cam})',
     '（全文：{log}）': '(full text: {log})',
     '（分辨率 / 帧率 / 板参数在下面的『基本设置』里）': '(Resolution/frame rate/board parameters are in "Basic Settings" below)',
+    '（单目内参：{name}，{when}，camera={cam}）': ' (mono intrinsics: {name}, {when}, camera={cam})',
     '（单目内参：全局独立，与双目装置档案无关）': '(Mono intrinsics: global, independent of the stereo rig profile)',
     '（双击状态行看全文）': '(double-click the status line for full text)',
     '（圆心默认=点击位置；滚轮 8–300）': '(Default circle center = click position; wheel 8–300)',

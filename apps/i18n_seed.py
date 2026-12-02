@@ -1534,6 +1534,16 @@ SEED: dict[str, str] = {
     "当前枚举到的在线工业相机：{list}": "Online industrial cameras enumerated: {list}",
     "当前一台工业相机都没枚举到（先查 USB3 线与 MVS 服务）":
         "No industrial cameras enumerated (check USB3 cable and MVS service first)",
+    "当前标定文件仅含内参（外参为占位值），不能直接录制或三维重建；请先完成双目外参标定":
+        "Current calibration contains intrinsics only (extrinsics are placeholders) "
+        "and cannot be used for recording or 3D reconstruction; run stereo extrinsics calibration first",
+    "（单目内参：{name}，{when}，camera={cam}）":
+        " (mono intrinsics: {name}, {when}, camera={cam})",
+    "加载其他内参文件…": "Load other intrinsics…",
+    "选择单目内参文件（JSON）": "Select mono intrinsics file (JSON)",
+    "加载单目内参失败：{exc}": "Failed to load mono intrinsics: {exc}",
+    "已加载单目内参 {name}（{size}，fx={fx:.1f} px）":
+        "Loaded mono intrinsics {name} ({size}, fx={fx:.1f} px)",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

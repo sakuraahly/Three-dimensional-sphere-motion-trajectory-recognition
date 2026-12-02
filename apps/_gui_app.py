@@ -142,7 +142,11 @@ class AppState:
     def __init__(self) -> None:
         self.profile = None            # RigProfile | None
         self.rig = None                # StereoRig | None
-        self.mono: dict | None = None  # config/mono_calibration.json 的内容
+        self.mono: dict | None = None  # 当前单目内参文件的内容
+        #: 当前用哪份单目内参。``config/mono_calibration.json`` 是标定入口写的那份，
+        #: 但 ``config/calib/*_mono.json`` 里也可能有多台相机/多种裁剪的内参 ——
+        #: 「加载其他内参文件…」就是切换这个指针（**不**搬动/覆盖文件）。
+        self.mono_calib_path: Path = MONO_CALIB_PATH
         self.notes: list[str] = []     # 读取过程中的"读不了"（不是错误，是现状）
         # warn 级之外的说明（如老标定「未登记来源」）：只拼进状态条，不升成警告。
         self.infos: list[str] = []
@@ -219,16 +223,28 @@ class AppState:
             self.notes.append(f"双目标定读不了：{type(exc).__name__}")
             return None
 
+    def set_mono_calib_path(self, path: str | Path) -> dict:
+        """切换当前使用的单目内参文件（不覆盖/搬动 config/mono_calibration.json）。"""
+        from calib.mono_calib import load_mono  # noqa: PLC0415
+
+        p = Path(path)
+        data = load_mono(p)          # 先校验格式与必填字段，非法则抛 ValueError
+        self.mono_calib_path = p
+        self.mono = data
+        return data
+
     def _read_mono(self) -> dict | None:
-        if not MONO_CALIB_PATH.exists():
+        path = getattr(self, "mono_calib_path", MONO_CALIB_PATH)
+        if not path.exists():
             return None
         try:
-            raw = json.loads(MONO_CALIB_PATH.read_text(encoding="utf-8"))
+            from calib.mono_calib import load_mono  # noqa: PLC0415
+            raw = load_mono(path)
         except (OSError, ValueError) as exc:
             self.notes.append(f"单目标定读不了：{type(exc).__name__}")
             return None
         if isinstance(raw, dict):
-            bound = str(raw.get("device_identity") or "")
+            bound = str(raw.get("device_identity") or raw.get("camera_serial") or "")
             # GenTL 角色没有 PnP identity，只有 serial —— 直接比 identity 会
             # 得到空串，于是"换过相机"这条告警在工业相机上**永远不触发**。
             # 用后端对应的身份串去比（`role_binding` 是唯一产地）。
@@ -444,15 +460,21 @@ class AppState:
         """
         # 状态句用 tf() 模板：动态值（日期/相机名/fx）不翻译，中文骨架翻译。
         # 中文模式下 tf 恒等，既有测试与文案一字不变。
+        path = getattr(self, "mono_calib_path", MONO_CALIB_PATH)
         tag = i18n.t("（单目内参：全局独立，与双目装置档案无关）")
         try:
             import datetime as _dt
 
             when = _dt.datetime.fromtimestamp(
-                MONO_CALIB_PATH.stat().st_mtime).strftime("%Y-%m-%d")
+                path.stat().st_mtime).strftime("%Y-%m-%d")
             cam = self.mono.get("camera") if self.mono else None
-            tag = i18n.tf("（全局单目内参，与双目档案无关；{when}，camera={cam}）",
-                          when=when, cam=cam or i18n.t("未记录"))
+            if path.resolve() != MONO_CALIB_PATH.resolve():
+                tag = i18n.tf("（单目内参：{name}，{when}，camera={cam}）",
+                              name=path.name, when=when,
+                              cam=cam or i18n.t("未记录"))
+            else:
+                tag = i18n.tf("（全局单目内参，与双目档案无关；{when}，camera={cam}）",
+                              when=when, cam=cam or i18n.t("未记录"))
         except (OSError, ValueError):
             pass
         if not self.mono:
@@ -484,6 +506,13 @@ class AppState:
                                  "请切到平行装置档案（本卡不读取大角度标定）")
         if self.rig is None:
             return False, i18n.t("没有双目标定。平行双目需要两路光轴近平行并做校正")
+        # 只有内参的文件（`merge_mono_intrinsics.py` 的产物）**不能**当标定用：
+        # 它的 R/T 是占位值，录制与三维重建都会得到"稳定但无意义"的几何。
+        # 第②步标定仍可以用它当 `--intrinsics`，所以这里只拦消费侧。
+        if getattr(self.rig, "intrinsics_only", False):
+            return False, i18n.t(
+                "当前标定文件仅含内参（外参为占位值），不能直接录制或三维重建；"
+                "请先完成双目外参标定")
         conflict = self.mode_conflict()
         if conflict:
             return False, conflict
@@ -519,6 +548,11 @@ class AppState:
                                  "请切到大角度装置档案并给它单独标定（本卡不读取平行标定）")
         if self.rig is None:
             return False, i18n.t("没有双目标定。大角度可用「两路共视」或「单板链式」两条路")
+        # 同 `parallel_status()`：只有内参的文件不能当外参标定用（R/T 是占位值）。
+        if getattr(self.rig, "intrinsics_only", False):
+            return False, i18n.t(
+                "当前标定文件仅含内参（外参为占位值），不能直接录制或三维重建；"
+                "请先完成双目外参标定")
         conflict = self.mode_conflict()
         if conflict:
             return False, conflict

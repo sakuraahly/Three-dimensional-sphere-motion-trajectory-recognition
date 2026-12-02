@@ -613,6 +613,66 @@ def test_subgrid_axial() -> list[tuple[str, bool]]:
     return checks
 
 
+def test_intrinsics_only_and_custom_mono_loader(tmp: Path) -> list[tuple[str, bool]]:
+    """9. intrinsics_only 护栏 + 自定义单目内参切换加载 + ROI 衍生。"""
+    print("\n----- 9. intrinsics_only 护栏与自定义单目内参加载 -----")
+    checks: list[tuple[str, bool]] = []
+    import json
+    from calib.mono_calib import derive_roi_mono, load_mono
+    from calib.params import StereoRig
+    from apps._gui_app import AppState
+
+    # 9a. load_mono 双格式兼容 + derive_roi_mono
+    mono_p = tmp / "custom_mono.json"
+    mono_p.write_text(json.dumps({
+        "fx": 609.0, "fy": 609.0, "cx": 358.5, "cy": 268.5,
+        "dist": [-0.1, 0.09, 0.0, 0.0, 0.0],
+        "image_size": [720, 540], "camera": "left", "usable": True,
+    }), encoding="utf-8")
+    loaded = load_mono(mono_p)
+    checks.append(("load_mono 归一化 dist -> 扁平 k1..k3 且保留 dist",
+                   abs(loaded["k1"] - (-0.1)) < 1e-9 and len(loaded["dist"]) == 5))
+    roi = derive_roi_mono(loaded, (720, 300))
+    checks.append(("derive_roi_mono 720x540->720x300 精确平移 cy-120",
+                   abs(roi["cy"] - 148.5) < 1e-9 and roi["image_size"] == [720, 300]))
+
+    # 9b. AppState.set_mono_calib_path 切换自定义内参文件
+    st = AppState()
+    st.set_mono_calib_path(mono_p)
+    checks.append(("AppState.set_mono_calib_path 切换后读出新 fx/image_size",
+                   st.mono is not None and abs(st.mono["fx"] - 609.0) < 1e-6
+                   and st.mono["image_size"] == [720, 540]))
+
+    # 9c. StereoRig.intrinsics_only 标记与 AppState 拦截
+    base = tmp / "intr_only_rig"
+    K = np.array([[609.0, 0.0, 360.0], [0.0, 609.0, 270.0], [0.0, 0.0, 1.0]])
+    D = np.zeros(5)
+    np.savez(str(base) + ".npz", K1=K, D1=D, K2=K, D2=D,
+             R=np.eye(3), T=np.array([[-0.5], [0.0], [0.0]]),
+             E=np.zeros((3, 3)), F=np.zeros((3, 3)),
+             R1=np.eye(3), R2=np.eye(3),
+             P1=np.hstack([K, np.zeros((3, 1))]), P2=np.hstack([K, np.zeros((3, 1))]),
+             Q=np.eye(4), image_size=np.array([720, 540], dtype=np.int32))
+    base.with_suffix(".json").write_text(json.dumps({
+        "intrinsics_only": True, "image_size": [720, 540],
+    }), encoding="utf-8")
+    rig = StereoRig.load(str(base))
+    checks.append(("StereoRig.load 正确读取 intrinsics_only=True",
+                   getattr(rig, "intrinsics_only", False) is True))
+
+    from types import SimpleNamespace
+    st.rig = rig
+    st.profile = SimpleNamespace(name="test", stereo_mode="parallel")
+    ok_p, why_p = st.parallel_status()
+    st.profile = SimpleNamespace(name="test", stereo_mode="angled")
+    ok_a, why_a = st.angled_status()
+    checks.append(("AppState.parallel_status 拦截 intrinsics_only",
+                   (not ok_p) and ("仅含内参" in why_p)))
+    checks.append(("AppState.angled_status 拦截 intrinsics_only",
+                   (not ok_a) and ("仅含内参" in why_a)))
+    return checks
+
+
 def main() -> int:
     print("=" * 74)
     print("单目内参标定自测（合成棋盘，不需要相机）")
@@ -629,6 +689,7 @@ def main() -> int:
         results += test_guard_is_live(tmp)
         results += test_fx_gate(tmp)
         results += test_session_guard(tmp)
+        results += test_intrinsics_only_and_custom_mono_loader(tmp)
 
     # 7 / 8 不落盘、不需要临时目录（合成图在内存里渲染）。
     results += test_crop_intrinsics_roi()

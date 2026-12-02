@@ -76,6 +76,12 @@ class StereoRig:
     Q: np.ndarray | None = None
     quality: dict = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
+    #: 这份文件**只有内参**：``R`` / ``T`` 是占位值，不是标定解。
+    #: 由 ``apps/tools/merge_mono_intrinsics.py`` 写出（``intrinsics_only: true``）。
+    #: 它只够喂 ``calibrate_device90`` 的 ``--intrinsics``；直接拿去做录制 /
+    #: 三维重建会得到"稳定但无意义"的几何，所以 ``AppState`` 的两条就绪判据
+    #: 会据此拦下。普通标定文件没有这个键 → ``False``。
+    intrinsics_only: bool = False
 
     # ------------------------------------------------------------------
     @property
@@ -469,6 +475,9 @@ class StereoRig:
         return cls(
             **{k: data[k] for k in _MAT_KEYS if k in data},
             image_size=size, quality=quality, meta=meta,
+            # 缺键（所有普通标定文件）→ False。truthiness 而不是 `is True`：
+            # 手写文件里可能是 ``1`` / ``"true"``，那同样表达"只有内参"。
+            intrinsics_only=bool(meta.get("intrinsics_only", False)),
         )
 
     @classmethod

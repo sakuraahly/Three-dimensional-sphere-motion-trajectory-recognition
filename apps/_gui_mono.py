@@ -863,6 +863,11 @@ class MonoWindow(tk.Toplevel):
         est_line.pack(anchor="w", pady=(0, 4))
         self.btn_estimate = self.surface.secondary(
             est_line, "替代：单点焦距估计", self._start_focal_estimate)
+        # 多相机 / 高速 ROI 场景下（如 config/calib/工业相机_左_mono.json），
+        # 允许直接加载另一份单目内参 JSON，不必覆盖全局 mono_calibration.json。
+        # 放在折叠区同一行：0 首屏高度增量，不触碰 L1 按钮预算。
+        self.btn_load_mono = self.surface.secondary(
+            est_line, "加载其他内参文件…", self._load_mono_calib_file)
         # 这句话必须写在按钮旁边，不能只放在点下去之后的状态条里：
         # 用户是在"要不要用这个替代方案"的那一刻需要它。
         # 旧文案（"球径误差会算进 fx、再正算深度时乘第二次"）是错的 ——
@@ -1898,6 +1903,33 @@ class MonoWindow(tk.Toplevel):
                 f"先在上面的相机下拉里选一台（工业相机选它的角色名，"
                 f"不要选「自动」）")
         return ["--camera", cam]
+
+    def _load_mono_calib_file(self) -> None:
+        """从磁盘选择一份单目内参 JSON（如 config/calib/工业相机_左_mono.json）并切换。"""
+        from tkinter import filedialog
+
+        calib_dir = ROOT / "config" / "calib"
+        init_dir = calib_dir if calib_dir.is_dir() else (ROOT / "config")
+        chosen = filedialog.askopenfilename(
+            title=i18n.t("选择单目内参文件（JSON）"),
+            initialdir=str(init_dir),
+            filetypes=[("JSON", "*.json"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+        try:
+            data = self.app.state.set_mono_calib_path(chosen)
+        except Exception as exc:                              # noqa: BLE001
+            self.status.set_status(
+                i18n.tf("加载单目内参失败：{exc}", exc=exc), "warn")
+            return
+        self._refresh_state()
+        size = data.get("image_size") or []
+        size_txt = f"{size[0]}×{size[1]}" if len(size) == 2 else "—"
+        self.status.set_status(
+            i18n.tf("已加载单目内参 {name}（{size}，fx={fx:.1f} px）",
+                    name=Path(chosen).name, size=size_txt,
+                    fx=float(data["fx"])), "ok")
 
     def _start_capture(self) -> None:
         # 先解析相机再建会话目录：解析失败时不该留下一个空会话
