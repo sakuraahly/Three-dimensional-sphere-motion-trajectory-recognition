@@ -19,6 +19,12 @@
 6. **多会话守卫**（2026-10-29 加）：目录里混了 3 次采集（时间戳相差 10 min）
    → 必须拒；``--session last`` / ``--session <时间>`` 必须精确选出一组；
    单会话目录不许要人指定；把阈值调到 1e9（关掉守卫）后不许再切分。
+7. **ROI 内参裁剪**（2026-12-02 加）：``crop_intrinsics_roi`` 只平移主点
+   （``fx/fy/D`` 一字不动），越界必须报错 —— 这一步错了画面完全正常，
+   只是所有射线整体偏一个固定量。
+8. **满屏无白边棋盘 + ΔZ 轴向内参**（2026-12-02 加）：``findChessboardCornersSB``
+   对没有白边的板必然拒检，判据走 ``detect_saddle_lattice`` 的鞍点格网；
+   再由"推进已知 ΔZ"解 ``fx/fy/cx/cy/k1`` 并与合成真值逐项比对。
 
 合成方式：先画一张正面棋盘，再用已知 ``K`` 把它的四个外角投影到目标姿态，
 ``warpPerspective`` 贴到空白画布上。这样得到的图**带有真实的透视与畸变**，
@@ -45,6 +51,8 @@ from calib import mono_calib as mc                      # noqa: E402
 from calib.board import BoardSpec                       # noqa: E402
 from calib.mono_calib import (MonoCalibError, QUALITY,  # noqa: E402
                               calibrate_mono, load_mono, save_mono, session_id)
+from calib.subgrid_axial import (crop_intrinsics_roi,   # noqa: E402
+                                 detect_saddle_lattice, solve_axial_pairs)
 
 COLS, ROWS = 8, 5
 SQ_MM = 25.0
@@ -432,6 +440,179 @@ def test_session_guard(tmp: Path) -> list[tuple[str, bool]]:
     return checks
 
 
+# --------------------------------------------------------------------------- #
+# 7. ROI 内参裁剪：主点精确平移（calib/subgrid_axial.crop_intrinsics_roi）
+# --------------------------------------------------------------------------- #
+def test_crop_intrinsics_roi() -> list[tuple[str, bool]]:
+    """ROI 裁剪后内参的精确变换：``fx/fy/D`` 一字不动，``cx/cy`` 精确减去偏移。
+
+    为什么这条值得单独测：``dist`` 定义在**归一化**坐标上（``x_d = x_u·(1+k1r²…)``），
+    像素坐标只是 ``K·[x_d, y_d, 1]``，所以裁剪只能平移主点。而这一步错的时候
+    **画面完全正常** —— 只是所有射线整体偏了 ``(ox, oy)`` 像素，三角测量会稳定
+    地偏一个固定量。所以判据必须对"精确值"而不是近似值，并且越界必须报错。
+    """
+    print("----- 7. ROI 内参裁剪：主点精确平移 -----")
+    K = np.array([[610.0, 0.0, 360.0], [0.0, 612.0, 270.0], [0.0, 0.0, 1.0]])
+    D = np.array([-0.10, 0.02, 0.001, -0.002, 0.0])
+    checks: list[tuple[str, bool]] = []
+
+    # ① 720x540 -> 720x300 居中裁剪：oy = (540-300)//2 = 120
+    K_new, D_new, (ox, oy) = crop_intrinsics_roi(K, D, (720, 540), (720, 300))
+    print(f"  居中裁剪 720x540 -> 720x300：offset=({ox}, {oy})，"
+          f"cy {K[1, 2]:.1f} -> {K_new[1, 2]:.1f}")
+    checks.append(("居中裁剪 offset == (0, 120)", (ox, oy) == (0, 120)))
+    checks.append(("cy 精确减 120", K_new[1, 2] == K[1, 2] - 120.0))
+    checks.append(("fx / fy / cx 不变（只动 cy）",
+                   K_new[0, 0] == K[0, 0] and K_new[1, 1] == K[1, 1]
+                   and K_new[0, 2] == K[0, 2]))
+    checks.append(("D 一字不动", np.array_equal(D_new, D)))
+    checks.append(("返回的是副本（改它不影响入参）",
+                   D_new is not D and not np.shares_memory(D_new, D)))
+
+    # ② 显式偏移：offset_x=10, offset_y=20 必须精确平移 cx/cy
+    K_off, _D_off, (ox2, oy2) = crop_intrinsics_roi(
+        K, D, (720, 540), (700, 500), offset_x=10, offset_y=20)
+    print(f"  显式 offset=({ox2}, {oy2})：cx {K[0, 2]:.1f} -> {K_off[0, 2]:.1f}，"
+          f"cy {K[1, 2]:.1f} -> {K_off[1, 2]:.1f}")
+    checks.append(("显式 offset 精确平移 cx / cy",
+                   (ox2, oy2) == (10, 20)
+                   and K_off[0, 2] == K[0, 2] - 10.0
+                   and K_off[1, 2] == K[1, 2] - 20.0))
+
+    # ③ 越界必须报错（两类各一），且报错信息要带具体数字
+    bad = [
+        ("dst_w > src_w", lambda: crop_intrinsics_roi(K, D, (720, 540), (800, 540))),
+        ("offset_y + dst_h > src_h",
+         lambda: crop_intrinsics_roi(K, D, (720, 540), (720, 400), offset_y=200)),
+    ]
+    for label, fn in bad:
+        try:
+            fn()
+            print(f"  [不达标] 越界 ROI（{label}）竟然没报错")
+            checks.append((f"越界 ROI 抛 ValueError（{label}）", False))
+        except ValueError as exc:
+            print(f"  越界按预期报错（{label}）：{str(exc)[:60]}")
+            checks.append((f"越界 ROI 抛 ValueError（{label}）", "720" in str(exc)))
+    return checks
+
+
+# --------------------------------------------------------------------------- #
+# 8. 满屏无白边棋盘 + ΔZ 轴向内参（calib/subgrid_axial）
+# --------------------------------------------------------------------------- #
+SUB_W, SUB_H = 720, 540
+SUB_F = 610.0
+SUB_CX, SUB_CY = 360.0, 270.0
+SUB_K1 = -0.10
+SUB_L_MM = 15.0
+SUB_ZN_MM, SUB_ZF_MM = 300.0, 400.0
+
+
+def _render_edge_to_edge(z_mm: float, ss: int = 3) -> np.ndarray:
+    """渲染一张**棋盘铺满整个画幅、四边没有白边**的合成图（已知 K/D）。
+
+    做法与"贴一张板"相反：对每个超采样像素先 ``undistortPoints`` 得到归一化
+    坐标，乘 ``Z`` 落到物平面上，再按 ``floor(X/L)+floor(Y/L)`` 的奇偶上色。
+    于是画面里**每个格子都完整**、没有任何留白 —— 这正是
+    ``findChessboardCornersSB`` 必然拒检的形态（它靠外圈背景定位角点序列）。
+
+    超采样后 ``INTER_AREA`` 缩小是必需的：不抗锯齿的硬边会让 ``cornerSubPix``
+    的亚像素精度退化（实测 ss=2 时 RMS 0.21 px，ss=3 时 0.16 px）。
+    """
+    K = np.array([[SUB_F, 0.0, SUB_CX], [0.0, SUB_F, SUB_CY], [0.0, 0.0, 1.0]])
+    D = np.array([SUB_K1, 0.0, 0.0, 0.0, 0.0])
+    ys, xs = np.mgrid[0:SUB_H * ss, 0:SUB_W * ss]
+    pts = np.empty((xs.size, 1, 2), np.float32)
+    pts[:, 0, 0] = ((xs + 0.5) / ss - 0.5).ravel()
+    pts[:, 0, 1] = ((ys + 0.5) / ss - 0.5).ravel()
+    und = cv2.undistortPoints(pts, K, D).reshape(-1, 2)
+    idx = (np.floor(und[:, 0] * z_mm / SUB_L_MM).astype(np.int64)
+           + np.floor(und[:, 1] * z_mm / SUB_L_MM).astype(np.int64))
+    board = ((idx & 1).astype(np.uint8) * 255).reshape(SUB_H * ss, SUB_W * ss)
+    return cv2.resize(board, (SUB_W, SUB_H), interpolation=cv2.INTER_AREA)
+
+
+def _raises_value_error(fn) -> tuple[bool, str]:
+    """跑 ``fn``，返回 (是否抛 ValueError, 错误文本)。"""
+    try:
+        fn()
+    except ValueError as exc:
+        return True, str(exc)
+    return False, ""
+
+
+def test_subgrid_axial() -> list[tuple[str, bool]]:
+    """满屏无白边棋盘：亚像素格网 + ΔZ 轴向双图**合成真值回收**。
+
+    真值 ``fx=fy=610, cx=360, cy=270, k1=-0.10, L=15 mm, Z=300→400 mm``。
+    判据全是"离真值有多远"，不是"能不能跑完" —— 这个模块的算法在真机上
+    已实测 RMS 0.097–0.100 px / ΔZ 误差 0.15 mm（见模块文档），合成图上
+    要求 RMS < 0.35 px 是很宽松的上界。
+
+    另测 4 条输入校验（``pairs`` 空 / ``square_mm<=0`` / ``delta_z_mm<=0`` /
+    尺寸不一致）：这四项都是**物理量不成立**，必须明确报错，不许硬算一个数。
+    """
+    print("----- 8. 满屏无白边棋盘 + ΔZ 轴向内参（合成真值）-----")
+    checks: list[tuple[str, bool]] = []
+
+    near = _render_edge_to_edge(SUB_ZN_MM)
+    far = _render_edge_to_edge(SUB_ZF_MM)
+
+    ij, uv = detect_saddle_lattice(near)
+    cols = int(ij[:, 0].max() - ij[:, 0].min() + 1)
+    rows = int(ij[:, 1].max() - ij[:, 1].min() + 1)
+    print(f"  近图检出 {len(uv)} 个角点，格网 {cols}x{rows}"
+          f"（uv 铺满 x[{uv[:, 0].min():.0f}, {uv[:, 0].max():.0f}]、"
+          f"y[{uv[:, 1].min():.0f}, {uv[:, 1].max():.0f}]）")
+    checks.append((f"满屏无白边也能检出 > 100 个角点（实测 {len(uv)}）", len(uv) > 100))
+    checks.append(("格网是二维的（行、列都 ≥ 5）", cols >= 5 and rows >= 5))
+
+    # 反向自证：SB 检测器对"没有白边"的板必须拒检 —— 这正是本模块存在的理由
+    sb_ok, sb_corners = cv2.findChessboardCornersSB(near, (10, 10))
+    print(f"  对照 findChessboardCornersSB(10x10) -> "
+          f"{'检出' if sb_ok else '拒检'}（{0 if sb_corners is None else len(sb_corners)} 点）")
+    checks.append(("对照：SB 检测器对满屏棋盘拒检（本模块的存在理由）", not sb_ok))
+
+    res = solve_axial_pairs([(near, far)], square_mm=SUB_L_MM,
+                            delta_z_mm=SUB_ZF_MM - SUB_ZN_MM)
+    rel_fx = abs(res.fx - SUB_F) / SUB_F
+    rel_fy = abs(res.fy - SUB_F) / SUB_F
+    err_k1 = abs(float(res.dist[0]) - SUB_K1)
+    dz_err = abs(res.dz_verify_mm[0] - (SUB_ZF_MM - SUB_ZN_MM))
+    print(f"  fx = {res.fx:.3f} px（真值 {SUB_F:.0f}，相对误差 {rel_fx:.3%}）")
+    print(f"  fy = {res.fy:.3f} px（相对误差 {rel_fy:.3%}）")
+    print(f"  cx = {res.cx:.3f}、cy = {res.cy:.3f}（真值 {SUB_CX:.0f} / {SUB_CY:.0f}）")
+    print(f"  k1 = {res.dist[0]:+.5f}、k2 = {res.dist[1]:+.5f}"
+          f"（真值 {SUB_K1:+.2f} / 0，k1 绝对误差 {err_k1:.5f}）")
+    print(f"  独立 solvePnP 复算 RMS = {res.rms_px:.4f} px；"
+          f"ΔZ = {res.dz_verify_mm[0]:.3f} mm（真值 {SUB_ZF_MM - SUB_ZN_MM:.1f}，"
+          f"误差 {dz_err:.3f}）")
+    checks.append((f"fx 相对误差 < 1.5%（{rel_fx:.3%}）", rel_fx < 0.015))
+    checks.append((f"fy 相对误差 < 1.5%（{rel_fy:.3%}）", rel_fy < 0.015))
+    checks.append((f"k1 绝对误差 < 0.02（{err_k1:.5f}）", err_k1 < 0.02))
+    checks.append((f"复算 RMS < 0.35 px（{res.rms_px:.4f}）", res.rms_px < 0.35))
+    checks.append((f"独立复算 ΔZ 误差 < 2.0 mm（{dz_err:.3f}）", dz_err < 2.0))
+    checks.append(("每张至少 100 个角点参与",
+                   all(p["corners"] >= 100 for p in res.pnp_verify)))
+
+    # ---- 输入校验：物理前提不成立必须报错，不许硬算 ----
+    small = np.zeros((SUB_H // 2, SUB_W // 2), np.uint8)
+    cases = [
+        ("pairs 为空", lambda: solve_axial_pairs([], square_mm=SUB_L_MM,
+                                                  delta_z_mm=100.0)),
+        ("square_mm <= 0", lambda: solve_axial_pairs([(near, far)], square_mm=0.0,
+                                                     delta_z_mm=100.0)),
+        ("delta_z_mm <= 0", lambda: solve_axial_pairs([(near, far)], square_mm=SUB_L_MM,
+                                                      delta_z_mm=0.0)),
+        ("图像尺寸不一致", lambda: solve_axial_pairs([(near, small)], square_mm=SUB_L_MM,
+                                                     delta_z_mm=100.0)),
+    ]
+    for label, fn in cases:
+        raised, msg = _raises_value_error(fn)
+        print(f"  {label} -> {'按预期报错' if raised else '[不达标] 没报错'}：{msg[:50]}")
+        checks.append((f"输入校验：{label} 抛 ValueError", raised))
+    return checks
+
+
 def main() -> int:
     print("=" * 74)
     print("单目内参标定自测（合成棋盘，不需要相机）")
@@ -448,6 +629,10 @@ def main() -> int:
         results += test_guard_is_live(tmp)
         results += test_fx_gate(tmp)
         results += test_session_guard(tmp)
+
+    # 7 / 8 不落盘、不需要临时目录（合成图在内存里渲染）。
+    results += test_crop_intrinsics_roi()
+    results += test_subgrid_axial()
 
     print()
     ok = 0
