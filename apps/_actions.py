@@ -70,14 +70,19 @@ def _positive(name: str, value) -> list[str]:
 # 双目：标定 / 录制 / 分析（原在 `_gui_stereo.py`，2026-11-01 搬到这里）
 # --------------------------------------------------------------------------- #
 
+
 def setup_env_adopt(python: str) -> list[str]:
     """登记/切换运行解释器；校验与写指针都在 setup_env.py 内完成。"""
     return _argv(_APPS / "setup_env.py", "--adopt", str(python))
 
 
 BOARD_DEFAULTS = {"cols": "8", "rows": "5", "square": "25", "target": "40"}
-_BOARD_FLAGS = (("cols", "--cols"), ("rows", "--rows"),
-                ("square", "--square"), ("target", "--target"))
+_BOARD_FLAGS = (
+    ("cols", "--cols"),
+    ("rows", "--rows"),
+    ("square", "--square"),
+    ("target", "--target"),
+)
 
 
 def board_args(board: dict | None) -> list[str]:
@@ -93,6 +98,8 @@ def board_args(board: dict | None) -> list[str]:
         raw = str((board or {}).get(key) or "").strip()
         out += [flag, raw or BOARD_DEFAULTS[key]]
     return out
+
+
 def chain_dirs(root: Path | None = None) -> dict[str, Path]:
     """链式标定的目录。
 
@@ -106,11 +113,16 @@ def chain_dirs(root: Path | None = None) -> dict[str, Path]:
     天然成对，不需要额外的配对清单。
     """
     base = root if root is not None else CHAIN_ROOT
-    return {"left": base / "left", "right": base / "right",
-            "ref_left": base / "ref_left", "ref_right": base / "ref_right",
-            "board_b": base / "board_b", "pair": base / "pair",
-            "ref_pair_left": base / "ref_pair_left",
-            "ref_pair_right": base / "ref_pair_right"}
+    return {
+        "left": base / "left",
+        "right": base / "right",
+        "ref_left": base / "ref_left",
+        "ref_right": base / "ref_right",
+        "board_b": base / "board_b",
+        "pair": base / "pair",
+        "ref_pair_left": base / "ref_pair_left",
+        "ref_pair_right": base / "ref_pair_right",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -138,7 +150,7 @@ def _new_session_dir(root: Path, kind: str, meta: dict) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     path = root / stamp
     n = 2
-    while path.exists():                       # 同一秒重复点：不覆盖、不混
+    while path.exists():  # 同一秒重复点：不覆盖、不混
         path = root / f"{stamp}-{n}"
         n += 1
     path.mkdir(parents=True)
@@ -157,15 +169,36 @@ def _new_session_dir(root: Path, kind: str, meta: dict) -> Path:
                 "square_mm": float(str(board[sq_key]).strip()),
             }
         except (KeyError, TypeError, ValueError):
-            pass                       # 板参数没填全 -> 不写，标定侧按"没记录"处理
+            pass  # 板参数没填全 -> 不写，标定侧按"没记录"处理
     (path / "session.json").write_text(
-        json.dumps({"schema": SESSION_SCHEMA, "kind": kind,
-                    "session": path.name, "created_at": _now(), **meta},
-                   ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        json.dumps(
+            {
+                "schema": SESSION_SCHEMA,
+                "kind": kind,
+                "session": path.name,
+                "created_at": _now(),
+                **meta,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     (root / CURRENT_SESSION).write_text(
-        json.dumps({"schema": POINTER_SCHEMA, "kind": kind,
-                    "session": path.name, "created_at": _now()},
-                   ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        json.dumps(
+            {
+                "schema": POINTER_SCHEMA,
+                "kind": kind,
+                "session": path.name,
+                "created_at": _now(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     return path
 
 
@@ -183,22 +216,34 @@ def _current_session_dir(root: Path, kind: str) -> Path | None:
         return None
     name = str(raw.get("session") or "")
     if not name or name.startswith(".") or "/" in name or "\\" in name:
-        return None                              # 防指针被写成根层或别的路径
+        return None  # 防指针被写成根层或别的路径
     path = root / name
     return path if path.is_dir() else None
 
 
-def new_chain_session(*, profile: str = "", mode: str = "",
-                      board: dict | None = None, capture: dict | None = None,
-                      root: Path | None = None) -> dict[str, Path]:
+def new_chain_session(
+    *,
+    profile: str = "",
+    mode: str = "",
+    board: dict | None = None,
+    capture: dict | None = None,
+    root: Path | None = None,
+) -> dict[str, Path]:
     """新建一次链式标定会话，返回该会话的 ``chain_dirs()``。
 
     ``root`` 只给自测用（默认 ``CHAIN_ROOT``），让判据能在临时目录里跑，
     不往真实 ``outputs/`` 里留空会话。
     """
-    p = _new_session_dir(root or CHAIN_ROOT, "chain", {
-        "profile": profile or "", "stereo_mode": mode or "",
-        "board": board or {}, "capture": capture or {}})
+    p = _new_session_dir(
+        root or CHAIN_ROOT,
+        "chain",
+        {
+            "profile": profile or "",
+            "stereo_mode": mode or "",
+            "board": board or {},
+            "capture": capture or {},
+        },
+    )
     return chain_dirs(p)
 
 
@@ -208,11 +253,13 @@ def current_chain_dirs(root: Path | None = None) -> dict[str, Path] | None:
     return chain_dirs(p) if p is not None else None
 
 
-def new_mono_session(*, camera: str = "", board: dict | None = None,
-                     root: Path | None = None) -> Path:
+def new_mono_session(
+    *, camera: str = "", board: dict | None = None, root: Path | None = None
+) -> Path:
     """新建一次单目标定会话，返回图片目录（图片直接落在该目录下）。"""
-    return _new_session_dir(root or MONO_ROOT, "mono", {
-        "camera": camera or "", "board": board or {}})
+    return _new_session_dir(
+        root or MONO_ROOT, "mono", {"camera": camera or "", "board": board or {}}
+    )
 
 
 def current_mono_dir(root: Path | None = None) -> Path | None:
@@ -220,19 +267,30 @@ def current_mono_dir(root: Path | None = None) -> Path | None:
     return _current_session_dir(root or MONO_ROOT, "mono")
 
 
-def calibrate_args(method: str, board: dict | None = None,
-                   left: str = "left", right: str = "right",
-                   mode: str = "parallel", *,
-                   stationary: str = "", sharpness: str = "",
-                   relaxed: bool = False, backend: str = "",
-                   dirs: dict | None = None,
-                   out: str = "", baseline: float | str | None = None,
-                   fov_from_profile: str = "", use_fov: bool = True,
-                   force_save: bool = False,
-                   width: str = "", height: str = "", fps: str = "",
-                   pair_camera: str = "left",
-                   rational_model: bool = False,
-                   fix_principal_point: bool = False) -> list[str]:
+def calibrate_args(
+    method: str,
+    board: dict | None = None,
+    left: str = "left",
+    right: str = "right",
+    mode: str = "parallel",
+    *,
+    stationary: str = "",
+    sharpness: str = "",
+    relaxed: bool = False,
+    backend: str = "",
+    dirs: dict | None = None,
+    out: str = "",
+    baseline: float | str | None = None,
+    fov_from_profile: str = "",
+    use_fov: bool = True,
+    force_save: bool = False,
+    width: str = "",
+    height: str = "",
+    fps: str = "",
+    pair_camera: str = "left",
+    rational_model: bool = False,
+    fix_principal_point: bool = False,
+) -> list[str]:
     """双目标定的完整 argv。
 
     三条分支的差别**只在参数**，不在文案：
@@ -288,14 +346,23 @@ def calibrate_args(method: str, board: dict | None = None,
             # 用一张「同框拍到 A、B 两板」的图求 T_AB。**不加 --same-board**，
             # 用 --board-b-dir + --pair-frame + --pair-camera（单板模式才用
             # --ref-left/--ref-right，两者互斥）。
-            cmd += ["--method", "chain",
-                    "--left-dir", str(d["left"]),
-                    "--board-b-dir", str(d["board_b"])] + board_args(board)
+            cmd += [
+                "--method",
+                "chain",
+                "--left-dir",
+                str(d["left"]),
+                "--board-b-dir",
+                str(d["board_b"]),
+            ] + board_args(board)
             # 参考对是**必需**输入（2026-11-09 方案 A）。无条件下传：目录没拍
             # 图时后端会明确报「第 ③ 步没拍」，比静默不传、让人拿着一份错
             # 外参去跑重建强。链两端位姿只能来自同一摆放的这一对。
-            cmd += ["--ref-pair-left", str(d["ref_pair_left"]),
-                    "--ref-pair-right", str(d["ref_pair_right"])]
+            cmd += [
+                "--ref-pair-left",
+                str(d["ref_pair_left"]),
+                "--ref-pair-right",
+                str(d["ref_pair_right"]),
+            ]
             if Path(d["pair"]).exists():
                 # 同框图是哪一路相机拍的（默认 left），后端据此区分 A/B 板。
                 _pair_cam = str(pair_camera or "").strip()
@@ -303,9 +370,15 @@ def calibrate_args(method: str, board: dict | None = None,
                     _pair_cam = "left"
                 cmd += ["--pair-frame", str(d["pair"]), "--pair-camera", _pair_cam]
         else:
-            cmd += ["--method", "chain", "--same-board",
-                    "--left-dir", str(d["left"]),
-                    "--right-dir", str(d["right"])] + board_args(board)
+            cmd += [
+                "--method",
+                "chain",
+                "--same-board",
+                "--left-dir",
+                str(d["left"]),
+                "--right-dir",
+                str(d["right"]),
+            ] + board_args(board)
             # 单板模式（--same-board）的参考段是 **--ref-left / --ref-right**，
             # 不是 --pair-frame（那是「双板」模式 --board-b-dir 才用的参数，
             # calibrate_stereo.py 的 _chain_input_error 明确说单板模式不许给 pair-frame）。
@@ -322,8 +395,12 @@ def calibrate_args(method: str, board: dict | None = None,
             cmd += ["--stereo-mode", "angled"]
         else:
             cmd += ["--stereo-mode", mode]
-        cmd += ["--left", str(left or "").strip() or "left",
-                "--right", str(right or "").strip() or "right"]
+        cmd += [
+            "--left",
+            str(left or "").strip() or "left",
+            "--right",
+            str(right or "").strip() or "right",
+        ]
         # 自由采集档（2026-11-21）：只对**现场开相机**的 joint 分支有效；
         # chain/chain_dual 读的是图片目录，传了也没用。空/非法/<=0 不传
         # （= 后端走自适应 + 默认 fps），绝不把 "abc" 拼进 argparse。
@@ -406,11 +483,16 @@ def _board_args_no_target(board: dict | None) -> list[str]:
     return out
 
 
-def calibrate_axial_args(*, root: str, board: dict | None = None, out: str = "",
-                         assume_parallel: bool = False,
-                         expected_baseline_mm: float | str | None = None,
-                         baseline_tolerance: float = 0.05,
-                         force_save: bool = False) -> list[str]:
+def calibrate_axial_args(
+    *,
+    root: str,
+    board: dict | None = None,
+    out: str = "",
+    assume_parallel: bool = False,
+    expected_baseline_mm: float | str | None = None,
+    baseline_tolerance: float = 0.05,
+    force_save: bool = False,
+) -> list[str]:
     """轴向标定（`apps/calibrate_axial.py`）的 argv。
 
     与 `calibrate_args` 分开：那个函数的三条分支已经很密，轴向入口的目录语义
@@ -430,29 +512,48 @@ def calibrate_axial_args(*, root: str, board: dict | None = None, out: str = "",
     return cmd
 
 
-def calibrate_device90_args(*, left_dir: str, right_dir: str, intrinsics: str,
-                            board: dict | None = None, out: str = "",
-                            rot_axis: str = "y", rot_angle: str | float = "90",
-                            z_a_mm: str | float | None = None,
-                            z_b_mm: str | float | None = None,
-                            expected_baseline_mm: float | str | None = None,
-                            baseline_tolerance: float = 0.05,
-                            force_save: bool = False) -> list[str]:
+def calibrate_device90_args(
+    *,
+    left_dir: str,
+    right_dir: str,
+    intrinsics: str,
+    board: dict | None = None,
+    out: str = "",
+    rot_axis: str = "y",
+    rot_angle: str | float = "90",
+    z_a_mm: str | float | None = None,
+    z_b_mm: str | float | None = None,
+    expected_baseline_mm: float | str | None = None,
+    baseline_tolerance: float = 0.05,
+    force_save: bool = False,
+) -> list[str]:
     """中轴 90° 装置标定（`apps/calibrate_device90.py`）的 argv。
 
     只吃 A/B 两段正对图 + 外部内参；**不带** `--ref-pair-*` / `--pair-frame`
     （这正是该模式省掉的 ③④）。
     """
-    cmd = _argv(ROOT / "apps" / "calibrate_device90.py",
-                "--left-dir", str(left_dir), "--right-dir", str(right_dir),
-                "--intrinsics", str(intrinsics))
+    cmd = _argv(
+        ROOT / "apps" / "calibrate_device90.py",
+        "--left-dir",
+        str(left_dir),
+        "--right-dir",
+        str(right_dir),
+        "--intrinsics",
+        str(intrinsics),
+    )
     cmd += _board_args_no_target(board)
     try:
         ang = float(str(rot_angle).strip()) if str(rot_angle or "").strip() else 90.0
     except ValueError:
         ang = 90.0
-    cmd += ["--rot-axis", str(rot_axis), "--rot-angle", f"{ang:g}",
-            "--baseline-tolerance", f"{float(baseline_tolerance):g}"]
+    cmd += [
+        "--rot-axis",
+        str(rot_axis),
+        "--rot-angle",
+        f"{ang:g}",
+        "--baseline-tolerance",
+        f"{float(baseline_tolerance):g}",
+    ]
     cmd += _positive("--z-a", z_a_mm)
     cmd += _positive("--z-b", z_b_mm)
     cmd += _positive("--expected-baseline-mm", expected_baseline_mm)
@@ -463,11 +564,19 @@ def calibrate_device90_args(*, left_dir: str, right_dir: str, intrinsics: str,
     return cmd
 
 
-def offline_stereo(session: str | Path, *, mode: str = "",
-                   anchor: bool = False, method: str = "", seed_json: str = "",
-                   preset: str = "", min_radius: str = "",
-                   max_radius: str = "", radius_auto: bool = True,
-                   anchor_diameter_mm: str = "") -> list[str]:
+def offline_stereo(
+    session: str | Path,
+    *,
+    mode: str = "",
+    anchor: bool = False,
+    method: str = "",
+    seed_json: str = "",
+    preset: str = "",
+    min_radius: str = "",
+    max_radius: str = "",
+    radius_auto: bool = True,
+    anchor_diameter_mm: str = "",
+) -> list[str]:
     """离线重建（`run_stereo_video.py`）的 argv。
 
     抽成纯函数是为了**能被判据抓到**：界面上的勾选框到命令行之间断链，
@@ -520,11 +629,21 @@ def offline_args(session: str, mode: str, *, anchor: bool = False) -> list[str]:
     return offline_stereo(session, mode=mode, anchor=anchor)
 
 
-def record_args(*, left: str = "left", right: str = "right", duration: str = "10",
-                out: str, mode: str | None = None,
-                label: str = "", container: str = "",
-                width: str = "", height: str = "", fps: str = "",
-                high_speed: bool = False, exposure_us: str = "") -> list[str]:
+def record_args(
+    *,
+    left: str = "left",
+    right: str = "right",
+    duration: str = "10",
+    out: str,
+    mode: str | None = None,
+    label: str = "",
+    container: str = "",
+    width: str = "",
+    height: str = "",
+    fps: str = "",
+    high_speed: bool = False,
+    exposure_us: str = "",
+) -> list[str]:
     """双目录制的 argv。
 
     ``mode`` 现在**会传**（2026-11-04 改，之前是"故意不传"）
@@ -564,12 +683,21 @@ def record_args(*, left: str = "left", right: str = "right", duration: str = "10
     FFmpeg 静默换成有损 h264）。非空就原样传给后端，由 argparse 的 choices
     给出明确报错，不在这一层再抄一份白名单。
     """
-    cmd = [sys.executable, str(ROOT / "apps" / "record_stereo.py"),
-           "--left", str(left or "").strip() or "left",
-           "--right", str(right or "").strip() or "right",
-           "--duration", str(duration or "").strip() or "10",
-           "--out", str(out),
-           "--preview", "--wait-key", "space"]
+    cmd = [
+        sys.executable,
+        str(ROOT / "apps" / "record_stereo.py"),
+        "--left",
+        str(left or "").strip() or "left",
+        "--right",
+        str(right or "").strip() or "right",
+        "--duration",
+        str(duration or "").strip() or "10",
+        "--out",
+        str(out),
+        "--preview",
+        "--wait-key",
+        "space",
+    ]
     # 空白标签不传：`--label ""` 与不传是同一件事，传空串只会让命令行更长
     if str(label or "").strip():
         cmd += ["--label", str(label).strip()]
@@ -594,6 +722,7 @@ def record_args(*, left: str = "left", right: str = "right", duration: str = "10
 # --------------------------------------------------------------------------- #
 # 打开类动作（不起任务、只看/管理）：相机设备、数据管理、3D 查看器
 # --------------------------------------------------------------------------- #
+
 
 def has_seeds(session: str | Path) -> bool:
     """这个会话里有没有**人点过**的球心（`derived/seeds.json`）。
@@ -634,9 +763,15 @@ def cameras(sub: str = "identify") -> list[str]:
     return _argv(_TOOLS / "cameras.py", sub)
 
 
-def camera_modes(*, left: str = "left", right: str = "right",
-                 indices: str = "", modes: str = "", fps: str = "",
-                 backend: str = "msmf") -> list[str]:
+def camera_modes(
+    *,
+    left: str = "left",
+    right: str = "right",
+    indices: str = "",
+    modes: str = "",
+    fps: str = "",
+    backend: str = "msmf",
+) -> list[str]:
     """「使用相机实际模式」：逐档真开、报实际宽高/实测帧率（只读）。
 
     走 `cameras.py modes --json`：最后一行是 JSON，界面从任务日志尾解析。
@@ -644,12 +779,20 @@ def camera_modes(*, left: str = "left", right: str = "right",
     解析 capture_index。空 `--left/--right` 不传（脚本有默认），空
     `--modes/--fps` 也不传（默认梯子 + 按 30 请求并实测）。整场只用一个后端。
     """
-    who = (["--indices", str(indices).strip()] if str(indices or "").strip()
-           else [*_flag("--left", left), *_flag("--right", right)])
+    who = (
+        ["--indices", str(indices).strip()]
+        if str(indices or "").strip()
+        else [*_flag("--left", left), *_flag("--right", right)]
+    )
     return _argv(
-        _TOOLS / "cameras.py", "modes", *who,
-        *_flag("--modes", modes), *_flag("--fps", fps),
-        *_flag("--backend", backend), "--json")
+        _TOOLS / "cameras.py",
+        "modes",
+        *who,
+        *_flag("--modes", modes),
+        *_flag("--fps", fps),
+        *_flag("--backend", backend),
+        "--json",
+    )
 
 
 def camera_probe(index: str) -> list[str]:
@@ -669,17 +812,22 @@ def data_manager() -> list[str]:
     return _argv(_APPS / "data_manager.py")
 
 
-def run_all(session: str | Path, *, stereo_mode: str = "",
-            detector: str = "") -> list[str]:
+def run_all(
+    session: str | Path, *, stereo_mode: str = "", detector: str = ""
+) -> list[str]:
     """会话 → 校验 → 离线三维 → 标准 JSON 导出的**一条命令**（`apps/run_all.py`）。
 
     为什么给 GUI 用这一条而不是把三步各点一次：三步的依赖关系（缺标定跳过、
     缺轨迹跳过、退出码 3 = 全跳过）已经在 `run_all` 里有一套判据，界面再拼
     一遍就会分叉。空串 = 不传，让脚本按会话/注册表自己判断。
     """
-    return _argv(_APPS / "run_all.py", "--session", str(session),
-                 *_flag("--stereo-mode", stereo_mode),
-                 *_flag("--detector", detector))
+    return _argv(
+        _APPS / "run_all.py",
+        "--session",
+        str(session),
+        *_flag("--stereo-mode", stereo_mode),
+        *_flag("--detector", detector),
+    )
 
 
 def view_3d(source: str | Path, video_source: str = "") -> list[str]:
@@ -690,8 +838,9 @@ def view_3d(source: str | Path, video_source: str = "") -> list[str]:
     的查看器现在也能在窗口内切换；这里保留参数是为了让命令行/数据管理
     仍能**直接指定**打开哪一路视频。
     """
-    return _argv(_APPS / "view_3d.py", str(source),
-                 *_flag("--video-source", video_source))
+    return _argv(
+        _APPS / "view_3d.py", str(source), *_flag("--video-source", video_source)
+    )
 
 
 def stereo_realtime_args(
@@ -781,13 +930,15 @@ def _derived_max_skew_ms(max_skew_ms: str, fps: str) -> str:
 # 会话工作台：校验 / 导出
 # --------------------------------------------------------------------------- #
 
+
 def check_dataset(session: str | Path) -> list[str]:
     return _argv(_TOOLS / "check_dataset.py", str(session), "--strict")
 
 
 def export_visualization(session: str | Path, *, plot: bool = True) -> list[str]:
-    return _argv(_APPS / "export_visualization.py", str(session),
-                 *(["--plot"] if plot else []))
+    return _argv(
+        _APPS / "export_visualization.py", str(session), *(["--plot"] if plot else [])
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -798,11 +949,21 @@ CALIBRATE_MONO = _APPS / "calibrate_mono.py"
 CALIBRATE_FOCAL = _TOOLS / "calibrate_focal.py"
 
 
-def calibrate_mono(*, frames_dir: str | Path, cols: str, rows: str,
-                   square: str) -> list[str]:
+def calibrate_mono(
+    *, frames_dir: str | Path, cols: str, rows: str, square: str
+) -> list[str]:
     """单目内参标定（棋盘图 → config/mono_calibration.json）。"""
-    return _argv(CALIBRATE_MONO, "--dir", str(frames_dir),
-                 "--cols", str(cols), "--rows", str(rows), "--square", str(square))
+    return _argv(
+        CALIBRATE_MONO,
+        "--dir",
+        str(frames_dir),
+        "--cols",
+        str(cols),
+        "--rows",
+        str(rows),
+        "--square",
+        str(square),
+    )
 
 
 def calibrate_focal(*, diameter_m: str, extra: list[str] | None = None) -> list[str]:
@@ -811,18 +972,31 @@ def calibrate_focal(*, diameter_m: str, extra: list[str] | None = None) -> list[
     ``diameter_m`` 是**米**，与 ``run_video`` 同一个口径：这个数直接决定解出来的
     fx（``f = 2·r_px·Z/D``），按 mm 传会差 1000 倍。
     """
-    return _argv(CALIBRATE_FOCAL, "--ball-diameter", str(diameter_m),
-                 *(extra or []))
+    return _argv(CALIBRATE_FOCAL, "--ball-diameter", str(diameter_m), *(extra or []))
 
 
 def record_mono(camera: str, duration: str, out: str | Path) -> list[str]:
-    return _argv(_APPS / "record_mono.py", "--camera", str(camera),
-                 "--duration", str(duration), "--out", str(out))
+    return _argv(
+        _APPS / "record_mono.py",
+        "--camera",
+        str(camera),
+        "--duration",
+        str(duration),
+        "--out",
+        str(out),
+    )
 
 
-def run_video(clip: str | Path, *, diameter_m: str, method: str,
-              out: str | Path | None = None, csv: str | Path | None = None,
-              vis_json: str | Path | None = None, preset: str = "") -> list[str]:
+def run_video(
+    clip: str | Path,
+    *,
+    diameter_m: str,
+    method: str,
+    out: str | Path | None = None,
+    csv: str | Path | None = None,
+    vis_json: str | Path | None = None,
+    preset: str = "",
+) -> list[str]:
     """离线单目。
 
     ``diameter_m`` 一律是**米**（界面显示 mm，换算在界面那一层做完再传进来）——
@@ -842,26 +1016,74 @@ def run_video(clip: str | Path, *, diameter_m: str, method: str,
 
 
 def run_realtime(*, diameter_m: str, method: str, preset: str = "") -> list[str]:
-    return _argv(_APPS / "run_realtime.py",
-                 "--ball-diameter", str(diameter_m), "--method", str(method),
-                 *_flag("--preset", preset))
+    return _argv(
+        _APPS / "run_realtime.py",
+        "--ball-diameter",
+        str(diameter_m),
+        "--method",
+        str(method),
+        *_flag("--preset", preset),
+    )
 
 
-def capture_board(*, out: str | Path, cols: str, rows: str, square: str,
-                  target: str, extra: list[str] | None = None) -> list[str]:
-    args = [str(out), "--cols", str(cols), "--rows", str(rows),
-            "--square", str(square), "--target", str(target), "--auto"]
+def capture_board(
+    *,
+    out: str | Path,
+    cols: str,
+    rows: str,
+    square: str,
+    target: str,
+    extra: list[str] | None = None,
+) -> list[str]:
+    """「拍标定板图」的 argv（`apps/tools/capture_board.py`）。
+
+    ## ⚠ 目录必须走 `--out`，**不是位置参数**（2026-12-02 修）
+
+    这里原来写的是 `args = [str(out), "--cols", ...]` —— 把保存目录当成
+    **位置参数**传下去。而 `capture_board.py` 只定义了 `--out`（可选参数），
+    于是 argparse 直接拒绝：
+
+        capture_board.py: error: unrecognized arguments: …\\mono_calib_frames\\…
+
+    任务返回码 2、0.9 秒就结束，界面只显示"拍图失败"。用户的三次尝试
+    （`logs/tasks/2026-12-02/task*_拍单目标定图.log`）全是这一条。
+
+    为什么能活这么久：**没有任何判据覆盖这个函数的 argv**。其他调用
+    （`capture_chain_frames` 等）各自拼参数、各自被测，唯独这个没有 ——
+    见 `tests/selftest_launcher_params.py` 新增的那一节。
+    """
+    args = [
+        "--out", str(out),
+        "--cols", str(cols),
+        "--rows", str(rows),
+        "--square", str(square),
+        "--target", str(target),
+        "--auto",
+    ]
     return _argv(_TOOLS / "capture_board.py", *args, *(extra or []))
 
 
-def capture_chain_frames(*, stage: str, cols: str, rows: str, square: str,
-                         target: str, left: str = "left", right: str = "right",
-                         min_cover: int = 0, relax_after: int = 0,
-                         per_region: int = 0,
-                         width: int = 0, height: int = 0, fps: int = 0,
-                         stationary: str = "", sharpness: str = "",
-                         relaxed: bool = False, stationary_stage: bool = False,
-                         dirs: dict | None = None) -> list[str]:
+def capture_chain_frames(
+    *,
+    stage: str,
+    cols: str,
+    rows: str,
+    square: str,
+    target: str,
+    left: str = "left",
+    right: str = "right",
+    min_cover: int = 0,
+    relax_after: int = 0,
+    per_region: int = 0,
+    width: int = 0,
+    height: int = 0,
+    fps: int = 0,
+    stationary: str = "",
+    sharpness: str = "",
+    relaxed: bool = False,
+    stationary_stage: bool = False,
+    dirs: dict | None = None,
+) -> list[str]:
     """采集链式标定的某一段图（`capture_board.py`），落进 `chain_dirs()` 对应目录。
 
     ``stage`` ∈ {``left``, ``right``, ``ref``, ``dual_b``, ``ref_pair``}：
@@ -915,53 +1137,113 @@ def capture_chain_frames(*, stage: str, cols: str, rows: str, square: str,
         both_cams += ["--camera-right", _r_cam]
     if stage == "ref":
         return _argv(
-            _TOOLS / "capture_board.py", "--both",
-            "--out-left", str(d["ref_left"]),
-            "--out-right", str(d["ref_right"]),
-            "--cols", str(cols), "--rows", str(rows), "--square", str(square),
-            "--target", str(target), "--auto", *both_cams, *cap)
+            _TOOLS / "capture_board.py",
+            "--both",
+            "--out-left",
+            str(d["ref_left"]),
+            "--out-right",
+            str(d["ref_right"]),
+            "--cols",
+            str(cols),
+            "--rows",
+            str(rows),
+            "--square",
+            str(square),
+            "--target",
+            str(target),
+            "--auto",
+            *both_cams,
+            *cap,
+        )
     if stage == "ref_pair":
         # 双板参考对：两路同时各一张、板绝对不动。--stage ref 让 HUD 显示
         # 「板有没有动」；target 由调用方给（GUI 第 ③ 步现在 3 对），
         # 取景窗存够就自己关 —— 这里**不许写死**张数（2026-11-11 修：
         # 曾硬编码 "--target 1"，界面说 3 对、实际只拍 1 对）。
         return _argv(
-            _TOOLS / "capture_board.py", "--both",
-            "--out-left", str(d["ref_pair_left"]),
-            "--out-right", str(d["ref_pair_right"]),
-            "--cols", str(cols), "--rows", str(rows), "--square", str(square),
-            "--target", str(target), "--auto", "--stage", "ref", *both_cams, *cap)
+            _TOOLS / "capture_board.py",
+            "--both",
+            "--out-left",
+            str(d["ref_pair_left"]),
+            "--out-right",
+            str(d["ref_pair_right"]),
+            "--cols",
+            str(cols),
+            "--rows",
+            str(rows),
+            "--square",
+            str(square),
+            "--target",
+            str(target),
+            "--auto",
+            "--stage",
+            "ref",
+            *both_cams,
+            *cap,
+        )
     if stage == "dual_b":
         # 双板模式：右相机拍 B 板，落 board_b 目录。
         return _argv(
-            _TOOLS / "capture_board.py", "--out", str(d["board_b"]),
-            "--side", "right",
-            "--camera", _r_cam or "right",
-            "--cols", str(cols), "--rows", str(rows), "--square", str(square),
-            "--target", str(target), "--auto",
+            _TOOLS / "capture_board.py",
+            "--out",
+            str(d["board_b"]),
+            "--side",
+            "right",
+            "--camera",
+            _r_cam or "right",
+            "--cols",
+            str(cols),
+            "--rows",
+            str(rows),
+            "--square",
+            str(square),
+            "--target",
+            str(target),
+            "--auto",
             *(["--min-cover", str(min_cover)] if min_cover > 0 else []),
             *(["--relax-after", str(relax_after)] if relax_after > 0 else []),
             *(["--per-region", str(per_region)] if per_region > 0 else []),
             *(["--stage", "ref"] if stationary_stage else []),
-            *cap)
+            *cap,
+        )
     side = "left" if stage == "left" else "right"
     out = d["left"] if stage == "left" else d["right"]
     return _argv(
-        _TOOLS / "capture_board.py", "--out", str(out), "--side", side,
-        "--camera", (_l_cam if stage == "left" else _r_cam) or side,
-        "--cols", str(cols), "--rows", str(rows), "--square", str(square),
-        "--target", str(target), "--auto",
+        _TOOLS / "capture_board.py",
+        "--out",
+        str(out),
+        "--side",
+        side,
+        "--camera",
+        (_l_cam if stage == "left" else _r_cam) or side,
+        "--cols",
+        str(cols),
+        "--rows",
+        str(rows),
+        "--square",
+        str(square),
+        "--target",
+        str(target),
+        "--auto",
         *(["--min-cover", str(min_cover)] if min_cover > 0 else []),
         *(["--relax-after", str(relax_after)] if relax_after > 0 else []),
         *(["--per-region", str(per_region)] if per_region > 0 else []),
         *(["--stage", "ref"] if stationary_stage else []),
-        *cap)
+        *cap,
+    )
 
 
-def capture_pair_frame(*, cols: str, rows: str, square: str,
-                       camera: str = "left",
-                       width: int = 0, height: int = 0, fps: int = 0,
-                       dirs: dict | None = None) -> list[str]:
+def capture_pair_frame(
+    *,
+    cols: str,
+    rows: str,
+    square: str,
+    camera: str = "left",
+    width: int = 0,
+    height: int = 0,
+    fps: int = 0,
+    dirs: dict | None = None,
+) -> list[str]:
     """拍双板链式的**同框图**（pair）：单相机、不做单板检测、按空格存。
 
     双板模式求 T_AB 需要一张"两块板同时入画"的图，`capture_board.py` 的单板
@@ -978,19 +1260,36 @@ def capture_pair_frame(*, cols: str, rows: str, square: str,
     if fps > 0:
         cap += ["--fps", str(fps)]
     return _argv(
-        _TOOLS / "capture_board.py", "--out", str(d["pair"]),
-        "--camera", str(camera or "left").strip() or "left",
-        "--cols", str(cols), "--rows", str(rows), "--square", str(square),
+        _TOOLS / "capture_board.py",
+        "--out",
+        str(d["pair"]),
+        "--camera",
+        str(camera or "left").strip() or "left",
+        "--cols",
+        str(cols),
+        "--rows",
+        str(rows),
+        "--square",
+        str(square),
         # 5 张同框图（2026-11-05 用户：单张有风险；2026-11-11 用户明确 ④ 保持 5 张
         # —— 改成 3 张的是 ③ 参考对，不是这里）。T_AB 只用其中一张，
         # 但多拍几张能在"哪张两板都检全"上留选择余地，也防单张糊掉。
-        "--target", "5", "--pair", *cap)
+        "--target",
+        "5",
+        "--pair",
+        *cap,
+    )
 
 
-def check_chain_inputs(*, cols: str, rows: str, square: str,
-                       dirs: dict | None = None,
-                       mode: str = "single",
-                       pair_camera: str = "left") -> list[str]:
+def check_chain_inputs(
+    *,
+    cols: str,
+    rows: str,
+    square: str,
+    dirs: dict | None = None,
+    mode: str = "single",
+    pair_camera: str = "left",
+) -> list[str]:
     """链式标定输入自检（`check_chain_inputs.py`），拍完先跑这个。
 
     ``mode`` 决定查哪几段（与 `calibrate_args` / `calibrate_device90` 一一对应）：
@@ -1004,15 +1303,31 @@ def check_chain_inputs(*, cols: str, rows: str, square: str,
     if m == "dual" and str(pair_camera or "").strip() == "right":
         extra += ["--pair-camera", "right"]
     return _argv(
-        _TOOLS / "check_chain_inputs.py", "--root", str(Path(d["left"]).parent),
-        "--cols", str(cols), "--rows", str(rows), "--square", str(square),
-        "--mode", m, *extra)
+        _TOOLS / "check_chain_inputs.py",
+        "--root",
+        str(Path(d["left"]).parent),
+        "--cols",
+        str(cols),
+        "--rows",
+        str(rows),
+        "--square",
+        str(square),
+        "--mode",
+        m,
+        *extra,
+    )
 
-def check_setup_args(*, left: str = "left", right: str = "right",
-                     board: dict | None = None,
-                     stereo_mode: str = "",
-                     width: str = "", height: str = "",
-                     fps: str = "") -> list[str]:
+
+def check_setup_args(
+    *,
+    left: str = "left",
+    right: str = "right",
+    board: dict | None = None,
+    stereo_mode: str = "",
+    width: str = "",
+    height: str = "",
+    fps: str = "",
+) -> list[str]:
     """「检查装置」的 argv（2026-10-31 修，缺陷 #4）。
 
     为什么必须带参数：``check_stereo_setup.py`` 的两路画面来自
@@ -1023,9 +1338,14 @@ def check_setup_args(*, left: str = "left", right: str = "right",
     相机取值可以是角色名（``left``/``right``，查 ``config/cameras.json``）
     或索引，与 ``calibrate_stereo`` 同一套解析 —— 界面里那两个框就原样下传。
     """
-    cmd = [sys.executable, str(ROOT / "apps" / "tools" / "check_stereo_setup.py"),
-           "--left", str(left or "").strip() or "left",
-           "--right", str(right or "").strip() or "right"]
+    cmd = [
+        sys.executable,
+        str(ROOT / "apps" / "tools" / "check_stereo_setup.py"),
+        "--left",
+        str(left or "").strip() or "left",
+        "--right",
+        str(right or "").strip() or "right",
+    ]
     b = board or {}
     # 棋盘参数只下传用户真填了的：留空 = 脚本默认 8×5 / 25mm（同 `board_args` 的口径）
     for key, flag in (("cols", "--cols"), ("rows", "--rows"), ("square", "--square")):
@@ -1059,8 +1379,10 @@ def verify_stereo(
     """双目标定复检（`apps/verify_stereo.py`）的 argv。"""
     cmd = _argv(
         _APPS / "verify_stereo.py",
-        "--left", str(left or "").strip() or "left",
-        "--right", str(right or "").strip() or "right",
+        "--left",
+        str(left or "").strip() or "left",
+        "--right",
+        str(right or "").strip() or "right",
     )
     cmd += _flag("--calib", calib)
     cmd += _positive("--cols", cols)
@@ -1084,10 +1406,12 @@ def cameras_autobind(
 ) -> list[str]:
     """``apps/tools/cameras.py autobind --json`` —— 自动绑定并实测写入 ``capture_index``。"""
     return _argv(
-        _TOOLS / "cameras.py", "autobind",
+        _TOOLS / "cameras.py",
+        "autobind",
         *_flag("--left-serial", left_serial),
         *_flag("--right-serial", right_serial),
-        "--max-index", str(max(0, int(max_index))),
+        "--max-index",
+        str(max(0, int(max_index))),
         "--json",
     )
 
@@ -1108,13 +1432,19 @@ def capture_world_floor_image(
         cap += ["--width", str(int(width)), "--height", str(int(height))]
     return _argv(
         _TOOLS / "capture_board.py",
-        "--out", str(out_dir),
-        "--side", "left",
-        "--camera", str(camera or "").strip() or "left",
+        "--out",
+        str(out_dir),
+        "--side",
+        "left",
+        "--camera",
+        str(camera or "").strip() or "left",
         *_positive("--cols", cols),
         *_positive("--rows", rows),
         *_positive("--square", square),
-        "--target", "1", "--auto", *cap,
+        "--target",
+        "1",
+        "--auto",
+        *cap,
     )
 
 
@@ -1128,21 +1458,33 @@ def capture_world_floor_image(
 # 六条：生成标定板 / 点选取色 / 设世界坐标系 / 导出标定参数 /
 #       导出训练数据集 / 训练球检测器。
 
-def make_board(*, cols: str = "", rows: str = "", square: str = "",
-               page: str = "", out: str | Path = "") -> list[str]:
+
+def make_board(
+    *,
+    cols: str = "",
+    rows: str = "",
+    square: str = "",
+    page: str = "",
+    out: str | Path = "",
+) -> list[str]:
     """生成可打印的棋盘标定板（PDF + PNG，`assets/boards/`）。
 
     留空一律落到脚本默认（8×5 / 25 mm / a4-landscape）—— 界面不替用户猜，
     但也不拦他什么都不填。
     """
-    return _argv(_TOOLS / "make_calibration_board.py",
-                 *_flag("--cols", cols), *_flag("--rows", rows),
-                 *_flag("--square", square), *_flag("--page", page),
-                 *_flag("--out", out))
+    return _argv(
+        _TOOLS / "make_calibration_board.py",
+        *_flag("--cols", cols),
+        *_flag("--rows", rows),
+        *_flag("--square", square),
+        *_flag("--page", page),
+        *_flag("--out", out),
+    )
 
 
-def calibrate_color(*, image: str | Path = "", camera: str = "",
-                    save: str | Path = "") -> list[str]:
+def calibrate_color(
+    *, image: str | Path = "", camera: str = "", save: str | Path = ""
+) -> list[str]:
     """点选取色：开一个带 HSV 滑块的 cv2 窗口，人拖着调。
 
     ``image`` 与 ``camera`` 二选一；两个都没给时返回 ``--camera 0`` 让脚本
@@ -1153,10 +1495,18 @@ def calibrate_color(*, image: str | Path = "", camera: str = "",
     return _argv(_TOOLS / "calibrate_color.py", *src, *_flag("--save", save))
 
 
-def set_world_frame(*, image: str | Path, cols: str = "", rows: str = "",
-                    square: str = "", note: str = "", out: str | Path = "",
-                    ground_axis: str = "", rig: str | Path = "",
-                    dry_run: bool = False) -> list[str]:
+def set_world_frame(
+    *,
+    image: str | Path,
+    cols: str = "",
+    rows: str = "",
+    square: str = "",
+    note: str = "",
+    out: str | Path = "",
+    ground_axis: str = "",
+    rig: str | Path = "",
+    dry_run: bool = False,
+) -> list[str]:
     """用一张「棋盘平放在地面上」的左相机图求 ``T_world_cam``。
 
     ``image`` 是**必填**（脚本的 ``--image`` 也是 required）—— 调用方必须先
@@ -1169,27 +1519,44 @@ def set_world_frame(*, image: str | Path, cols: str = "", rows: str = "",
     结果世界系的 Z 朝上/朝下只能靠改配置文件 —— 而符号写错的矩阵
     "看起来完全正常"。
     """
-    return _argv(_TOOLS / "set_world_frame.py", "--image", str(image),
-                 *_flag("--board-cols", cols), *_flag("--board-rows", rows),
-                 *_flag("--board-square", square), *_flag("--note", note),
-                 *_flag("--ground-axis", ground_axis), *_flag("--rig", rig),
-                 *_flag("--out", out), *(["--dry-run"] if dry_run else []))
+    return _argv(
+        _TOOLS / "set_world_frame.py",
+        "--image",
+        str(image),
+        *_flag("--board-cols", cols),
+        *_flag("--board-rows", rows),
+        *_flag("--board-square", square),
+        *_flag("--note", note),
+        *_flag("--ground-axis", ground_axis),
+        *_flag("--rig", rig),
+        *_flag("--out", out),
+        *(["--dry-run"] if dry_run else []),
+    )
 
 
-def export_calibration(*, calib: str | Path = "", out: str | Path = "",
-                       formats: str = "") -> list[str]:
+def export_calibration(
+    *, calib: str | Path = "", out: str | Path = "", formats: str = ""
+) -> list[str]:
     """把双目标定导成 JSON / YAML / TOML（分相机 + 双目整体）。
 
     只读文件、不碰相机，所以什么时候导都安全；换台机器复现实验时靠它。
     """
-    return _argv(_TOOLS / "export_calibration.py",
-                 *_flag("--calib", calib), *_flag("--out", out),
-                 *_flag("--formats", formats))
+    return _argv(
+        _TOOLS / "export_calibration.py",
+        *_flag("--calib", calib),
+        *_flag("--out", out),
+        *_flag("--formats", formats),
+    )
 
 
-def export_ball_dataset(*, out: str | Path = "", session: str | Path = "",
-                        all_sessions: bool = True,
-                        val_sessions: str = "", dry_run: bool = False) -> list[str]:
+def export_ball_dataset(
+    *,
+    out: str | Path = "",
+    session: str | Path = "",
+    all_sessions: bool = True,
+    val_sessions: str = "",
+    dry_run: bool = False,
+) -> list[str]:
     """把「点选 → 跟踪」出来的轨迹导成 YOLO 单类检测数据集。
 
     这是「以后不用手动点球心」那条路的第一步：标注是跟踪结果的副产品，
@@ -1202,24 +1569,38 @@ def export_ball_dataset(*, out: str | Path = "", session: str | Path = "",
         src = ["--all"]
     else:
         src = []
-    return _argv(_TOOLS / "export_ball_dataset.py",
-                 *_flag("--out", out), *src,
-                 *_flag("--val-sessions", val_sessions),
-                 *(["--dry-run"] if dry_run else []))
+    return _argv(
+        _TOOLS / "export_ball_dataset.py",
+        *_flag("--out", out),
+        *src,
+        *_flag("--val-sessions", val_sessions),
+        *(["--dry-run"] if dry_run else []),
+    )
 
 
-def train_ball_detector(*, data: str | Path = "", epochs: str = "",
-                        imgsz: str = "", batch: str = "", device: str = "",
-                        out: str | Path = "") -> list[str]:
+def train_ball_detector(
+    *,
+    data: str | Path = "",
+    epochs: str = "",
+    imgsz: str = "",
+    batch: str = "",
+    device: str = "",
+    out: str | Path = "",
+) -> list[str]:
     """用导出的数据集自举训练一个 YOLO11 单类球检测器。
 
     L3 参数（``epochs``/``imgsz``/``batch``/``device``）留空就用脚本默认，
     **不在这里重复写默认值**：写一遍就多一处漂移（本模块约定第 2 条）。
     """
-    return _argv(_TOOLS / "train_ball_detector.py",
-                 *_flag("--data", data), *_flag("--epochs", epochs),
-                 *_flag("--imgsz", imgsz), *_flag("--batch", batch),
-                 *_flag("--device", device), *_flag("--out", out))
+    return _argv(
+        _TOOLS / "train_ball_detector.py",
+        *_flag("--data", data),
+        *_flag("--epochs", epochs),
+        *_flag("--imgsz", imgsz),
+        *_flag("--batch", batch),
+        *_flag("--device", device),
+        *_flag("--out", out),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1231,9 +1612,13 @@ def train_ball_detector(*, data: str | Path = "", epochs: str = "",
 # 的动作：**不新建会话、指针与其它段的图原样保留**，重拍完只需重新跑一次
 # 自检与标定（标定本来就全量读五段），不需要重拍其它段。
 # --------------------------------------------------------------------------- #
-def reshoot_chain_stage(dirs: dict[str, Path], keys: tuple[str, ...], *,
-                        label: str = "chain-stage",
-                        dry_run: bool = False) -> dict:
+def reshoot_chain_stage(
+    dirs: dict[str, Path],
+    keys: tuple[str, ...],
+    *,
+    label: str = "chain-stage",
+    dry_run: bool = False,
+) -> dict:
     """只重拍链式标定的某一步：把该步目录**先移到回收站**，再重建为空目录。
 
     ``dirs`` 来自 ``current_chain_dirs()``（或自测里的临时会话）；``keys`` 是这
@@ -1285,15 +1670,20 @@ def reshoot_chain_stage(dirs: dict[str, Path], keys: tuple[str, ...], *,
     targets = [str(dirs[k]) for k in key_list]
     # ``allow_nested=True`` 才能接受 ``<会话>/<段>`` 这两层；去掉它计划构造
     # 会直接抛 ValueError（判据里专门钉住这一点）。
-    plan = plan_cleanup(sessions_root, targets, mode="session",
-                        allow_nested=True)
-    moved = [str(i.source.relative_to(sessions_root)).replace("\\", "/")
-             for i in plan.items]
+    plan = plan_cleanup(sessions_root, targets, mode="session", allow_nested=True)
+    moved = [
+        str(i.source.relative_to(sessions_root)).replace("\\", "/") for i in plan.items
+    ]
     n_files = plan.total_files
     recreated = [str(dirs[k]) for k in key_list]
     if dry_run:
-        return {"batch": None, "moved": moved, "n_files": n_files,
-                "recreated": recreated, "dry_run": True}
+        return {
+            "batch": None,
+            "moved": moved,
+            "n_files": n_files,
+            "recreated": recreated,
+            "dry_run": True,
+        }
 
     batch = None
     if plan.items:
@@ -1301,8 +1691,13 @@ def reshoot_chain_stage(dirs: dict[str, Path], keys: tuple[str, ...], *,
         batch = move_to_trash(sessions_root, plan, label=label)
     for k in key_list:
         Path(dirs[k]).mkdir(parents=True, exist_ok=True)
-    return {"batch": batch, "moved": moved, "n_files": n_files,
-            "recreated": recreated, "dry_run": False}
+    return {
+        "batch": batch,
+        "moved": moved,
+        "n_files": n_files,
+        "recreated": recreated,
+        "dry_run": False,
+    }
 
 
 def restore_chain_stage(batch: str | Path | None) -> dict:
@@ -1348,7 +1743,7 @@ def restore_chain_stage(batch: str | Path | None) -> dict:
         raise ValueError(f"批次不在 {troot} 内，拒绝恢复：{b}")
 
     # ---- 完整预检：只读，不动任何文件（整批拒绝也在这一步，无需中途回滚）----
-    plan = []                       # (src_r, dst_r, need_rmdir, raw)
+    plan = []  # (src_r, dst_r, need_rmdir, raw)
     skipped: list[str] = []
     blocked: list[str] = []
     for item in man.get("items") or []:
@@ -1361,16 +1756,22 @@ def restore_chain_stage(batch: str | Path | None) -> dict:
         src = b / "sessions" / raw
         dst = root / raw
         src_r, dst_r = src.resolve(), dst.resolve()
-        bad = (rel.is_absolute() or ".." in rel.parts
-               or raw.startswith(("/", "\\"))
-               or (len(raw) > 1 and raw[1] == ":")
-               or src.is_symlink() or dst.is_symlink()
-               or src_r == b or not src_r.is_relative_to(b)
-               or dst_r == root or not dst_r.is_relative_to(root))
+        bad = (
+            rel.is_absolute()
+            or ".." in rel.parts
+            or raw.startswith(("/", "\\"))
+            or (len(raw) > 1 and raw[1] == ":")
+            or src.is_symlink()
+            or dst.is_symlink()
+            or src_r == b
+            or not src_r.is_relative_to(b)
+            or dst_r == root
+            or not dst_r.is_relative_to(root)
+        )
         if bad:
             raise ValueError(f"manifest 路径越界（.. / 绝对路径 / 符号链接）：{raw!r}")
         if not src_r.is_dir():
-            skipped.append(raw)     # 源已不在（例如被清掉），跳过但不阻塞
+            skipped.append(raw)  # 源已不在（例如被清掉），跳过但不阻塞
             continue
         need_rmdir = False
         if dst_r.exists():
@@ -1379,15 +1780,21 @@ def restore_chain_stage(batch: str | Path | None) -> dict:
             if any(dst_r.iterdir()):
                 blocked.append(raw)  # 用户已拍新图 → 整批拒绝，绝不覆盖
             else:
-                need_rmdir = True    # 正是 reshoot_chain_stage 重建的空目录
+                need_rmdir = True  # 正是 reshoot_chain_stage 重建的空目录
         plan.append((src_r, dst_r, need_rmdir, raw))
 
     if blocked:
-        return {"restored": 0, "skipped": blocked,
-                "reason": ("该步已有新图（" + "、".join(blocked)
-                           + " 非空），恢复会覆盖，整批拒绝；旧图仍在批次 "
-                           + str(b)),
-                "batch": b}
+        return {
+            "restored": 0,
+            "skipped": blocked,
+            "reason": (
+                "该步已有新图（"
+                + "、".join(blocked)
+                + " 非空），恢复会覆盖，整批拒绝；旧图仍在批次 "
+                + str(b)
+            ),
+            "batch": b,
+        }
 
     # ---- 动手：已完整预检；中途失败则把已恢复的目录搬回批次 ----
     done = []
@@ -1408,13 +1815,18 @@ def restore_chain_stage(batch: str | Path | None) -> dict:
         raise
     # 全部成功：批次已空，清掉（照 _cleanup.restore_batch 的收尾）
     shutil.rmtree(b, ignore_errors=True)
-    return {"restored": len(done), "skipped": skipped, "reason": "",
-            "batch": b}
+    return {"restored": len(done), "skipped": skipped, "reason": "", "batch": b}
 
 
 _CHAIN_COUNT_KEYS = (
-    "left", "right", "ref_left", "ref_right",
-    "board_b", "ref_pair_left", "ref_pair_right", "pair",
+    "left",
+    "right",
+    "ref_left",
+    "ref_right",
+    "board_b",
+    "ref_pair_left",
+    "ref_pair_right",
+    "pair",
 )
 
 
@@ -1437,24 +1849,33 @@ def list_chain_sessions(root: Path | None = None) -> list[dict]:
             except (OSError, ValueError):
                 meta = {}
         counts = {
-            k: (sum(1 for f in (p / k).iterdir()
+            k: (
+                sum(
+                    1
+                    for f in (p / k).iterdir()
                     if f.is_file()
-                    and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp"))
-                if (p / k).is_dir() else 0)
+                    and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp")
+                )
+                if (p / k).is_dir()
+                else 0
+            )
             for k in _CHAIN_COUNT_KEYS
         }
-        out.append({
-            "name": p.name,
-            "path": p,
-            "meta": meta,
-            "counts": counts,
-            "total": sum(counts.values()),
-        })
+        out.append(
+            {
+                "name": p.name,
+                "path": p,
+                "meta": meta,
+                "counts": counts,
+                "total": sum(counts.values()),
+            }
+        )
     return out
 
 
 def set_current_chain_session(
-    session_name: str, root: Path | None = None,
+    session_name: str,
+    root: Path | None = None,
 ) -> dict[str, Path]:
     """把 ``_current.json`` 切换到指定会话，返回该会话的 ``chain_dirs()``。"""
     base = Path(root) if root is not None else CHAIN_ROOT
@@ -1467,9 +1888,16 @@ def set_current_chain_session(
     base.mkdir(parents=True, exist_ok=True)
     (base / CURRENT_SESSION).write_text(
         json.dumps(
-            {"schema": POINTER_SCHEMA, "kind": "chain",
-             "session": name, "created_at": _now()},
-            ensure_ascii=False, indent=2) + "\n",
+            {
+                "schema": POINTER_SCHEMA,
+                "kind": "chain",
+                "session": name,
+                "created_at": _now(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
     return chain_dirs(target)
@@ -1485,7 +1913,9 @@ def list_chain_trash_batches(
     from apps._cleanup import trash_root as _trash_root
 
     sroot = (Path(sessions_root) if sessions_root is not None else CHAIN_ROOT).resolve()
-    troot = (Path(trash_root) if trash_root is not None else _trash_root(sroot)).resolve()
+    troot = (
+        Path(trash_root) if trash_root is not None else _trash_root(sroot)
+    ).resolve()
     if not troot.is_dir():
         return []
     out: list[dict] = []
@@ -1515,13 +1945,15 @@ def list_chain_trash_batches(
                 continue
         sess = paths[0].split("/", 1)[0] if paths and "/" in paths[0] else ""
         stages = [p.split("/", 1)[1] if "/" in p else p for p in paths]
-        out.append({
-            "batch": b,
-            "name": b.name,
-            "created": str(man.get("created") or ""),
-            "session": sess,
-            "stages": stages,
-            "files": sum(int(it.get("files") or 0) for it in items),
-            "bytes": sum(int(it.get("bytes") or 0) for it in items),
-        })
+        out.append(
+            {
+                "batch": b,
+                "name": b.name,
+                "created": str(man.get("created") or ""),
+                "session": sess,
+                "stages": stages,
+                "files": sum(int(it.get("files") or 0) for it in items),
+                "bytes": sum(int(it.get("bytes") or 0) for it in items),
+            }
+        )
     return out

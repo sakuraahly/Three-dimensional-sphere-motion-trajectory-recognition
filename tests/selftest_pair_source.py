@@ -479,6 +479,12 @@ def test_from_args(base: Path) -> bool:
 
     _pair_source.resolve_camera_arg = _fake_resolve
     _pair_source.PairSource = _StubPairSource
+    # 本判据测的是「角色名 + --backend 的守卫」，与**本机绑了哪些 gentl 相机无关**。
+    # 不打桩就会依赖 config/cameras.json：用户把 left 绑成 Hikrobot 之后，
+    # "OpenCV 与 GenTL 不能混用"的检查会先抛错，此时 msg 里既没有「不能一起用」
+    # 也没有「PnP」→ 判据变红，而它想验的守卫一次都没跑到（2026-12-02 实际发生）。
+    _real_spec_of_role = _pair_source._spec_of_role
+    _pair_source._spec_of_role = lambda _raw: None
     try:
         try:
             from_args(ns(left="left", right="right", backend="dshow"))
@@ -496,6 +502,7 @@ def test_from_args(base: Path) -> bool:
     finally:
         _pair_source.resolve_camera_arg = real_resolve
         _pair_source.PairSource = real_pair_source
+        _pair_source._spec_of_role = _real_spec_of_role
 
     # 两条"非空转"判据，分工不同：
     #   ① 角色解析被调用了 left/right **各一次**（顺序不算契约，用 Counter 抹掉）；

@@ -301,14 +301,34 @@ def _mvs_xml_path(serial: str) -> str:
     if ret != 0:
         raise HarvesterError(f"MVS SDK 枚举失败：0x{ret & 0xffffffff:08x}")
     selected = None
+    seen: list[str] = []
     for i in range(lst.nDeviceNum):
         info = ctypes.cast(lst.pDeviceInfo[i],
                            ctypes.POINTER(MV_CC_DEVICE_INFO)).contents
-        if text(info.SpecialInfo.stUsb3VInfo.chSerialNumber) == serial:
+        serial_i = text(info.SpecialInfo.stUsb3VInfo.chSerialNumber)
+        if serial_i:
+            seen.append(serial_i)
+        if serial_i == serial:
             selected = info
             break
     if selected is None:
-        raise HarvesterError(f"MVS SDK 也找不到 serial={serial}")
+        # 把**当前枚举到的 serial** 一并说出来（2026-12-02）：只说"找不到
+        # serial=DB0448677"分不清三种情况 —— 相机没插 / 插的是另一台 /
+        # serial 抄错了。用户看到"0 台"就知道该去查线，看到"有别的号"
+        # 就知道该重新绑定。这是照着 `logs/tasks/` 里那条只剩第一行的
+        # 报错改的：它让人无从下手。
+        if seen:
+            listing = "、".join(seen)
+            hint = (f"当前枚举到 {len(seen)} 台：{listing}\n"
+                    f"  如果那不是你要的那台，去「相机设备」重新按 serial 绑定；"
+                    f"如果两台都插着，确认设备档案里的 serial 抄的是对的")
+        else:
+            hint = ("当前一台 GenTL 设备都没枚举到 ——\n"
+                    "  ① 相机 USB 线是否插好、指示灯是否亮（USB3 口优先，别用延长线）；\n"
+                    "  ② 是否被别的程序占着（MVS 客户端 / 上一次没退干净的进程）；\n"
+                    "  ③ 拔插一次再试（部分机型枚举不到时只能物理重插）")
+        raise HarvesterError(
+            f"MVS SDK 也找不到 serial={serial}\n  {hint}")
     cam = MvCamera()
     try:
         ret = cam.MV_CC_CreateHandle(selected)

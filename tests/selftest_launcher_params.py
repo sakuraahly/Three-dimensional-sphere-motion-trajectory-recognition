@@ -2445,6 +2445,125 @@ def _main_impl() -> int:
         [s[0] for s in mod.CHAIN_STAGES] == ["left", "right", "ref"]
         and "ref_right" not in [s[0] for s in mod.CHAIN_STAGES]))
 
+    # ===== 单目「拍标定板图」的 argv：必须能被 capture_board.py **真解析** =====
+    #
+    # 2026-12-02 用户报"拍标定图失败"，日志里是：
+    #   capture_board.py: error: unrecognized arguments: …\mono_calib_frames\…
+    # 根因：`_actions.capture_board()` 把保存目录当**位置参数**传，而脚本只认
+    # `--out`（可选参数）。任务 0.9 秒返回 2，界面只说"拍图失败"。
+    #
+    # 为什么能活这么久：这个函数**没有任何判据**。链式采集（`chain_capture_cmd`）
+    # 有判据、也一直是对的 —— 覆盖漏了一个入口，那个入口就静默坏了。
+    #
+    # 判法：拿 argv 交给 `capture_board._build_parser()` **真解析一次**，
+    # 而不是比对字符串。这样以后任何参数名/参数个数写错都会红，
+    # 不需要有人先想到"要测哪一个"。
+    try:
+        import importlib.util as _ilu
+
+        from apps import _actions as _act_for_capture  # noqa: PLC0415
+
+        _cb_spec = _ilu.spec_from_file_location(
+            "_sm_capture_board_probe", ROOT / "apps" / "tools" / "capture_board.py")
+        assert _cb_spec is not None and _cb_spec.loader is not None
+        _cb = _ilu.module_from_spec(_cb_spec)
+        _cb_spec.loader.exec_module(_cb)          # type: ignore[union-attr]
+
+        _out_dir = Path(str(tmp)) / "mono_calib_frames" / "20261202-000000"
+        _argv = _act_for_capture.capture_board(
+            out=_out_dir, cols="37", rows="30", square="15", target="15",
+            extra=["--camera", "main"])
+        # 去掉解释器与脚本，只留参数
+        _cli = _argv[1:]
+        _parsed = _cb._build_parser().parse_args(_cli[1:])
+        checks_chain += [
+            ("单目拍图 argv 能被 capture_board 的 argparse 解析（不是位置参数）",
+             True),
+            ("--out 指向传入的目录（不是被当成位置参数）",
+             Path(str(_parsed.out)).name == _out_dir.name),
+            ("板规格原样到达（37×30 / 15 mm，用户那块板）",
+             (_parsed.cols, _parsed.rows, _parsed.square) == (37, 30, 15.0)),
+            ("--camera 原样到达（角色名不转索引，gentl 才能走 serial）",
+             _parsed.camera == "main"),
+            ("--auto 仍然在（拍图要靠它自动存）", _parsed.auto is True),
+        ]
+    except SystemExit as exc:                     # argparse 报错会 SystemExit
+        checks_chain.append((
+            f"单目拍图 argv 能被 capture_board 的 argparse 解析（argparse 拒绝："
+            f"exit={exc.code}）", False))
+        checks_chain += [
+            ("--out 指向传入的目录（不是被当成位置参数）", False),
+            ("板规格原样到达（37×30 / 15 mm，用户那块板）", False),
+            ("--camera 原样到达（角色名不转索引，gentl 才能走 serial）", False),
+            ("--auto 仍然在（拍图要靠它自动存）", False),
+        ]
+    except Exception as exc:                      # noqa: BLE001
+        checks_chain.append((f"单目拍图 argv 可跑（{type(exc).__name__}: {exc}）",
+                             False))
+
+    # ===== "代码更新过但进程还在跑旧的" 必须被说出来 =====
+    #
+    # 2026-12-02：用户第五次报"还是没修好"，真实原因不是代码没改，而是
+    # GUI 在 16:32 启动、修复在 16:37 写进磁盘、他 16:43 点按钮 ——
+    # Python 不重载已 import 的模块，跑的仍是旧的，而界面一句话都不说。
+    #
+    # 判据分两层：`_stale` 自己判得准，以及界面**真的调了**它
+    # （只做前者等于"有个没人用的工具"）。
+    try:
+        from apps import _stale  # noqa: PLC0415
+
+        _watched_missing = [r for r in _stale.WATCHED if not (ROOT / r).is_file()]
+        checks_chain.append((
+            "监视表里的文件都真实存在（路径写错=永远检测不到）"
+            + (f"：缺 {'、'.join(_watched_missing)}" if _watched_missing else ""),
+            not _watched_missing))
+
+        # 基线：**空的监视表**不该报。
+        # 为什么不用真实的 WATCHED 做基线：判据自己刚刚读过/改过源码时，
+        # 那些文件的 mtime 必然晚于 `_stale.LOADED_AT`，基线会无辜变红。
+        # 这里要验的是"检测逻辑本身对不对"，不是"当前仓库有没有被改过"。
+        _orig_watched = _stale.WATCHED
+        try:
+            _stale.WATCHED = ()
+            _baseline = _stale.staleness_note()
+        finally:
+            _stale.WATCHED = _orig_watched
+        checks_chain.append(("监视表为空时不误报「代码更新过」", _baseline == ""))
+
+        # 用临时文件替换监视表，**不碰真实源码的 mtime**
+        import time as _time
+
+        _orig_watched = _stale.WATCHED
+        with tempfile.TemporaryDirectory(prefix="dsh_stale_") as _sd:
+            _probe = Path(_sd) / "watched_probe.py"
+            _probe.write_text("# probe\n", encoding="utf-8")
+            try:
+                _stale.WATCHED = (str(_probe),)  # 绝对路径：Path(ROOT)/abs == abs
+                _time.sleep(0.05)
+                _probe.write_text("# probe touched\n", encoding="utf-8")
+                _note = _stale.staleness_note()
+            finally:
+                _stale.WATCHED = _orig_watched
+        checks_chain += [
+            ("监视文件变新 -> 报出「代码更新过」", "代码在" in _note and "更新过" in _note),
+            ("提示里给出可执行动作（关掉程序重开）", "重开" in _note),
+            ("提示里带文件数（能判断改动规模）", "1 个文件" in _note),
+            ("还原监视表后不再误报", _stale.staleness_note() == ""),
+        ]
+
+        # 界面真的调了它 —— 只做工具不接线等于没做
+        _mono_src = (ROOT / "apps" / "_gui_mono.py").read_text(encoding="utf-8")
+        checks_chain += [
+            ("单目窗起任务前会查「代码是不是比进程新」",
+             "_stale.staleness_note()" in _mono_src),
+            ("反向：删掉那句调用 -> 判据会红",
+             "_stale.staleness_note()" not in
+             _mono_src.replace("_stale.staleness_note()", "NoCheck()")),
+        ]
+    except Exception as exc:                      # noqa: BLE001
+        checks_chain.append((f"代码新旧检测可用（{type(exc).__name__}: {exc}）",
+                             False))
+
     calib_argv = mod.chain_calibrate_cmd(
         chain_root, cols=8, rows=5, square=25, width="2560", height="1440",
         fps="24", backend="auto", target=40, min_pairs=20)

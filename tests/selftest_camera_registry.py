@@ -2408,6 +2408,14 @@ def test_resolve_camera_arg_never_prompts() -> bool:
     real_pair = ps.PairSource
     real_input = builtins.input
 
+    # 本判据测的是「角色解析不弹 input」，与**本机绑了哪些 gentl 相机无关**。
+    # 不打桩就会依赖 config/cameras.json：用户把 left 绑成 Hikrobot 之后，
+    # from_args 会在角色解析之前先做"OpenCV 与 GenTL 不能混用"的检查并抛错，
+    # 判据于是变红 —— 而它想验的东西一次都没跑到（2026-12-02 实际发生）。
+    # 返回 None = 这两个角色没有 gentl 绑定，正好让流程走到 resolve_camera_arg。
+    real_spec_of_role = ps._spec_of_role
+    ps._spec_of_role = lambda _raw: None       # type: ignore[assignment]
+
     def _resolve_ok(value, **kw):
         seen.append(kw)
         # 复现真函数的交互分支：**只要 interactive 还是 True，就会弹选择**。
@@ -2453,6 +2461,7 @@ def test_resolve_camera_arg_never_prompts() -> bool:
         builtins.input = real_input                  # type: ignore[assignment]
         ps.resolve_camera_arg = real_resolve         # type: ignore[assignment]
         ps.PairSource = real_pair                    # type: ignore[assignment]
+        ps._spec_of_role = real_spec_of_role         # type: ignore[assignment]
 
     print(f"  正常解析：input() 被调用 {len(prompts)} 次；"
           f"两处 kwargs = {[kw.get('interactive') for kw in seen_ok]}")
