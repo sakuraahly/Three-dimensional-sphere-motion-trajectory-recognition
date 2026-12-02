@@ -222,8 +222,8 @@ SOURCE_CHOICES = (SOURCE_OFFLINE, SOURCE_REALTIME)
 
 #: 镜面球用种子时**强制**用的检测器名（必须是注册表里的名字，见 `detector_choices()`）。
 #: 2026-11-06 起 ``--seed`` 不再只有 specular 认：``color`` 也会用它取色并锚定半径。
-#: 所以这里只是"**镜面球**的选择"，不再代表"有种子就一律切它"——
-#: 纯色球点选后仍应留在 color（见 ``_seed_detector_for_current``）。
+#: 所以这里只是"**镜面球 + 人工种子**的选择"，不再代表"有种子就一律切它"——
+#: 无种子的镜面球走 `metal`（自动检测），见 `apps/_gui_widgets.METHOD_METAL`。
 SEED_DETECTOR = "specular"
 
 #: 种子文件在会话里的位置（与其它派生结果同处 ``derived/``）。
@@ -990,9 +990,10 @@ class MonoWindow(tk.Toplevel):
         # 折叠着不影响日常使用（切档那一刻状态条还会再说一句）。
         self._hint_pack(
             adv.content,
-            "球种类决定检测方法：镜面金属球 = specular，必须先在「点选球心」里"
-            "人工点一次球心（没有种子多半 0 检出）；纯色塑料球 = color + 颜色预设，"
-            "球色要和背景分得开；自定义 = 直接用注册表里的某个方法。")
+            "球种类决定检测方法：镜面金属球默认 metal（不用点选，自动检测；"
+            "纯色背景走色差，有纹理的背景走「高光 + 环形边界」）；"
+            "纯色塑料球 = color + 颜色预设，球色要和背景分得开；"
+            "自定义 = 直接用注册表里的某个方法。")
         self._hint_pack(
             adv.content,
             "「离线」处理当前会话的录像：结果写进 derived/，跑完「看 3D」才会亮；"
@@ -1006,10 +1007,10 @@ class MonoWindow(tk.Toplevel):
         self.lbl_session_dir.pack(side="left", padx=(8, 0))
         self._hint_pack(
             adv.content,
-            "球是镜面的（镀铬、反光）时，自动检测会把书架/衣服当球：先录一段，"
-            "再点「点选球心」——第一点球心、第二点球边（半径不靠自动估），"
-            "之后「开始识别」用它跟踪，检测器会自动切成 specular。"
-            "换会话存放目录的入口在「选择…」弹窗里。")
+            "球是镜面的（镀铬、反光）时：直接用 metal 自动检测（不用点选）；"
+            "如果它漏检多、而球在画面里又很显眼，可以先录一段、再点「点选球心」"
+            "——第一点球心、第二点球边（半径不靠自动估），之后「开始识别」用"
+            "specular 跟踪。换会话存放目录的入口在「选择…」弹窗里。")
 
     def _ball_changed(self) -> None:
         """切了球种类 / 改了方法之后，把"这一档要注意什么"写进状态条。
@@ -1820,15 +1821,43 @@ class MonoWindow(tk.Toplevel):
             f"{task.tail_text(2)[:120]} —— {self._log_hint(task)}", "warn")
 
     def _common_camera_args(self) -> list[str]:
-        """``--camera`` 参数：空值必须落成具体编号，``#N`` 只传 N。
+        """``--camera`` 参数：把下拉值变成 ``capture_board`` 认的形态。
 
-        不能传空串：``capture_board`` 的 ``resolve_camera_arg(None)`` 返回 None、
-        不自动挑，会直接报"没能把 None 解析成相机索引"（2026-10-28 踩过）。
+        ## ``#N`` 要剥成纯数字
+        ``resolve_camera_arg()`` 的规则是"纯数字按索引、其余按角色名"，
+        所以 ``#0 aoni ...`` 整串传下去会被当成角色名。
+
+        ## 角色名原样传（含 gentl 工业相机）
+        **不能把它转成索引**：GenTL 相机根本没有 OpenCV 编号
+        （`resolve_camera_arg` 对 gentl 角色会明确拒绝并指路），
+        传角色名才能让 `capture_board` 走到它的 gentl 分支按 serial 打开。
+
+        ## ⚠ 空值不许回落 `"0"`（2026-12-02 修）
+        原来写的是 `cam or "0"` —— 一旦下拉是"自动"、或用户选中的角色解析不出，
+        就会**去开索引 0**。本机索引 0 是笔记本内置相机，于是"拍标定板图"
+        拍的是**另一台相机**，而画面看起来完全正常（都有棋盘），
+        标出来的内参喂给工业相机会让深度按比例错掉。
+
+        现在的做法：解析不出就**明确报错**，让用户去选一台 ——
+        宁可让他多点一下，也不要静默换一台相机。
         """
-        cam = self._camera_arg(self.var_camera.get())
-        return ["--camera", cam or "0"]
+        raw = (self.var_camera.get() or "").strip()
+        cam = self._camera_arg(raw)
+        if not cam:
+            raise ValueError(
+                f"没有可用的相机：下拉当前是「{raw or '空'}」。"
+                f"先在上面的相机下拉里选一台（工业相机选它的角色名，"
+                f"不要选「自动」）")
+        return ["--camera", cam]
 
     def _start_capture(self) -> None:
+        # 先解析相机再建会话目录：解析失败时不该留下一个空会话
+        # （每次拍图都新建一个目录，见下）。
+        try:
+            cam_args = self._common_camera_args()
+        except ValueError as exc:
+            self.status.set_status(str(exc), "warn")
+            return
         # 一次拍图 = 一个会话目录（2026-11-09）。以前全部追加到
         # outputs/mono_calib_frames 根层，60 张里混了 10-28 / 10-29 两批；
         # 相机一动，旧图就是负面资产。现在每次单独存，标定只读当前会话。
@@ -1843,7 +1872,7 @@ class MonoWindow(tk.Toplevel):
             rows=self.var_rows.get().strip() or "5",
             square=self.var_square.get().strip() or "25",
             target=self.var_target.get().strip() or "15",
-            extra=self._common_camera_args())
+            extra=cam_args)
         self._start(cmd, "拍单目标定图")
         self.status.set_status(
             f"已开始拍图：板停稳会自动存，存够 {self.var_target.get() or '15'} 张结束。"
@@ -2169,11 +2198,12 @@ class MonoWindow(tk.Toplevel):
             self._start(cmd, f"离线单目：{clip.parent.name}（{method}）",
                         on_done=self._on_detected)
             d_note = diameter_problem(self.var_diameter.get())
-            # 选了镜面球却还没点过球心：specular 没有种子 = 很可能 0 检出。
-            # 提示放在"已经启动"的同一句话里，而不是拦着不让跑（用户可能是
-            # 想先用 specular 试一段，或种子文件在别处）。
+            # 选了镜面球却还没点过球心：这时用的是 `metal` 自动检测，
+            # 它不保证每帧都出（纹理背景上会拒掉不可信的圆）。说清这一点，
+            # 而不是拦着不让跑。
             metal_note = ("选了镜面金属球但这段还没有「点选球心」："
-                          "specular 只在高光附近找，没有种子多半 0 检出"
+                          "本次用 metal 自动检测，纯色背景更稳、有纹理的背景可能漏检；"
+                          "漏检多的话可以点一次球心改用 specular 跟踪"
                           if (self.ball.kind() == BALL_METAL and not seed_value) else "")
             # 整句用**普通字符串**（不拆 f-string）：提取器按「一整个字符串常量」
             # 登记文案，拆成 `f"…{x}…"` 会变成两段碎片分别翻译。用哪个检测器
