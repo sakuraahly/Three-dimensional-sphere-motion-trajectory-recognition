@@ -41,6 +41,9 @@ rem electron-skip-uac 是"提权被取消 / 确实不需要"时的逃生门（�
 if /i "%MODE%"=="electron" goto :do_electron
 if /i "%MODE%"=="electron-skip-uac" goto :do_electron
 if /i "%MODE%"=="electron-elevated" goto :do_electron
+rem 只回答"这个模式会不会申请提权"，不提权、不探测 Python、不启动任何东西。
+rem 判据靠它，见 :do_elevation_plan 的说明。
+if /i "%MODE%"=="elevation-plan" goto :do_elevation_plan
 
 rem 打印出来的棋盘格量到多少就改成多少（毫米）
 set "SQUARE=25"
@@ -399,6 +402,30 @@ goto :direct
 set "DIRECT=apps\tools\cameras.py doctor"
 set "DTITLE=相机体检（隐私开关 / 后端 / 逐台能不能出图；只报告）"
 goto :direct
+
+:do_elevation_plan
+rem 用法：run.bat elevation-plan <mode>   →  打印 `ELEVATE=yes` 或 `ELEVATE=no`
+rem
+rem ## 为什么要有它（2026-12-02 用户报"测试被安全策略阻挡、要手动确认"）
+rem
+rem 判据原本直接跑 `run.bat check` / `run.bat doctor` 来验"会不会申请提权" ——
+rem 那会**真的弹 UAC**。测试的第一职责是**无人值守地失败**；需要人点一下
+rem 才算过的动作不叫测试，叫手动检查清单。而这里要验的是**决策**
+rem （"这个模式在名单里吗"），不是"真的把 UAC 弹到用户脸上"。
+rem
+rem 所以本子命令把决策单独暴露出来：不读 config、不探测 Python、不启动程序、
+rem 不申请提权。判据直接读 `ELEVATE=` 一行，既快又不可能被安全策略拦。
+rem
+rem 它同时是**给用户看的**：有人问"为什么开相机就要管理员"，
+rem `run.bat elevation-plan gui` 一眼就能回答。
+set "SM_PLAN_MODE=%~2"
+call :needs_elevation "%SM_PLAN_MODE%"
+if errorlevel 1 (
+    echo ELEVATE=yes
+) else (
+    echo ELEVATE=no
+)
+exit /b 0
 
 :do_env
 rem 只读：当前会用哪个 Python，以及它的版本/依赖。

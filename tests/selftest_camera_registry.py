@@ -2879,8 +2879,10 @@ def test_identify_no_console_fails_loudly() -> bool:
         from apps._gui_app import App
         from apps.cameras_dialog import CamerasDialog
         from apps.tools.gui_walkthrough import _descendants
+        # 隐身但保持映射（`winfo_ismapped` / 布局仍为真），用户不该看到测试窗口。
+        from _tksafe import install
 
-        app = App()
+        app = install(App())
         app.update()
         dlg = CamerasDialog(app)
         app.update()

@@ -1,4 +1,4 @@
-"""判据：统一提权关口（2026-12-01 用户裁决）。
+"""判据：统一提权关口（2026-12-01 用户裁决「提权是设计需要」）。
 
 ## 为什么需要它
 
@@ -14,27 +14,29 @@
 | `run.bat gui` / `run` / `calibrate` / … | **否** ← 同一台机器！ |
 
 于是"相机能不能开"取决于用户点了哪里，而报错完全不提这件事。
+现在 `run.bat` 在探测 Python **之前**有一个唯一关口，按「会不会开相机」分类。
 
-## 本判据怎么验（不弹 UAC、不启动程序）
+## 本判据**不做什么**（2026-12-02 用户报"测试被安全策略阻挡、要手动确认"）
 
-用**真实输出**判断走哪条路：
-  * 会申请提权时，`run.bat` 一定打印「本程序需要管理员权限」；
-  * 不申请时，`:launch` 会打印「[提示] 当前是**普通权限**」。
+第一版直接跑 `run.bat check` / `run.bat doctor` 来验"会不会申请提权" ——
+**那会真的弹 UAC**。我这边非交互 shell 自动拒绝了，所以"过了"；
+用户那边就是必须手动点确认的弹窗。这是判据设计错误，不是环境问题。
 
-这两句是稳定的事实（不是内部变量），比替换脚本片段可靠 ——
-之前用"替换 Start-Process 行"的探针两次都没插对位置，
-而真实输出一次就分清了。
+**测试的职责是无人值守地失败**，不是把用户拖进来点按钮。
+所以现在只验**决策**：`run.bat elevation-plan <mode>` 打印 `ELEVATE=yes|no`，
+不读 config、不探测 Python、不启动程序、不申请提权。
 
-**注意**：本判据不验证"提权后真的以管理员运行"（那需要 UAC 交互，
-自动化里做不到）。它验的是"**该走提权分支的模式确实去申请了**"。
+另外加一条**结构性护栏**：`tests/` 里不许出现"跑会提权的 `run.bat` 模式"
+——否则下一个人（包括我）又会不小心把 UAC 带回测试里。
 """
+from __future__ import annotations
+
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
-    ROOT = ROOT.parent
+ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -56,10 +58,15 @@ if sys.platform != "win32":
     raise SystemExit(0)
 
 BAT = ROOT / "run.bat"
-
-# ---- 1) 结构：关口在探测 Python 之前 ----
-print("----- 1. 关口位置（必须在探测之前） -----")
 src = BAT.read_text(encoding="utf-8")
+
+ELEVATING = ("gui", "guiw", "run", "setup", "check", "precheck",
+             "calibrate", "verify", "diag", "doctor")
+PLAIN = ("install", "test", "standards", "gate", "i18n-guard", "cli", "legacy",
+         "env", "elevation-plan")
+
+# ----------------------------------------------------------------------
+print("----- 1. 关口位置与结构 -----")
 gate_i = src.find('if /i not "%SM_ELEVATED%"=="1"')
 probe_i = src.find(":probe")
 ck("关口存在", gate_i > 0)
@@ -76,58 +83,85 @@ code = "\n".join(code_lines)
 ck("代码里没有 net session / fltmc（实测会误判）",
    "net session" not in code and "fltmc" not in code)
 
-# ---- 1b) 两条提权路不许互相干扰 ----
-# electron 分支自己有一套（`electron-elevated` 标记 + `%~2` 判定），
-# 且它在 `:do_electron` 里提前 `goto` 走了，**根本走不到新关口**。
-# 如果哪天改成"先过分关口"，electron 就会被提权两次（两次 UAC）。
-print("\n----- 1b. electron 分支与新关口不重叠 -----")
+print("\n----- 2. electron 分支与新关口不重叠 -----")
 ck("electron 在关口之前就分流（不会被二次提权）",
-   src.find('goto :do_electron') < gate_i,
-   f"electron跳转={src.find('goto :do_electron')} 关口={gate_i}")
+   src.find("goto :do_electron") < gate_i)
 ck("两个幂等标记不同名（各认各的）",
    "electron-elevated" in src and "--elevated" in src)
 
+# ----------------------------------------------------------------------
+print("\n----- 3. 决策：`elevation-plan` 逐模式核对（不提权）-----")
+plan_i = src.find("goto :do_elevation_plan")
+ck("elevation-plan 在关口/探测之前就分流",
+   plan_i > 0 and plan_i < gate_i, f"plan={plan_i} gate={gate_i}")
 
-def run_bat(*args, timeout: float = 60.0) -> str:
-    """跑真 run.bat，只取输出。
 
-    `guiw` 不 pause；其它模式在失败时会 pause —— 用 `--no-elevate` 避开提权，
-    并且只跑那些**不会真启动 GUI**的路径（`standards` 等）。
-    对会提权的模式，我们只关心它**打印了申请**，随后 UAC 被自动环境拒绝，
-    进程返回 3，不会挂住。
-    """
-    r = subprocess.run(["cmd", "/c", str(BAT), *args], cwd=str(ROOT),
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=timeout,
+def plan(mode: str) -> tuple[str | None, int]:
+    """问 run.bat「这个模式会不会提权」。**不会弹 UAC**。"""
+    r = subprocess.run(["cmd", "/c", str(BAT), "elevation-plan", mode],
+                       cwd=str(ROOT), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=60,
                        stdin=subprocess.DEVNULL)
-    return (r.stdout or "") + (r.stderr or "")
+    out = (r.stdout or "") + (r.stderr or "")
+    m = re.search(r"ELEVATE=(\w+)", out)
+    return (m.group(1) if m else None), r.returncode
 
 
-# ---- 2) 行为：会开相机的模式会去申请提权 ----
-print("\n----- 2. 会开相机的模式 → 申请提权 -----")
-# 只测 `doctor`（它最快退出、不需要相机也能跑完报告）与 `check`。
-# 不测 gui/guiw：那会真的开窗口，自动化环境里会挂住。
-for mode in ("check", "doctor"):
-    out = run_bat(mode, timeout=120)
-    applied = "本程序需要管理员权限" in out
-    ck(f"{mode} 会申请提权", applied,
-       "申请了" if applied else out.strip().splitlines()[-1][:50] if out.strip() else "(无输出)")
+for mode in ELEVATING:
+    verdict, rc = plan(mode)
+    ck(f"`{mode}` 会申请提权", verdict == "yes" and rc == 0,
+       f"{verdict} rc={rc}")
 
-# ---- 3. 行为：不开相机的模式不提权 ----
-print("\n----- 3. 不开相机的模式 → 不提权 -----")
-out = run_bat("standards", "--no-elevate", timeout=180)
-ck("standards 不提权", "本程序需要管理员权限" not in out)
-ck("standards 打印了普通权限提示", "普通权限" in out,
-   "（本 shell 是 Medium；若恰好是管理员则本条不适用）")
-ck("standards 正常跑完（没有被关口拦下）",
-   "五类检查" in out or "判定结果" in out)
+for mode in PLAIN:
+    verdict, rc = plan(mode)
+    ck(f"`{mode}` **不**申请提权", verdict == "no" and rc == 0,
+       f"{verdict} rc={rc}")
 
-# ---- 4) 逃生门真的跳过提权 ----
-print("\n----- 4. --no-elevate 跳过提权 -----")
-out = run_bat("check", "--no-elevate", timeout=120)
-ck("check --no-elevate **不**申请提权", "本程序需要管理员权限" not in out)
-ck("--no-elevate 仍然执行（不拦）",
-   "普通权限" in out or "相机" in out)
+verdict, rc = plan("不存在的模式")
+ck("未知模式不提权（回落图形界面那条路）", verdict == "no" and rc == 0,
+   f"{verdict} rc={rc}")
+
+# ----------------------------------------------------------------------
+print("\n----- 4. 不拦：--no-elevate 仍然执行 -----")
+# 这一步跑真程序，但用**不提权**的模式 + 逃生门，所以不会有 UAC、不会有 pause。
+r = subprocess.run(["cmd", "/c", str(BAT), "standards", "--no-elevate"],
+                   cwd=str(ROOT), capture_output=True, text=True,
+                   encoding="utf-8", errors="replace", timeout=300,
+                   stdin=subprocess.DEVNULL)
+out = (r.stdout or "") + (r.stderr or "")
+ck("standards --no-elevate 正常跑完（没有被关口拦下）",
+   r.returncode == 0 and "五类检查全部通过" in out,
+   f"rc={r.returncode}")
+ck("普通权限下明确说了出来（用户才知道下一步查什么）",
+   "普通权限" in out or "本程序需要管理员权限" in out,
+   "（若本机是管理员跑就只说结论）")
+
+# ----------------------------------------------------------------------
+print("\n----- 5. 护栏：tests/ 里不许真的触发 UAC -----")
+# 判据跑提权模式 = 弹 UAC = 需要人点。这是"测试为了什么"的问题，不是风格。
+#
+# ⚠ `electron` 必须在这张禁止表里：它有**自己的一套**提权（在统一关口之前
+# 就 `goto :do_electron`），所以不走 `needs_elevation` 的名单。2026-12-02
+# 实测：i18n 判据点门厅的「Electron 工作台」按钮 → 三个 `Start-Process -Verb
+# RunAs` 挂在那里等用户点确认，而判据全绿。
+tests_dir = ROOT / "tests"
+forbidden = ELEVATING + ("electron",)
+offenders: list[str] = []
+invoke = re.compile(
+    r"""run_bat\(\s*["'](?:""" + "|".join(forbidden) + r""")["']""")
+invoke_bat = re.compile(
+    r"""["']run\.bat["']\s*,\s*["'](?:""" + "|".join(forbidden) + r""")["']""")
+for p in sorted(tests_dir.glob("*.py")):
+    if p.name == Path(__file__).name:
+        continue                       # 本文件用 elevation-plan，写在这里说明
+    text = p.read_text(encoding="utf-8", errors="replace")
+    code_only = "\n".join(ln for ln in text.splitlines()
+                          if not ln.lstrip().startswith("#"))
+    for pat in (invoke, invoke_bat):
+        for m in pat.finditer(code_only):
+            offenders.append(f"{p.name}: {m.group(0)}")
+ck("没有判据直接跑会提权的 run.bat 模式（否则必然弹 UAC）",
+   not offenders, "; ".join(offenders[:3]))
 
 print(f"\n共 {len(checks)} 项，不达标 {len(checks) - sum(1 for _, o in checks if o)} 项")
 print(f"判定结果：{'全部通过' if ok_all else '有不达标项'}")

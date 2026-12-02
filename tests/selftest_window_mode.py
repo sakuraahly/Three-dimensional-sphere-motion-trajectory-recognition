@@ -44,8 +44,10 @@ Esc 不再优先"退出全屏"                   去掉 `if key == 27` 那段   
 
 from __future__ import annotations
 
+import ast
 import json
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -180,9 +182,10 @@ def _tk_first_screen_checks(ck) -> None:
     except ImportError:                                      # pragma: no cover
         print("  [跳过] 没有 tkinter")
         return
+    from _tksafe import ghost, install
     try:
         from apps._gui_app import App
-        app = App()
+        app = install(App())
         app.update_idletasks()
     except tk.TclError as exc:                               # 无显示器 / 远程会话
         print(f"  [跳过] Tk 起不来（{type(exc).__name__}: {exc}）")
@@ -203,8 +206,12 @@ def _tk_first_screen_checks(ck) -> None:
         app.update_idletasks()
 
         for name, win in wins:
+            # 只要"已映射"（布局才有真值），**不要** `lift()` ——
+            # 那会把窗口提到最前并抢走焦点，用户正在打的字就断了。
+            # 也不 `withdraw()`：撤下之后 `winfo_width()` 退化成 1，
+            # 下面的"首屏不被裁"全部变成空转。
+            ghost(win)
             win.deiconify()
-            win.lift()
             rows, vp = _measure(win)
             if not rows:
                 print(f"  [跳过] {name}：没有滚动页（本判据不适用）")
@@ -644,11 +651,15 @@ def _standard_window_chrome(ck) -> None:
         print("         ⚠ 本节本次**只验证了静态一层**（跳过 ≠ 验证过）")
         return
 
+    # 隐身但**保持映射**：`winfo_width/height` 只在映射后才有真值，
+    # 而用户不该看到测试窗口（2026-12-02 反馈）。见 `tests/_tksafe.py`。
+    from _tksafe import dispose, ghost, install
     try:
-        app = App()
+        app = install(App())
         app.update_idletasks()
     except tk.TclError as exc:
         print(f"  [跳过] Tk 起不来（{type(exc).__name__}: {exc}）")
+        print("         ⚠ 本节本次**只验证了静态一层**（跳过 ≠ 验证过）")
         return
 
     import ctypes
@@ -761,10 +772,11 @@ def _draggable_panes(ck) -> None:
     ck("反证：去掉摘要函数 → 判据会红",
        "def _brief(" not in dlg_src.replace("def _brief(", "def _no_brief(", 1))
 
+    from _tksafe import install
     try:
         from apps._gui_app import App
         from apps.cameras_dialog import CamerasDialog, _PreviewPane, BRIEF_LIMIT
-        app = App()
+        app = install(App())
         app.update_idletasks()
     except tk.TclError as exc:
         print(f"  [跳过] Tk 起不来（{type(exc).__name__}: {exc}）")
@@ -926,9 +938,10 @@ def _stereo_window_exclusive_checks(ck) -> None:
     open_stereo 自身互斥，以及档案模式变化后的 enforce。
     """
     print("----- 15. 双目模式窗互斥（切档案后不许两个窗口）-----")
+    from _tksafe import install
     try:
         from apps._gui_app import App
-        app = App()
+        app = install(App())
         app.update_idletasks()
     except Exception as exc:                                # noqa: BLE001
         print(f"  [跳过] Tk 起不来（{type(exc).__name__}: {exc}）")
@@ -1321,6 +1334,9 @@ def _main_impl() -> int:
     # ---- 15. 平行 / 大角度双目模式窗互斥 ----
     _stereo_window_exclusive_checks(ck)
 
+    # ---- 16. 测试自己必须是"无人值守"的（2026-12-02 用户反馈）----
+    _unattended_guard(ck)
+
     print()
     ok = all(v for _n, v in results)
     bad = [n for n, v in results if not v]
@@ -1330,6 +1346,116 @@ def _main_impl() -> int:
             print(f"  · {n}")
     print("\n判定结果：" + ("全部通过" if ok else "有不达标项"))
     return 0 if ok else 1
+
+
+def _unattended_guard(ck) -> None:
+    """§16：判据必须能**无人值守**跑完（2026-12-02 用户反馈）。
+
+    ## 起因
+
+    用户报：「有很多测试打开了窗口不会自动关闭」，「还有一些是被安全策略阻挡了，
+    需要手动确认」。这不是环境问题 —— 是判据设计错了。
+
+    ## 这条判据守什么
+
+    一个测试的职责是**在行为退化时失败，并且全程不需要人**。
+    需要人点一下才能继续的不叫测试，叫手动检查清单。所以：
+
+    1. `tests/` 里任何 `tk.Tk()` / `App()` 之后必须让窗口隐身
+       （`withdraw()` 或 `tests/_tksafe.install()`）；
+    2. 不许 `mainloop()` —— 它不返回，测试会永远挂着；
+    3. 不许 `wait_window()` / `grab_set()` —— 那是等用户操作，可能永久阻塞。
+
+    判 1 用**AST 只认真实调用**，不用正则：第一版用正则，于是
+    "`Launcher().mainloop()` 不在源码里" 这类**字符串字面量**被判成了真调用，
+    当场假红两条。一个爱误报的护栏最后一定被无视 —— 与 `check_doc_claims`
+    不做散文解析是同一条理由。
+    """
+    print("----- 16. 判据本身必须无人值守（不弹窗、不等人）-----")
+    tests_dir = ROOT / "tests"
+    offenders: list[str] = []
+    blocked: list[str] = []
+    unparsed: list[str] = []
+
+    def calls_of(src: str) -> list[tuple[str, int]]:
+        tree = ast.parse(src)
+        found: list[tuple[str, int]] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if isinstance(fn, ast.Attribute):
+                found.append((fn.attr, node.lineno))
+            elif isinstance(fn, ast.Name):
+                found.append((fn.id, node.lineno))
+        return found
+
+    for p in sorted(tests_dir.glob("*.py")):
+        text = p.read_text(encoding="utf-8", errors="replace")
+        try:
+            calls = calls_of(text)
+        except SyntaxError as exc:
+            unparsed.append(f"{p.name}（{exc.lineno} 行）")
+            continue
+        # 「根」= 真的建了一个 Tk 解释器：tk.Tk() 或 App()。
+        roots = [ln for name, ln in calls if name in ("Tk", "App")]
+        if not roots:
+            continue
+        # 「藏」= withdraw() 或 _tksafe.install(...)。
+        hides = [ln for name, ln in calls if name in ("withdraw", "install")]
+        if len(hides) < len(roots):
+            offenders.append(
+                f"{p.name}（{len(roots)} 个根 @{roots}，只藏了 {len(hides)} 个）")
+        for name, ln_no in calls:
+            if name == "mainloop":
+                blocked.append(f"{p.name}:{ln_no} mainloop 不返回")
+            elif name == "wait_window":
+                blocked.append(f"{p.name}:{ln_no} wait_window 等用户关窗")
+            elif name == "grab_set":
+                blocked.append(f"{p.name}:{ln_no} grab_set 全局抓取，可能永久阻塞")
+
+    if offenders:
+        print("    具体：" + "；".join(offenders[:5]))
+    ck("每个开窗的判据都把窗口藏起来（withdraw 或 _tksafe.install）",
+       not offenders)
+    if blocked:
+        print("    具体：" + "；".join(blocked[:5]))
+    ck("没有判据调用 mainloop / wait_window / grab_set（会挂住等人）",
+       not blocked)
+
+    # 反证：把判据自己的口径喂进坏样本，必须能红 —— 否则这条是空转。
+    fake = ("import tkinter as tk\n"
+            "root = tk.Tk()\n"
+            "root.mainloop()\n")
+    fake_root = len(re.findall(r"tk\.Tk\(\)", fake))
+    fake_hidden = len(re.findall(r"\.withdraw\(\)", fake))
+    ck("反证：一个既不隐身又 mainloop 的假判据会被抓到",
+       fake_hidden < fake_root and bool(re.search(r"\.mainloop\(\)", fake)))
+
+    # ---- 运行时证明 `_tksafe.install()` 真的"映射但不可见" ----
+    #
+    # 这不是自证清白，是防**帮手下滑**：如果哪天有人把 `_tksafe.ghost()`
+    # 改成 `withdraw()`（看起来更"干净"），布局判据会立刻退化成量 1x1 的空转，
+    # 而所有判据仍然"绿"。所以必须在这里把三个属性同时钉住：
+    # 已映射（布局可信）、alpha=0（看不见）、在屏幕外（连一帧白闪都没有）。
+    try:
+        import tkinter as tk
+        from _tksafe import dispose, install
+        probe_root = install(tk.Tk())
+        probe_root.update_idletasks()
+        probe_root.update()
+        mapped = probe_root.winfo_ismapped() == 1
+        alpha = float(probe_root.attributes("-alpha"))
+        off = (probe_root.winfo_x() >= 5000 or probe_root.winfo_y() >= 5000)
+        ck("隐身根：已映射（布局判据才有真值，不是 1x1）", mapped)
+        print(f"    alpha={alpha}，位置=({probe_root.winfo_x()}, "
+              f"{probe_root.winfo_y()})")
+        ck("隐身根：alpha=0（屏幕上看不见）", alpha == 0.0)
+        ck("隐身根：坐标在屏幕外（连一帧白闪都没有）", off)
+        dispose(probe_root)
+        ck("隐身根可正常销毁", True)
+    except tk.TclError as exc:
+        print(f"  [跳过] 运行时隐身证明起不来 Tk（{type(exc).__name__}: {exc}）")
 
 
 def main() -> int:

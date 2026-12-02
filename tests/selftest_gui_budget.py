@@ -1729,7 +1729,10 @@ def main() -> int:
 
     try:
         from apps._gui_app import App
-        app = App()
+        # 隐身但保持映射：预算判据要量真实布局，而测试窗口不该出现在屏幕上
+        # （2026-12-02 用户反馈）。见 `tests/_tksafe.py`。
+        from _tksafe import install
+        app = install(App())
     except Exception as exc:                                # noqa: BLE001
         if type(exc).__name__ in ("TclError", "TclObjTypeError"):
             print(f"\n[跳过] 没有可用显示环境，无法实例化 Tk（{exc}）")

@@ -66,6 +66,14 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
+# 构造即隐身（tests/_tksafe.py）：本判据要真建十几个窗口量标签/滚动条，
+# 但用户不该看到它们 —— 也不该被抢焦点（2026-12-02 用户反馈）。
+# 必须在**任何** `tk.Tk()` / `App()` 之前 import，否则第一帧已经画出来了。
+try:
+    import _tksafe  # noqa: F401
+except Exception:                                    # noqa: BLE001
+    _tksafe = None                                   # 没有 tkinter 时由各自用例跳过
+
 ROOT = Path(__file__).resolve().parent
 while not (ROOT / "apps").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent

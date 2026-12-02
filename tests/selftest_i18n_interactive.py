@@ -21,8 +21,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
@@ -184,10 +187,69 @@ def main() -> int:
         return 1
 
     old_lang = i18n.language()
+    # 切语言会写 config/language.txt（set_language 的持久化副作用）。
+    # 测试**绝不能**改用户偏好：2026-11-28 实测这套跑完后用户本机被留成
+    # en-US，下一位跑 selftest_i18n_render 的人看到"中文判据全红"。
+    # 把落盘位置指到临时目录，结束再还原。
+    old_file = i18n.LANG_FILE
+    i18n.LANG_FILE = Path(tempfile.mkdtemp(prefix="sm-i18n-")) / "language.txt"
     app = None
     names = _user_names()
+    spawned: list[list[str]] = []
+    _task_runner = None
+    _real_start = None
+    _real_popen = None
+    _real_startfile = None
     try:
         i18n._current = "en-US"
+        # 构造即隐身（tests/_tksafe.py）：本判据要逐窗点按钮，但用户不该看到窗口。
+        import _tksafe  # noqa: F401
+        # **点按钮不等于真要跑任务**：本判据的目的是文案（点了之后状态条说什么），
+        # 不是把 3D 查看器/录制真启动起来。外部枚举实测：不打桩时点一次按钮
+        # 就会留下一个 `view_3d.py` 子进程 + 一个真窗口，而判据还"绿"。
+        # 所以把"起进程"这一层换成记录器 —— 与 messagebox 打桩同一个思路。
+        from apps import _task_runner  # noqa: PLC0415
+        _real_start = _task_runner.TaskRunner.start
+
+        def _no_spawn(self, cmd, title, *a, **kw):          # noqa: ANN001
+            spawned.append(list(cmd))
+            return "fake-task"
+
+        _task_runner.TaskRunner.start = _no_spawn  # type: ignore[method-assign]
+
+        # 还有一批**绕过 TaskRunner 直接起进程**的按钮（门厅的「Electron 工作台」
+        # 是 `Popen(["cmd","/c","run.bat","electron"])`，会**弹 UAC**；
+        # 数据管理/3D 查看器/相机预览各自 spawn；"打开目录"走 os.startfile）。
+        # 本判据只关心点了之后界面说什么，所以这一层整个换成记录器。
+        class _NoProcess:
+            def __init__(self, cmd, *a, **kw):              # noqa: ANN001
+                self.cmd = cmd
+                self.pid = -1
+                self.returncode = 0
+                self.stdout = self.stderr = self.stdin = None
+                spawned.append(cmd if isinstance(cmd, list) else [str(cmd)])
+
+            def poll(self):                                 # noqa: ANN201
+                return 0
+
+            def wait(self, timeout=None):                   # noqa: ANN001, ANN201
+                return 0
+
+            def communicate(self, *a, **k):                 # noqa: ANN002, ANN003, ANN201
+                return "", ""
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+        _real_popen = subprocess.Popen
+        _real_startfile = getattr(os, "startfile", None)
+        subprocess.Popen = _NoProcess  # type: ignore[assignment,misc]
+        if _real_startfile is not None:
+            os.startfile = lambda *a, **k: spawned.append(["<startfile>", *map(str, a)])  # type: ignore[attr-defined]
+
         app = App()
         app.withdraw()
         app.update()
@@ -266,12 +328,25 @@ def main() -> int:
     except Exception as exc:                            # noqa: BLE001
         checks.append((f"交互式审计本身不抛异常（{exc}）", False))
     finally:
+        # 还原打桩：本判据改的是类方法/模块属性，不还原会污染同进程后续用例。
+        if _task_runner is not None and _real_start is not None:
+            try:
+                _task_runner.TaskRunner.start = _real_start  # type: ignore[method-assign]
+            except Exception:                               # noqa: BLE001
+                pass
+        if _real_popen is not None:
+            subprocess.Popen = _real_popen  # type: ignore[assignment,misc]
+        if _real_startfile is not None:
+            os.startfile = _real_startfile  # type: ignore[attr-defined]
         if app is not None:
             try:
                 app.destroy()
             except Exception:                           # noqa: BLE001
                 pass
+        i18n.LANG_FILE = old_file
         i18n._current = old_lang
+        # 打桩证据：点过按钮但**一个进程都没起**，这才说明桩真的在拦。
+        print(f"  （点按钮期间被拦下的进程启动：{len(spawned)} 次）")
 
     bad = [name for name, ok in checks if not ok]
     for name, ok in checks:

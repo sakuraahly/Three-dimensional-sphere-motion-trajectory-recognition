@@ -120,6 +120,11 @@ def main() -> int:
     user_names = _user_data_names()
     try:
         i18n._current = "en-US"
+        #  import 即装"构造就隐身"的钩子（见 tests/_tksafe.py）：本判据只扫控件
+        #  文本，不需要窗口可见；而对话框会在自己的 `__init__` 里 update 并映射，
+        #  先 withdraw 根窗挡不住它们。
+        import _tksafe  # noqa: F401
+
         app = App()
         app.withdraw()
         app.update()

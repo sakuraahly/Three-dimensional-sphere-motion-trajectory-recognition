@@ -44,7 +44,11 @@ def icons(title):
     return [user32.SendMessageW(hwnd, WM_GETICON, i, 0) for i in (0, 1, 2)]
 
 
-root = tk.Tk()
+# 隐身但保持映射：`FindWindowW` 与 `WM_GETICON` 都要求窗口真实存在，而
+# 用户不该看到测试窗口（2026-12-02 反馈）。见 `tests/_tksafe.py`。
+from _tksafe import install  # noqa: E402
+
+root = install(tk.Tk())
 root.title("SM_ICON_PROBE")
 root.update()
 before = icons("SM_ICON_PROBE")

@@ -30,6 +30,14 @@ while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# 构造即隐身（tests/_tksafe.py）：本判据只读控件文本，不需要窗口可见；
+# 而 `CamerasDialog` / `App` 会在自己的 `__init__` 里 update 并映射，
+# 先 `withdraw()` 根窗挡不住它们（2026-12-02 用户反馈）。
+try:
+    import _tksafe  # noqa: F401
+except Exception:                                    # noqa: BLE001
+    _tksafe = None                                   # 没有 tkinter 时由各用例跳过
+
 _CN = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -163,11 +171,19 @@ def main() -> int:
         checks.append(("只有开发者模式才跑启动自检",
                        "if policy.developer:" in run_body
                        and "_run_startup_checks(app)" in run_body))
-        checks.append(("开发检查只在 run_policy 里导入（未散进界面）",
+        tool_src = (ROOT / "apps" / "tools" / "query_app_state.py").read_text(
+            encoding="utf-8")
+        checks.append(("开发自检只在工具脚本里跑（界面层不 import 检查器）",
                        "i18n_guard" not in app_src
                        and "check_standards" not in app_src
-                       and "from apps.tools import i18n_guard" in policy_src
-                       and "from apps.tools import check_standards" in policy_src))
+                       and "check_standards.main" not in policy_src
+                       and "query_app_state" in policy_src
+                       and "from apps.tools import i18n_guard" in tool_src
+                       and "from apps.tools import check_standards" in tool_src))
+        checks.append(("自检走子进程（不占 GUI 的 GIL、不闪黑框）",
+                       "query_app_state" in policy_src
+                       and "subprocess.run" in policy_src
+                       and "CREATE_NO_WINDOW" in policy_src))
         checks.append(("异常钩子走策略分层（用户只见友好句）",
                        "policy.exception_status(" in app_src
                        and "policy.exception_detail(" in app_src))
@@ -215,10 +231,13 @@ def main() -> int:
                 paths.log_dir = lambda _cat: Path(tmp)
                 rep = run_policy.StartupReport(mode="developer", python="3.13")
                 written = dev_p.write_session_log(rep)
+                logged = (Path(written).read_text(encoding="utf-8")
+                          if written and Path(written).is_file() else "")
                 checks.append(("开发者模式落盘诊断日志（log_dir 唯一产地）",
                                bool(written) and Path(written).is_file()
-                               and "[DEV] Startup report" in
-                               Path(written).read_text(encoding="utf-8")))
+                               and "[DEV]" in logged
+                               and ("自检" in logged
+                                    or "startup" in logged.lower())))
         finally:
             paths.log_dir = orig_log_dir
 
@@ -317,6 +336,8 @@ def main() -> int:
         # 的装置名属数据（如"实验性质大角度1"），只剔除它，骨架必须全英文。
         i18n._current = "en-US"
         from apps._gui_app import App
+        # 构造即隐身（见 tests/_tksafe.py）：本判据只读控件文本，不需要可见窗口。
+        import _tksafe  # noqa: F401
         app = App()
         app.withdraw()
         app.update_idletasks()
@@ -335,20 +356,32 @@ def main() -> int:
 
         # 用户模式真建门厅：不许出现任何开发者专属标识 / 入口。
         hub_texts = _widget_texts(app.hub)
-        checks.append(("用户模式门厅没有 [DEV] 徽标与 DEV diagnostics 入口",
+        checks.append(("用户模式门厅没有 [DEV] 徽标与开发诊断入口",
                        not any("[DEV]" in t or "DEV diagnostics" in t
+                              or "开发诊断" in t
                               for t in hub_texts)))
 
-        # 开发者专属窗口：ASCII 文案、非模态，不给用户模式看到的中文。
+        # 开发者专属窗口：英文模式无中文残留；中文模式必须是中文
+        # （2026-11-28 用户报"开发者模式校验只支持英文不支持中文"）。
         from apps import run_policy                 # 显式导入，避免前面判据异常时未绑定
         dev_p = run_policy.Policy("developer")
         dev_win = dev_p.show_dev_tools(app)
         dev_win.update_idletasks()
         dev_texts = _widget_texts(dev_win) + [dev_win.title()]
-        checks.append(("开发者诊断窗是 ASCII 技术文案（无中文残留）",
+        checks.append(("英文模式开发者诊断窗无中文残留",
                        not [t for t in dev_texts if _CN.search(t)]))
         checks.append(("开发者诊断窗非模态", dev_win.grab_current() is None))
         dev_win.destroy()
+
+        i18n._current = "zh-CN"
+        dev_zh = dev_p.show_dev_tools(app)
+        dev_zh.update_idletasks()
+        zh_texts = _widget_texts(dev_zh) + [dev_zh.title()]
+        checks.append(("中文模式开发者诊断窗显示中文（不是一屏英文）",
+                       any("开发者诊断" in t for t in zh_texts)
+                       and any("运行" in t for t in zh_texts)))
+        dev_zh.destroy()
+        i18n._current = "en-US"
 
         # 2026-11-27 深度探针固化：真回调注入异常，两模式行为必须分叉。
         # 用户模式只改状态条、不弹窗；开发者模式追加类型并弹非模态堆栈窗。

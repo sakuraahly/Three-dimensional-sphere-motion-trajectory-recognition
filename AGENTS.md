@@ -67,6 +67,8 @@ run.bat                  :: 双击即可：找 Python → 查依赖 → 自动�
 | — | `python apps/tools/cameras.py autobind` —— serial 锚点 + 排除法 + 画面指纹，自动绑定 left/right（成功才写 config） |
 | `electron` | 启动 **实验性 Electron 界面原型**（`electron/`；不依赖 Python 探测；不替换 Tk 主线） |
 | `test [full]` | 回归测试（默认 fast 档；`test full` 跑全套） |
+| — | `run.bat elevation-plan <mode>` —— **只回答**"这个模式会不会申请提权"（`ELEVATE=yes|no`），不提权、不探测、不启动；判据靠它验决策而不弹 UAC |
+| — | `run.bat env` —— **只回答**"当前会用哪个 Python"（`PY=`/`SOURCE=`/`VERSION=`/`OPENCV=`），探测的唯一产地，`launcher.exe` 也读它 |
 | `standards` | 规范落差自查（引用 / 来源 / 计数 / 待办 / **文档事实** 五类） |
 | `i18n-guard` | 中文未纳入多语言系统检查：AST 扫界面写入点，未进词典/新表就报文件:行号（`--strict` 还查"已登记但没调翻译"）。**另查「标签工厂」**（2026-12-01，B-187）：`Surface.param_*` / `readonly_row` 的显示文字是**位置参数**，不进 `i18n_extract.TEXT_POSITIONAL` 就永远进不了资源，而 `i18n_extract --check` 照样说"一致" —— 按**方法名模式**守，以后加 `param_slider` 也会红 |
 | `gate` | **提交前的自动门**：`standards` + `i18n-guard` + `test fast -j auto`（约 45 秒）。`.githooks/pre-push` 调它；**不 pause**，可被非交互调用 |
@@ -860,6 +862,34 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 "这一条我没有真的点过"**，并写清试过哪些手段、卡在哪一步。**不许**用
 `dlg._xxx()` 直接调方法来冒充"点过按钮"，也不许把"窗口能打开"说成"按钮能用"。
 做不到就说做不到 —— 这是本规则唯一允许的降级方式。
+
+### 7.4 判据必须**无人值守**：不弹窗、不弹 UAC、不等人
+
+> 2026-12-02 用户报障，原话：「有很多测试打开了窗口不会自动关闭」，
+> 「还有一些是被安全策略阻挡了，需要手动确认」。**这不是环境问题，是判据设计错了。**
+
+一个判据的职责是**在行为退化时失败，并且全程不需要人**。
+需要人点一下才能继续的东西不叫判据，叫手动检查清单 ——
+那种情况应当打印 `[跳过]` 并写明"这一层没验证"，而不是弹个窗口等用户。
+
+| 现象 | 根因（都实测过） | 正确做法 |
+| --- | --- | --- |
+| 跑测试时屏幕上冒出十几个窗口、抢焦点 | 为了让 `winfo_width()` 有真值必须"已映射"，于是 `deiconify(); lift()` | `tests/_tksafe.py`：**映射但不可见**（`-alpha 0` + `+30000+30000`，构造时就设） |
+| 窗口一直开着不关，还留下 `view_3d.py` 子进程 | 判据 `btn.invoke()` 点了会起任务的按钮，真的 spawn | 在**起进程那一层**打桩（`TaskRunner.start` / `subprocess.Popen` / `os.startfile`），本判据只验文案 |
+| 弹 UAC 等用户确认 | 判据直接跑 `run.bat gui/check/electron` 来验"会不会提权" | 只验**决策**：`run.bat elevation-plan <mode>` → `ELEVATE=yes|no`，零副作用 |
+| 判据挂在 `mainloop()` / `wait_window` | 那是等用户操作，自动化里永不返回 | 用 `update()` / `update_idletasks()` |
+
+**判据本身有护栏**：
+* `selftest_window_mode.py` §16 —— AST 扫 `tests/`：每个 `tk.Tk()`/`App()` 都要有
+  `withdraw()` 或 `_tksafe.install()`；禁止 `mainloop`/`wait_window`/`grab_set`；
+  并**运行时**证明 `_tksafe` 是"已映射 + alpha=0 + 屏幕外"（防它哪天被改成
+  `withdraw()`，让所有布局判据退化成量 1x1 还全绿）。
+* `selftest_elevation.py` §5 —— `tests/` 里不许出现会提权的 `run.bat` 模式
+  （含 `electron`：它有自己一套提权，不走统一关口）。
+
+**外部实测口径**（不靠判据自己说）：`EnumWindows` + `IsWindowVisible` +
+`GetLayeredWindowAttributes`，并**按进程创建时间过滤**掉用户自己开着的窗口 ——
+只看"本次测试期间新建、且不是全透明"的窗口。实测 9 个 GUI 判据全程 0 个。
 
 ---
 
