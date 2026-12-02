@@ -1435,6 +1435,65 @@ SEED: dict[str, str] = {
     "在左边选中一台相机，点下面的「预览这台」；想一次看全部外接就点「预览全部外接」。":
         "Select a camera on the left, then click \u201cPreview this one\u201d below; "
         "to see every external camera at once, click \u201cPreview all external\u201d.",
+
+    # ---- 操作级审计残留（2026-12-02，B-246）：点了按钮才出现的文案 ----
+    # ① ③「开始录制 / 实时 3D」的灰置原因（`_sync_record_enabled`）。
+    # 以前这里直接 `configure(text="开始录制（…）")` 写中文，而那次写入不走
+    # `apply()`，英文模式永远停在中文。
+    "先确认相机": "fix the camera binding first",
+    "先解决标定": "fix the calibration first",
+    "先看状态条": "check the status bar first",
+    "开始录制（{short}）": "Start recording ({short})",
+    "实时 3D（{short}）": "Live 3D ({short})",
+    # ② SessionPicker 的统计/过滤提示与选中说明（运行时拼的段数/装置/位置）。
+    "还没有「{area}」的会话。本窗口只列这套装置的会话 —— 另一种装置录的、或没记录装置模式的会话都不在这里":
+        "No '{area}' sessions yet. This window lists only that rig's sessions — "
+        "sessions recorded with the other rig, or with no recorded rig mode, "
+        "are not listed here",
+    "还没有「{area}」的会话。本窗口只列这套装置的会话 —— 另一种装置录的、或没记录装置模式的会话都不在这里（共 {hidden} 段被隐藏：勾上面的复选框就能看到，再选中它们点「改装置模式…」归位）":
+        "No '{area}' sessions yet. This window lists only that rig's sessions — "
+        "sessions recorded with the other rig, or with no recorded rig mode, "
+        "are not listed here ({hidden} hidden: tick the checkbox above to see "
+        "them, then select them and click 'Change rig mode…' to file them)",
+    "另有 {hidden} 段不是本装置的会话被隐藏（勾上面的复选框可以看到；它们要么是另一种装置录的，要么没记录装置模式）":
+        "{hidden} sessions from another rig are hidden (tick the checkbox above "
+        "to see them; they were either recorded with the other rig or have no "
+        "recorded rig mode)",
+    "记录是 {rec}，却摆在 {lay}/ 分区里 —— 位置与记录不符，点「改装置模式…」可修正":
+        "Recorded as {rec} but sitting in the {lay}/ area — position and record "
+        "disagree; click 'Change rig mode…' to fix it",
+    "记录是 {rec}，但还在旧扁平目录（data/stereo/ 下没分区）—— 点「改装置模式…」可搬进分区":
+        "Recorded as {rec} but still in the old flat layout (no rig area under "
+        "data/stereo/) — click 'Change rig mode…' to move it into one",
+    "装置：{rec}　位置：{lay}/": "Rig: {rec}  ·  location: {lay}/",
+    # ③ 「正在打开 3D 查看器」的整句：以前拆成"模板 + 另一段 f-string"，
+    # dynamic() 只命得中前缀模板，后缀（窗口内「数据源」…）原样留中文。
+    "正在打开 3D 查看器：{name}（窗口内「数据源」可换任意会话）":
+        "Opening 3D viewer: {name} (use Data Source in the window to switch sessions)",
+    # ④ 「强制通过标定」二次确认弹窗：正文是 head + 多段拼出来的长句，
+    # messagebox 的整句补丁命不中，只能逐段登记。
+    "强制通过标定？": "Force this calibration through?",
+    "当前正式标定路径：{path}；本次判定 rot_max_deg={rot}° / trans_max_mm={trans} mm；会先把旧标定备份到同目录（_before_force_时间戳，.npz/.json 两份）再写入。":
+        "Formal calibration path: {path}; this run judged rot_max_deg={rot}° / "
+        "trans_max_mm={trans} mm; the old calibration is backed up into the "
+        "same folder first (_before_force_<timestamp>, both .npz and .json) "
+        "before writing.",
+    "这一路会把标定结果写入上述正式标定路径；不加 --force-save 时，质量差的产物只会另存为旁路文件，激活装置档案绝不改动。":
+        "This path writes the calibration result to the formal path above; "
+        "without --force-save a poor-quality result is only saved as a side "
+        "file and the active rig profile is never modified.",
+    "产物会被标为不可用（quality.forced_unusable=True），下游录制会拒绝使用它；verdict 写明「仅链路测试，不得用于数据结论」。":
+        "The result is marked unusable (quality.forced_unusable=True) and "
+        "downstream recording refuses it; the verdict says 'link test only, "
+        "not for data conclusions'.",
+    "只用于验证标定链路跑不跑得通，不得用于数据结论。仍要继续吗？":
+        "Use it only to verify that the calibration chain runs; it must not be "
+        "used for data conclusions. Continue anyway?",
+    "已取消：按默认旁路处理（不加 --force-save，质量差时另存旁路、不覆盖正式标定）；要普通标定请点「开始标定」":
+        "Cancelled: falling back to the default side-file behaviour (no "
+        "--force-save; a poor result is saved aside and the formal calibration "
+        "is not overwritten). For a normal calibration click 'Start calibration'.",
+    "仅测试录制？": "Test recording only?",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

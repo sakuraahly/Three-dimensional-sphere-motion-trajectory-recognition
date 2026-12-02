@@ -300,8 +300,13 @@ def main() -> int:
                        f"（残留 {len(all_residue)} 条）", not all_residue))
         for text in all_residue[:10]:
             print(f"    残留: {text[:100]}")
+        # 弹窗正文里也可能带用户自建的中文装置档案路径（如 config\calib\实验性质大角度1）；
+        # 与控件骨架同口径，剥离用户自建名后再查是否还有界面文案残留。
+        dialog_residue = _residue(set(dialog_rec), names)
         checks.append((f"弹窗文案无中文（捕获 {len(dialog_rec)} 条）",
-                       not any(CN.search(x) for x in dialog_rec)))
+                       not dialog_residue))
+        for text in dialog_residue[:10]:
+            print(f"    弹窗残留: {text[:100]}")
 
         # 语言来回切：英文骨架不残留、中文骨架能恢复
         i18n.set_language("zh-CN")

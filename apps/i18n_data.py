@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1217 条界面文案。
+扫描到 1235 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1217/1217 条已有译文
+# EN_US: 1235/1235 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -203,6 +203,7 @@ EN_US: dict[str, str] = {
     '主界面': 'Main interface',
     '主界面三张卡对应三种装置，选一个进去：\n  1. 标定 —— 让程序知道相机的内参和两路之间的位置关系；\n  2. 录制 —— 拍一段球运动的视频；\n  3. 出结果 —— 录制完直接跑三维，或事后在「数据管理」里选会话重跑。\n\n没标定就录制，深度会差一个量级。程序会在录制前体检并拦下来。': 'There are three cards on the main interface corresponding to three devices. Select one to enter:\n  1. Calibration - let the program know the intrinsics of the camera and the positional relationship between the two cameras;\n  2. Recording - take a video of the ball movement;\n  3. Get results - run 3D directly after recording, or select a session in "Data Management" to rerun afterwards.\n\nIf you record without calibration, the depth will be an order of magnitude worse. The program will undergo a physical examination and stop before recording.',
     '五步分别做什么': 'What the five steps do',
+    '产物会被标为不可用（quality.forced_unusable=True），下游录制会拒绝使用它；verdict 写明「仅链路测试，不得用于数据结论」。': "The result is marked unusable (quality.forced_unusable=True) and downstream recording refuses it; the verdict says 'link test only, not for data conclusions'.",
     '产物：<输出目录>/*.pdf 与 *.png': 'Output: <output dir>/*.pdf and *.png',
     '产物：config/world_frame.json': 'Output: config/world_frame.json',
     '产物：images/ labels/ dataset.yaml': 'Output: images/ labels/ dataset.yaml',
@@ -264,7 +265,10 @@ EN_US: dict[str, str] = {
     '先点球心，再点球边。': 'Dot the center of the ball first, then the sides.',
     '先点第一列勾起点，或先按『设为起点』。': 'First click on the first column to hook the starting point, or click "Set as starting point" first.',
     '先看启动时打的那行 `[颜色] … 生效阈值 H… S… V…` —— 它说明程序此刻在找什么颜色。\n\n  · 纯色球：第①步的**球色要选对**。不选就是白/浅色球默认档（V>175、S<80），\n    红球/橙球的饱和度远高于 80，用默认档必然 0 检出。\n  · 镜面金属球：实时**不支持**。它要 specular，而 specular 靠「点选球心」的种子，\n    实时没有种子。正确路径是：录一段 → 点选球心 → 第④步离线。按钮会直接拦住并说明。\n  · 都不是：球可能太小（--detect-width 960 会把球缩一半）、画面太暗（V 低于 70），\n    或背景与球同色。': 'First look at the line `[Color]... Validity Threshold H... S... V...` that was typed at startup - it explains what color the program is looking for at the moment.\n\n  · Solid color ball: The ball color in step 1 must be chosen correctly. If not selected, it will be the default file for white/light-colored balls (V>175, S<80).\n    The saturation of the red ball/orange ball is much higher than 80, and the default setting will inevitably detect 0.\n  · Mirror Metal Ball: Not supported in real time**. It requires specular, and specular relies on the seeds of "clicking the center of the ball".\n    Live without seeds. The correct path is: record a segment → click on the center of the ball → step 4 to go offline. The button will stop and explain directly.\n  · None: the ball may be too small (--detect-width 960 will shrink the ball in half), the image may be too dark (V below 70),\n    Or the background is the same color as the ball.',
+    '先看状态条': 'check the status bar first',
     '先看这段会话本身有没有问题：左右帧数是否一致、同步是否可信、视频是否几乎全黑。坏数据进三维只会得到一条看起来像结果的错轨迹。': 'First check the session itself: whether left/right frame counts match, whether sync is trustworthy, and whether the video is almost entirely black. Bad data only produces a plausible-looking wrong 3D track.',
+    '先确认相机': 'fix the camera binding first',
+    '先解决标定': 'fix the calibration first',
     '先选一个 python.exe（点「浏览…」）；空路径不会写指针': 'First select a python.exe (click "Browse..."); an empty path will not write a pointer',
     '先选一个任务': 'Choose a task first',
     '先选一个会话并跑一次「跑离线三维」，才有三维结果可看': 'First select a session and run "Run Offline 3D" once to see the 3D results.',
@@ -368,9 +372,11 @@ EN_US: dict[str, str] = {
     '取到了，已写进档案': 'Got it, written into the file',
     '取消': 'Cancel',
     '取消无关': 'Unmark ignored',
+    '另有 {hidden} 段不是本装置的会话被隐藏（勾上面的复选框可以看到；它们要么是另一种装置录的，要么没记录装置模式）': '{hidden} sessions from another rig are hidden (tick the checkbox above to see them; they were either recorded with the other rig or have no recorded rig mode)',
     '只填名称 + 模式即可保存。几何判定以 本档案的标定实测基线 / 夹角为准（档案没配标定路径时回落顶层默认）。\n保存会覆盖同名档案；不合格的值会被拒绝并说明原因。': 'Just fill in the name + pattern to save. The geometric determination is based on the calibrated measured baseline/angle of this file (if the file does not have a calibration path, it will fall back to the top level and default).\nSaving will overwrite the file with the same name; unqualified values \u200b\u200bwill be rejected with reasons.',
     '只导这一段': 'Only this session',
     '只清下面列出的项。判定 = 位置白名单 + 名字 + 内容特征；看起来像数据的一律降为「谨慎」（默认不勾）。': 'Clear only the items listed below. Judgment = location whitelist + name + content characteristics; anything that looks like data will be downgraded to "caution" (unchecked by default).',
+    '只用于验证标定链路跑不跑得通，不得用于数据结论。仍要继续吗？': 'Use it only to verify that the calibration chain runs; it must not be used for data conclusions. Continue anyway?',
     '只算不写': "Just count but don't write",
     '只统计不写文件（先看有多少可用帧）': 'Count only, write no files (check usable frames first)',
     '可改名 / 改备注 · 清理 · 脱敏导出': 'Can be renamed/remarked · Cleaned · Desensitized export',
@@ -443,6 +449,7 @@ EN_US: dict[str, str] = {
     '安装包、launcher.exe 和 run.bat 都只读 config/python_env.txt 这一份指针。这里可以换成另一个人 python.exe；会真的 import 一遍核心依赖，不合格不会写指针。切换后关掉本程序、重新打开 launcher/GUI 才生效。': "The installation package, launcher.exe and run.bat all read only the config/python_env.txt pointer. You can replace it with another person's python.exe here; it will really import the core dependencies once, and it will not write pointers if it is not qualified. After switching, close the program and reopen the launcher/GUI to take effect.",
     '完成': 'Done',
     '实时 3D 只在窗口里显示：不写会话、不存视频、不出 CSV，关窗即失。\n要事后复算，就在第③步「开始录制」录一段，再去第④步离线跑 —— 那才是可复算的会话。\n窗口里按 v 也能录，但录的是**标注后的并排画面**（mp4），只是视频，不含原始双路与标定绑定。\n  按 **b** 则同时写出三份：检测画面、`_raw_left.mp4`、`_raw_right.mp4`（未绘制的原始两路）。\n  原始两路是 1920x1080，每帧多两次编码，录制期间帧率会明显下降——只在需要留证时用。\n\n原因很实际：两路 1920×1080 编码会把帧率拖垮，而这个入口的全部价值就是「快」。': 'Real-time 3D is only displayed in the window: no session is written, no video is saved, no CSV is output, and it is lost when the window is closed.\nIf you want to recalculate afterwards, just record a session in step 3 "Start Recording", and then go to step 4 to run offline - that is the session that can be recalculated.\nYou can also record by pressing v in the window, but what you record is the **annotated side-by-side images** (mp4), which is just the video and does not include the original dual-camera and calibration binding.\n  Press **b** to write three copies at the same time: detection screen, `_raw_left.mp4`, `_raw_right.mp4` (the original two paths that are not drawn).\n  The original two cameras are 1920x1080, each frame is encoded twice more, and the frame rate will drop significantly during recording - only used when a certificate is required.\n\nThe reason is very practical: two cameras of 1920×1080 encoding will drag down the frame rate, and the entire value of this entry is "fast".',
+    '实时 3D（{short}）': 'Live 3D ({short})',
     '实时 3D（不落盘）': 'Real-time 3D (no placement)',
     '实时为什么不落盘': 'Why not place the order in real time?',
     '实时检不到球怎么办': 'What to do if the ball cannot be detected in real time',
@@ -496,6 +503,7 @@ EN_US: dict[str, str] = {
     '已删除': 'Deleted',
     '已勾选视频：点「开始导出」会弹一次确认，需选『是』才会导出。画面未打码，先确认授权。': 'Checked video: Click "Start Export" and a confirmation message will pop up. You need to select "Yes" to export. The screen is not coded, please confirm authorization first.',
     '已取消': 'Canceled',
+    '已取消：按默认旁路处理（不加 --force-save，质量差时另存旁路、不覆盖正式标定）；要普通标定请点「开始标定」': "Cancelled: falling back to the default side-file behaviour (no --force-save; a poor result is saved aside and the formal calibration is not overwritten). For a normal calibration click 'Start calibration'.",
     '已取消：视频隐私确认未通过，没有生成 zip': 'Canceled: Video privacy confirmation failed, no zip generated',
     '已启动双目实时三维检测（OpenCV 窗口）；按键与指标说明在画面顶栏和「操作说明」': 'Binocular real-time 3D detection has been started (OpenCV window); button and indicator descriptions are in the top bar of the screen and "Operation Instructions"',
     '已启动数据管理（它是独立窗口，首次启动要几秒）。没看到窗口就点「任务管理器和运行日志」——那里有这条任务的输出；起来了但不知道数据在哪，那个窗口自己会列 data/ 下的会话': 'Data Management is started (it is a separate window and takes a few seconds to start the first time). If you don\'t see the window, click "Task Manager and Run Log" - there is the output of this task; if you wake up but don\'t know where the data is, the window will list the sessions under data/',
@@ -546,6 +554,7 @@ EN_US: dict[str, str] = {
     '开始复检': 'Start verification',
     '开始导出 (zip)': 'Start export (zip)',
     '开始录制': 'Start recording',
+    '开始录制（{short}）': 'Start recording ({short})',
     '开始时间晚于结束时间。': 'The start time is later than the end time.',
     '开始标定': 'Start calibration',
     '开始训练': 'Start training',
@@ -556,6 +565,7 @@ EN_US: dict[str, str] = {
     '强制结束？': 'Forced end?',
     '强制通过·不可用': 'Forced pass - unusable',
     '强制通过标定（仅链路测试）…': 'Forced to pass calibration (link test only)…',
+    '强制通过标定？': 'Force this calibration through?',
     '当前会话': 'current session',
     '当前会话 {id} 有问题：{error}': 'Current session {id} has a problem: {error}',
     '当前会话 {id}：目录已就绪，还没录到视频（录制会写 clip.mkv）': 'Current session {id}: the directory is ready, but no video yet (recording writes clip.mkv)',
@@ -569,6 +579,7 @@ EN_US: dict[str, str] = {
     '当前已有标定（{mode}）': 'existing calibration ({mode})',
     '当前标定是**大角度**（{a}）—— 这份结果请用「大角度双目」窗口，选这里会用错几何': 'This calibration is **angled** ({a}) - use the Angled stereo window; choosing this one would apply the wrong geometry',
     '当前标定是**平行**（{a}，基线 {b}）—— 请用「平行双目」窗口': 'This calibration is **parallel** ({a}, baseline {b}) - use the Parallel stereo window',
+    '当前正式标定路径：{path}；本次判定 rot_max_deg={rot}° / trans_max_mm={trans} mm；会先把旧标定备份到同目录（_before_force_时间戳，.npz/.json 两份）再写入。': 'Formal calibration path: {path}; this run judged rot_max_deg={rot}° / trans_max_mm={trans} mm; the old calibration is backed up into the same folder first (_before_force_<timestamp>, both .npz and .json) before writing.',
     '当前没有选中的装置档案。先在门厅「装置档案」里选一个，FOV 记录是跟着装置走的。': 'There is currently no selected device file. First select one in the "Device File" in the foyer. The FOV record will follow the device.',
     '当前没有需要中断的程序。': 'There are currently no programs that need to be interrupted.',
     '当前装置档案是「大角度」—— 平行双目不适用；请切到平行装置档案（本卡不读取大角度标定）': 'The active rig is Angled - parallel stereo does not apply. Switch to a parallel rig profile (this card does not read angled calibration)',
@@ -804,6 +815,7 @@ EN_US: dict[str, str] = {
     '正在导出，请先等上一个任务结束': 'Exporting, please wait until the previous task ends.',
     '正在打开 #{index}（首帧最坏约 30 秒）。可以同时再开别的相机，彼此不打断。': 'Opening #{index} (worst-case first frame about 30 s). You can open other cameras at the same time; they do not interrupt each other.',
     '正在打开 3D 查看器：{name}': 'Opening 3D viewer: {name}',
+    '正在打开 3D 查看器：{name}（窗口内「数据源」可换任意会话）': 'Opening 3D viewer: {name} (use Data Source in the window to switch sessions)',
     '正在打开 Electron 工作台……': 'Opening the Electron workspace…',
     '正在打开…': 'Opening…',
     '正在按中轴 90° 装置做标定…': 'Calibrating the device according to the central axis 90°...',
@@ -1013,6 +1025,7 @@ EN_US: dict[str, str] = {
     '装置检查没通过：运行日志里「标定前置检查结果」会写清是哪一路没看到棋盘、重叠区多大': 'The device check failed: The "calibration pre-check results" in the operation log will clearly indicate which path did not see the chessboard and the size of the overlapping area.',
     '装置检查被中断了，没有结论（可以再点一次）': 'The device check was interrupted and there is no conclusion (you can click again)',
     '装置检查通过：两路都能稳定看到棋盘，可以做第 ② 步标定（逐项数字在运行日志里）': 'The device inspection passed: both cameras can see the chessboard stably, and the second step of calibration can be performed (the itemized numbers are in the operation log)',
+    '装置：{rec}\u3000位置：{lay}/': 'Rig: {rec}  ·  location: {lay}/',
     '覆盖': 'cover',
     '观察方向': 'viewing direction',
     '规范自查': 'Standardized self-examination',
@@ -1030,6 +1043,8 @@ EN_US: dict[str, str] = {
     '计算并保存': 'Calculate and save',
     '训练参数': 'Training parameters',
     '记录已存，但未应用：标定按原始画面（--skip-fov）、录制不裁剪。要应用请勾上面的开关。': 'The record has been saved but not applied: the calibration is based on the original image (--skip-fov) and the recording is not cropped. To apply please check the switch above.',
+    '记录是 {rec}，但还在旧扁平目录（data/stereo/ 下没分区）—— 点「改装置模式…」可搬进分区': "Recorded as {rec} but still in the old flat layout (no rig area under data/stereo/) — click 'Change rig mode…' to move it into one",
+    '记录是 {rec}，却摆在 {lay}/ 分区里 —— 位置与记录不符，点「改装置模式…」可修正': "Recorded as {rec} but sitting in the {lay}/ area — position and record disagree; click 'Change rig mode…' to fix it",
     '设为主相机': 'Set as main camera',
     '设为右': 'Set as right',
     '设为左': 'Set as left',
@@ -1074,6 +1089,8 @@ EN_US: dict[str, str] = {
     '还没出画面：慢相机可能要 20–30 秒；一直不出就检查占用或拔插一次': 'No image yet: a slow camera may need 20–30 s; if it never shows, check conflicts or replug once',
     '还没拿到实时画面，不能确认采集索引；等画面出来后再点': 'No live frame yet — cannot confirm the capture index. Click again once the feed appears',
     '还没有 traj3d.json；先跑离线双目。': 'There is no traj3d.json yet; run offline binoculars first.',
+    '还没有「{area}」的会话。本窗口只列这套装置的会话 —— 另一种装置录的、或没记录装置模式的会话都不在这里': "No '{area}' sessions yet. This window lists only that rig's sessions — sessions recorded with the other rig, or with no recorded rig mode, are not listed here",
+    '还没有「{area}」的会话。本窗口只列这套装置的会话 —— 另一种装置录的、或没记录装置模式的会话都不在这里（共 {hidden} 段被隐藏：勾上面的复选框就能看到，再选中它们点「改装置模式…」归位）': "No '{area}' sessions yet. This window lists only that rig's sessions — sessions recorded with the other rig, or with no recorded rig mode, are not listed here ({hidden} hidden: tick the checkbox above to see them, then select them and click 'Change rig mode…' to file them)",
     '还没有会话': 'No sessions yet',
     '还没有会话。先在「第 3 步」录制一条双目。': 'No sessions yet. First record a pair of eyes in "Step 3".',
     '还没有会话：先去双目窗录一段，或在双目窗第 ④ 步跑一次离线三维，回来这里就有历史会话可选。': 'No sessions yet: record one in the stereo window, or run offline 3D from step 4 there; historical sessions will appear here.',
@@ -1091,6 +1108,7 @@ EN_US: dict[str, str] = {
     '还没选地面棋盘图：先点「浏览…」挑一张（棋盘平放在地面、左相机拍的那张）': 'You haven\'t selected a ground chessboard image yet: click "Browse..." first to choose one (the one with the chessboard lying flat on the ground and taken by the left camera)',
     '还缺图': 'Still missing images',
     '这一步决定第 4 步能不能用。平行装置只需要 joint；如果两路看不到同一区域，就该去「大角度双目」窗口。': 'This step decides whether step 4 can be used. A parallel rig only needs joint; if the two feeds cannot see the same area, use the Wide-angle Stereo window.',
+    '这一路会把标定结果写入上述正式标定路径；不加 --force-save 时，质量差的产物只会另存为旁路文件，激活装置档案绝不改动。': 'This path writes the calibration result to the formal path above; without --force-save a poor-quality result is only saved as a side file and the active rig profile is never modified.',
     '这个会话还没有 visualization.json：先在上面的「跑离线三维」跑一次，再来查看': 'There is no visualization.json for this session yet: Run the "Run Offline 3D" above first and check again.',
     '这个会话还没有「点选球心」，半径锚点门用不了：先点「点选球心」（左右各一次），再回来勾它；不想点就把勾去掉': 'This session does not yet have "Click to select the center of the sphere", so the radius anchor door cannot be used: click "Click to select the center of the sphere" first (once for each left and right), then come back and check it; if you don\'t want to click it, uncheck it.',
     '这个源打不开': 'This source cannot be opened',

@@ -1328,9 +1328,11 @@ class HubWindow(tk.Toplevel):
         # 会话名，不是 `src.parent.name` —— 离线结果在 `<会话>/derived/` 里，
         # `parent.name` 永远是 derived（与双目窗同一处口径，见 `session_name_of`）。
         from apps._gui_stereo import session_name_of
+        # 整句走 tf()：拆成"模板 + 另一段 f-string"时 dynamic() 只匹配到前缀
+        # 模板，后缀会原样留中文（2026-12-02 操作级审计的"半翻译"）。
         self.status.set_status(
-            f"正在打开 3D 查看器：{session_name_of(src)}"
-            f"（窗口内「数据源」可换任意会话）", "info")
+            i18n.tf("正在打开 3D 查看器：{name}（窗口内「数据源」可换任意会话）",
+                    name=session_name_of(src)), "info")
 
     def _open_legacy(self) -> None:
         """经典界面已废止：只说明去向，**不启动任何进程**。

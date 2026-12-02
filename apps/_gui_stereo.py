@@ -440,7 +440,7 @@ class SessionPicker(tk.Toplevel):
                             "旧扁平层的会话按 session.json 的 stereo_mode 归位。"
                             "未记录的默认不显示 —— 它不是「可能匹配」，是「不知道」，"
                             "用错几何解算会得到系统性错的深度且不报错。",
-                            mode=mode_label(mode), slug=mode)
+                            mode=i18n.t(mode_label(mode)), slug=mode)
         box = self.surface.card(self, "会话", intro)
         self.lbl_note = self.surface.hint(box, "")   # 统计/过滤提示
         self.lbl_sel = self.surface.hint(box, "")    # 选中那一行的说明
@@ -539,24 +539,35 @@ class SessionPicker(tk.Toplevel):
                              values=("（没有会话）", "", "", "", "", ""),
                              tags=("mismatch",))
         if self.mode is not None:
-            area = mode_label(self.mode)
+            area = i18n.t(mode_label(self.mode))
             if shown == 0:
                 # 空列表最容易被误读成"会话丢了"。说清是**本窗只列这套装置**，
                 # 并给出下一步（勾显示全部 → 改装置模式归位）。
-                msg = (f"还没有「{area}」的会话。本窗口只列这套装置的会话 —— "
-                       "另一种装置录的、或没记录装置模式的会话都不在这里")
                 if hidden:
-                    msg += (f"（共 {hidden} 段被隐藏：勾上面的复选框就能看到，"
-                            "再选中它们点「改装置模式…」归位）")
+                    msg = i18n.tf(
+                        "还没有「{area}」的会话。本窗口只列这套装置的会话 —— "
+                        "另一种装置录的、或没记录装置模式的会话都不在这里"
+                        "（共 {hidden} 段被隐藏：勾上面的复选框就能看到，"
+                        "再选中它们点「改装置模式…」归位）",
+                        area=area, hidden=hidden)
+                else:
+                    msg = i18n.tf(
+                        "还没有「{area}」的会话。本窗口只列这套装置的会话 —— "
+                        "另一种装置录的、或没记录装置模式的会话都不在这里",
+                        area=area)
                 self.lbl_note.configure(text=msg, style="Hint.TLabel")
             elif hidden:
                 self.lbl_note.configure(
-                    text=f"另有 {hidden} 段不是本装置的会话被隐藏"
-                         "（勾上面的复选框可以看到；它们要么是另一种装置录的，"
-                         "要么没记录装置模式）",
+                    text=i18n.tf(
+                        "另有 {hidden} 段不是本装置的会话被隐藏"
+                        "（勾上面的复选框可以看到；它们要么是另一种装置录的，"
+                        "要么没记录装置模式）", hidden=hidden),
                     style="Hint.TLabel")
             else:
                 self.lbl_note.configure(text="", style="Hint.TLabel")
+            # 动态句子：清掉原文记账，下次切语言由 _i18n_refresh 重新生成，
+            # 而不是把上一语言的显示值当成原文（同 StatusBar）。
+            i18n.forget(self.lbl_note)
         self._describe_selected()
 
     def _selected(self) -> dict | None:
@@ -573,19 +584,38 @@ class SessionPicker(tk.Toplevel):
         rec = row.get("mode")
         lay = row.get("layout")
         if rec and lay and str(rec) != lay:
-            note = (f"记录是 {mode_label(rec)}，却摆在 {lay}/ 分区里 —— "
-                    "位置与记录不符，点「改装置模式…」可修正")
+            note = i18n.tf(
+                "记录是 {rec}，却摆在 {lay}/ 分区里 —— "
+                "位置与记录不符，点「改装置模式…」可修正",
+                rec=i18n.t(mode_label(rec)), lay=lay)
         elif not lay:
-            note = (f"记录是 {mode_label(rec)}，但还在旧扁平目录"
-                    "（data/stereo/ 下没分区）—— 点「改装置模式…」可搬进分区")
+            note = i18n.tf(
+                "记录是 {rec}，但还在旧扁平目录"
+                "（data/stereo/ 下没分区）—— 点「改装置模式…」可搬进分区",
+                rec=i18n.t(mode_label(rec)))
         else:
-            note = f"装置：{mode_label(rec)}　位置：{lay}/"
+            note = i18n.tf("装置：{rec}　位置：{lay}/",
+                           rec=i18n.t(mode_label(rec)), lay=lay)
         self.lbl_sel.configure(text=note, style="Hint.TLabel")
+        i18n.forget(self.lbl_sel)
 
     def _rescan(self) -> None:
         """重扫磁盘（删完/搬完/外部新增会话后用它，不必关窗再开）。"""
         self._rows = scan_sessions()
         self._refresh()
+
+    def _i18n_refresh(self) -> None:
+        """切语言时重生成统计/选中说明（apply() 的约定钩子）。
+
+        这两句是运行时拼的（段数、装置名、位置），整句不在词典里；必须先按
+        当前语言重跑 `_refresh()`，再翻 self 与静态子树 —— 不能调 apply(self)，
+        本钩子就是被它触发的，会递归（同 `BenchWindow._i18n_refresh`）。
+        """
+        try:
+            self._refresh()
+        finally:
+            i18n.apply_self(self)
+            i18n.apply_children(self)
 
     def _accept(self) -> None:
         row = self._selected()
@@ -1522,23 +1552,38 @@ class StereoWindow(tk.Toplevel):
         ready, why = self._record_gate()
         # 按钮文字要指向**真正的原因**：新契约下"采集索引未实测"也会禁用录制，
         # 一律写"先解决标定"会把用户引到错误的下一步。
+        # 三个短句是 i18n 词条；提取器只认 `t()` 的**字面量**位置，所以在这里
+        # 逐条登记成表（与 `_stereo_layout.MODE_LABELS` 同思路），再按原因取值。
+        _reasons = {"camera": i18n.t("先确认相机"),
+                    "calib": i18n.t("先解决标定"),
+                    "status": i18n.t("先看状态条")}
         if "采集索引" in why:
-            short = "先确认相机"
+            short = _reasons["camera"]
         elif "标定" in why or "不匹配" in why:
-            short = "先解决标定"
+            short = _reasons["calib"]
         else:
-            short = "先看状态条"
+            short = _reasons["status"]
+        # 文案由**当前语言**现场生成，再 `forget()` 清掉原文记账（同
+        # `_refresh_method_hint` / `_sync_fov_hint`）。这里直接写中文原文
+        # 是 2026-12-02 操作级审计抓到的残留根因：本方法由 `_refresh_state`
+        # 调用，而 `_refresh_state` 不只被 `apply()` 触发（点按钮、改输入框
+        # 都会调），那一次写入**不会**再走 `apply()` —— 于是英文模式下按钮
+        # 停在中文，判据里表现为"73 次操作后骨架残留 52 条"。
         if ready:
-            btn.configure(state="normal", text="开始录制")
+            btn.configure(state="normal", text=i18n.t("开始录制"))
         else:
-            btn.configure(state="disabled", text=f"开始录制（{short}）")
+            btn.configure(state="disabled",
+                          text=i18n.tf("开始录制（{short}）", short=short))
+        i18n.forget(btn)
         # 「实时 3D」用同一条判据灰置：它也要吃这套标定，没有理由一开一关。
         rt = getattr(self, "btn_realtime", None)
         if rt is not None:
             if ready:
-                rt.configure(state="normal", text="实时 3D（不落盘）")
+                rt.configure(state="normal", text=i18n.t("实时 3D（不落盘）"))
             else:
-                rt.configure(state="disabled", text=f"实时 3D（{short}）")
+                rt.configure(state="disabled",
+                             text=i18n.tf("实时 3D（{short}）", short=short))
+            i18n.forget(rt)
 
     def _cap_mode_fields(self) -> tuple[int | None, int | None, float | None, str]:
         """解析界面上的自由采集档；返回 ``(w,h,fps,错误)``。
@@ -2161,20 +2206,29 @@ class StereoWindow(tk.Toplevel):
                 trans_txt = f"{float(_cons['trans_max_mm']):.3f}"
         except Exception:                                # noqa: BLE001
             pass
-        title = "强制通过标定？"
-        head = (f"当前正式标定路径：{formal_path}；"
-                f"本次判定 rot_max_deg={rot_txt}° / trans_max_mm={trans_txt} mm；"
-                "会先把旧标定备份到同目录（_before_force_时间戳，.npz/.json 两份）再写入。")
+        # 标题与正文逐段走 i18n：messagebox 的运行时补丁只做**整句精确/模板**
+        # 匹配，而这些段落是 `head + "\n\n" + …` 拼出来的长句，整句永远命不中，
+        # 英文模式下弹窗正文全是中文（2026-12-02 操作级审计抓到 2 条）。
+        title = i18n.t("强制通过标定？")
+        head = (i18n.tf(
+            "当前正式标定路径：{path}；本次判定 rot_max_deg={rot}° / "
+            "trans_max_mm={trans} mm；会先把旧标定备份到同目录"
+            "（_before_force_时间戳，.npz/.json 两份）再写入。",
+            path=formal_path, rot=rot_txt, trans=trans_txt))
         body = (head + "\n\n"
-                "这一路会把标定结果写入上述正式标定路径；"
-                "不加 --force-save 时，质量差的产物只会另存为旁路文件，"
-                "激活装置档案绝不改动。\n\n"
-                "产物会被标为不可用（quality.forced_unusable=True），"
-                "下游录制会拒绝使用它；verdict 写明「仅链路测试，不得用于数据结论」。\n\n"
-                "只用于验证标定链路跑不跑得通，不得用于数据结论。仍要继续吗？")
+                + i18n.t("这一路会把标定结果写入上述正式标定路径；"
+                         "不加 --force-save 时，质量差的产物只会另存为旁路文件，"
+                         "激活装置档案绝不改动。")
+                + "\n\n"
+                + i18n.t("产物会被标为不可用（quality.forced_unusable=True），"
+                         "下游录制会拒绝使用它；verdict 写明「仅链路测试，"
+                         "不得用于数据结论」。")
+                + "\n\n"
+                + i18n.t("只用于验证标定链路跑不跑得通，不得用于数据结论。仍要继续吗？"))
         if not messagebox.askyesno(title, body, parent=self):
-            cancel = ("已取消：按默认旁路处理（不加 --force-save，质量差时另存旁路、"
-                      "不覆盖正式标定）；要普通标定请点「开始标定」")
+            cancel = i18n.t("已取消：按默认旁路处理（不加 --force-save，"
+                            "质量差时另存旁路、不覆盖正式标定）；"
+                            "要普通标定请点「开始标定」")
             self.status.set_status(cancel, "warn")
             return
         self._start_calibrate(force_save=True)
@@ -2980,10 +3034,12 @@ class StereoWindow(tk.Toplevel):
         self.app.tasks.start(
             _actions.view_3d(src),
             "3D 查看器", owner=self.task_owner)
-        # 说**会话名**而不是 `src.parent.name`（那永远是 derived）
+        # 说**会话名**而不是 `src.parent.name`（那永远是 derived）。
+        # 整句走 tf()：以前拆成"template + f\"（后缀）\""，dynamic() 只能匹配
+        # 到前缀模板，后缀原样留中文（2026-12-02 审计里的"半翻译"）。
         self.status.set_status(
-            f"正在打开 3D 查看器：{session_name_of(src)}"
-            f"（窗口内「数据源」可换任意会话）", "info")
+            i18n.tf("正在打开 3D 查看器：{name}（窗口内「数据源」可换任意会话）",
+                    name=session_name_of(src)), "info")
 
     def _capture_d90_intrinsics(self) -> None:
         """为中轴 90° 模式采集一套双路多姿态内参图，并自动填入「内参文件/目录」。"""
