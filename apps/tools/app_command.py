@@ -248,7 +248,7 @@ def _trajectory(session: str) -> dict:
 # 动作定义
 # --------------------------------------------------------------------------- #
 ACTIONS = ("record-stereo", "record-mono", "calibrate-stereo", "reconstruct",
-           "capture-board")
+           "capture-board", "check-setup", "verify-calibration")
 
 
 def _params(raw: str) -> dict:
@@ -418,6 +418,36 @@ def _build(action: str, params: dict) -> tuple[list[str], str]:
         )
         return argv, f"capture-board · {stage} · {target} 张"
 
+    if action == "check-setup":
+        # 检查装置 = 开两路真拍几秒，看两路是否都看到棋盘 / 两路是否同源。
+        # argv 来自 `_actions.check_setup_args`（唯一产地），
+        # 参数与 Tk 第 ① 步同源。
+        board = _board(params)
+        argv = _actions.check_setup_args(
+            left="left", right="right", board=board,
+            stereo_mode=str(params.get("stereo_mode") or ""),
+            width=str(params.get("width") or ""),
+            height=str(params.get("height") or ""),
+            fps=str(params.get("fps") or ""),
+        )
+        return _without_preview(argv), "check-setup · 装置检查"
+
+    if action == "verify-calibration":
+        # 复检 = 再拍一组棋盘图，比对重投影 / 极线误差，判断装置有没有被碰动。
+        board = _board(params)
+        argv = _actions.verify_stereo(
+            left="left", right="right",
+            cols=str(board.get("cols", "")), rows=str(board.get("rows", "")),
+            square=str(board.get("square", "")),
+            samples=str(params.get("samples") or ""),
+            tolerance=str(params.get("tolerance") or ""),
+            width=str(params.get("width") or ""),
+            height=str(params.get("height") or ""),
+            fps=str(params.get("fps") or ""),
+            no_show=True,
+        )
+        return argv, "verify-calibration · 标定复检"
+
     if action == "calibrate-stereo":
         pair = _resolve_session(params.get("pair", ""))
         left, right = pair / "left", pair / "right"
@@ -489,6 +519,42 @@ def _preflight(action: str, params: dict) -> dict:
             value = str(params.get(key) or "").strip()
             if value:
                 add(key, _number(value, low=0, high=10000), value, "positiveNumber")
+
+    if action == "check-setup":
+        # 与 record-stereo 同一组相机前提：两路都要绑，且不能是同一台。
+        missing = [r for r in ("left", "right") if r not in bound]
+        add("cameras-bound", not missing,
+            "left / right bound" if not missing
+            else f"missing: {', '.join(missing)}",
+            "bindStereo")
+        ids = [str((roles.get(role) or {}).get("identity") or "")
+               for role in ("left", "right")]
+        if all(ids):
+            distinct = ids[0] != ids[1]
+            add("cameras-distinct", distinct,
+                "two different devices" if distinct
+                else "left and right point to the same device",
+                "distinctCameras")
+
+    if action == "verify-calibration":
+        # 复检**要开相机**（拍棋盘图再比对），所以相机与标定文件都必需。
+        missing = [r for r in ("left", "right") if r not in bound]
+        add("cameras-bound", not missing,
+            "left / right bound" if not missing
+            else f"missing: {', '.join(missing)}",
+            "bindStereo")
+        try:
+            # `_common.current_calibration` 是"当前该用哪份标定"的**唯一入口**
+            # （它把 ProfileError 翻译成人话）。别直接调 stereo.profiles —— 那里
+            # 默认 strict，档案没配路径时会抛，界面只会看到一句类型名。
+            from apps._common import current_calibration  # noqa: PLC0415
+            base, _why = current_calibration(need_existing=True)
+            exists = base is not None and Path(f"{base}.npz").is_file()
+            detail = str(base)
+        except Exception as exc:                          # noqa: BLE001
+            exists = False
+            detail = f"还没有可用标定（{exc}）"
+        add("calibration-exists", exists, detail, "calibrateFirst")
 
     if action == "calibrate-stereo":
         # 离线标定读的是图片目录，**不需要**相机此刻在线/已绑定；

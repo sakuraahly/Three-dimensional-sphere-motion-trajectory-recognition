@@ -4,7 +4,7 @@
 // 查询是按需短命令（不常驻、不开端口）；不碰相机、不写回配置。
 
 const { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } = require('electron');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -104,6 +104,14 @@ const PY_SCRIPT = path.join(ROOT, 'apps', 'tools', 'query_app_state.py');
 
 // ---- 动作桥（2026-11-28）：受控的相机 / 标定 / 录制 / 3D 任务 ----
 const APP_SCRIPT = path.join(ROOT, 'apps', 'tools', 'app_command.py');
+// ⚠ 这两张表**曾经是手抄的**（2026-12-02 补上导出）。
+// 后果与 `AGENTS.md §5.1` 记的一模一样：往 `app_command.ACTIONS` 加一个动作，
+// 渲染层能点、主进程这里 `APP_ACTIONS.has()` 直接拒掉，报 "unknown action" ——
+// 而同名判据只看 Python 侧，一路绿。
+//
+// 现在以 Python 的契约为准：启动时问一次 `apps/bridge/describe.py actions()`，
+// 拿到真实清单再覆盖这两张表。问不到（Python 坏了/缺依赖）就**退回内置副本**，
+// 但会往日志写一行，不让它悄悄退化成两套。
 const APP_COMMANDS = new Set([
   'cameras', 'pin-camera', 'calib-pairs', 'trajectory',
   'preflight', 'start', 'stop', 'tasklog',
@@ -119,6 +127,50 @@ const APP_ARGS = {
   stop: ['key'],
   tasklog: ['key', 'tail'],
 };
+// 动作清单同样以 Python 为准（见下方 refreshActionContract）。
+const APP_ACTIONS = new Set([
+  'record-stereo', 'record-mono', 'calibrate-stereo', 'reconstruct',
+  'capture-board', 'check-setup', 'verify-calibration',
+]);
+
+/** 启动时从 `apps/bridge/describe.py` 拉一次动作清单，覆盖本地副本。
+ *
+ * 调用方式与 `python:invoke` 同源：`registeredPython()` 是解释器唯一产地，
+ * 不在这里另猜。走 `-c` 直接 import 桥，避免再新增一个包装脚本。
+ */
+function refreshActionContract() {
+  const exe = registeredPython();
+  if (!exe) {
+    trace('动作清单：Python 未登记，沿用内置副本');
+    return;
+  }
+  const code = [
+    'import json,sys',
+    'sys.path.insert(0, r' + JSON.stringify(ROOT) + ')',
+    'from apps.bridge import describe',
+    'print(json.dumps({"actions": describe.actions()}, ensure_ascii=False))',
+  ].join('\n');
+  try {
+    const out = spawnSync(exe, ['-B', '-c', code], {
+      cwd: ROOT, windowsHide: true, encoding: 'utf8', timeout: 20000,
+    });
+    if (out.status !== 0 || !out.stdout) {
+      trace('动作清单拉取失败，沿用内置副本：' + String(out.stderr || '').slice(0, 200));
+      return;
+    }
+    const payload = JSON.parse(out.stdout);
+    const names = Object.keys((payload && payload.actions) || {});
+    if (!names.length) {
+      trace('动作清单为空，沿用内置副本');
+      return;
+    }
+    APP_ACTIONS.clear();
+    for (const name of names) APP_ACTIONS.add(name);
+    trace(`动作清单已同步（${names.length} 个）：${names.join(', ')}`);
+  } catch (err) {
+    trace('动作清单同步异常，沿用内置副本：' + String(err).slice(0, 200));
+  }
+}
 const APP_TIMEOUT_MS = {
   cameras: 60000, 'pin-camera': 60000, 'start': 30000,
   'calib-pairs': 30000, trajectory: 30000, preflight: 30000,
@@ -296,10 +348,6 @@ ipcMain.handle('python:invoke', async (_event, command) => {
     });
   });
 });
-
-const APP_ACTIONS = new Set([
-  'record-stereo', 'record-mono', 'calibrate-stereo', 'reconstruct',
-]);
 
 function buildAppArgv(command, rawArgs) {
   if (!APP_COMMANDS.has(command)) throw new Error(`unknown command: ${command}`);
@@ -779,6 +827,9 @@ if (!gotLock) {
   app.whenReady().then(() => {
     app.setAppUserModelId(APP_ID);
     trace('whenReady resolved');
+    // 动作清单以 Python 契约为准（见 refreshActionContract）。
+    // 放在 createWindow 之前：渲染层第一次发 `start` 时清单已经是最新的。
+    refreshActionContract();
     createWindow();
   }).catch((error) => {
     trace(`whenReady failed: ${error && error.stack ? error.stack : error}`);

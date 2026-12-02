@@ -104,6 +104,12 @@ const DICT = {
     capModeHint: '先选单目还是双目，下面只显示这一套参数 —— 不再三块面板并列。',
     capModeStereoS: '双目', capModeStereoSub: '两台相机同时录，用于三维重建',
     capModeMonoS: '单目', capModeMonoSub: '一台相机，只出像素轨迹',
+    rigCheckTitle: '装置检查 / 标定复检',
+    rigCheckSub: '标准流程里绕不开的两步：先确认两路都看得见棋盘，标完再复检装置有没有被碰动。',
+    rigCheckStart: '检查装置（拍 8 秒）',
+    verifyTitle: '复检标定',
+    verifyStart: '开始复检',
+    rigNeedsCam: '这两步要真开相机拍棋盘，不像离线标定只读图片。',
     calPairs: '标定图像对', calPairCount: '对', calCols: '列（内角点）', calRows: '行（内角点）',
     calSquare: '方格边长（mm）', calForce: '质量不过也强制保存', calStart: '开始标定',
     calQualityHint: '少于 20 对时只能验证通路，不建议出正式数据。', calSelectPair: '选择一组图像',
@@ -232,6 +238,12 @@ const DICT = {
     capModeHint: 'Pick mono or stereo first; only that set of parameters is shown.',
     capModeStereoS: 'Stereo', capModeStereoSub: 'Two cameras at once, for 3D reconstruction',
     capModeMonoS: 'Mono', capModeMonoSub: 'One camera, pixel trajectory only',
+    rigCheckTitle: 'Rig check / Calibration verify',
+    rigCheckSub: 'The two steps the standard flow cannot skip: confirm both views see the board, then re-verify the rig after calibrating.',
+    rigCheckStart: 'Check rig (8 s capture)',
+    verifyTitle: 'Verify calibration',
+    verifyStart: 'Start verify',
+    rigNeedsCam: 'These two open the cameras for real; offline calibration only reads images.',
     calPairs: 'Calibration pairs', calPairCount: 'pairs', calCols: 'Cols (inner corners)', calRows: 'Rows (inner corners)',
     calSquare: 'Square size (mm)', calForce: 'Force save even if quality fails', calStart: 'Start calibration',
     calQualityHint: 'Below 20 pairs only proves the path works; not for production data.', calSelectPair: 'Select a pair',
@@ -1278,6 +1290,26 @@ function renderCalibration() {
       <div class="log-head"><h3>${esc(t('recLog'))}</h3><span class="mono">${task ? esc(task.log || '') : ''}</span></div>
       <pre class="log-box" id="cal-log">${task && task.lines.length ? esc(task.lines.join('\n')) : esc(t('recNoLog'))}</pre>
     </div>
+    <!-- 装置检查 / 标定复检（2026-12-02）。
+         Tk 双目窗的第 ① 步是「检查装置」、标定后还有「复检标定」，
+         Electron 之前两个都没有 —— 用户说"功能没有原来的 tk 界面多"，
+         这两条正是标准流程里绕不开的。两者都要**开相机真拍**，
+         所以放在标定页：它们与标定共用棋盘参数。 -->
+    <div class="panel">
+      <div class="panel-head"><div><h2>${esc(t('rigCheckTitle'))}</h2><p>${esc(t('rigCheckSub'))}</p></div><span class="panel-tag">RIG</span></div>
+      <div class="check-head"><h3>${esc(t('recPreflight'))}</h3><button class="btn small" id="rig-check">${esc(t('retry'))}</button></div>
+      <div class="checks" id="checks-check-setup">${checkList('check-setup')}</div>
+      <div class="task-bar">
+        <button class="btn" id="setup-start" ${task && task.running ? 'disabled' : ''}><svg><use href="#i-target"/></svg><span>${esc(t('rigCheckStart'))}</span></button>
+      </div>
+      <div class="check-head"><h3>${esc(t('verifyTitle'))}</h3><button class="btn small" id="verify-check">${esc(t('retry'))}</button></div>
+      <div class="checks" id="checks-verify-calibration">${checkList('verify-calibration')}</div>
+      <div class="task-bar">
+        <button class="btn" id="verify-start" ${task && task.running ? 'disabled' : ''}><svg><use href="#i-check"/></svg><span>${esc(t('verifyStart'))}</span></button>
+        <span class="task-state">${task && (task.action === 'check-setup' || task.action === 'verify-calibration') ? esc(taskLine(task)) : esc(t('notStarted'))}</span>
+      </div>
+      <div class="cam-note">${esc(t('rigNeedsCam'))}</div>
+    </div>
     <div class="panel">
       <div class="panel-head"><div><h2>${esc(t('stageRig'))}</h2><p>${esc(t('calQualityHint'))}</p></div></div>
       <div class="kv-list">${statusRows()}</div>
@@ -1659,6 +1691,23 @@ function calibParams() {
   };
 }
 
+/** 装置检查 / 标定复检的参数（2026-12-02 新增两个动作）。
+ *
+ * 两者都**要开相机**，与离线标定不同；棋盘规格直接复用标定页那三个输入 ——
+ * 两处各存一份是最难查的错（拍图用 8×5，标定用 9×6，报错只说"找不到棋盘"）。
+ */
+function rigParams() {
+  // 装置模式（parallel / angled）来自装置档案的状态，**没有就留空** ——
+  // 留空等于"用脚本默认"，不要在这里猜一个 parallel（猜错会让 angled 装置
+  // 按极线水平去找对应点，配对率恒 0 而不报错）。
+  const st = state.status || {};
+  const mode = String(st.stereo_mode || st.profile_mode || '').trim();
+  return {
+    cols: state.calib.cols, rows: state.calib.rows, square: state.calib.square,
+    stereo_mode: (mode === 'parallel' || mode === 'angled') ? mode : '',
+  };
+}
+
 /** 拍标定板图的参数（2026-11-29 新增动作，见 app_command._build）。 */
 function capBoardParams() {
   const stage = $('#cap-stage');
@@ -1894,6 +1943,16 @@ function bind() {
         renderAll();
       }
       return;
+    }
+    // 装置检查 / 标定复检（2026-12-02）：与 Tk 第 ① 步和"复检标定"对应。
+    // 两者都真开相机，参数复用标定页的棋盘规格。
+    if (event.target.closest('#rig-check')) { void refreshChecks('check-setup', rigParams()); return; }
+    if (event.target.closest('#setup-start')) {
+      void startTask('check-setup', rigParams(), 'calibration', t('rigCheckTitle')); return;
+    }
+    if (event.target.closest('#verify-check')) { void refreshChecks('verify-calibration', rigParams()); return; }
+    if (event.target.closest('#verify-start')) {
+      void startTask('verify-calibration', rigParams(), 'calibration', t('verifyTitle')); return;
     }
     if (event.target.closest('#record-check')) { void refreshChecks('record-stereo', recordParams()); return; }
     if (event.target.closest('#record-start')) {
