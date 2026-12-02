@@ -768,8 +768,10 @@ class MonoWindow(tk.Toplevel):
         自己的 Frame，那边统一用 pack（见 ``_hint_pack``）。
         """
         sec = CollapsibleSection(parent, title, expanded=False, padding=(10, 6))
+        # 上沿 6 → 2 px（2026-12-02）：单目第③步下沿实测 838 > 视口 825（差 +13）。
+        # 折叠区标题紧跟在按钮行下面，上沿的 6 px 是纯留白，压到 2 px 仍分得开。
         sec.grid(row=self.surface._next_row(parent), column=0, columnspan=9,
-                 sticky="ew", pady=(6, 0))
+                 sticky="ew", pady=(2, 0))
         return sec
 
     def _hint_pack(self, parent, text: str, style: str = "Hint.TLabel"):
@@ -946,8 +948,10 @@ class MonoWindow(tk.Toplevel):
         # "这是什么球"，不属于"录制与识别"；而两块地方各有一个下拉就是
         # 同一个值的两份控件（键一样、约束两套，迟早对不上）。这里只剩来源。
         pick = ttk.Frame(box)
+        # 上沿 4 → 0 px（2026-12-02）：第③步下沿 838 > 视口 825（差 +13），
+        # 卡片说明行下沿已有 8 px 留白，这里再让 4 px 纯属重复留白。
         pick.grid(row=self.surface._next_row(box), column=0, columnspan=9,
-                  sticky="w", pady=(4, 0))
+                  sticky="w", pady=(0, 0))
         ttk.Label(pick, text="识别来源").pack(side="left")
         ttk.Combobox(pick, values=list(SOURCE_CHOICES), width=16,
                      state="readonly",
@@ -957,8 +961,9 @@ class MonoWindow(tk.Toplevel):
         # 之前只有「历史会话…」按钮（弹窗选），现在把"当前会话"摆到首屏一眼可见，
         # 选择动作由「选择…」承担，「历史会话…」按钮撤掉（按钮预算 5 已满）。
         sess_line = ttk.Frame(box)
+        # 上沿 4 → 0 px（与上面「识别来源」同一轮压缩，2026-12-02）。
         sess_line.grid(row=self.surface._next_row(box), column=0, columnspan=9,
-                       sticky="we", pady=(4, 0))
+                       sticky="we", pady=(0, 0))
         ttk.Label(sess_line, text="会话目录").pack(side="left")
         ttk.Entry(sess_line, textvariable=self.var_session_dir, width=38,
                   state="readonly").pack(side="left", padx=(8, 8), fill="x",
@@ -971,6 +976,10 @@ class MonoWindow(tk.Toplevel):
         self.lbl_session = self.surface.hint(box, "")
 
         actions = self.surface.action_row(box)
+        # 按钮行上沿 10 → 0 px（2026-12-02）：第③步下沿 838 > 视口 825（差 +13）。
+        # 会话摘要行自带 4 px 下沿留白，按钮本身也高 27 px，10 px 的上沿是
+        # 第①步那种"按钮组单独一段"的间距，第③步这里没有分组语义。
+        actions.grid_configure(pady=(0, 2))
         self.surface.primary(actions, "录制视频", self._start_record)
         # 实时/离线合成**一个**主操作：第③步按钮预算是 5（selftest_gui_budget 会数），
         # 而"看 3D"是单目唯一的可视化入口，必须挤进来 —— 它比多一个并列按钮值。
