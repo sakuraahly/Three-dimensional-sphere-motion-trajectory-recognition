@@ -309,6 +309,40 @@ def capture_index_error_text(role: str, spec: RoleSpec,
 # --------------------------------------------------------------------------- #
 # 平台
 # --------------------------------------------------------------------------- #
+def role_binding(info: dict | None) -> tuple[bool, str]:
+    """一个角色**是否真的绑上了**，以及它的身份键。
+
+    返回 ``(bound, key)``：
+
+    * ``bound=False`` —— 没绑 / 配置坏 / 只有空字段；
+    * ``key`` —— 用来判断"左右是不是同一台"的身份串。
+
+    ## 为什么需要它（2026-12-02，工业相机全流程评审）
+
+    以前各处判断绑定写的是 ``bool(info.get("identity"))``。这对 OpenCV 相机成立，
+    对 **GenTL（工业相机）不成立**：它们的配置是 ``backend="gentl" + serial``，
+    ``identity`` 是**空**的 —— 因为身份寻址不需要 PnP InstanceId。
+
+    后果不是"少一条提示"，而是**整条链一步都走不了**：Electron 的
+    `record-stereo` / `check-setup` / `verify-calibration` 三个预检全都报
+    「missing: left, right」，而配置本身完全合法、Tk 那条路能正常开相机。
+
+    所以判定收在这一处：`gentl` 认 `serial`，其余认 `identity`。
+    新增后端时**只改这里**，不要再去各调用点抄一遍。
+
+    ⚠ 不能把"有 serial"当成通用判据：OpenCV 相机的 USB serial 是可选字段，
+    很多摄像头不暴露，拿它判绑定会把能用的相机判成没绑。
+    """
+    if not isinstance(info, dict):
+        return False, ""
+    backend = str(info.get("backend") or "opencv").strip().lower()
+    if backend == "gentl":
+        serial = str(info.get("serial") or "").strip()
+        return (True, f"serial:{serial}") if serial else (False, "")
+    identity = str(info.get("identity") or "").strip()
+    return (identity != "", identity)
+
+
 def current_platform() -> str:
     if sys.platform.startswith("win"):
         return "windows"

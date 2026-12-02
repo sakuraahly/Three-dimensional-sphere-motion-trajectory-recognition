@@ -493,8 +493,19 @@ def _preflight(action: str, params: dict) -> dict:
         raise ValueError(f"unknown action: {action}")
 
     roles = _roles()
-    bound = sorted(role for role, info in roles.items()
-                   if isinstance(info, dict) and info.get("identity"))
+    # 「绑没绑」只有一处判据：`camera_registry.role_binding`。
+    # 以前这里写 `info.get("identity")`，于是 **GenTL 角色一律算没绑**
+    # （它们的身份是 `backend="gentl" + serial`，identity 为空）——
+    # 工业相机接上后 Electron 的三个预检全报 "missing: left, right"，
+    # 而配置合法、Tk 那条路能正常开相机（2026-12-02 评审抓出）。
+    from sphere_tracker.camera_registry import role_binding  # noqa: PLC0415
+
+    bound_keys = {}
+    for role, info in roles.items():
+        ok, key = role_binding(info)
+        if ok:
+            bound_keys[role] = key
+    bound = sorted(bound_keys)
     running = _running_titles()
 
     if action == "record-stereo":
@@ -502,7 +513,7 @@ def _preflight(action: str, params: dict) -> dict:
         add("cameras-bound", not missing,
             "left / right bound" if not missing else f"missing: {', '.join(missing)}",
             "bindStereo")
-        ids = [str((roles.get(role) or {}).get("identity") or "")
+        ids = [str(bound_keys.get(role) or "")
                for role in ("left", "right")]
         if all(ids):
             distinct = ids[0] != ids[1]
@@ -527,7 +538,7 @@ def _preflight(action: str, params: dict) -> dict:
             "left / right bound" if not missing
             else f"missing: {', '.join(missing)}",
             "bindStereo")
-        ids = [str((roles.get(role) or {}).get("identity") or "")
+        ids = [str(bound_keys.get(role) or "")
                for role in ("left", "right")]
         if all(ids):
             distinct = ids[0] != ids[1]

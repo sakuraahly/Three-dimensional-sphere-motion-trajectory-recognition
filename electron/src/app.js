@@ -1196,7 +1196,15 @@ function renderCapture() {
     ? state.cameras.devices : [];
   const bound = (state.cameras && state.cameras.bound) || {};
   const roles = Array.from(new Set(['main', ...Object.keys(bound)]));
-  const roleOptions = roles.map((role) => `<option value="${esc(role)}" ${state.mono.camera === role ? 'selected' : ''}>${esc(role)}${bound[role] ? ` · ${esc(bound[role].name || bound[role].identity)}` : ` · ${esc(t('monoNoMain'))}`}</option>`).join('');
+  // 角色显示：GenTL 角色没有 identity（身份是 serial），只写 name||identity
+  // 会让工业相机在单目下拉里显示成一串空白（2026-12-02）。
+  const roleLabel = (role) => {
+    const info = bound[role];
+    if (!info) return `${role} · ${t('monoNoMain')}`;
+    const leaf = info.serial || info.name || info.identity || '';
+    return leaf ? `${role} · ${leaf}` : role;
+  };
+  const roleOptions = roles.map((role) => `<option value="${esc(role)}" ${state.mono.camera === role ? 'selected' : ''}>${esc(roleLabel(role))}</option>`).join('');
   const devOptions = [`<option value="">${esc(t('monoDirect'))}</option>`]
     .concat(devices.map((device) => `<option value="id:${esc(device.identity)}" ${state.mono.device === `id:${device.identity}` ? 'selected' : ''}>#${device.order} ${esc(device.name || '')}</option>`))
     .join('');

@@ -226,6 +226,11 @@ SEED: dict[str, str] = {
     "打开取色窗口": "Open color picker", "导出数据集": "Export dataset",
     "计算并保存": "Compute and save", "只算不写": "Dry run",
     "只统计不写文件": "Count only, write nothing",
+    # 工业相机（GenTL）状态条：这三句是 2026-12-02 给 `camera_role_text` 加的，
+    # 用 `tf` 的占位符模板写法（`序列号 {s}`），英文不能靠逐词拼。
+    "GenTL 工业相机": "GenTL industrial camera",
+    "序列号 {s}": "serial {s}",
+    "序列号为空的配置无效": "empty serial makes this config invalid",
     # 整句标签：自动组词是"逐词替换、不加空格"，所以「输出目录」会拼成
     # OutputDirectory、「验证集会话数」会拼成 Validation setSession数。
     # 界面上真实出现的**标签整句**必须单独登记，拼出来的英文才读得通。

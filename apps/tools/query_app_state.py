@@ -102,12 +102,20 @@ def _status() -> dict:
                 roles = loaded.get("roles") or {}
         except (OSError, ValueError):
             pass
-    if isinstance(roles, dict):
-        bound = sorted(k for k, v in roles.items()
-                       if isinstance(v, dict) and v.get("identity"))
-    elif isinstance(roles, list):
-        bound = sorted(str(r.get("role", "")) for r in roles
-                       if isinstance(r, dict) and r.get("identity"))
+    if isinstance(roles, dict) or isinstance(roles, list):
+        # 「绑没绑」只有一处判据：`camera_registry.role_binding`。
+        # 写 `v.get("identity")` 会把 **GenTL 角色判成没绑**（它们用
+        # backend="gentl" + serial，identity 为空）—— 状态页于是显示
+        # "left/right 未绑定"，而相机其实是好的（2026-12-02 评审抓出）。
+        from sphere_tracker.camera_registry import role_binding  # noqa: PLC0415
+
+        if isinstance(roles, dict):
+            items = list(roles.items())
+        else:
+            items = [(str(r.get("role", "")), r) for r in roles
+                     if isinstance(r, dict)]
+        bound = sorted(name for name, info in items
+                       if name and role_binding(info)[0])
     else:
         bound = []
 
@@ -189,12 +197,21 @@ def _tasks() -> dict:
 
 
 def _diagnostics() -> dict:
-    """只读自检；process 内调用，不 spawn 任何子进程。"""
+    """只读自检；process 内调用，不 spawn 任何子进程。
+
+    2026-11-28：Tk 开发者模式也走这里，但**必须由 GUI 以子进程方式调用**
+    （见 ``run_policy.Policy.startup_report``）。原因：``check_standards``
+    是纯 Python 的文件/AST 扫描，长时间占着 GIL，放在 GUI 线程里会让
+    Tk 主循环拿不到时间片，Windows 直接标记"停止交互"。
+    """
     out: dict = {}
     try:
         from apps.tools import i18n_guard
         found = i18n_guard.scan_repo(registered=i18n_guard._registered())
-        out["i18n"] = {"ok": not found, "findings": len(found)}
+        out["i18n"] = {"ok": not found, "findings": len(found),
+                       # 渲染好的"文件:行号 原文"清单；GUI 自检窗直接显示，
+                       # 不用把 guard 的渲染逻辑再抄一份到 run_policy。
+                       "items": [f.render() for f in found[:30]]}
     except Exception as exc:                            # noqa: BLE001
         out["i18n"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     try:
@@ -203,7 +220,10 @@ def _diagnostics() -> dict:
         with contextlib.redirect_stdout(buf):
             rc = check_standards.main([])
         tail = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
-        out["standards"] = {"ok": rc == 0, "tail": tail[-4:]}
+        # rc==2 是"本环境没有开发文档，明确跳过"（交付包）。它不是通过，
+        # 也不是失败 —— GUI 需要第三种显示，否则安装后自检永远一条红。
+        out["standards"] = {"ok": rc == 0, "skipped": rc == 2,
+                            "tail": tail[-8:]}
     except Exception as exc:                            # noqa: BLE001
         out["standards"] = {
             "ok": False, "error": f"{type(exc).__name__}: {exc}"}

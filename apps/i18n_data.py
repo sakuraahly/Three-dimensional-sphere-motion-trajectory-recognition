@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1211 条界面文案。
+扫描到 1214 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1211/1211 条已有译文
+# EN_US: 1214/1214 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -47,6 +47,7 @@ EN_US: dict[str, str] = {
     'Electron 工作台（实验）': 'Electron workspace (experimental)',
     'FOV 管理器': 'FOV Manager',
     'FOV 管理器 · 两路固有视场差': 'FOV Manager · Lens FOV difference',
+    'GenTL 工业相机': 'GenTL industrial camera',
     'Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，不需要「实际模式」再逐档探测': 'Harvester/GenTL cameras use their maximum resolution and frame rate automatically; the actual-mode probe is not needed.',
     'Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；请直接点「设为左 / 设为右」。': 'Harvester/GenTL cameras are bound by serial and do not use capture_index; use Set as left/right directly.',
     'PnP 位次': 'PnP order',
@@ -529,6 +530,8 @@ EN_US: dict[str, str] = {
     '平行双目的前提：两路光轴**近平行**（夹角很小），且基线远小于工作距离。校正后左右图的行是对齐的。': 'Prerequisite for parallel stereo: the two optical axes are nearly parallel (tiny angle) and the baseline is far smaller than the working distance. After rectification the rows of the left/right images line up.',
     '平行装置': 'Parallel rig',
     '广角8参数畸变': 'Wide-angle 8-param distortion',
+    '序列号 {s}': 'serial {s}',
+    '序列号为空的配置无效': 'empty serial makes this config invalid',
     '应用半径': 'application radius',
     '开发者回调异常': 'Developer callback exception',
     '开发者提示：中文未纳入多语言系统': 'Developer notice: unregistered Chinese text',

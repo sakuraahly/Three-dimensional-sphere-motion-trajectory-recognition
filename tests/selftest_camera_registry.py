@@ -1261,6 +1261,110 @@ def test_cached_mode_respects_requested_resolution() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_role_binding_covers_gentl() -> bool:
+    """「角色绑没绑」必须同时认 OpenCV 与 GenTL（2026-12-02 工业相机评审）。
+
+    ## 踩过什么
+
+    各调用点原先写 ``bool(info.get("identity"))``。OpenCV 角色有 identity，
+    GenTL 角色**没有**（身份是 ``backend="gentl" + serial``）——于是接好的
+    工业相机被当成"没绑"：
+
+      * Electron 的 `record-stereo` / `check-setup` / `verify-calibration`
+        三个预检全报 「missing: left, right」，按钮全灰；
+      * `query_app_state.status` 的 `bound` 里看不到它们，状态页显示未绑定；
+      * 主界面状态条按 PnP 身份查设备，必然"不在线"。
+
+    而配置本身合法，Tk 那条路按 serial 能正常开相机 —— 典型的"界面说不行、
+    实际能做"。判定收进 `camera_registry.role_binding`，这里钉住它。
+
+    **反向自证**：把 gentl 分支删掉（改回只看 identity），下面第二条必红。
+    """
+    print("\n" + "=" * 62)
+    print("GenTL 角色绑定：判定必须认出 backend=gentl + serial")
+    print("=" * 62)
+    checks: list[tuple[str, bool]] = []
+
+    def ck(name: str, ok: bool, detail: str = "") -> None:
+        checks.append((name, ok))
+        print(f"  {'✔' if ok else '✘'} {name}" + (f"（{detail}）" if detail else ""))
+
+    gentl = {"backend": "gentl", "serial": "DB0448677", "identity": "",
+             "capture_index": None, "name": "Hikrobot left"}
+    opencv = {"backend": "opencv", "identity": "USB\\VID_1BCF&PID_2A25\\x",
+              "capture_index": 0, "name": "aoni"}
+
+    ok, key = cr.role_binding(gentl)
+    ck("GenTL 角色算「已绑定」", ok)
+    ck("GenTL 的身份键是 serial:…（用于判断左右是否同一台）",
+       key == "serial:DB0448677", key)
+
+    ok2, key2 = cr.role_binding(opencv)
+    ck("OpenCV 角色仍然算「已绑定」", ok2)
+    ck("OpenCV 的身份键仍是 identity", key2 == opencv["identity"], key2)
+
+    ck("gentl 但 serial 为空 → **不算**绑定（配置无效，不许冒充）",
+       cr.role_binding({"backend": "gentl", "serial": "", "identity": "x"})[0] is False)
+    ck("旧配置没有 backend 键 → 按 opencv 判（向后兼容）",
+       cr.role_binding({"identity": "USB\\abc"})[0] is True)
+    ck("空 dict / None → 不算绑定",
+       cr.role_binding({})[0] is False and cr.role_binding(None)[0] is False)
+
+    # 两个 GenTL 角色序列号不同 → 必须判成"两台不同的设备"
+    a = cr.role_binding({"backend": "gentl", "serial": "A"})[1]
+    b = cr.role_binding({"backend": "gentl", "serial": "B"})[1]
+    ck("两个不同 serial 判成两台不同设备", a != b)
+    ck("同一 serial 判成同一台", a == cr.role_binding(
+        {"backend": "gentl", "serial": "A"})[1])
+
+    # 反向自证：把 gentl 分支去掉，行为必须变（证明这条判据真的在测它）
+    import types
+    broken = types.SimpleNamespace(
+        role_binding=lambda info: (bool((info or {}).get("identity")),
+                                   str((info or {}).get("identity") or "")))
+    ck("反证：只看 identity 的实现会把 GenTL 判成没绑（说明判据不空转）",
+       broken.role_binding(gentl)[0] is False)
+
+    # ---- 真正对用户可见的那一层：Electron 的三个预检 ----
+    #
+    # 只测 `role_binding` 不够 —— 用户看到的是「按钮灰不灰」。
+    # 这里把 `app_command._roles` 换成两个 gentl 角色，直接跑 `_preflight`，
+    # 断言 `cameras-bound` 通过。**这就是 2026-12-02 的实际回归**：
+    # 改动前三条全是 ok=False / 「missing: left, right」。
+    from apps.tools import app_command as ac  # noqa: PLC0415
+
+    real_roles = ac._roles
+    ac._roles = lambda: {
+        "left": {"backend": "gentl", "serial": "DB0448677", "identity": ""},
+        "right": {"backend": "gentl", "serial": "DB0448678", "identity": ""},
+    }
+    try:
+        for action, params in (("record-stereo", {"duration": "5"}),
+                               ("check-setup", {}),
+                               ("verify-calibration", {})):
+            report = ac._preflight(action, params)
+            bound_check = next((c for c in report.get("checks", [])
+                                if c.get("id") == "cameras-bound"), None)
+            ck(f"`{action}` 预检认 GenTL 角色为已绑定",
+               bool(bound_check and bound_check.get("ok")),
+               str(bound_check))
+            ck(f"`{action}` 不再报 missing", "missing" not in str(bound_check))
+        # 左右同一个 serial → 必须判成"同一台"，不能放行
+        ac._roles = lambda: {
+            "left": {"backend": "gentl", "serial": "SAME"},
+            "right": {"backend": "gentl", "serial": "SAME"},
+        }
+        same = ac._preflight("record-stereo", {"duration": "5"})
+        distinct = next((c for c in same.get("checks", [])
+                         if c.get("id") == "cameras-distinct"), None)
+        ck("左右绑同一个 GenTL serial → 预检判红",
+           bool(distinct and distinct.get("ok") is False), str(distinct))
+    finally:
+        ac._roles = real_roles
+
+    return all(ok for _n, ok in checks)
+
+
 def test_identify_open_preview_shape() -> bool:
     """第 14 节：`cameras.py identify` 的 `_open_preview` **两个分支返回形状必须一致**。
 
@@ -2718,7 +2822,11 @@ def test_identify_no_console_fails_loudly() -> bool:
     # 显示侧：第①步的相机摘要按**在线状态**报，不许打印配置里的旧索引 ——
     # 旧索引在换过 USB 口之后对 left/right 可能都是 0，看起来就是"同一台"。
     def role_text_ok(src: str) -> bool:
-        body = src.split("def camera_role_text")[1][:1600]
+        # ⚠ 不能取固定字符窗口（原来是 `[:1600]`）：2026-12-02 给这个函数加了
+        # 一段 GenTL 分支注释，函数变长，被变异的那一行落到窗口外 ——
+        # 于是**反向自证静默失效**（主判据还绿，只有反证抓不到变异）。
+        # 按 AST 取整个函数体，谁也撑不出去。
+        body = find_fn(src, "camera_role_text")
         return ("不在线" in body and "list_devices" in body
                 and "f\"索引 {info.get('index')}\"" not in body)
     checks.append(("第①步相机摘要按在线状态报（不打印旧索引，换口后不会显示成同一台）",
@@ -3431,6 +3539,7 @@ def main() -> int:
             test_modes_and_fps_settings(),
             test_mf_camera_pure(),
             test_autobind_pure(tmp),
+            test_role_binding_covers_gentl(),
         ]
         print()
         privacy, privacy_text = cr.camera_privacy_status()

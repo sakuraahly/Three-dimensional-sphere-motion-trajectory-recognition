@@ -229,7 +229,12 @@ class AppState:
             return None
         if isinstance(raw, dict):
             bound = str(raw.get("device_identity") or "")
-            cur = str((self.camera_roles().get("left") or {}).get("identity") or "")
+            # GenTL 角色没有 PnP identity，只有 serial —— 直接比 identity 会
+            # 得到空串，于是"换过相机"这条告警在工业相机上**永远不触发**。
+            # 用后端对应的身份串去比（`role_binding` 是唯一产地）。
+            from sphere_tracker.camera_registry import role_binding  # noqa: PLC0415
+            _, cur = role_binding(self.camera_roles().get("left"))
+            cur = cur.removeprefix("serial:") if cur.startswith("serial:") else cur
             if bound and cur and bound != cur:
                 self.notes.append("单目标定绑定的是另一台相机，请重做单目内参标定")
             elif not bound:
@@ -320,6 +325,18 @@ class AppState:
         info = self.camera_roles().get(role)
         if not isinstance(info, dict):
             return i18n.tf("{role}：未固定（启动时自动挑）", role=role)
+        # GenTL（工业相机）是**身份寻址**：没有 PnP 编号、没有采集索引，
+        # 只有 serial。按 OpenCV 那套去查身份必然"不在线"，会把接好的
+        # Hikrobot 显示成掉线 —— 所以先按后端分岔（2026-12-02 评审）。
+        backend = str(info.get("backend") or "opencv").strip().lower()
+        if backend == "gentl":
+            serial = str(info.get("serial") or "").strip()
+            bits = [f"{role} = {info.get('name') or i18n.t('未知型号')}",
+                    i18n.t("GenTL 工业相机")]
+            bits.append(i18n.tf("序列号 {s}", s=serial) if serial
+                        else i18n.t("序列号为空的配置无效"))
+            return i18n.t("，").join(bits)
+
         ident = str(info.get("identity") or "").upper()
         port = str(info.get("port") or "").lower()
         hit = None
