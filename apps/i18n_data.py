@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1236 条界面文案。
+扫描到 1238 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1236/1236 条已有译文
+# EN_US: 1238/1238 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -49,8 +49,8 @@ EN_US: dict[str, str] = {
     'FOV 管理器 · 两路固有视场差': 'FOV Manager · Lens FOV difference',
     'GenTL 工业相机': 'GenTL industrial camera',
     'GenTL 相机原生最高档': 'GenTL camera native maximum resolution',
+    'GenTL 相机缺少 serial，无法绑定': 'GenTL camera has no serial and cannot be bound',
     'Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，不需要「实际模式」再逐档探测': 'Harvester/GenTL cameras use their maximum resolution and frame rate automatically; the actual-mode probe is not needed.',
-    'Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；请直接点「设为左 / 设为右」。': 'Harvester/GenTL cameras are bound by serial and do not use capture_index; use Set as left/right directly.',
     'PnP 位次': 'PnP order',
     'USB 端口': 'USB port',
     'Z 是按球径先验反推的（不是视差测量），球径填错多少，深度就错多少；这一路只适合看趋势。': 'Z is inferred a priori based on the ball diameter (not a disparity measurement). If the ball diameter is filled in incorrectly, the depth will be incorrect. This method is only suitable for looking at trends.',
@@ -522,6 +522,7 @@ EN_US: dict[str, str] = {
     '已清除；应用开关已一并关闭': 'Cleared; the application switch has also been turned off',
     '已移到回收站': 'Moved to trash',
     '已经有一个「普通权限」的实例在运行（PID {pid}）。\n\n本次是用管理员权限启动的，但单实例锁不分权限，所以它把这次启动挡住了 —— 现在窗口里那个仍是普通权限。\n\n结束它并用管理员权限重新启动吗？（会中断旧窗口里的任务）': 'An instance with normal privileges is already running (PID {pid}).\n\nThis launch requested administrator rights, but the single-instance lock ignores privilege level, so that instance blocked it. The window you see is still the normal-privilege one.\n\nEnd it and restart with administrator rights? (Tasks in the old window will be interrupted.)',
+    '已绑定 {role} = GenTL 序列号 {serial}（写入 {path}）': 'Bound {role} = GenTL serial {serial} (written to {path})',
     '已跳过标定': 'Calibration skipped',
     '已连接，等第一帧…': 'Connected, waiting for the first frame…',
     '已选 {chosen} / {total} 个会话\n预计原始数据 {size}': 'Selected {chosen} / {total} sessions\nEstimated raw data: {size}',
@@ -719,6 +720,7 @@ EN_US: dict[str, str] = {
     '昨天': 'yesterday',
     '显示不属于本窗口模式的会话（标灰；未记录的也在内，慎用）': 'Display sessions that do not belong to this window mode (marked gray; unrecorded ones are also included, use with caution)',
     '显示行数': 'Display number of rows',
+    '曝光 µs': 'Exposure µs',
     '曲线上的小圆点是采样点': 'The small dots on the curve are sampling points',
     '曲线跑到框外 / 背景不跟着动': 'The curve runs outside the frame/the background does not move with it',
     '替代方案用的是第②步填的球直径：同一颗球、同一个 D，两处同源，所以不叠加；但换了球一定要改第②步那一栏，否则 fx 会按旧球径算错（f = 2·r·Z/D，D 错多少，fx 就错多少）。': 'The alternative uses the ball diameter from step 2: the same ball and the same D are shared, so the error does not add; but when you change balls you must update step 2, otherwise fx is computed from the old diameter (f = 2·r·Z/D, so a wrong D gives a wrong fx).',

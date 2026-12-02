@@ -123,6 +123,28 @@ def _brief(text, limit: int = BRIEF_LIMIT) -> str:
     return flat if len(flat) <= limit else flat[:limit] + "…"
 
 
+def _gentl_serial(identity) -> str:
+    """GenTL 身份（`gentl:<serial>`）里的 serial；不是 GenTL 就空串。"""
+    text = str(identity or "")
+    if text.lower().startswith("gentl:"):
+        return text.split(":", 1)[1].strip()
+    return ""
+
+
+def _device_label(index: int, identity: str = "", name: str = "") -> str:
+    """设备在标题 / 状态句里的称呼：GenTL 用 serial，OpenCV 用 `#编号`。
+
+    为什么不能一律拼 `#{order}`（2026-12-02）：GenTL 设备的 `order` 是
+    **负数占位**（-1 / -2，见 `_list_all_devices`），它既不是 PnP 位次也不是
+    采集索引。卡片标题与状态条上出现 `#-1` 只会让人以为"编号 -1 号相机"；
+    工业相机唯一稳定的身份是 serial。
+    """
+    serial = _gentl_serial(identity)
+    if serial:
+        return f"GenTL · {serial}"
+    return f"#{index}" + (f" {name}" if name else "")
+
+
 def _is_invalidated(err) -> bool:
     """这个错误是不是「采集会话失效」（`MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED`）。
 
@@ -206,6 +228,29 @@ TPL_LIMIT_NOT_SAVED = "门限没保存：{exc}"
 TPL_LIMIT_WRITTEN = "已写入 {path}。筛选门限从下一次自动挑相机/成对协商起生效"
 TPL_VIRTUAL_ROLE = ("#{index}「{name}」是虚拟摄像头，不能设成 {role} —— "
                     "它不是物理设备（PnP 列表里没有它），请选一台真实的相机")
+#: GenTL 专用状态句（2026-12-02）：工业相机的 `order` 是负数占位，
+#: 状态句里一律用 serial 称呼它，**不许**拼 `#-1`。`{id}` 由
+#: `_device_label()` 填（`GenTL · <serial>` / `#编号 名字`）。
+TPL_OPENING_GENTL = (
+    "正在打开 {id}（工业相机按 serial 介入，不走逐档试分辨率）。")
+TPL_ALREADY_PREVIEW_GENTL = "{id} 已经在预览了；要重开先点卡片上的「重试这一路」"
+TPL_FRAME_OK_GENTL = "{id} 出图了（{w}×{h} @ {fps:.1f} fps）"
+TPL_GENTL_REJECTED = "⚠ {id} 有设置没生效：{items}（点「重试这一路」可再看一次）"
+TPL_GENTL_BIND_OK = "已按 serial 把 {id} 绑成 {role}（工业相机不用采集索引）"
+TPL_GENTL_UNSUPPORTED = (
+    "这台 GenTL 相机没有 OpenCV 采集索引，不能确认「采集索引」；"
+    "请点卡片上的「画面是左」/「画面是右」按 serial 绑定")
+#: 工业相机打开/读帧失败的专用排查方向（2026-12-02）。**不许**套用
+#: MSMF/DSHOW/QQ/微信那一套 —— 那些是 UVC 相机的占用与后端错位，
+#: 与 GenTL 的故障面（MVS 独占、USB3 链路、serial 不在线）完全不同。
+TPL_GENTL_FIX_STEPS = (
+    "工业相机排查：① 关掉 MVS / Hikrobot 客户端（同一台相机只能被一个客户端"
+    "独占）与其它正在采集它的程序；② 确认 USB3 线缆直连、驱动已装（MVS 里"
+    "能看到这台相机）；③ 对一下当前枚举到的在线 serial 与绑定的 serial 是否"
+    "一致（换线/换口不会改 serial，换相机才会）；④ 仍不行跑 run.bat doctor，"
+    "或在「相机设备」里重拍一张看看是不是相机本身没出图。")
+TPL_GENTL_ONLINE = "当前枚举到的在线工业相机：{list}"
+TPL_GENTL_ONLINE_NONE = "当前一台工业相机都没枚举到（先查 USB3 线与 MVS 服务）"
 
 
 def _short_reason(text) -> str:
@@ -231,6 +276,40 @@ def _short_reason(text) -> str:
     if "没画面" in flat or "无帧" in flat or "读不到帧" in flat:
         return REASON_NO_FRAME
     return _brief(flat)
+
+
+def _gentl_online_text() -> str:
+    """当前枚举到的工业相机 serial 清单（只枚举，不开相机）。"""
+    try:
+        from sphere_tracker.harvester_camera import list_devices as _gentl_list
+        serials = [str(d.serial or "").strip() for d in _gentl_list()]
+    except Exception:                                         # noqa: BLE001
+        serials = []
+    serials = [s for s in serials if s]
+    if not serials:
+        return i18n.t(TPL_GENTL_ONLINE_NONE)
+    return i18n.tf(TPL_GENTL_ONLINE, list="、".join(sorted(serials)))
+
+
+def _gentl_failure_brief(err, serial: str) -> str:
+    """工业相机失败的**一句话结论**（中文原文，显示点再翻）。
+
+    与 `_short_reason()` 分家：那一套讲的是 UVC 的会话失效 / 拔插 /
+    关 QQ 微信，套到 GenTL 上会把人引到完全无关的方向（2026-12-02）。
+    """
+    flat = " ".join(str(err).split())
+    serial = str(serial or "").strip()
+    if not serial:
+        return "GenTL 身份里没有 serial：请回「相机设备」按 serial 重新绑定"
+    if "不在线" in flat or "找不到" in flat or "没返回" in flat:
+        return (f"serial={serial} 不在线：先查 USB3 线与 MVS 驱动，"
+                f"再确认是否有别的客户端独占这台相机")
+    if "exclusive" in flat.lower() or "独占" in flat or "权限" in flat:
+        return f"serial={serial} 打不开：多半被 MVS / 其它采集程序独占，先关掉它们"
+    if "超时" in flat or "timeout" in flat.lower():
+        return (f"serial={serial} 连接超时：查 USB3 线是否直连、"
+                f"是否插在 USB2 口上")
+    return _brief(f"serial={serial} 打开失败：{flat}")
 
 
 #: 常见会抓摄像头的程序（进程名小写 -> 用户看得懂的名字）。
@@ -300,7 +379,10 @@ class _PreviewPane:
         self.index = index
         self.name = name
         self.identity = identity
-        self.frame = ttk.LabelFrame(parent, text=f"#{index} {name}")
+        # 标题与 `{id}` 占位符用同一个称呼：GenTL → `GenTL · <serial>`，
+        # OpenCV → `#编号 名字`。**绝不显示 `#-1`**（GenTL 的 order 是负数占位）。
+        self.label_text = _device_label(index, identity, name)
+        self.frame = ttk.LabelFrame(parent, text=self.label_text)
         holder = ttk.Frame(self.frame, width=PANE_W, height=PANE_H)
         holder.pack(padx=4, pady=(4, 2))
         holder.pack_propagate(False)
@@ -348,6 +430,10 @@ class _PreviewPane:
         self.photo = None
         #: 真实帧尺寸（不是缩略图尺寸），供卡片显示“宽 × 高 px”。
         self.source_size = (0, 0)
+        #: 相机自报/实测的帧率（GenTL 打开时就知道 `ResultingFrameRate`）。
+        self.source_fps = 0.0
+        #: 打开阶段"设置没生效"的条目（GenTL 的 `rejected`），出图后仍要能看见。
+        self.rejected: dict[str, str] = {}
         #: 当前阶段文案（"正在连接…" / "排队等…"），`_pump` 会在后面追加"已等 N 秒"。
         self.stage = "正在连接（逐档试分辨率）…"
         self.shown_secs = -1
@@ -1300,6 +1386,11 @@ class CamerasDialog(tk.Toplevel):
             # 现在：卡片在跑才拦；卡片已失败 → 直接按重试处理。
             if old.failed:
                 self._retry_preview(entry)
+            elif _gentl_serial(entry.identity):
+                # GenTL 的 order 是负数占位：状态句里只许出现 serial。
+                self._say(TPL_ALREADY_PREVIEW_GENTL.format(id=old.label_text),
+                          display=i18n.tf(TPL_ALREADY_PREVIEW_GENTL,
+                                          id=old.label_text))
             else:
                 self._say(TPL_ALREADY_PREVIEW.format(index=entry.order),
                           display=i18n.tf(TPL_ALREADY_PREVIEW,
@@ -1325,8 +1416,13 @@ class CamerasDialog(tk.Toplevel):
             target=self._preview_worker,
             args=(pane, pane.stop), daemon=True)
         pane.thread.start()
-        self._say(TPL_OPENING.format(index=entry.order),
-                  display=i18n.tf(TPL_OPENING, index=entry.order))
+        if _gentl_serial(entry.identity):
+            # 工业相机的状态句只认 serial（order 是负数占位）。
+            self._say(TPL_OPENING_GENTL.format(id=pane.label_text),
+                      display=i18n.tf(TPL_OPENING_GENTL, id=pane.label_text))
+        else:
+            self._say(TPL_OPENING.format(index=entry.order),
+                      display=i18n.tf(TPL_OPENING, index=entry.order))
 
     def _show_full_error(self, index: int) -> None:
         """双击卡片状态行看完整原因（卡片里只放一行摘要，不撑高布局）。"""
@@ -1576,9 +1672,24 @@ class CamerasDialog(tk.Toplevel):
                 try:
                     src = HarvesterSource(serial, width=0, height=0, fps=0.0)
                 except BaseException as exc:                 # noqa: BLE001
-                    self._events.put(("perror", index, _short_reason(exc),
-                                      str(exc), _camera_hogs_text()))
+                    # 工业相机的故障面与 UVC 完全不同（MVS 独占 / USB3 链路 /
+                    # serial 不在线），**不许**套用"拔插 UVC / 关 QQ 微信"模板。
+                    self._events.put((
+                        "perror", index,
+                        _gentl_failure_brief(exc, serial),
+                        "\n\n".join(x for x in (
+                            f"{pane.label_text}\n{exc}",
+                            _gentl_online_text(),
+                            i18n.t(TPL_GENTL_FIX_STEPS)) if x),
+                        ""))
                     return
+                # 打开阶段就记下来的"设置没生效"必须展示（高帧率完全建立在
+                # ROI / 曝光真的写进去之上；静默失效会让人以为相机就这么慢）。
+                rejected = dict(getattr(src, "rejected", {}) or {})
+                if rejected:
+                    self._events.put(("pstatus", index, TPL_GENTL_REJECTED.format(
+                        id=pane.label_text,
+                        items="、".join(sorted(rejected.values())))))
                 self._events.put(("pstatus", index,
                                   i18n.t("已连接，等第一帧…")))
                 self._stream(lambda: src.read()[:2], pane, stop, None,
@@ -1902,7 +2013,10 @@ class CamerasDialog(tk.Toplevel):
                 except ValueError:
                     pass
         try:
-            self._devices = cr.list_devices()
+            # 必须走唯一的枚举口（含 Hikrobot/GenTL）。退回 `cr.list_devices()`
+            # 会把 GenTL 行整批删掉 —— 自动绑定刚结束、工业相机就从表里消失
+            # （与"首次刷新绑了、1.5s 轮询又没了"是同一个坑）。
+            self._devices = self._list_all_devices()
             self._device_sig = cr.device_signature(self._devices)
             self._fill_tree()
         except Exception:                                     # noqa: BLE001
@@ -1935,9 +2049,37 @@ class CamerasDialog(tk.Toplevel):
                       error=True)
             return
         if str(pane.identity or "").lower().startswith("gentl:"):
-            self._say(i18n.t(
-                "Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；"
-                "请直接点「设为左 / 设为右」。"), error=True)
+            serial = str(pane.identity).split(":", 1)[1].strip()
+            if not serial:
+                self._say(i18n.t("GenTL 相机缺少 serial，无法绑定"), error=True)
+                return
+            try:
+                reg = cr.load_registry()
+            except Exception:                                 # noqa: BLE001
+                reg = cr.Registry()
+            entry = next((d for d in self._devices if d.order == pane_index), None)
+            model = (str(entry.name or "").split(" · ", 1)[0].strip()
+                     if entry is not None else "")
+            if entry is not None:
+                cr.unmark_ignored(reg, entry=entry)
+            cr.set_role(reg, role, backend="gentl", serial=serial,
+                        name=model, verified=True)
+            try:
+                path = cr.save_registry(reg)
+            except (OSError, ValueError) as exc:
+                self._say(TPL_NOT_SAVED.format(exc=exc), error=True,
+                          display=i18n.tf(TPL_NOT_SAVED, exc=exc))
+                return
+            self._fill_tree()
+            if self.on_changed is not None:
+                try:
+                    self.on_changed()
+                except Exception:                             # noqa: BLE001
+                    pass
+            self._say(
+                f"已绑定 {role} = GenTL 序列号 {serial}（写入 {path}）",
+                display=i18n.tf("已绑定 {role} = GenTL 序列号 {serial}（写入 {path}）",
+                                role=role, serial=serial, path=path))
             return
         try:
             reg = cr.load_registry()

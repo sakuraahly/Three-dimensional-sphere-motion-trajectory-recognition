@@ -290,6 +290,8 @@ def calibrate_args(
     pair_camera: str = "left",
     rational_model: bool = False,
     fix_principal_point: bool = False,
+    high_speed: bool = False,
+    exposure_us: str = "",
 ) -> list[str]:
     """双目标定的完整 argv。
 
@@ -407,6 +409,18 @@ def calibrate_args(
         cmd += _positive("--width", width)
         cmd += _positive("--height", height)
         cmd += _positive("--fps", fps)
+        # 高速档 / 曝光（2026-12-02，包 3）：**只有现场开相机的 joint 分支**
+        # 才传 —— chain/chain_dual 是离线读图，传了只会让后端展开一个用不上
+        # 的预设。预设的唯一定义仍在 `stereo/pair_source.py`（`from_args`
+        # 会读 `args.high_speed`），这里只透传开关与曝光值，**不抄**
+        # 720/300/526/100 这些数字。
+        # `--high-speed` 与显式 `--width/--height` 的优先级由 `from_args`
+        # 决定（显式优先）；GUI 在勾选高速档时不会把界面采集档传下来，
+        # 所以预设能真正生效。
+        if high_speed:
+            cmd.append("--high-speed")
+        if str(exposure_us or "").strip():
+            cmd += ["--exposure-us", str(exposure_us).strip()]
     # 高级项：只有用户真的填了才下传（空 = 让后端用自己的默认值）
     if str(stationary or "").strip():
         cmd += ["--stationary-px", str(stationary).strip()]
@@ -1083,6 +1097,8 @@ def capture_chain_frames(
     relaxed: bool = False,
     stationary_stage: bool = False,
     dirs: dict | None = None,
+    high_speed: bool = False,
+    exposure_us: str = "",
 ) -> list[str]:
     """采集链式标定的某一段图（`capture_board.py`），落进 `chain_dirs()` 对应目录。
 
@@ -1128,6 +1144,13 @@ def capture_chain_frames(
     cap += _positive("--min-sharpness", sharpness)
     if relaxed:
         cap += ["--relaxed"]
+    # 高速档 / 曝光（2026-12-02，包 3）：拍板图必须与之后标定/录制**同一档**。
+    # 只透传开关，不抄预设数字（720/300/526/100 的唯一产地在
+    # `stereo/pair_source.py` 与 `capture_board.py` 共用的常量）。
+    if high_speed:
+        cap += ["--high-speed"]
+    if str(exposure_us or "").strip():
+        cap += ["--exposure-us", str(exposure_us).strip()]
     _l_cam = str(left or "").strip()
     _r_cam = str(right or "").strip()
     both_cams: list[str] = []
@@ -1243,6 +1266,8 @@ def capture_pair_frame(
     height: int = 0,
     fps: int = 0,
     dirs: dict | None = None,
+    high_speed: bool = False,
+    exposure_us: str = "",
 ) -> list[str]:
     """拍双板链式的**同框图**（pair）：单相机、不做单板检测、按空格存。
 
@@ -1259,6 +1284,11 @@ def capture_pair_frame(
         cap += ["--height", str(height)]
     if fps > 0:
         cap += ["--fps", str(fps)]
+    # 高速档与内参段同口径（同一次标定的所有图必须是同一档）。
+    if high_speed:
+        cap += ["--high-speed"]
+    if str(exposure_us or "").strip():
+        cap += ["--exposure-us", str(exposure_us).strip()]
     return _argv(
         _TOOLS / "capture_board.py",
         "--out",

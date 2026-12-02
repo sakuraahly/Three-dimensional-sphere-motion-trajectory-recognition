@@ -108,21 +108,51 @@ for script in ("apps/run_realtime_stereo.py", "apps/record_stereo.py"):
 # 所以只用"脚本正文是否自己又写了一份 --high-speed"来判，见第 5 节）。
 
 # ----------------------------------------------------------------------
-print("\n----- 5. 标定**不该**被 argv 传高速开关（离线读图，不开相机） -----")
-# 注意区分两件事：
-#   * `calibrate_stereo.py` **有** `--high-speed`（它调共享参数块取 --left/--right，
-#     那个块顺带声明了它）—— 这是参数块的副作用，不是它的功能；
-#   * 但 `_actions.calibrate_args()` **不该**拼它：标定是离线读图，
-#     传了也只会让后端展开一个用不上的预设。
-# 所以判据看的是"argv 产地有没有传"，不是"脚本有没有这个参数"。
-cal_block = (ROOT / "apps" / "_actions.py").read_text(
-    encoding="utf-8").split("def calibrate_args")[1].split("\ndef ")[0]
-ck("_actions.calibrate_args 不拼 --high-speed", "--high-speed" not in cal_block)
-ck("_actions.calibrate_args 不拼 --exposure-us", "--exposure-us" not in cal_block)
-# 而且不能因为"参数块声明了"就以为标定真用了它：正文里不该读 args.high_speed。
-cal_src = (ROOT / "apps" / "calibrate_stereo.py").read_text(encoding="utf-8")
-ck("calibrate_stereo.py 从不读 args.high_speed（离线工具用不上）",
-   "args.high_speed" not in cal_src)
+print("\n----- 5. 标定与拍板图的高速档口径（实时 joint / 拍板图透传，离线 chain 不传） -----")
+# 2026-12-02 修正：
+#   * `calibrate_stereo.py --method joint` 是**实时开相机**做双目标定，必须接收
+#     `--high-speed` / `--exposure-us`，否则用户在 GUI 勾了「高速档（须按该档重标）」
+#     却永远按全幅重标；
+#   * `chain` / `chain_dual` 是**离线读图**，不开相机，传了也不拼；
+#   * `capture_chain_frames` / `capture_pair_frame` 拍标定板图时真开相机，必须透传。
+from pathlib import Path as _P  # noqa: E402
+
+_joint_hs = _actions.calibrate_args(
+    "joint", {}, "left", "right", "parallel", high_speed=True, exposure_us="100")
+ck("实时 joint 标定勾高速档 → 透传 --high-speed 与 --exposure-us",
+   "--high-speed" in _joint_hs and "--exposure-us" in _joint_hs and "100" in _joint_hs,
+   " ".join(_joint_hs))
+
+_joint_def = _actions.calibrate_args("joint", {}, "left", "right", "parallel")
+ck("实时 joint 标定不勾高速档 → 不传 --high-speed / --exposure-us",
+   "--high-speed" not in _joint_def and "--exposure-us" not in _joint_def,
+   " ".join(_joint_def))
+
+_fake_dirs = {k: _P("x") / k for k in (
+    "left", "right", "ref_left", "ref_right", "board_b",
+    "ref_pair_left", "ref_pair_right", "pair")}
+for _offline_m in ("chain", "chain_dual"):
+    _off_hs = _actions.calibrate_args(
+        _offline_m, {}, "left", "right", "angled", dirs=_fake_dirs,
+        high_speed=True, exposure_us="100")
+    ck(f"离线 {_offline_m} 标定即使传 high_speed=True 也不拼 --high-speed",
+       "--high-speed" not in _off_hs and "--exposure-us" not in _off_hs,
+       " ".join(_off_hs))
+
+_cap_hs = _actions.capture_chain_frames(
+    stage="left", left="left", right="right", dirs=_fake_dirs,
+    cols="8", rows="5", square="25", target="5",
+    high_speed=True, exposure_us="100")
+ck("拍标定板图（capture_chain_frames）勾高速档 → 透传 --high-speed 与 --exposure-us",
+   "--high-speed" in _cap_hs and "--exposure-us" in _cap_hs and "100" in _cap_hs,
+   " ".join(_cap_hs))
+
+_pair_hs = _actions.capture_pair_frame(
+    camera="left", dirs=_fake_dirs, cols="8", rows="5", square="25",
+    high_speed=True, exposure_us="100")
+ck("拍同框图（capture_pair_frame）勾高速档 → 透传 --high-speed 与 --exposure-us",
+   "--high-speed" in _pair_hs and "--exposure-us" in _pair_hs and "100" in _pair_hs,
+   " ".join(_pair_hs))
 
 # ----------------------------------------------------------------------
 print("\n----- 6. 预设只有一份（不许在 _actions 里再写一遍数字） -----")

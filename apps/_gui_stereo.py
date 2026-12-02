@@ -91,6 +91,17 @@ TPL_CALIB_LINE = "标定：{existing}。选好方法点「开始标定」即可�
 TPL_CAM_LINE = "相机：左={left}｜右={right}"
 CAM_READ_FAILED = "相机：读取失败（config/cameras.json）"
 TPL_RECORD_BLOCKED = "第③步录制会用不了：{why}"
+# 高速档与标定档必须一致（2026-12-02，包 3）。两句话都只说**下一步怎么做**，
+# 并把预设宽高当数据填进去（数字的唯一产地在 `stereo/pair_source.py`）。
+TPL_HS_NEED_RECALIB = (
+    "已勾「高速档」，但当前标定是 {w}×{h}：请在②按高速档重新标定一次"
+    "（预设的 {hw}×{hh} 会改变 image_size，旧内参直接录会按错深度）")
+TPL_HS_CALIB_MISMATCH = (
+    "当前标定是高速档 {hw}×{hh}：先勾上「高速档（须按该档重标）」再录制/实时，"
+    "或按目标采集档重新标定")
+HS_CAPTURE_NOTE = ("高速档：按预设 ROI / 帧率 / 曝光拍图"
+                   "（须用同一档重新标定）")
+HS_OVERRIDES_FIELDS = "（高速档优先：界面填的宽/高/fps 本次不采用）"
 
 __all__ = ["StereoWindow", "SessionPicker", "scan_sessions", "pick_seeds",
            "board_args", "chain_dirs", "calibrate_args", "record_args",
@@ -1204,6 +1215,13 @@ class StereoWindow(tk.Toplevel):
             line, text="高速档（须按该档重标）",
             variable=self.var_high_speed,
             onvalue="1", offvalue="").pack(side="left", padx=(14, 0))
+        # 曝光 µs（2026-12-02，包 3）：`var_exposure_us` 从 B-217 起就存在、
+        # 录制/实时也一直往下传，但界面上**从来没有这个输入框** —— 用户无法
+        # 改曝光，只能停在相机当前值。接在**同一行**（高度预算只剩 0 px），
+        # 空 = 不改曝光（`--exposure-us` 不拼），与 `0` 语义不同。
+        ttk.Label(line, text="曝光 µs").pack(side="left", padx=(14, 0))
+        ttk.Entry(line, textvariable=self.var_exposure_us, width=6).pack(
+            side="left", padx=(6, 0))
         actions = self.surface.action_row(box)
         self.btn_record = self.surface.primary(actions, "开始录制", self._start_record)
         # 「实时 3D」放在这里而不是门厅（2026-11-16 用户裁决）：实时与离线是
@@ -1409,10 +1427,36 @@ class StereoWindow(tk.Toplevel):
         标定」之后按钮和状态条会给出互相矛盾的原因。
         """
         st = self.app.state
+        _hs = self._high_speed_on()
+        # 高速档与**现有标定**必须是同一档（2026-12-02，包 3）。
+        # 720×300 会改变 image_size：拿旧标定直接录/实时，深度按比例错且
+        # 画面看不出异常。所以两个方向都要拦，并说清下一步（重标 or 勾选）。
+        # 预设宽高从 `stereo/pair_source.py` 取（唯一产地），不在这里抄数字。
+        try:
+            from stereo.pair_source import (HIGH_SPEED_HEIGHT as _hs_h,
+                                            HIGH_SPEED_WIDTH as _hs_w)
+        except Exception:                                    # noqa: BLE001
+            _hs_w = _hs_h = 0
+        _size = tuple(getattr(st.rig, "image_size", ()) or ())
+        if _hs_w > 0 and _hs_h > 0 and len(_size) == 2:
+            _cur = (int(_size[0]), int(_size[1]))
+            _want = (int(_hs_w), int(_hs_h))
+            if _hs and _cur != _want:
+                return False, i18n.tf(TPL_HS_NEED_RECALIB, w=_cur[0],
+                                      h=_cur[1], hw=_want[0], hh=_want[1])
+            if not _hs and _cur == _want:
+                return False, i18n.tf(TPL_HS_CALIB_MISMATCH,
+                                      hw=_want[0], hh=_want[1])
         # 自由采集档的本地前置检查：填了就必须与标定同档。后端还会再验一次
         # （`validate_capture_size`），这里只是让用户别等子进程起来才被拒。
-        _w, _h, _fps, _cap_err = self._cap_mode_fields()
-        if _cap_err:
+        # 勾了高速档时这三格不参与（预设决定采集档），否则"界面上残留的
+        # 1920×1080"会把预设顶掉，用户勾了高速却还是按旧档录。
+        if _hs:
+            _w = _h = _fps = None
+            _cap_err = ""
+        else:
+            _w, _h, _fps, _cap_err = self._cap_mode_fields()
+        if not _hs and _cap_err:
             return False, _cap_err
         if _w is not None and st.rig is not None:
             _size = tuple(getattr(st.rig, "image_size", ()) or ())
@@ -2049,6 +2093,7 @@ class StereoWindow(tk.Toplevel):
 
     def _start_calibrate(self, force_save: bool = False) -> None:
         method = self._method_key()
+        _hs = self._high_speed_on()
         # 标定写进「当前装置档案」的 calibration_path（若有），否则走默认
         # config/stereo_calibration。这样平行装置和 90° 装置各存各的标定，
         # 换装置重新标定不会覆盖另一套的数据。
@@ -2141,12 +2186,23 @@ class StereoWindow(tk.Toplevel):
             use_fov=bool(self.var_use_fov.get()),
             baseline=self.var_baseline.get(), dirs=d,
             force_save=force_save,
-            width=self.var_cap_width.get(),
-            height=self.var_cap_height.get(),
-            fps=self.var_cap_fps.get(),
+            # 勾了高速档时**不传**界面采集档：预设（720×300 / 526fps /
+            # 100µs）才决定 image_size，否则界面上残留的 1920×1080 会把
+            # 预设顶掉（`pair_source.from_args` 里显式宽高优先），标定
+            # 出来的档与"高速档"名不符实。
+            width=("" if _hs else self.var_cap_width.get()),
+            height=("" if _hs else self.var_cap_height.get()),
+            fps=("" if _hs else self.var_cap_fps.get()),
             pair_camera=self.var_pair_camera.get(),
             rational_model=bool(self.var_rational.get()),
-            fix_principal_point=bool(self.var_fix_pp.get()))
+            fix_principal_point=bool(self.var_fix_pp.get()),
+            # 2026-12-02（包 3）：高速档 / 曝光必须贯穿第②步 —— 以前勾了
+            # 高速档，标定仍按旧档跑，之后录制按高速档开相机必然对不上。
+            # `calibrate_args` 只在 live joint 分支拼这两个参数；chain /
+            # chain_dual 是离线读图，传了也不拼（判据钉在
+            # `selftest_gui_highspeed.py` 第 5 节）。
+            high_speed=_hs,
+            exposure_us=self.var_exposure_us.get().strip())
         if method in ("chain", "chain_dual"):
             # 先查图在不在，缺哪段直接说，别让后端跑一半才报"缺图"。
             if method == "chain_dual":

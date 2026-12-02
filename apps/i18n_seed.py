@@ -1497,6 +1497,43 @@ SEED: dict[str, str] = {
         "--force-save; a poor result is saved aside and the formal calibration "
         "is not overwritten). For a normal calibration click 'Start calibration'.",
     "仅测试录制？": "Test recording only?",
+    "曝光 µs": "Exposure µs",
+    "GenTL 相机缺少 serial，无法绑定": "GenTL camera has no serial and cannot be bound",
+    "已绑定 {role} = GenTL 序列号 {serial}（写入 {path}）":
+        "Bound {role} = GenTL serial {serial} (written to {path})",
+    "已勾「高速档」，但当前标定是 {w}×{h}：请在②按高速档重新标定一次（预设的 {hw}×{hh} 会改变 image_size，旧内参直接录会按错深度）":
+        "High-speed mode is checked, but the current calibration is {w}×{h}: "
+        "recalibrate in step 2 with high-speed mode (the {hw}×{hh} preset changes "
+        "image_size, so recording with old intrinsics gives wrong depth)",
+    "当前标定是高速档 {hw}×{hh}：先勾上「高速档（须按该档重标）」再录制/实时，或按目标采集档重新标定":
+        "The current calibration is high-speed {hw}×{hh}: check High-speed mode "
+        "before recording/live 3D, or recalibrate at your target capture mode",
+    "高速档：按预设 ROI / 帧率 / 曝光拍图（须用同一档重新标定）":
+        "High-speed mode: capturing with preset ROI / FPS / exposure "
+        "(must recalibrate at this mode)",
+    "（高速档优先：界面填的宽/高/fps 本次不采用）":
+        " (high-speed preset takes precedence; manual width/height/fps ignored)",
+    "正在打开 {id}（工业相机按 serial 介入，不走逐档试分辨率）。":
+        "Opening {id} (industrial camera opens by serial, skipping resolution ladder).",
+    "{id} 已经在预览了；要重开先点卡片上的「重试这一路」":
+        "{id} is already previewing; click Retry this feed on the card to reopen",
+    "{id} 出图了（{w}×{h} @ {fps:.1f} fps）":
+        "{id} is streaming ({w}×{h} @ {fps:.1f} fps)",
+    "⚠ {id} 有设置没生效：{items}（点「重试这一路」可再看一次）":
+        "⚠ {id} rejected settings: {items} (click Retry this feed to check again)",
+    "已按 serial 把 {id} 绑成 {role}（工业相机不用采集索引）":
+        "Bound {id} as {role} by serial (industrial cameras do not use capture_index)",
+    "这台 GenTL 相机没有 OpenCV 采集索引，不能确认「采集索引」；请点卡片上的「画面是左」/「画面是右」按 serial 绑定":
+        "This GenTL camera has no OpenCV capture_index; click This feed is left/right "
+        "on the preview card to bind by serial",
+    "工业相机排查：① 关掉 MVS / Hikrobot 客户端（同一台相机只能被一个客户端独占）与其它正在采集它的程序；② 确认 USB3 线缆直连、驱动已装（MVS 里能看到这台相机）；③ 对一下当前枚举到的在线 serial 与绑定的 serial 是否一致（换线/换口不会改 serial，换相机才会）；④ 仍不行跑 run.bat doctor，或在「相机设备」里重拍一张看看是不是相机本身没出图。":
+        "Industrial camera checklist: (1) Close MVS / Hikrobot client (exclusive access) "
+        "and any other capture process; (2) Confirm direct USB3 connection and MVS driver "
+        "(camera visible in MVS); (3) Verify the online serial matches the bound serial; "
+        "(4) If it still fails, run run.bat doctor.",
+    "当前枚举到的在线工业相机：{list}": "Online industrial cameras enumerated: {list}",
+    "当前一台工业相机都没枚举到（先查 USB3 线与 MVS 服务）":
+        "No industrial cameras enumerated (check USB3 cable and MVS service first)",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是
