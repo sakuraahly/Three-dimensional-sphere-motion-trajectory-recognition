@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1199 条界面文案。
+扫描到 1211 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1199/1199 条已有译文
+# EN_US: 1211/1211 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -179,6 +179,7 @@ EN_US: dict[str, str] = {
     '不看视频': "Don't watch the video",
     '不能。双目是视差算出来的深度（测量），单目是球径先验推出来的（估计，误差大一个量级）。\n\n两者混在一张图里比较，看起来是同一根轴，实际含义和精度都不同。下拉列表里的 [单目] / [双目] 前缀就是为了不让这件事被忽略。': 'cannot. Binocular is the depth calculated by disparity (measurement), and monocular is derived from the spherical diameter a priori (estimated, the error is one order of magnitude larger).\n\nIf the two are mixed together in one image and compared, they appear to be on the same axis, but the actual meaning and accuracy are different. The [monocular] / [binocular] prefix in the drop-down list is to prevent this matter from being ignored.',
     '不通过': 'Fail',
+    '世界 Z 轴': 'World Z axis',
     '两个文件，性质完全不同：\n  `data/collections.json` —— 你自己点的分组树，丢了要重新分组，备份必带；\n  `data/index.json` —— 程序算出来的缓存，可删、下次自动重建。\n\n缓存可删，所以它可能滞后于磁盘 —— 别拿它数会话。\n\n两点最容易误会：\n  把会话放进分组不会移动磁盘文件，只是记一条「它属于哪」；\n  在资源管理器里手工建的目录也会如实显示，作为「没被组织过」的兜底。\n\n所以目录树是视图，文件在哪由 data/stereo/ 下的真实位置决定。': 'The two files are completely different in nature:\n  `data/collections.json` - The grouping tree you clicked. If you lose it, you need to regroup it. A backup is required;\n  `data/index.json`——The cache calculated by the program can be deleted and automatically rebuilt next time.\n\nThe cache is deletable, so it may lag behind the disk - don\'t count sessions with it.\n\nTwo points are most likely to be misunderstood:\n  Putting a session into a group does not move the disk file, it just records "where it belongs";\n  Manually created directories in the resource manager will also be displayed faithfully as a cover for "not being organized".\n\nSo the directory tree is a view, and where the file is is determined by the real location under data/stereo/.',
     '两台同型号相机的焦距常常不一样（左路可能比右路放大 1.5 倍）。这是装置属性：量一次、存进档案，之后平行标定直接复用同一组裁剪参数，口径不再漂。90° 装置不做裁剪（两路几乎不共视），这条记录在那里只用于诊断。': 'Two cameras of the same model often have different focal lengths (the left may be 1.5 times more magnified than the right). This is the device attribute: measure once, save to file, and then directly reuse the same set of cutting parameters for parallel calibration, and the aperture will no longer drift. The 90° device does not perform any cropping (the two cameras have almost no common vision), and this record is only used there for diagnostic purposes.',
     '两次点在同一处（半径 0）；请点到球边': 'The two points are at the same place (radius 0); please point to the edge of the ball',
@@ -226,6 +227,7 @@ EN_US: dict[str, str] = {
     '使用相机实际模式…': 'Use actual camera mode…',
     '保存 seed': 'Save seed',
     '保存分组配置': 'Save grouping configuration',
+    '保存到': 'Save to',
     '保存前自动备份成 session.json.bak-<时间>。': 'Automatically back up to session.json.bak-<time> before saving.',
     '保存并设为当前': 'Save and set as current',
     '保存门限': 'Save thresholds',
@@ -365,8 +367,10 @@ EN_US: dict[str, str] = {
     '取消': 'Cancel',
     '取消无关': 'Unmark ignored',
     '只填名称 + 模式即可保存。几何判定以 本档案的标定实测基线 / 夹角为准（档案没配标定路径时回落顶层默认）。\n保存会覆盖同名档案；不合格的值会被拒绝并说明原因。': 'Just fill in the name + pattern to save. The geometric determination is based on the calibrated measured baseline/angle of this file (if the file does not have a calibration path, it will fall back to the top level and default).\nSaving will overwrite the file with the same name; unqualified values \u200b\u200bwill be rejected with reasons.',
+    '只导这一段': 'Only this session',
     '只清下面列出的项。判定 = 位置白名单 + 名字 + 内容特征；看起来像数据的一律降为「谨慎」（默认不勾）。': 'Clear only the items listed below. Judgment = location whitelist + name + content characteristics; anything that looks like data will be downgraded to "caution" (unchecked by default).',
     '只算不写': "Just count but don't write",
+    '只统计不写文件（先看有多少可用帧）': 'Count only, write no files (check usable frames first)',
     '可改名 / 改备注 · 清理 · 脱敏导出': 'Can be renamed/remarked · Cleaned · Desensitized export',
     '右': 'right',
     '右相机': 'right camera',
@@ -412,6 +416,7 @@ EN_US: dict[str, str] = {
     '基线夹角估算': 'Baseline angle estimation',
     '填一个开始或结束时间，例如 2026-10-20。': 'Fill in a start or end time, such as 2026-10-20.',
     '填会话目录就只导它（留空 = 全部可用会话）。会话路径可以在「数据管理」里复制。': 'Fill in the session directory and import only that (leave blank = all available sessions). The session path can be copied in "Data Management".',
+    '备注': 'Note',
     '备注（可留空）': 'Remarks (can be left blank)',
     '复制 seeds.json 路径': 'Copy the seeds.json path',
     '复制会话路径': 'Copy session path',
@@ -595,6 +600,7 @@ EN_US: dict[str, str] = {
     '恢复默认（可被默认勾选）': 'Restore default (can be checked by default)',
     '成对下限 fps（空=14.4）': 'Pairwise lower bound fps (null=14.4)',
     '我的录像存在哪': 'Where are my videos stored?',
+    '或从相机取': 'Or from camera',
     '所有三维坐标都在**校正后的左相机系**里，单位米：\n  X —— 向右为正；\n  Y —— **向下**为正（图像坐标的习惯，不是数学的向上）；\n  Z —— 向前（相机看出去的方向）为正。\n\n所以「Z 变大」= 球离相机更远，「Y 变大」= 球往下走。\n看侧视图时横轴才是 Z —— 这是本程序的约定，和某些 CAD 的 Z 朝上不同。': 'All three-dimensional coordinates are in the corrected left camera system, in meters:\n  X——Towards the right is positive;\n  Y - **Down** is positive (conventional image coordinates, not mathematical upwards);\n  Z - forward (the direction the camera looks out) is positive.\n\nSo "Z gets bigger" = the ball is farther away from the camera, "Y gets bigger" = the ball goes down.\nWhen looking at the side view, the horizontal axis is Z - this is the convention of this program, and it is different from the Z facing up in some CAD.',
     '所有界面中文都已纳入多语言系统。': 'All UI strings are registered in the localization system.',
     '打不开自动打开': "Can't open, open automatically",
@@ -671,6 +677,7 @@ EN_US: dict[str, str] = {
     '数据目录': 'data directory',
     '数据管理': 'Data manager',
     '数据管理 · 脱敏导出': 'Data management · Masked export',
+    '数据集目录': 'Dataset directory',
     '整理旧会话': 'Clean up old conversations',
     '整理旧会话…': 'Clean up old conversations…',
     '文件': 'document',
@@ -747,12 +754,14 @@ EN_US: dict[str, str] = {
     '标定复检结束（详情见运行日志）': 'Calibration verification finished (see run log for details)',
     '标定复检被中断了（未完成采样）': 'Calibration verification was aborted before collecting enough samples',
     '标定存在哪、为什么切了装置会报错': 'Where does the calibration exist? Why does an error appear when disconnecting the device?',
+    '标定文件': 'Calibration file',
     '标定文件存在但 fx 无效，请重新标定': 'Calibration file exists but fx is invalid; recalibrate',
     '标定方法': 'Calibration method',
     '标定板参数怎么填': 'How to fill in the calibration board parameters',
     '标定板照片不在 `data/` 里，按装置分成两处：\n  链式 / 双板 —— `outputs/chain_frames/<时间戳>/`；\n  单目 —— `outputs/mono_calib_frames/<时间戳>/`。\n\n两处根目录下各有一个 `_current.json` 指向「当前这次」，但它是**采过一次图才写**的：还没采过图就没有这个文件，别拿它当固定结构。每次采图建独立目录，不会和上次混。平行装置的 joint 标定默认一张图都不存（只在内存里取帧），所以「找不到上次的照片」通常是没存，不是丢了。\n\n删了不会让已有标定失效 —— 结果存在 config/calib/ 里；但要重标就得重拍。': 'The calibration board photo is not in `data/` and is divided into two places according to the device:\n  Chained/double-board - `outputs/chain_frames/<timestamp>/`;\n  Mono - `outputs/mono_calib_frames/<timestamp>/`.\n\nThere is a `_current.json` in each of the two root directories that points to the "current time", but it is written only after the image has been collected once: there is no such file before the image has been collected, so don\'t use it as a fixed structure. Create a separate directory for each image collection, so it will not be mixed with the last time. By default, joint calibration of parallel devices does not save a single image (only frames are fetched from the memory), so "the last photo cannot be found" usually means it is not saved, not lost.\n\nDeleting it will not invalidate the existing calibration - the results are stored in config/calib/; but if you want to recalibrate, you have to reshoot.',
     '标定板照片在哪': 'Where is the photo of the calibration plate?',
     '标定模式：{mode}': 'Calibration mode: {mode}',
+    '标定目录': 'Calibration directory',
     '标定结果先看哪几行': 'What to check in the calibration result',
     '标定脚本还没落地：现在可以用「替代：单点焦距估计」，但它假设主点在画面中心、不产生畸变系数，球径误差会并入 fx': 'The calibration script has not yet been implemented: now you can use "Alternative: Single point focal length estimation", but it assumes that the main point is at the center of the screen, does not produce a distortion coefficient, and the spherical diameter error will be incorporated into fx',
     '标定（90° 装置，跳过 FOV）': 'Calibration (90° device, skip FOV)',
@@ -965,6 +974,7 @@ EN_US: dict[str, str] = {
     '纯色塑料球': 'Solid-color plastic ball',
     '纯色塑料球靠颜色分割：球的颜色要和背景分得开（同色背景会把整片区域当成球）。颜色预设选「自动取色」（按画面估主色，不用知道球色）或选一个贴合的球色；不选则用配置里的白球预设。': 'Solid-color plastic balls are segmented by color: the ball color must stand out from the background (a same-color background becomes the ball). Choose Auto color in the color preset (estimates the dominant color from the frame; no need to know the ball color) or a matching ball color; otherwise the white-ball preset from config is used.',
     '纯色球在某个场景下检不到时，先用它看一眼颜色到底落在哪段区间：会开一个带滑块的小窗口，拖到球是白的、背景是黑的为止，按 s 保存。保存的阈值进 config/sphere_config.json，之后界面上选「自动」就沿用它。': 'When a solid color ball cannot be detected in a certain scene, first use it to see which range the color falls in: a small window with a slider will open, drag it until the ball is white and the background is black, press s to save. The saved threshold value is entered into config/sphere_config.json, and it will be used after selecting "Automatic" on the interface.',
+    '纸张': 'Paper',
     '经典界面已废止，不再启动。\n\n所有功能都在新界面里：门厅 → 单目 / 平行双目 / 大角度双目；\n数据管理、3D 查看器、相机设备在门厅下方工具条；\n标定板、取色、世界系、导出与训练在「标定与训练…」里。\n\n命令行 `run.bat legacy` 与 `--legacy` 也已关闭，只会打印这条说明。': 'The classic interface has been discontinued and is no longer enabled.\n\nAll functions are in the new interface: foyer → monocular/parallel binocular/wide-angle binocular;\nData management, 3D viewer, camera equipment in the toolbar below the foyer;\nCalibration board, color selection, world system, export and training are in "Calibration and Training...".\n\nThe command line `run.bat legacy` and `--legacy` are also turned off, and only this description will be printed.',
     '经典界面（已废止）': 'Classic interface (obsolete)',
     '结果写入底部任务日志': 'Results are written to the bottom task log',
@@ -1041,6 +1051,7 @@ EN_US: dict[str, str] = {
     '载入该帧': 'load the frame',
     '输入 DELETE 确认永久删除：': 'Type DELETE to confirm permanent deletion:',
     '输出': 'output',
+    '输出目录': 'Output directory',
     '输出路径': 'Output path',
     '边长 mm': 'Square size mm',
     '运行中': 'Running',
@@ -1174,6 +1185,7 @@ EN_US: dict[str, str] = {
     '预览（可同时开多路）': 'Preview (can open multiple cameras at the same time)',
     '颜色预设': 'Color presets',
     '验证并切换': 'Verify and switch',
+    '验证集会话数': 'Validation sessions',
     '高': 'high',
     '高级设置（精度 / 排障）': 'Advanced settings (precision / troubleshooting)',
     '高级（仅单目实时 / 离线视频）': 'Advanced (live monocular / offline video only)',

@@ -158,6 +158,17 @@ TEXT_POSITIONAL = {
     # notes.append("...") / infos.append("...") 存的是状态条上给人看的说明，
     # 不是代码内部标识。漏了它，状态条在英文模式下就留一句中文（2026-11-23）。
     "append": (0,),
+    # 2026-12-01（B-187 收尾）：`Surface` 的参数行工厂，标签都是**第 1 个**
+    # 位置参数（`param_entry(parent, label, ...)` / `param_combo(parent, label, ...)`
+    # / `param_check(parent, text, ...)` / `readonly_row(parent, label, value)`）。
+    # 这几个之前只在种子词典里补了整句，提取器看不见 —— 于是 `--check` 报"一致"
+    # 而英文界面照样显示中文，或者退化成运行时逐词组词
+    # （`输出目录` → `OutputDirectory`、`开始训练` → `Start训练`）。
+    # 实测补登记后立刻暴露 **12 条**此前完全不在资源里的标签。
+    # **判据**：`i18n_guard.check_surface_factories()` 按方法名守 —— 以后加
+    # `param_slider` 之类也会红，不用等人想起来。
+    "param_entry": (1,), "param_combo": (1,), "param_check": (1,),
+    "readonly_row": (1,),
 }
 _CN = re.compile(r"[\u4e00-\u9fff]")
 #: 明显不是界面文字：格式串、路径、样式名、颜色、URL、纯标点片段。

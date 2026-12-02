@@ -237,6 +237,59 @@ def _scan_files() -> list[tuple[str, Path]]:
     return files
 
 
+def check_surface_factories() -> list[str]:
+    """`Surface` 里那些「第一个位置参数就是界面文字」的工厂，必须都进 `TEXT_POSITIONAL`。
+
+    ## 为什么（2026-12-01，B-187 收尾）
+
+    `i18n_extract` 只认两种来源：`text=` 关键字，以及 `TEXT_POSITIONAL` 里登记的
+    「第 N 个位置参数是显示文本」。`Surface.param_entry(parent, label, ...)` 这类
+    工厂的标签是**位置参数**，不登记就**永远进不了词典** —— 而 `--check` 照样报
+    "与源码一致"，因为提取器根本不知道那里有文字。
+
+    这一条抓的就是那个状态：`--check` 说一致，英文界面却是中文。
+    实测（2026-12-01 补登记后立刻暴露）：12 条标签此前完全不在资源里 ——
+    `输出目录` / `保存到` / `纸张` / `世界 Z 轴` / `备注` …
+
+    **按方法名守，不写死清单**：以后加 `param_slider(parent, label, …)` 也会红，
+    而不是等下一个人想起来。
+    """
+    root = Path(__file__).resolve().parent.parent.parent
+    widgets = root / "apps" / "_gui_widgets.py"
+    if not widgets.is_file():
+        return []
+    try:
+        tree = ast.parse(widgets.read_text(encoding="utf-8"))
+    except SyntaxError as exc:
+        return [f"`apps/_gui_widgets.py` 语法错误，判据无法生效（{exc}）"]
+
+    ex = _load_extractor()
+    table = getattr(ex, "TEXT_POSITIONAL", {})
+
+    problems: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef) or node.name != "Surface":
+            continue
+        for item in node.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            name = item.name
+            # `param_*` 全是「标签 + 控件」；`readonly_row` 同型（标签 + 值）。
+            if not (name.startswith("param_") or name == "readonly_row"):
+                continue
+            args = [a.arg for a in item.args.args]
+            if len(args) < 3:
+                continue          # (self, parent) 这种没有文字参数
+            if name not in table:
+                problems.append(
+                    f"`Surface.{name}()` 的第 2 个位置参数是界面文字，"
+                    f"但不在 `i18n_extract.TEXT_POSITIONAL` 里 —— "
+                    f"它的标签永远进不了双语资源，英文界面会留中文"
+                    f"（修法：在 TEXT_POSITIONAL 加 `\"{name}\": (1,)`）"
+                )
+    return problems
+
+
 def scan_repo(*, strict: bool = False,
               registered: set[str] | None = None) -> list[Finding]:
     out: list[Finding] = []
@@ -257,17 +310,24 @@ def main(argv: list[str] | None = None) -> int:
     files = _scan_files()
     registered = None if args.strict else _registered()
     findings = scan_repo(strict=args.strict, registered=registered)
+    structural = check_surface_factories()
     mode = "严格档（含已登记但未走翻译）" if args.strict else "门禁档（只看是否登记）"
     print(f"{mode}：扫描 {len(files)} 个界面文件；"
-          f"未纳入系统的中文 {len(findings)} 处")
+          f"未纳入系统的中文 {len(findings)} 处；"
+          f"不会进资源的标签工厂 {len(structural)} 个")
     if args.stats:
         return 0
+    if structural:
+        print("[不达标] 这些标签工厂的显示参数不会被提取器看见（--check 会说「一致」）：")
+        for msg in structural:
+            print(f"  · {msg}")
     if findings:
         print("[不达标] 按文件:行号列出，修法见本文件顶部说明：")
         for item in findings[:25]:
             print(item.render())
         if len(findings) > 25:
             print(f"  ... 另有 {len(findings) - 25} 处")
+    if structural or findings:
         return 1
     print("全部界面中文都走了翻译层。")
     return 0
