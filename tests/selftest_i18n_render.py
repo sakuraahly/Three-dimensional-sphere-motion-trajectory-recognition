@@ -295,7 +295,7 @@ def main() -> int:
         ("相机窗 GenTL 连接状态", 'i18n.t("正在连接（Harvester/GenTL）…")', cam_src),
         ("相机窗首帧状态", 'i18n.t("已连接，等第一帧…")', cam_src),
         ("相机窗重绑提示",
-         'i18n.t(\n                "Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；"',
+         'i18n.tf("已绑定 {role} = GenTL 序列号 {serial}（写入 {path}）"',
          cam_src),
         ("双目窗 GenTL 提示",
          'i18n.t("Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，"',

@@ -1979,7 +1979,12 @@ def test_identify_open_interruptible() -> bool:
             calls3["n"] += 1
             return 27 if calls3["n"] == 3 else None
 
-        _cm._open_preview = _slow_open                  # type: ignore[assignment]
+        def _slow_open6(index, backend, *, enumerated=False, timeout_s=None):  # noqa: ANN001
+            # 3.0s 避开 Windows 建 cv2 等待窗偶发 >1.5s 导致后台线程先于首轮轮询结束
+            _time.sleep(3.0)
+            return fake, "MSMF"
+
+        _cm._open_preview = _slow_open6                 # type: ignore[assignment]
         entry6 = DeviceEntry(order=9, name="real cam", identity="USB\\VID_SKIP")
         role6 = _cm._preview_and_assign(9, entry6, "", backend=0,
                                         first_frame_timeout=5.0,
