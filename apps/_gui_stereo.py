@@ -1585,6 +1585,25 @@ class StereoWindow(tk.Toplevel):
                              text=i18n.tf("实时 3D（{short}）", short=short))
             i18n.forget(rt)
 
+    def _both_roles_gentl(self) -> bool:
+        """左右两个角色是否**都**是 GenTL 工业相机（只看绑定，不开相机）。
+
+        采集档的兜底规则按相机类型分叉：UVC 需要 1920×1080 安全档（双路
+        MSMF 会话会失效），GenTL 必须用相机原生最高档。判断只看注册表，
+        读不到就按"不是 GenTL"处理 —— 宁可走旧的 UVC 路径，也不拿工业
+        相机去赌一个读不到角色的状态。
+        """
+        from sphere_tracker import camera_registry as cr
+        try:
+            roles = cr.load_registry().roles
+        except Exception:                                    # noqa: BLE001
+            return False
+        for value in (self.var_left.get(), self.var_right.get()):
+            spec = roles.get(str(value or "").strip())
+            if spec is None or getattr(spec, "backend", "") != "gentl":
+                return False
+        return True
+
     def _cap_mode_fields(self) -> tuple[int | None, int | None, float | None, str]:
         """解析界面上的自由采集档；返回 ``(w,h,fps,错误)``。
 
@@ -2262,19 +2281,37 @@ class StereoWindow(tk.Toplevel):
         _fps = getattr(_prof, "fps", None)
         if isinstance(_fps, int) and _fps > 0:
             cap_kw["fps"] = _fps
-        _w, _h, _cap_note = capture_size_from_profile(_prof)
-        cap_kw["width"], cap_kw["height"] = _w, _h
-        # 界面手填优先（②/③ 共用同一组输入框）。只填一半或填错 -> 明确说，
-        # 本次仍按档案/安全档拍，不静默用半套值。
         _fw, _fh, _ff, _cap_err = self._cap_mode_fields()
-        if _cap_err:
-            _cap_note = f"{_cap_note}；**界面采集档没采用：{_cap_err}**"
-        elif _fw is not None:
-            cap_kw["width"], cap_kw["height"] = _fw, _fh
-            _cap_note = f"界面手填 {_fw}x{_fh}"
+        _prof_w = getattr(_prof, "width", None)
+        _prof_h = getattr(_prof, "height", None)
+        _prof_empty = not (isinstance(_prof_w, int) and _prof_w > 0
+                           and isinstance(_prof_h, int) and _prof_h > 0)
+        if self._both_roles_gentl() and _prof_empty and not _cap_err and _fw is None:
+            # **GenTL 工业相机不吃 1920×1080 安全档**（2026-12-02）：那档是为
+            # UVC 双路 MSMF 会话失效设的，而 GenTL 按 serial 身份寻址、由
+            # `capture_board.py` 的 `_open_source` 走 `gentl_modes.resolve_request`
+            # 自己决定（显式 → 标定档 → 相机最高档）。这里若填 1920×1080，
+            # 命令行就成了"显式给的宽高"，把相机的原生最高档顶掉 ——
+            # 拍图档与标定档不一致，深度按比例错且看不出来。所以宽高**都不填**。
+            cap_kw.pop("width", None)
+            cap_kw.pop("height", None)
             if _ff is not None:
                 cap_kw["fps"] = _ff
-                _cap_note += f" @ {_ff:g}fps"
+            _cap_note = i18n.t("GenTL 相机原生最高档") + (
+                f" @ {_ff:g}fps" if _ff is not None else "")
+        else:
+            _w, _h, _cap_note = capture_size_from_profile(_prof)
+            cap_kw["width"], cap_kw["height"] = _w, _h
+            # 界面手填优先（②/③ 共用同一组输入框）。只填一半或填错 -> 明确说，
+            # 本次仍按档案/安全档拍，不静默用半套值。
+            if _cap_err:
+                _cap_note = f"{_cap_note}；**界面采集档没采用：{_cap_err}**"
+            elif _fw is not None:
+                cap_kw["width"], cap_kw["height"] = _fw, _fh
+                _cap_note = f"界面手填 {_fw}x{_fh}"
+                if _ff is not None:
+                    cap_kw["fps"] = _ff
+                    _cap_note += f" @ {_ff:g}fps"
         # 显式提示：来源（含"没填 → 安全档"及其硬件原因）必须让用户看见，
         # 不许静默落档；文案由 helper 生成，不谎称来自标定记录。
         self.status.set_status(f"采集档：{_cap_note}", "info")

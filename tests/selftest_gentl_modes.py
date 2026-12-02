@@ -306,6 +306,117 @@ ck("gentl_modes 不 import SDK（纯逻辑，可离线测）",
    "harvesters" not in gm_src and "genicam" not in gm_src)
 ck("gentl_modes 不 import apps（依赖方向）", "import apps" not in gm_src)
 
+print("\n----- 8. GenICam ROI 清零顺序（SFNC 约束 + 反向自证）-----")
+from sphere_tracker.harvester_camera import HarvesterSource  # noqa: E402
+
+
+class _SfncNode:
+    def __init__(self, value, inc=2, on_set=None):
+        self._value = value
+        self.inc = inc
+        self._on_set = on_set
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, v):
+        if self._on_set is not None:
+            self._on_set(v)
+        self._value = v
+
+
+class _SfncNodeMap:
+    """模拟真机 SFNC 约束：OffsetX+Width <= WidthMax、OffsetY+Height <= HeightMax。"""
+
+    def __init__(self, width=720, height=300, offset_x=0, offset_y=120,
+                 max_w=720, max_h=540):
+        self.WidthMax = _SfncNode(max_w)
+        self.HeightMax = _SfncNode(max_h)
+        self.Width = _SfncNode(width, on_set=self._check_w)
+        self.Height = _SfncNode(height, on_set=self._check_h)
+        self.OffsetX = _SfncNode(offset_x, on_set=self._check_ox)
+        self.OffsetY = _SfncNode(offset_y, on_set=self._check_oy)
+        self.writes: list[tuple[str, int]] = []
+
+    def _check_w(self, v):
+        if v % 2 != 0 or self.OffsetX.value + v > self.WidthMax.value:
+            raise ValueError(f"OutOfRange Width={v} with OffsetX={self.OffsetX.value}")
+        self.writes.append(("Width", v))
+
+    def _check_h(self, v):
+        if v % 2 != 0 or self.OffsetY.value + v > self.HeightMax.value:
+            raise ValueError(f"OutOfRange Height={v} with OffsetY={self.OffsetY.value}")
+        self.writes.append(("Height", v))
+
+    def _check_ox(self, v):
+        if v % 2 != 0 or v + self.Width.value > self.WidthMax.value:
+            raise ValueError(f"OutOfRange OffsetX={v} with Width={self.Width.value}")
+        self.writes.append(("OffsetX", v))
+
+    def _check_oy(self, v):
+        if v % 2 != 0 or v + self.Height.value > self.HeightMax.value:
+            raise ValueError(f"OutOfRange OffsetY={v} with Height={self.Height.value}")
+        self.writes.append(("OffsetY", v))
+
+
+class _FakeIA:
+    def __init__(self, nm):
+        self.remote_device = type("RD", (), {"node_map": nm})()
+
+
+hs_roi = HarvesterSource.__new__(HarvesterSource)
+nm = _SfncNodeMap(width=720, height=300, offset_x=0, offset_y=120, max_w=720, max_h=540)
+hs_roi._ia = _FakeIA(nm)
+hs_roi.applied = {}
+hs_roi.rejected = {}
+w_res, h_res = hs_roi._apply_roi(width=0, height=0)
+ck("高速 720×300 (OffsetY=120) 切回全幅 720×540 成功",
+   (w_res, h_res) == (720, 540) and nm.Height.value == 540 and nm.OffsetY.value == 0,
+   f"{nm.Width.value}x{nm.Height.value} off=({nm.OffsetX.value},{nm.OffsetY.value})")
+ck("无 rejected 告警", not hs_roi.rejected, str(hs_roi.rejected))
+
+# 反向自证：如果不清 OffsetY 直接写 Height=540，SFNC 替身必抛异常
+nm_bad = _SfncNodeMap(width=720, height=300, offset_x=0, offset_y=120, max_w=720, max_h=540)
+bad_raised = False
+try:
+    nm_bad.Height.value = 540
+except ValueError:
+    bad_raised = True
+ck("反向自证：先写 Height=540 后清 OffsetY 必触发 SFNC OutOfRange", bad_raised)
+
+# 超限请求（如误传 1920×1080）钳位到 720×540 并记录 rejected
+hs_clamp = HarvesterSource.__new__(HarvesterSource)
+nm_clamp = _SfncNodeMap(width=720, height=540, offset_x=0, offset_y=0, max_w=720, max_h=540)
+hs_clamp._ia = _FakeIA(nm_clamp)
+hs_clamp.applied = {}
+hs_clamp.rejected = {}
+hs_clamp._apply_roi(width=1920, height=1080)
+ck("超限 1920×1080 钳位到 720×540 且记入 rejected",
+   nm_clamp.Width.value == 720 and nm_clamp.Height.value == 540
+   and "Width" in hs_clamp.rejected and "Height" in hs_clamp.rejected,
+   str(list(hs_clamp.rejected.keys())))
+
+print("\n----- 9. 526 fps 高帧率停稳门时间域换算（30 fps 不变 + 526 fps 防误收）-----")
+from calib.capture import still_px_limit, stillness_gate  # noqa: E402
+
+g30 = stillness_gate(30.0)
+ck("30 fps 逐项沿用老默认（3.0 px / 6 帧 / scaled=False）",
+   g30.max_px_per_frame == 3.0 and g30.hold_frames == 6 and not g30.scaled,
+   str(g30))
+ck("30 fps still_px_limit 不依赖 dt", still_px_limit(g30, 0.002) == 3.0)
+
+g526 = stillness_gate(526.0)
+ck("526 fps 启用时间域换算（scaled=True）", g526.scaled, str(g526))
+ck("526 fps 连续稳态帧数覆盖 ~0.2 s（>= 100 帧，不再是 6 帧 = 11 ms）",
+   g526.hold_frames >= 100 and g526.window_s >= 0.19,
+   f"hold={g526.hold_frames} win={g526.window_s:.3f}s")
+ck("526 fps 单帧位移上限收紧到 < 0.25 px（不再放行 1578 px/s 甩手）",
+   g526.max_px_per_frame < 0.25, f"{g526.max_px_per_frame:.4f} px/frame")
+ck("526 fps 下按实际观测间隔 dt 换算（5 Hz 检测 0.2 s -> 18 px）",
+   abs(still_px_limit(g526, 0.2) - 18.0) < 0.1, f"{still_px_limit(g526, 0.2):.2f}")
+
 print(f"\n共 {len(checks)} 项，不达标 {len(checks) - sum(1 for _, o in checks if o)} 项")
 print(f"判定结果：{'全部通过' if ok_all else '有不达标项'}")
 raise SystemExit(0 if ok_all else 1)

@@ -71,7 +71,8 @@ from calib.board import (  # noqa: E402
 from calib.board_coverage import (  # noqa: E402
     MIN_PER_REGION, REF_STILL_PX, REGIONS_TOTAL, coverage_level,
     coverage_ok, coverage_ok_counts, green_regions, reference_shift, region_of)
-from calib.capture import CaptureConfig, focus_gate  # noqa: E402
+from calib.capture import (  # noqa: E402
+    CaptureConfig, focus_gate, still_px_limit, stillness_gate)
 from sphere_tracker import camera_registry as cr  # noqa: E402
 from sphere_tracker.sources import open_source  # noqa: E402
 from sphere_tracker.video_profiles import fps_type  # noqa: E402
@@ -304,6 +305,26 @@ def _backend_const(name: str):
     return {"dshow": cv2.CAP_DSHOW, "msmf": cv2.CAP_MSMF}.get(name.lower())
 
 
+def _calibration_image_size() -> tuple[int, int] | None:
+    """当前装置档案那份标定的图像尺寸 ``(宽, 高)``；没有/读不到返回 ``None``。
+
+    为什么不猜：拍图档与标定档必须一致（否则内参对不上，深度按比例偏）。
+    没有标定时返回 ``None``，让 `gentl_modes.resolve_request()` 回落到
+    "命令行显式 → 档案档 → 相机最大档"，而不是拿一个假数字去开相机。
+    """
+    try:
+        from apps._common import current_calibration
+        from calib.params import StereoRig
+        base, why = current_calibration(need_existing=True)
+        if why:
+            return None                        # 还没有可用标定 → 不参与决策
+        cal = getattr(StereoRig.load(base), "image_size", None)
+        cw, ch = int(cal[0]), int(cal[1])
+    except Exception:                                       # noqa: BLE001
+        return None                            # 读不到标定就别瞎猜
+    return (cw, ch) if cw > 0 and ch > 0 else None
+
+
 def _warn_size_vs_calibration(w: int, h: int) -> None:
     """拍图前提醒：这次要拍的档位和现有标定不是同一档（只提醒，不拦）。
 
@@ -316,19 +337,10 @@ def _warn_size_vs_calibration(w: int, h: int) -> None:
     """
     if w <= 0 or h <= 0:
         return
-    try:
-        from apps._common import current_calibration
-        from calib.params import StereoRig
-        base, why = current_calibration(need_existing=True)
-        if why:
-            return                       # 还没有可用标定 → 没什么可比
-        cal = getattr(StereoRig.load(base), "image_size", None)
-    except Exception:                                       # noqa: BLE001
-        return                           # 读不到标定就别瞎提醒
-    try:
-        cw, ch = int(cal[0]), int(cal[1])
-    except Exception:                                       # noqa: BLE001
+    cal = _calibration_image_size()
+    if cal is None:
         return
+    cw, ch = cal
     if (cw, ch) != (w, h):
         print(f"[提醒] 这次按 {w}×{h} 拍图，但现有标定是 {cw}×{ch} —— "
               f"拍完之后要么按 {w}×{h} 重新标定，要么把采集尺寸改回 {cw}×{ch}。"
@@ -360,19 +372,52 @@ def _open_source(source: str | None, camera: str | None, args,
     except Exception:                                       # noqa: BLE001
         _spec = None
     if _spec is not None and getattr(_spec, "backend", "") == "gentl":
+        from sphere_tracker import gentl_modes
         from sphere_tracker.harvester_camera import HarvesterSource
         if not str(_spec.serial or "").strip():
             raise RuntimeError(f"{want!r} 的 gentl 角色缺少 serial")
-        _req_w = int(args.width or 0)
-        _req_h = int(args.height or 0)
+
+        # **`_check_args()` 填的 2560×1440/30 是 UVC 默认值，不是用户要的档。**
+        # 未显式传参时为 None（见 `_check_args` 顶部的 `_explicit_*`）。
+        # 不区分的话，MV-CS004-10UC（最大 720×540）每次拍图都会被 2560×1440
+        # 顶到 rejected["Width"/"Height"]，相机被钳到最大档而档案还写着 1920×1080。
+        _hs = bool(getattr(args, "high_speed", False))
+        _ex_w = getattr(args, "_explicit_width", None)
+        _ex_h = getattr(args, "_explicit_height", None)
+        _ex_fps = getattr(args, "_explicit_fps", None)
+        _ex_exp = getattr(args, "_explicit_exposure_us", None)
+        if _ex_w and _ex_h:
+            # 显式给的宽高/帧率/曝光优先（与 --high-speed 的帮助文本一致）
+            req = gentl_modes.resolve_request(
+                cli_width=int(_ex_w), cli_height=int(_ex_h),
+                cli_fps=float(_ex_fps or 0.0),
+                cli_exposure_us=float(_ex_exp or 0.0))
+        elif _hs:
+            # 高速预设是一整套（720×300 + 100 us + 526 fps）
+            req = gentl_modes.resolve_request(
+                high_speed=True, cli_exposure_us=float(_ex_exp or 0.0))
+        else:
+            # 没显式给档 → 命令行 → 标定档 → 相机自身最大档；
+            # **不把 UVC 的 1920×1080 安全档/2560×1440 默认当成用户要的档。**
+            req = gentl_modes.resolve_request(
+                cli_fps=float(_ex_fps or 0.0),
+                cli_exposure_us=float(_ex_exp or 0.0),
+                calibration_size=_calibration_image_size())
+
+        _src_txt = {
+            gentl_modes.SOURCE_HIGH_SPEED: "高速预设",
+            gentl_modes.SOURCE_CLI: "显式指定",
+            gentl_modes.SOURCE_PROFILE: "标定档",
+            gentl_modes.SOURCE_NATIVE: "相机最高档",
+        }.get(req.source, req.source)
+        print(f"[GenTL] {want}: {req.describe()}（来源：{_src_txt}）", flush=True)
         # 2026-11-29：拍图档必须和**已有标定**的档位一致，否则标出来的内参
         # 喂给另一档的画面 = 深度按比例错，而且完全看不出。
         # 这里只**告警**不拦：用户可能就是要按新档重标（那是合法流程）。
-        _warn_size_vs_calibration(_req_w, _req_h)
+        _warn_size_vs_calibration(req.width, req.height)
         src = HarvesterSource(
-            _spec.serial, width=_req_w, height=_req_h,
-            fps=float(args.fps or 0.0),
-            exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0))
+            _spec.serial, width=int(req.width), height=int(req.height),
+            fps=float(req.fps), exposure_us=float(req.exposure_us))
         # 采图边车/画布要写真帧尺寸，不能继续用 2560x1440 的名义默认。
         args.width, args.height = int(src.info.width), int(src.info.height)
         args.fps = float(src.info.fps or args.fps)
@@ -672,7 +717,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="采集高度（默认 1440；--high-speed 下默认 300）")
     ap.add_argument("--fps", type=fps_type, default=None,
                     help="采集帧率（默认 30，可填小数，如 29.97；--high-speed 下 526）")
-    ap.add_argument("--exposure-us", type=float, default=0.0,
+    ap.add_argument("--exposure-us", type=float, default=None,
                     help="GenTL/Harvester 曝光微秒（0=不改相机当前值；"
                          "高速档必须压到 100us，光改 ROI 不压曝光仍上不去帧率）")
     ap.add_argument("--high-speed", action="store_true",
@@ -743,6 +788,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _check_args(ap: argparse.ArgumentParser, args) -> None:
     """参数组合的合法性 —— 全部走 ``ap.error``（退出码 2）。"""
+    # **先记下"用户/调用方到底显式给了什么"**（未给 = None），再去补默认值。
+    #
+    # 为什么必须分开（2026-12-02）：下面填的 2560×1440/30 是 **UVC 的默认档**，
+    # 不是用户要的档。GenTL 工业相机（MV-CS004-10UC 最大 720×540）照这个默认
+    # 开，每次拍图都会 rejected["Width"/"Height"]，相机被钳到最大档。
+    # `_open_source` 的 gentl 分支靠这四项区分"真的要这个档"与"只是没给"。
+    args._explicit_width = args.width
+    args._explicit_height = args.height
+    args._explicit_fps = args.fps
+    args._explicit_exposure_us = getattr(args, "exposure_us", None)
+
     # 高速档必须在补默认值**之前**应用：默认 2560x1440/30 是"没给"的哨兵，
     # 不是用户显式选的档；先填默认会把 --high-speed 的 ROI 吃掉。
     if getattr(args, "high_speed", False):
@@ -763,6 +819,8 @@ def _check_args(ap: argparse.ArgumentParser, args) -> None:
         args.height = 1440
     if args.fps is None:
         args.fps = 30
+    if args.exposure_us is None:
+        args.exposure_us = 0.0
     if getattr(args, "stationary_px", None) is None:
         args.stationary_px = 10.0 if getattr(args, "relaxed", False) else 3.0
     if getattr(args, "min_sharpness", None) is None:

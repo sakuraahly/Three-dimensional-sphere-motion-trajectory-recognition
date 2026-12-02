@@ -82,6 +82,83 @@ def focus_gate(
     return True, ""
 
 
+#: 停稳判据的参考帧率 —— `stationary_max_px=3.0` 与 `auto_hold=6` 就是按它调的：
+#: 3 px/帧 × 30 fps ≈ 90 px/s，6 帧 ≈ 200 ms。
+STILLNESS_REF_FPS = 30.0
+#: 自动存要求"连续停稳"的时间窗（秒）。30 fps × 6 帧 = 0.20 s，与老默认等价。
+STILLNESS_WINDOW_S = 0.20
+#: fps 不超过它时一律沿用老默认（24/30 fps 的行为逐项不变）。
+STILLNESS_SCALE_ABOVE_FPS = 60.0
+
+
+@dataclass(frozen=True)
+class StillnessGate:
+    """停稳判据在某个帧率下换算后的**时间等价**参数。"""
+
+    fps: float
+    #: 连续两次观测之间允许的最大角点位移（px）。``scaled=False`` 时就是
+    #: 老默认 ``stationary_max_px``（逐项不变）。
+    max_px_per_frame: float
+    #: 连续满足多少帧才允许自动存（``scaled=False`` 时就是老默认 ``auto_hold``）。
+    hold_frames: int
+    #: 换算所依据的速度门限（px/s），由老默认在 30 fps 下反推。
+    velocity_px_s: float
+    #: ``hold_frames`` 覆盖的时间跨度（秒）。
+    window_s: float
+    #: 是否真的按高帧率做了时间域换算（False = 沿用老默认）。
+    scaled: bool
+
+
+def stillness_gate(fps: float, *, stationary_max_px: float = 3.0,
+                   auto_hold: int = 6) -> StillnessGate:
+    """把"停稳"判据从**帧域**换算到**时间域**（纯函数）。
+
+    ## 为什么必须换算（2026-12-02，526 fps 高速档）
+
+    ``stationary_max_px=3.0`` 的语义是 **px/帧**，``auto_hold=6`` 是**帧数**。
+    这两个数都是按 30 fps 调出来的：
+
+    * 3 px/帧 @30fps = 90 px/s —— 板以 90 px/s 移动时被判"还在动"；
+    * 6 帧 @30fps = 200 ms —— 要连续停稳 0.2 秒才自动存。
+
+    到 526 fps 时，同一个 3 px/帧变成 **1578 px/s**（甩手都能过），
+    6 帧只有 **11 ms**（一抖就存）。测试"变绿"了，物理意义却没了。
+
+    所以高帧率下按**速度**与**时间窗**换算：速度门限固定为
+    ``stationary_max_px × 30``（默认 90 px/s），连续稳态帧数取
+    ``ceil(0.20 × fps)``。
+
+    ``fps <= 60``（或未知 0）时**逐项返回老默认** —— 24/30 fps 的行为不变。
+    """
+    fx = float(fps or 0.0)
+    base_px = max(float(stationary_max_px), 0.0)
+    base_hold = max(1, int(auto_hold))
+    velocity = base_px * STILLNESS_REF_FPS
+    if fx <= STILLNESS_SCALE_ABOVE_FPS:
+        return StillnessGate(
+            fps=fx, max_px_per_frame=base_px, hold_frames=base_hold,
+            velocity_px_s=velocity,
+            window_s=(base_hold / fx if fx > 0 else 0.0),
+            scaled=False)
+    per_frame = velocity / fx
+    hold = max(base_hold, int(math.ceil(STILLNESS_WINDOW_S * fx)))
+    return StillnessGate(
+        fps=fx, max_px_per_frame=per_frame, hold_frames=hold,
+        velocity_px_s=velocity, window_s=hold / fx, scaled=True)
+
+
+def still_px_limit(gate: StillnessGate, dt_s: float) -> float:
+    """两次**实际观测**间隔 ``dt_s`` 对应的位移上限（px）。
+
+    ``scaled=False`` 时返回老门限（与观测间隔无关，行为逐项不变）。
+    高帧率下按速度换算：检测被节流到 5 Hz 时，0.2 s 的观测间隔就该允许
+    0.2 s × 90 px/s = 18 px —— 继续拿"每帧 3 px"去卡，测的根本不是同一个时间窗。
+    """
+    if not gate.scaled:
+        return gate.max_px_per_frame
+    return gate.velocity_px_s * max(float(dt_s), 0.0)
+
+
 @dataclass
 class CaptureConfig:
     """自动挑帧的门槛。默认值偏严，宁可少收几帧也要收干净的。"""
@@ -251,9 +328,14 @@ class AutoPairCollector:
     因为静态目标在任意时刻看起来都一样。
     """
 
-    def __init__(self, spec: BoardSpec, cfg: CaptureConfig | None = None) -> None:
+    def __init__(self, spec: BoardSpec, cfg: CaptureConfig | None = None,
+                 fps: float = 0.0) -> None:
         self.spec = spec
         self.cfg = cfg or CaptureConfig()
+        #: 实际处理帧率。0 = 未知 → 停稳判据沿用老默认（24/30 fps 行为不变）。
+        #: 高帧率（526 fps）下 `stationary_max_px` 必须按时间域换算，否则
+        #: 3 px/帧 会变成 1578 px/s（见 `stillness_gate`）。
+        self._fps = max(float(fps or 0.0), 0.0)
         self.pairs: list[CapturedPair] = []
         self._prev_h: dict[str, np.ndarray | None] = {"left": None, "right": None}
         self._region_count: dict[tuple[int, int], int] = {}
@@ -286,6 +368,15 @@ class AutoPairCollector:
         self._soft_hinted = False
 
     # ------------------------------------------------------------------
+    @property
+    def fps(self) -> float:
+        """当前实际处理帧率（0 = 未知）。高帧率下停稳判据按它换算。"""
+        return self._fps
+
+    @fps.setter
+    def fps(self, value: float) -> None:
+        self._fps = max(float(value or 0.0), 0.0)
+
     @property
     def area_ratio_median(self) -> float:
         """板占画面的中位比例（没有样本时返回 nan）。"""
@@ -485,13 +576,19 @@ class AutoPairCollector:
                 return self._reject(f"{name}图曝光不合适({obs.brightness:.0f})")
 
         # 4) 静止：两路都必须和上一帧几乎一样
-        #    这条同时解决了两路不同步的问题（静态目标在任意时刻都一样）
+        #    这条同时解决了两路不同步的问题（静态目标在任意时刻都一样）。
+        #
+        #    门限按**时间域**换算（`stillness_gate`）：fps<=60 时与老默认
+        #    `stationary_max_px` 逐项相同；526 fps 下 3 px/帧 本来是 1578 px/s
+        #    （甩手都能过），换算后固定回 ~90 px/s 的物理语义。
         if cfg.require_stationary:
+            gate = stillness_gate(self._fps,
+                                  stationary_max_px=cfg.stationary_max_px)
             for side, obs in (("left", obs_l), ("right", obs_r)):
                 prev = self._prev_h[side]
                 if prev is not None:
                     d = pose_distance(prev, obs.homography, diag)
-                    if d * diag > cfg.stationary_max_px:
+                    if d * diag > gate.max_px_per_frame:
                         self._prev_h["left"], self._prev_h["right"] = obs_l.homography, obs_r.homography
                         return self._reject("棋盘还在移动，请停稳再收")
         self._prev_h["left"], self._prev_h["right"] = obs_l.homography, obs_r.homography

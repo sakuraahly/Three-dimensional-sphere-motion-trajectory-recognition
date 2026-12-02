@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1235 条界面文案。
+扫描到 1236 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1235/1235 条已有译文
+# EN_US: 1236/1236 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -48,6 +48,7 @@ EN_US: dict[str, str] = {
     'FOV 管理器': 'FOV Manager',
     'FOV 管理器 · 两路固有视场差': 'FOV Manager · Lens FOV difference',
     'GenTL 工业相机': 'GenTL industrial camera',
+    'GenTL 相机原生最高档': 'GenTL camera native maximum resolution',
     'Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，不需要「实际模式」再逐档探测': 'Harvester/GenTL cameras use their maximum resolution and frame rate automatically; the actual-mode probe is not needed.',
     'Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；请直接点「设为左 / 设为右」。': 'Harvester/GenTL cameras are bound by serial and do not use capture_index; use Set as left/right directly.',
     'PnP 位次': 'PnP order',

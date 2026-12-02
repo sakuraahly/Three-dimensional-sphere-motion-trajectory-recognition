@@ -2361,6 +2361,9 @@ def main() -> int:
                 fps = fps_frames / max(now - t_prev, 1e-6)
                 t_prev = now
                 fps_frames = 0
+                # 实测帧率交给 collector：>60 fps 时停稳门限必须按时间域换算，
+                # 否则 3 px/帧 在 526 fps 下等于 1578 px/s（见 stillness_gate）。
+                collector.fps = fps
                 print(f"  已收 {collector.count}/{args.target}  {fps:5.1f} fps  "
                       f"检测 {det_ms:.0f} ms/帧  ({collector.last_reason})")
     finally:

@@ -249,6 +249,9 @@ SEED: dict[str, str] = {
     "GenTL 工业相机": "GenTL industrial camera",
     "序列号 {s}": "serial {s}",
     "序列号为空的配置无效": "empty serial makes this config invalid",
+    # 采集档：GenTL 不套 UVC 的 1920×1080 安全档（双路 MSMF 会失效那一档），
+    # 而是让相机按自身最高档开（2026-12-02）。
+    "GenTL 相机原生最高档": "GenTL camera native maximum resolution",
     # 整句标签：自动组词是"逐词替换、不加空格"，所以「输出目录」会拼成
     # OutputDirectory、「验证集会话数」会拼成 Validation setSession数。
     # 界面上真实出现的**标签整句**必须单独登记，拼出来的英文才读得通。

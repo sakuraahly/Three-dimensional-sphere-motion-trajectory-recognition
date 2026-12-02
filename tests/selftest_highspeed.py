@@ -547,9 +547,22 @@ def test_capture_board_high_speed() -> bool:
     _ck(checks, "不给 --high-speed 时旧默认逐项不变",
         got == (2560, 1440, 30.0, 0.0), repr(got))
 
+    # GenTL 分支必须**经过 gentl_modes 决策**再传曝光 —— 2026-12-02 起
+    # `_open_source` 不再读 `args.exposure_us`（那是 `_check_args` 补的默认值），
+    # 而是读 `_explicit_exposure_us` 并交给 `resolve_request()`，最终传
+    # `exposure_us=float(req.exposure_us)`。只查旧子串会放过"绕过决策层"的回归。
     src = _src("apps/tools/capture_board.py")
-    _ck(checks, "GenTL 分支把 exposure_us 传给 HarvesterSource",
-        'exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0)' in src)
+    _ck(checks, "GenTL 分支经 gentl_modes.resolve_request 决定档位/曝光",
+        re.search(r"gentl_modes\.resolve_request\((?:[^()]|\([^()]*\))*\)",
+                  src, re.S) is not None)
+    _ck(checks, "曝光从决策结果 req 传下去（不是 args 的默认值）",
+        "exposure_us=float(req.exposure_us)" in src)
+    _ck(checks, "HarvesterSource 收到的是 req 的档位与曝光",
+        re.search(r"HarvesterSource\((?:[^()]|\([^()]*\))*"
+                  r"width=int\(req\.width\),\s*height=int\(req\.height\)"
+                  r"(?:[^()]|\([^()]*\))*", src, re.S) is not None)
+    _ck(checks, "旧写法（直接 getattr(args, \"exposure_us\") 传下去）已删除",
+        'exposure_us=float(getattr(args, "exposure_us", 0.0) or 0.0)' not in src)
 
     return all(ok for _n, ok in checks)
 

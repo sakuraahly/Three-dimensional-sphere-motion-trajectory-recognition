@@ -606,6 +606,116 @@ class HarvesterSource(VideoSource):
         self.applied[name] = str(value)
         return True
 
+    def _note_rejected(self, name: str, text: str) -> None:
+        """追加一条"这项没生效"的说明，**不覆盖** `_node_set()` 已记的原因。"""
+        prev = self.rejected.get(name, "")
+        self.rejected[name] = f"{prev}；{text}" if prev else text
+
+    def _node_step(self, name: str, default: int = 2) -> int:
+        """这个整数节点的步进（``inc``）。
+
+        BayerRG8 的 Width/Height/OffsetX/OffsetY 在 SFNC 里通常是 **2 的倍数**
+        （每像素两个字节）。写 719 这种值会被相机以
+        ``OutOfRangeException`` 拒绝，而 `_node_set()` 只记一笔 ——
+        于是"设了宽高却仍是上一档"又回到静默失效。
+        """
+        node = self._node(name)
+        if node is None:
+            return max(1, int(default))
+        for attr in ("inc", "increment"):
+            try:
+                step = int(getattr(node, attr))
+            except Exception:                               # noqa: BLE001
+                continue
+            if step > 0:
+                return step
+        return max(1, int(default))
+
+    def _align_down(self, value: int, name: str) -> int:
+        """向下对齐到节点步进；0 保持 0（偏移的清零是合法请求）。"""
+        value = int(value)
+        if value <= 0:
+            return 0
+        step = self._node_step(name)
+        return int(value // step * step)
+
+    def _apply_roi(self, *, width: int, height: int) -> tuple[int, int]:
+        """按 SFNC 顺序写 ROI，返回实际请求的 ``(宽, 高)``（0 = 用相机最大档）。
+
+        ## 为什么顺序不能改（2026-12-02 用户报"相机锁死在 720×300"）
+
+        GenICam SFNC 要求 ``OffsetX + Width <= WidthMax``、
+        ``OffsetY + Height <= HeightMax``；而工业相机的寄存器**在机身 RAM 里
+        持久保留**。先开高速档（720×300 / OffsetY=120）再切回全幅时：
+
+        * 旧代码先写 ``Height=540`` —— 此刻 ``OffsetY`` 还是 120，
+          ``Height.max`` 只有 420 → `OutOfRangeException`；
+        * 异常被 `_node_set()` 吞成一条 rejected，相机**静默留在 720×300**。
+
+        所以顺序固定为：
+        ① 先把 ``OffsetX = 0``、``OffsetY = 0``（清掉上一轮的位移）；
+        ② 再写 ``Width`` / ``Height``（超出 WidthMax/HeightMax 时钳到最大可读值）；
+        ③ 最后写**居中**的 ``OffsetX`` / ``OffsetY``。
+        宽高与偏移都按节点步进对齐（BayerRG8 下是偶数）。
+        """
+        max_w = int(self._node_get("WidthMax", 0))
+        max_h = int(self._node_get("HeightMax", 0))
+        req_w = max(int(width or 0), 0)
+        req_h = max(int(height or 0), 0)
+        want_w = req_w if req_w > 0 else max_w
+        want_h = req_h if req_h > 0 else max_h
+
+        notes: list[tuple[str, str]] = []
+        if max_w > 0 and want_w > max_w:
+            notes.append(("Width",
+                          f"Width: 请求 {req_w} 超过相机 WidthMax={max_w} —— "
+                          f"已钳位到 {max_w}"
+                          f"（工业相机按自身能力开，没有 UVC 的 1920×1080 安全档）"))
+            want_w = max_w
+        if max_h > 0 and want_h > max_h:
+            notes.append(("Height",
+                          f"Height: 请求 {req_h} 超过相机 HeightMax={max_h} —— "
+                          f"已钳位到 {max_h}"))
+            want_h = max_h
+
+        step_w = self._node_step("Width")
+        step_h = self._node_step("Height")
+        if want_w > 0:
+            want_w = max(step_w, self._align_down(want_w, "Width"))
+        if want_h > 0:
+            want_h = max(step_h, self._align_down(want_h, "Height"))
+        # 钳位后再对齐一次，保证 ① 步进 ② 不超过上限（上限一般本来就是步进倍数）。
+        if max_w > 0:
+            want_w = min(want_w, max_w)
+        if max_h > 0:
+            want_h = min(want_h, max_h)
+
+        # ① 先清零偏移 —— 不清的话 Height.max 会被上一轮的 OffsetY 压小。
+        self._node_set("OffsetX", 0)
+        self._node_set("OffsetY", 0)
+        # ② 再写宽高。
+        if want_w > 0:
+            self._node_set("Width", want_w)
+        if want_h > 0:
+            self._node_set("Height", want_h)
+        # ③ 最后写居中的偏移（同样按步进对齐，并保证 offset + size <= max）。
+        off_x = 0
+        off_y = 0
+        if max_w > 0 and want_w > 0:
+            off_x = max(0, (max_w - want_w) // 2)
+            off_x = min(off_x, max(0, max_w - want_w))
+            off_x = self._align_down(off_x, "OffsetX")
+        if max_h > 0 and want_h > 0:
+            off_y = max(0, (max_h - want_h) // 2)
+            off_y = min(off_y, max(0, max_h - want_h))
+            off_y = self._align_down(off_y, "OffsetY")
+        self._node_set("OffsetX", off_x)
+        self._node_set("OffsetY", off_y)
+
+        for name, text in notes:
+            self._note_rejected(name, text)
+        return want_w, want_h
+
     def _open(self, *, width: int, height: int, fps: float,
               cti_path: str | Path) -> None:
         h, cti = _acquire_harvester(cti_path)
@@ -641,16 +751,9 @@ class HarvesterSource(VideoSource):
 
         max_w = int(self._node_get("WidthMax", 0))
         max_h = int(self._node_get("HeightMax", 0))
-        want_w = int(width) if int(width or 0) > 0 else max_w
-        want_h = int(height) if int(height or 0) > 0 else max_h
-        if want_w > 0:
-            self._node_set("Width", want_w)
-        if want_h > 0:
-            self._node_set("Height", want_h)
-        # 显式裁 ROI 时默认居中：高帧率模式常用 720x300，靠顶部裁会
-        # 把球裁出画面。整幅时偏移自然是 0。
-        self._node_set("OffsetX", max(0, (max_w - max(want_w, 0)) // 2))
-        self._node_set("OffsetY", max(0, (max_h - max(want_h, 0)) // 2))
+        # ROI 的顺序、钳位与步进对齐都在 `_apply_roi()` 里（含 SFNC 的
+        # OffsetY + Height <= HeightMax 约束）—— 这里不再各写一份。
+        self._apply_roi(width=width, height=height)
 
         # 高帧率必须同时满足"帧率上限"和"曝光时间"：720x540 下 5000 us
         # 曝光只能到约 195 fps，显式给 100 us 才能到约 526 fps。
