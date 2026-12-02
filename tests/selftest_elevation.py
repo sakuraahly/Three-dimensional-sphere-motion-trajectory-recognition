@@ -63,7 +63,7 @@ src = BAT.read_text(encoding="utf-8")
 ELEVATING = ("gui", "guiw", "run", "setup", "check", "precheck",
              "calibrate", "verify", "diag", "doctor")
 PLAIN = ("install", "test", "standards", "gate", "i18n-guard", "cli", "legacy",
-         "env", "elevation-plan")
+         "env", "elevation-plan", "elevation-cmd")
 
 # ----------------------------------------------------------------------
 print("----- 1. 关口位置与结构 -----")
@@ -130,11 +130,99 @@ r = subprocess.run(["cmd", "/c", str(BAT), "standards", "--no-elevate"],
                    stdin=subprocess.DEVNULL)
 out = (r.stdout or "") + (r.stderr or "")
 ck("standards --no-elevate 正常跑完（没有被关口拦下）",
-   r.returncode == 0 and "五类检查全部通过" in out,
+   r.returncode == 0 and "六类检查全部通过" in out,
    f"rc={r.returncode}")
 ck("普通权限下明确说了出来（用户才知道下一步查什么）",
    "普通权限" in out or "本程序需要管理员权限" in out,
    "（若本机是管理员跑就只说结论）")
+
+# ----------------------------------------------------------------------
+print("\n----- 4b. 提权命令**真的能绑定参数**（不弹 UAC）-----")
+# 2026-12-02 用户报「launcher.exe 和 run.bat 都打不开」。真因：
+# `:ensure_elevated` 里用了 `%*` —— 在 `call :sub` 内部它是**子过程的**参数（空），
+# 于是拼出 `-ArgumentList '','--elevated'`，PowerShell 直接拒绝：
+#   "Cannot validate argument on parameter 'ArgumentList'. The argument is null or empty."
+# 提权副本从来没被拉起过，而判据与手工验证都把这条错误看成了"UAC 被取消"。
+#
+# 这段的验法：`run.bat elevation-cmd <mode>` 把**真要执行的** PowerShell 命令
+# 原样打印出来，判据取其中的 `-ArgumentList` 片段，交给真实的 `Start-Process`
+# 去绑定 —— 但目标换成 `cmd.exe`（立刻退出）且**不带 `-Verb RunAs`**，
+# 所以既能触发同一个参数校验，又不会弹 UAC、不会启动本项目。
+
+
+def elev_cmd(mode: str) -> str:
+    """拿 `run.bat elevation-cmd <mode>` 打印的那条命令。"""
+    r = subprocess.run(["cmd", "/c", str(BAT), "elevation-cmd", mode],
+                       cwd=str(ROOT), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=60,
+                       stdin=subprocess.DEVNULL)
+    line = (r.stdout or "") + (r.stderr or "")
+    return line.strip().removeprefix("PS:")
+
+
+def arg_list_of(cmd: str) -> str | None:
+    m = re.search(r"-ArgumentList (.+?) -Verb ", cmd)
+    return m.group(1).strip() if m else None
+
+
+def ps_binds(arg_list: str) -> tuple[bool, str]:
+    """校验这个 ArgumentList 能不能被 Start-Process 绑定（**不启动任何进程**）。
+
+    做法：给一个**不存在的** FilePath，且**不带** `-Verb RunAs`。
+    PowerShell 先做参数绑定、再解析文件路径，所以：
+      * 列表里有空元素 → 报 `ArgumentList` 相关错误（正是要抓的）；
+      * 列表合法        → 报"找不到文件"，说明绑定通过了。
+    不弹 UAC、不起进程 —— 比拿 cmd.exe 去 `-Wait` 安全得多
+    （第一版用 `-Wait` 跑真程序，cmd 不退出，判据自己挂了 120 s）。
+    """
+    ps = ("$ErrorActionPreference='Stop'; "
+          "Start-Process -FilePath "
+          "'C:\\__sm_no_such_program__\\nope.exe' "
+          f"-ArgumentList {arg_list}")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-Command", ps],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60,
+                       stdin=subprocess.DEVNULL)
+    detail = ((r.stdout or "") + (r.stderr or "")).strip()
+    return ("ArgumentList" not in detail), detail
+
+
+for mode in ("", "gui", "guiw"):
+    cmd = elev_cmd(mode)
+    label = mode or "(无参数，等于双击)"
+    args = arg_list_of(cmd)
+    ck(f"{label}：命令里能提取到 -ArgumentList", args is not None, cmd[:100])
+    if args is None:
+        continue
+    ck(f"{label}：列表里没有空参数（'' 会被 PowerShell 拒绝）",
+       "''" not in args.replace('"', "'"), args)
+    ok, detail = ps_binds(args)
+    ck(f"{label}：Start-Process 真的能绑定这个参数表", ok,
+       "" if ok else detail.splitlines()[0][:120] if detail else "")
+
+# 反向自证：把当初那种写法喂进同一条通道，**必须**报"null or empty"。
+ok_bad, detail_bad = ps_binds("'','--elevated'")
+ck("反证：空参数列表会被同一条通道判红（判据不空转）", not ok_bad)
+ck("反证：报的正是 ArgumentList 为空", "ArgumentList" in detail_bad
+   or "null or empty" in detail_bad, detail_bad.splitlines()[0][:100]
+   if detail_bad else "")
+
+# 源码不变量：这类 bug 的形态只有两种，都钉住。
+# ⚠ 必须切**标签定义**（行首 `:ensure_elevated`），不能切 `call :ensure_elevated`：
+# 第一版用裸字符串切，第一个命中是顶部的 `call`，于是把整个脚本（含顶层
+# `set "SM_ORIG_ARGS=%*"`）都算进了子过程范围，假红一条。
+_label = "\n:ensure_elevated\n"
+ck("找到 :ensure_elevated 标签定义", _label in src)
+elev_src = (src.split(_label, 1)[1].split("\n:elevation-cmd", 1)[0]
+            if _label in src else "")
+code_elev = "\n".join(ln for ln in elev_src.splitlines()
+                      if not ln.lstrip().lower().startswith("rem"))
+ck(":ensure_elevated 里**不许**用 %*（子过程里它是空的）",
+   "%*" not in code_elev, code_elev[:80])
+ck("参数在脚本顶层被捕获（SM_ORIG_ARGS）", 'set "SM_ORIG_ARGS=%*"' in src)
+ck("幂等标记扫整串，而不是只判 %~1", "--elevated" in src
+   and 'if /i not "%~1"=="--elevated"' not in src)
 
 # ----------------------------------------------------------------------
 print("\n----- 5. 护栏：tests/ 里不许真的触发 UAC -----")

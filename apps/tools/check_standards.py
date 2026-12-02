@@ -900,6 +900,70 @@ def check_backlog(verbose: bool) -> list[str]:
     return problems
 
 
+def check_root(verbose: bool) -> list[str]:
+    """F 类：仓库**根目录**只放白名单里的文件（AGENTS.md §3 规则 5）。
+
+    ## 为什么需要（2026-12-02 用户报"根目录一大堆垃圾"）
+
+    规则其实早就写在 §3 和 `.gitignore`（`/*` + 白名单）里，但**没有任何东西执行它**。
+    结果 144 个调试日志在根目录躺了一个月，共 20 MB（单个 `ph_left.log` 17 MB），
+    一个 `$null`（`> $null` 打错留下的）、一个 `go mod init hiddenprobe` 的误产物、
+    一份本该在 `data/index.json` 的会话索引、一份相机列表 dump。
+
+    这些文件都被 `.gitignore` 挡住了，所以 `git status` **一直是干净的** ——
+    这正是它能长到 144 个还没人管的原因：版本控制看不见 = 没人发现。
+
+    ## 白名单是唯一产地
+
+    与 `.gitignore` 的根目录白名单、AGENTS.md §3 规则 5 一一对应。
+    加一个新的根文件是**规范变更**：先改 `.gitignore` 与本表，再落文件。
+
+    **不猜文件名**：不按 `*.log` 过滤，而是"不在白名单就报"。
+    否则换一种垃圾形态（比如 `.tmp`、`out.json`）就又漏了。
+    """
+    print("----- F. 仓库根目录（只许放入口与仓库元文件） -----")
+    allowed = {
+        # 入口（§3 规则 5）
+        "run.bat", "install.bat", "uninstall.bat",
+        # 编译产物：双击入口就是它，不属于"脚本"
+        "launcher.exe",
+        # 仓库元文件
+        ".gitignore", ".gitattributes", "LICENSE", "README.md",
+        # 规范（唯一权威）
+        "AGENTS.md",
+        # 环境声明
+        "environment.yml", "requirements.txt",
+        "requirements-ai.txt", "requirements-mvs.txt",
+    }
+    junk: list[tuple[str, int]] = []
+    for p in sorted(ROOT.iterdir()):
+        if not p.is_file() or p.name in allowed:
+            continue
+        try:
+            size = p.stat().st_size
+        except OSError:
+            size = 0
+        junk.append((p.name, size))
+
+    if verbose:
+        mark = "不达标" if junk else "通过"
+        print(f"    [{mark}] 根目录 {sum(1 for p in ROOT.iterdir() if p.is_file())} "
+              f"个文件，未白名单 {len(junk)} 个")
+    if not junk:
+        return []
+
+    total = sum(s for _n, s in junk)
+    detail = "、".join(n for n, _s in junk[:8])
+    more = f" 等 {len(junk)} 个" if len(junk) > 8 else ""
+    return [
+        f"仓库根目录有 {len(junk)} 个不属于白名单的文件（共 {total / 1024 / 1024:.1f} MB）："
+        f"{detail}{more}\n"
+        f"    根目录只放运行 / 安装 / 卸载入口与仓库元文件（AGENTS.md §3 规则 5）。\n"
+        f"    调试输出请写 `$TEMP` 或 `logs/`，不要写仓库根目录；\n"
+        f"    这些文件被 .gitignore 挡着，`git status` 不会提示，只能靠这条判据。"
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="规范落差自查（只读）")
     ap.add_argument("--quiet", action="store_true", help="少打细节")
@@ -935,6 +999,8 @@ def main(argv: list[str] | None = None) -> int:
     print()
     problems += check_claims(verbose)
     print()
+    problems += check_root(verbose)
+    print()
 
     print("=" * 78)
     if problems:
@@ -944,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print("判定结果：有不达标项")
         return 1
-    print("五类检查全部通过：引用、来源、计数、待办、文档事实都与磁盘一致。")
+    print("六类检查全部通过：引用、来源、计数、待办、文档事实、根目录都与磁盘一致。")
     print("判定结果：全部通过")
     return 0
 

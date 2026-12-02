@@ -32,6 +32,18 @@ title 球形物体三维运动轨迹识别 · 启动器
 
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=gui"
+rem 双击 run.bat 时没有参数，提权副本会变成 `run.bat --elevated`
+rem （标记是唯一一个参数）—— 那不是模式，按默认（图形界面）走。
+rem 不这么处理会打一句"不认识的参数「--elevated」"，纯噪音。
+if /i "%MODE%"=="--elevated" set "MODE=gui"
+
+rem **原样记下命令行参数**。必须在脚本顶层取，不能等到子过程里再取：
+rem `%*` 在 `call :sub` 内部指的是**子过程自己的参数**，不是脚本的。
+rem 2026-12-02 就是踩了这个：`:ensure_elevated` 里的 `%*` 展开成空，
+rem 于是 `-ArgumentList '','--elevated'` 被 PowerShell 拒绝
+rem （"argument is null or empty"），提权副本**从来没被拉起过** ——
+rem launcher.exe 与双击 run.bat 都表现为"打不开"。
+set "SM_ORIG_ARGS=%*"
 
 rem 环境安装器单独路由：此刻可能连 Python 都还没配好，不能走下面的探测。
 rem 根目录不新增第四个脚本（AGENTS.md 规则 5）——"只做某一步"就给 bat 加参数。
@@ -44,6 +56,8 @@ if /i "%MODE%"=="electron-elevated" goto :do_electron
 rem 只回答"这个模式会不会申请提权"，不提权、不探测 Python、不启动任何东西。
 rem 判据靠它，见 :do_elevation_plan 的说明。
 if /i "%MODE%"=="elevation-plan" goto :do_elevation_plan
+rem 只打印"提权时会执行的 PowerShell 命令"，不执行。判据用 `-WhatIf` 验参数。
+if /i "%MODE%"=="elevation-cmd" goto :elevation-cmd
 
 rem 打印出来的棋盘格量到多少就改成多少（毫米）
 set "SQUARE=25"
@@ -75,13 +89,20 @@ rem `--no-elevate` 是逃生门：排障时想确认"某件事是不是权限导
 rem 或者在没有 UAC 的自动化环境里跑，都用它。命中就不再提权，
 rem 但**照常提示**当前不是管理员（见 :warn_not_elevated）。
 if /i not "%SM_ELEVATED%"=="1" (
-    if /i not "%~1"=="--elevated" (
+    rem ⚠ 幂等标记**不能只看 %~1**：提权副本是 `run.bat <mode> --elevated`，
+    rem 标记在**最后**一位。第一版只判 `%~1`，于是提权后重新进来又判定"需要提权"
+    rem —— 轻则反复弹 UAC，重则（提权失败时）永远起不来。
+    rem 改成扫整个命令行，与 `--no-elevate` 的判法一致。
+    set "SM_ALREADY_ELEV="
+    echo %SM_ORIG_ARGS% | findstr /i /c:"--elevated" >nul 2>nul
+    if not errorlevel 1 set "SM_ALREADY_ELEV=1"
+    if not defined SM_ALREADY_ELEV (
         rem 逃生门：参数里出现 --no-elevate 就跳过提权判定。
         rem ⚠ 不能用 `echo %* | findstr ... && set` 的写法：块内 `&&` 与
         rem errorlevel 的组合会误判（实测：没有该参数时也会置 1，
         rem 于是**所有**模式都不提权）。拆成两句，先执行再查 errorlevel。
         set "SM_SKIP_ELEV="
-        echo %* | findstr /i /c:"--no-elevate" >nul 2>nul
+        echo %SM_ORIG_ARGS% | findstr /i /c:"--no-elevate" >nul 2>nul
         if not errorlevel 1 set "SM_SKIP_ELEV=1"
         if not defined SM_SKIP_ELEV (
             call :needs_elevation "%MODE%"
@@ -484,9 +505,9 @@ if /i "%TIER%"=="full" (
 goto :direct
 
 :do_standards
-rem 规范落差自查：文档引用 / 规范来源 / 派生事实计数 / 待办清单 / 文档事实 是否与磁盘一致。
+rem 规范落差自查：文档引用 / 规范来源 / 派生事实计数 / 待办清单 / 文档事实 / 根目录 是否与磁盘一致。
 set "DIRECT=apps\tools\check_standards.py"
-set "DTITLE=规范落差自查（引用 / 来源 / 计数 / 待办 / 文档事实）"
+set "DTITLE=规范落差自查（引用 / 来源 / 计数 / 待办 / 文档事实 / 根目录）"
 goto :direct
 
 :do_i18n_guard
@@ -501,7 +522,7 @@ rem
 rem ⚠️ **这里绝不能 pause**：它是被 git 钩子**非交互**调用的，
 rem    等输入就等于把 push 卡死，而且看起来像"卡住了"而不是"在等回车"。
 rem 形状与 `:direct` 不同（连跑两条、不要标题横幅），所以单独写而不是 goto :direct。
-echo [gate 1/3] 规范落差自查（引用 / 来源 / 计数 / 待办 / 文档事实）...
+echo [gate 1/3] 规范落差自查（引用 / 来源 / 计数 / 待办 / 文档事实 / 根目录）...
 "%PY%" apps\tools\check_standards.py --quiet
 rem 退出码 2 = 本环境没有 docs/（交付包 / 纯净包），规范自查明确跳过。
 rem 它不是失败：gate 的最后一步 fast 回归仍会跑，但不能把"没有开发文档"
@@ -772,15 +793,38 @@ for /f "tokens=*" %%L in ('whoami /groups ^| findstr /c:"S-1-16-12288"') do set 
 if defined SM_HIGH (
     endlocal & exit /b 0
 )
-endlocal
+rem 构造 `-ArgumentList` 的元素。**空参数会让 PowerShell 直接报错**：
+rem   -ArgumentList '','--elevated'  → "The argument is null or empty"
+rem 于是提权副本一个都拉不起来（2026-12-02 用户报"launcher.exe 与 run.bat
+rem 都打不开"的真因）。所以没有原始参数时只传标记本身。
+set "SM_ELEV_LIST='--elevated'"
+if defined SM_ORIG_ARGS set "SM_ELEV_LIST='!SM_ORIG_ARGS!','--elevated'"
+endlocal & set "SM_ELEV_LIST=%SM_ELEV_LIST%"
 echo.
 echo   本程序需要管理员权限（相机 / 驱动 / 写盘都依赖它），正在申请...
 echo   若取消，程序不会启动 —— 这不是错误，是没拿到权限。
 echo   确实想用普通权限调试，运行：run.bat %MODE% --no-elevate
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "Start-Process -FilePath '%~f0' -ArgumentList '%*','--elevated' -Verb RunAs -WorkingDirectory '%~dp0'"
+  "Start-Process -FilePath '%~f0' -ArgumentList %SM_ELEV_LIST% -Verb RunAs -WorkingDirectory '%~dp0'"
 if errorlevel 1 exit /b 1
 exit /b 1
+
+:elevation-cmd
+rem 打印"提权时会执行的 PowerShell 命令"（**不执行**），供判据验参数合法性。
+rem
+rem 为什么要有它：`-ArgumentList '','--elevated'` 这种错误只有 PowerShell
+rem 真的去绑定参数时才暴露，而"真的去绑"就意味着弹 UAC —— 判据不能这么做
+rem （见 AGENTS.md §7.4）。所以把命令**原样打印**，判据拿它加 `-WhatIf`
+rem 跑一遍：`-WhatIf` 会走完整的参数校验但**不启动任何进程**。
+rem
+rem 用法：run.bat elevation-cmd            → 模拟双击（无参数）
+rem       run.bat elevation-cmd gui        → 模拟 `run.bat gui`
+rem       run.bat elevation-cmd guiw       → 模拟 launcher.exe
+set "SM_SIM_MODE=%~2"
+set "SM_CMD_LIST='--elevated'"
+if defined SM_SIM_MODE set "SM_CMD_LIST='%SM_SIM_MODE%','--elevated'"
+echo PS:Start-Process -FilePath '%~f0' -ArgumentList %SM_CMD_LIST% -Verb RunAs -WorkingDirectory '%~dp0'
+exit /b 0
 
 :warn_not_elevated
 rem 不是管理员就提示一句（**不拦**）。

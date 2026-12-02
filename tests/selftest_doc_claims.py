@@ -61,8 +61,8 @@ ck("check_doc_claims.py 存在", CHECKER.is_file())
 ck("已接入 check_standards（E 类）",
    "check_doc_claims" in (ROOT / "apps" / "tools" / "check_standards.py")
    .read_text(encoding="utf-8"))
-ck("check_standards 汇总里说了「五类」",
-   "五类检查全部通过" in (ROOT / "apps" / "tools" / "check_standards.py")
+ck("check_standards 汇总里说了「六类」",
+   "六类检查全部通过" in (ROOT / "apps" / "tools" / "check_standards.py")
    .read_text(encoding="utf-8"))
 
 rc, out = run_checker()
