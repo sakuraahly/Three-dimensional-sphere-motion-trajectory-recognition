@@ -67,8 +67,8 @@ run.bat                  :: 双击即可：找 Python → 查依赖 → 自动�
 | — | `python apps/tools/cameras.py autobind` —— serial 锚点 + 排除法 + 画面指纹，自动绑定 left/right（成功才写 config） |
 | `electron` | 启动 **实验性 Electron 界面原型**（`electron/`；不依赖 Python 探测；不替换 Tk 主线） |
 | `test [full]` | 回归测试（默认 fast 档；`test full` 跑全套） |
-| `standards` | 规范落差自查（引用 / 来源 / 计数 / **待办** 四类） |
-| `i18n-guard` | 中文未纳入多语言系统检查：AST 扫界面写入点，未进词典/新表就报文件:行号（`--strict` 还查"已登记但没调翻译"） |
+| `standards` | 规范落差自查（引用 / 来源 / 计数 / 待办 / **文档事实** 五类） |
+| `i18n-guard` | 中文未纳入多语言系统检查：AST 扫界面写入点，未进词典/新表就报文件:行号（`--strict` 还查"已登记但没调翻译"）。**另查「标签工厂」**（2026-12-01，B-187）：`Surface.param_*` / `readonly_row` 的显示文字是**位置参数**，不进 `i18n_extract.TEXT_POSITIONAL` 就永远进不了资源，而 `i18n_extract --check` 照样说"一致" —— 按**方法名模式**守，以后加 `param_slider` 也会红 |
 | `gate` | **提交前的自动门**：`standards` + `i18n-guard` + `test fast -j auto`（约 45 秒）。`.githooks/pre-push` 调它；**不 pause**，可被非交互调用 |
 
 **启动模式（2026-11-26）**：GUI 每次启动都先弹「开发者模式 / 用户模式」二选一
