@@ -47,25 +47,30 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from calib.mono_calib import derive_roi_mono           # noqa: E402
+
 
 def _load_mono(path: Path) -> tuple[dict, str]:
-    """读一份单目内参；返回 (payload, 问题描述)。问题描述为空 = 可用。"""
-    if not path.is_file():
-        return {}, f"找不到文件：{path}"
+    """读一份单目内参；返回 (归一化 payload, 问题描述)。问题描述为空 = 可用。
+
+    解析**全部交给** :func:`calib.mono_calib.load_mono`：这里以前自带一份
+    "读 json → 查 fx → 判 usable" 的手抄版，与本模块之外的读取方各写一遍
+    字段名（``dist`` / ``D`` / ``distortion``）。少认一种写法就静默把畸变
+    当成 0，而画面"看起来只是略微变形"根本发现不了 —— 这不是格式洁癖，
+    是两个产地必然漂移的典型现场。
+    """
+    from calib.mono_calib import load_mono
+
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return {}, f"读不了 {path}：{type(exc).__name__}: {exc}"
-    if not isinstance(raw, dict):
-        return {}, f"{path} 不是 JSON 对象"
-    for key in ("fx", "fy", "cx", "cy"):
-        if key not in raw:
-            return raw, f"{path} 缺字段 {key}（不是 calibrate_mono 的产物？）"
-    if raw.get("usable") is False:
-        return raw, (f"{path} 的标定被判**不可用**"
-                     f"（{raw.get('grade') or raw.get('verdict') or '见文件'}）；"
-                     f"先重拍重标，别拿它当内参")
-    return raw, ""
+        mono = load_mono(path, strict=True)
+    except ValueError as exc:
+        return {}, str(exc)
+    assert mono is not None                          # strict=True 不会返回 None
+    if mono.get("usable") is False:
+        return dict(mono), (f"{path} 的标定被判**不可用**"
+                            f"（{mono.get('grade') or '见文件'}）；"
+                            f"先重拍重标，别拿它当内参")
+    return dict(mono), ""
 
 
 def _k_of(mono: dict) -> list[list[float]]:
@@ -75,13 +80,10 @@ def _k_of(mono: dict) -> list[list[float]]:
 
 
 def _d_of(mono: dict) -> list[float]:
-    """畸变系数。单目产物里可能叫 dist / distortion / D，长度不足补 0。"""
-    for key in ("dist", "distortion", "D", "dist_coeffs"):
-        value = mono.get(key)
-        if isinstance(value, (list, tuple)):
-            out = [float(v) for v in value][:5]
-            return out + [0.0] * (5 - len(out))
-    return [0.0] * 5
+    """畸变系数（5 元）。``load_mono`` 已归一化到 ``dist``，这里只补长度。"""
+    value = mono.get("dist") or []
+    out = [float(v) for v in value][:5]
+    return out + [0.0] * (5 - len(out))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -95,6 +97,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="输出基名（无扩展名，写 <out>.json）")
     ap.add_argument("--image-size", default="",
                     help="可选 WxH（如 1920x1080）；不给就用左图的")
+    ap.add_argument("--roi", default="",
+                    help="可选 WxH（如 720x300）：把左右内参**同步裁剪**到这个"
+                         "居中 ROI 再合并。用于高速档（相机只传 ROI 时，"
+                         "主点必须跟着平移，否则所有射线整体偏一个固定量）")
     args = ap.parse_args(argv)
 
     left, why_l = _load_mono(Path(args.left))
@@ -130,6 +136,32 @@ def main(argv: list[str] | None = None) -> int:
                       f"（{got} vs {size}）—— 两路分辨率不同时必须先统一再标")
                 return 2
 
+    # ---- ROI 裁剪（可选）：先确认左右**源尺寸一致**，再各自精确平移主点 ----
+    # 顺序不能反：裁完再比尺寸会把"左右本来就不一致"掩盖成"都等于 ROI"。
+    roi_from: dict | None = None
+    if args.roi:
+        try:
+            w_r, h_r = args.roi.lower().split("x")
+            dst = (int(w_r), int(h_r))
+        except ValueError:
+            print(f"\n[错误] --roi 要写成 720x300，收到 {args.roi!r}")
+            return 2
+        try:
+            left = derive_roi_mono(left, dst)
+            right = derive_roi_mono(right, dst)
+        except ValueError as exc:
+            print(f"\n[错误] ROI 裁剪失败：{exc}")
+            return 2
+        size = [dst[0], dst[1]]
+        roi_from = {
+            "source_size": list(left["roi_derived_from"]["source_size"]),
+            "offset": list(left["roi_derived_from"]["offset"]),
+            "note": ("居中裁剪，主点已精确平移（fx/fy/D 不变）；"
+                     "下游必须用同一 ROI 的画面，否则所有射线整体偏 offset"),
+        }
+        print(f"\n[ROI] 裁剪到 {dst[0]}x{dst[1]}，偏移 "
+              f"{tuple(left['roi_derived_from']['offset'])}（左右同步）")
+
     baseline_m = args.baseline_mm / 1000.0
     payload = {
         # 与 StereoRig 的键名逐字一致（calib/params.py 的 _MAT_KEYS）
@@ -149,6 +181,10 @@ def main(argv: list[str] | None = None) -> int:
         "source": {"left": str(Path(args.left)), "right": str(Path(args.right))},
         "created_by": "apps/tools/merge_mono_intrinsics.py",
     }
+    if roi_from is not None:
+        # 元数据里必须留痕：看到 image_size=720x300 的人要知道它是**裁出来的**，
+        # 而不是"本来就这么小的图" —— 后者意味着另一支内参，不能混用。
+        payload["roi_derived_from"] = roi_from
 
     out = Path(args.out)
     if out.suffix.lower() == ".json":

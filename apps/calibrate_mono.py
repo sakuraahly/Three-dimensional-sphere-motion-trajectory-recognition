@@ -29,11 +29,14 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent                      # 按标记上溯（不写死 parents[N]）
 sys.path.insert(0, str(ROOT))
+
+import numpy as np                                          # noqa: E402
 
 from calib.board import BoardSpec                            # noqa: E402
 from calib.mono_calib import (MonoCalibError, QUALITY, SCHEMA,  # noqa: E402
@@ -57,8 +60,14 @@ def _setup_logging() -> Path:
 
 
 def _image_paths(d: Path) -> list[Path]:
-    """目录里的图片（png/jpg，不递归，按名字排序）。"""
-    items = [p for p in d.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")]
+    """目录里的图片（不递归，按名字排序）。
+
+    收 ``.bmp`` / ``.tif`` / ``.tiff`` 不只是"多认几种格式"：工业相机
+    （Hikrobot MVS 默认存 BMP，部分型号 TIFF）**无损落盘就是这几种**，
+    以前只认 png/jpg，于是拍完的标定图一张都进不来、报"目录里没有图片"。
+    """
+    suffixes = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+    items = [p for p in d.iterdir() if p.suffix.lower() in suffixes]
     return sorted(items)
 
 
@@ -75,6 +84,11 @@ def _camera_from_sidecar(d: Path) -> tuple[str, str]:
 
     ``identity`` 时标识形如 ``"aoni webcam A25 left | 0"``（设备名 | OpenCV 索引）。
     **不抛**：边车缺失/损坏只是"这批图的出身不明"，不该让标定跑不起来。
+
+    GenTL（工业相机）走另一条分支（2026-12-02）：它们**没有 OpenCV 编号**，
+    身份就是 serial，所以标识形如 ``"Hikrobot MV-CS004-10UC | serial:DB0448677"``。
+    不认这个键的话，一批 MVS 拍的 BMP 会退成 ``role-only`` / ``unknown`` ——
+    而这两台相机恰恰是靠 serial 区分的（同型号、改名也没用）。
     """
     try:
         raw = json.loads((d / "_capture.json").read_text(encoding="utf-8"))
@@ -82,7 +96,11 @@ def _camera_from_sidecar(d: Path) -> tuple[str, str]:
         return "", "unknown"
     if not isinstance(raw, dict):
         return "", "unknown"
+    serial = str(raw.get("camera_serial") or "")
     name = str(raw.get("camera_name") or "")
+    if serial:
+        # serial 是比"名字"更硬的身份：名字可以改、可以重复，serial 出厂唯一。
+        return f"{name or 'GenTL'} | serial:{serial}", "identity"
     ident = str(raw.get("camera_identity") or "")
     port = str(raw.get("camera_port") or "")
     idx = raw.get("camera_index")
@@ -128,6 +146,136 @@ def _device_identity(d: Path, camera_label: str) -> str:
         return ""
 
 
+def _parse_axial_pairs(items: list[str]) -> list[tuple[Path, Path]]:
+    """``["近.bmp,远.bmp", ...]`` → ``[(近, 远), ...]``；格式不对抛 ``ValueError``。
+
+    为什么用"一个参数里逗号分隔"而不是两个参数交替（``--axial-pairs a b c d``）：
+    交替写法在配错数量时会把"远近"错位一格，而错位**不会报错** —— 只是远图被
+    当成近图，解出来的焦距偏差肉眼看不出来（见 subgrid_axial 的"节距关系反了"）。
+    逗号把一组绑死，少一个、多一个都当场报错。
+    """
+    pairs: list[tuple[Path, Path]] = []
+    for i, item in enumerate(items, start=1):
+        parts = [s.strip() for s in str(item).split(",")]
+        if len(parts) != 2 or not all(parts):
+            raise ValueError(
+                f"第 {i} 组 --axial-pairs 要写成「近图,远图」（逗号分隔两条路径），"
+                f"收到 {item!r}")
+        near, far = Path(parts[0]), Path(parts[1])
+        for label, p in (("近图", near), ("远图", far)):
+            if not p.is_file():
+                raise ValueError(f"第 {i} 组的{label}不存在：{p}")
+        pairs.append((near, far))
+    return pairs
+
+
+def _run_axial_pairs(args, d: Path) -> int:
+    """``--axial-pairs`` 分支：满屏棋盘 + 已知 ΔZ → 内参，按 ``save_mono`` 口径落盘。
+
+    为什么它与 ``--dir`` 那条路径**并列**而不是合并：两者的物理前提完全不同。
+    棋盘图那条要求板摆满四角与中央（靠多姿态打破 f/Z 歧义）；这条要求板
+    **正对相机**、只沿光轴推进一个**已知** ΔZ（靠物理量打破歧义）。
+    合成一条路径的话，两套前提会互相稀释，判据也就没法各自说清。
+    """
+    import cv2
+
+    from calib.subgrid_axial import solve_axial_pairs
+
+    try:
+        pairs_raw = _parse_axial_pairs(args.axial_pairs)
+    except ValueError as exc:
+        print(f"[参数错误] {exc}")
+        return 2
+
+    print(f"[输入] 轴向推进 {len(pairs_raw)} 组，方格 {args.square:g} mm，"
+          f"ΔZ {args.delta_z_mm:g} mm")
+    images: list[tuple[Any, Any]] = []
+    for i, (near, far) in enumerate(pairs_raw, start=1):
+        a = cv2.imread(str(near), cv2.IMREAD_GRAYSCALE)
+        b = cv2.imread(str(far), cv2.IMREAD_GRAYSCALE)
+        if a is None:
+            print(f"[错误] 读不出来：{near}")
+            return 2
+        if b is None:
+            print(f"[错误] 读不出来：{far}")
+            return 2
+        print(f"[输入] 第 {i} 组：{near.name} → {far.name}")
+        images.append((a, b))
+
+    try:
+        res = solve_axial_pairs(images, square_mm=args.square,
+                                delta_z_mm=args.delta_z_mm)
+    except ValueError as exc:
+        print(f"[不可用] {exc}")
+        print("[下一步] ΔZ 与方格边长是两个**物理量**，必须如实给："
+              "量错了解出来的焦距就是错的，且 RMS 照样好看")
+        return 1
+
+    cam, cam_src = _camera_from_sidecar(d)
+    serial = ""
+    try:
+        raw_side = json.loads((d / "_capture.json").read_text(encoding="utf-8"))
+        if isinstance(raw_side, dict):
+            serial = str(raw_side.get("camera_serial") or "")
+            model = str(raw_side.get("camera_model") or "")
+        else:
+            model = ""
+    except (OSError, ValueError):
+        model = ""
+
+    dz_err = [abs(v - args.delta_z_mm) for v in res.dz_verify_mm]
+    print()
+    print(f"轴向内参标定 · {len(pairs_raw)} 组、{len(res.per_view_rms)} 张视图")
+    print(f"  fx = {res.fx:.3f} px，fy = {res.fy:.3f} px")
+    print(f"  主点 = ({res.cx:.1f}, {res.cy:.1f})，图 {res.image_size[0]}×{res.image_size[1]}")
+    print(f"  畸变 k1={res.dist[0]:+.5f} k2={res.dist[1]:+.5f}"
+          f"（p1/p2/k3 未标定，恒 0）")
+    print(f"  复算 RMS = {res.rms_px:.4f} px；ΔZ 复算误差最大 {max(dz_err):.3f} mm")
+    print(f"  相机：{camera_note(cam, cam_src)}")
+
+    out = Path(args.out)
+    if out.suffix.lower() != ".json":
+        out = out / "mono_calibration.json"
+    payload = {
+        "schema": SCHEMA,
+        "version": 1,
+        # 与 save_mono 的口径**逐键对齐**：fx/fy/cx/cy + 扁平 + dist 两份畸变
+        # + rms_px + image_size + usable/grade。少写哪个键，读的一方就得走
+        # "老文件"分支，而那条分支只会把缺失项当 0 —— 静默变成"无畸变"。
+        "fx": float(res.fx), "fy": float(res.fy),
+        "cx": float(res.cx), "cy": float(res.cy),
+        "k1": float(res.dist[0]), "k2": float(res.dist[1]),
+        "p1": 0.0, "p2": 0.0, "k3": 0.0,
+        "dist": [float(v) for v in np.asarray(res.dist, np.float64).ravel()[:5]]
+                + [0.0] * max(0, 5 - len(res.dist)),
+        "rms_px": float(res.rms_px),
+        "image_size": [int(res.image_size[0]), int(res.image_size[1])],
+        "usable": True,
+        "grade": "可用",
+        "method": "axial_subgrid",
+        "dz_verify_mm": [float(v) for v in res.dz_verify_mm],
+        "board": {"square_mm": float(args.square)},
+        "camera": cam,
+        "camera_source": cam_src,
+        "camera_serial": serial,
+        "camera_model": model,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source_dir": str(d),
+    }
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                       encoding="utf-8")
+    except OSError as exc:
+        print(f"[错误] 写不进 {out}：{exc}")
+        return 1
+    print()
+    print(f"[已保存] {out}")
+    print("[注意] p1/p2/k3 **未标定**（正对 + 纯 Z 推进对它们没有约束），"
+          "不是\"标出来是 0\"")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="单目内参标定（棋盘图 → config/mono_calibration.json）")
@@ -147,12 +295,28 @@ def main(argv: list[str] | None = None) -> int:
                     help="只校验并报告，不写文件")
     ap.add_argument("--fix-principal-point", action="store_true",
                     help="标定时固定主点在图像中心（图少时更稳，但可能引入偏差）")
+
+    # ---- 轴向推进（满屏无白边棋盘 + 已知 ΔZ）：与 --dir 并列的另一套前提 ----
+    axial = ap.add_argument_group(
+        "轴向推进（工业相机满屏棋盘）",
+        "板**正对相机**、只沿光轴推进一个**已知** ΔZ。适合棋盘铺满画幅、"
+        "findChessboardCornersSB 必然拒检的工业相机图（MVS 默认存 .bmp）。")
+    axial.add_argument("--axial-pairs", nargs="+", default=None, metavar="近图,远图",
+                       help="一组或多组「近图,远图」（逗号分隔，例：左近1.bmp,左远1.bmp）。"
+                            "给了它就只走轴向求解，不读 --dir")
+    axial.add_argument("--delta-z-mm", type=float, default=100.0,
+                       help="近 → 远的推进量（毫米，默认 100）；**必须实测**，"
+                            "它是打破焦距-距离歧义的那个物理约束")
+
     args = ap.parse_args(argv)
 
     log_path = _setup_logging()
     print(f"本次日志：{log_path}")
 
     d = Path(args.dir)
+    if args.axial_pairs:
+        # 轴向分支只需要 --dir 来读 _capture.json（相机身份）；目录本身可以不存在。
+        return _run_axial_pairs(args, d)
     if not d.is_dir():
         print(f"[错误] 目录不存在：{d}")
         print("       先拍图：在单目窗第①步点「拍标定图」，或用手册里的采集命令")

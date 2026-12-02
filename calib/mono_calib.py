@@ -56,11 +56,19 @@ from .capture import CaptureConfig
 from .stereo_calib import CalibConfig, calibrate_mono_points
 
 __all__ = [
-    "MonoCalib", "MonoCalibError", "QUALITY",
-    "calibrate_mono", "save_mono", "load_mono", "report_text", "apply_to",
+    "MonoCalib", "MonoCalibError", "MonoFields", "QUALITY",
+    "calibrate_mono", "save_mono", "load_mono", "derive_roi_mono",
+    "report_text", "apply_to",
     "session_label", "session_id", "camera_note", "CAMERA_SOURCES",
     "SCHEMA", "VERSION",
 ]
+
+#: 畸变系数的**列表字段名**。单目产物在不同工具/不同时期里用过这四种写法，
+#: 读取方一律按这个顺序认（``dist`` 是本模块自己的落盘名）。
+DIST_KEYS = ("dist", "distortion", "D", "dist_coeffs")
+
+#: 扁平畸变字段与 ``dist`` 列表下标的一一对应。
+_DIST_FLAT = ("k1", "k2", "p1", "p2", "k3")
 
 SCHEMA = "sphere-mono-calibration"
 VERSION = 1
@@ -167,6 +175,12 @@ class MonoCalib:
     #: ``unknown`` = 连角色名都没有。
     #: 中文说明只进报告、不进配置 —— 配置存事实，报告讲人话。
     camera_source: str = "unknown"
+    #: 工业相机（GenTL / USB3 Vision）的 **serial**。GenTL 设备没有 OpenCV 编号，
+    #: serial 就是它的身份；写进 JSON 才能回答"这份内参是哪台相机标的"。
+    #: OpenCV 相机留空串。
+    camera_serial: str = ""
+    #: 相机型号（如 ``Hikrobot MV-CS004-10UC``），只做记录，不参与判定。
+    camera_model: str = ""
     #: 设备的**稳定身份**（USB instance id，来自边车 `camera_identity` 或
     #: `config/cameras.json` 的 roles）。2026-11-08 加：只有 `camera="left"` 时，
     #: 换一台相机到 left 角色会静默沿用旧 fx（实测 15% 偏差无从归因）。
@@ -198,13 +212,23 @@ class MonoCalib:
         return report_text(self)
 
     def to_dict(self) -> dict:
+        dist = [float(self.k1), float(self.k2), float(self.p1),
+                float(self.p2), float(self.k3)]
         return {
             "schema": SCHEMA,
             "version": VERSION,
             "fx": self.fx, "fy": self.fy, "cx": self.cx, "cy": self.cy,
             "k1": self.k1, "k2": self.k2, "p1": self.p1, "p2": self.p2,
             "k3": self.k3,
+            # 列表与扁平两份**同时写**：老的读取方（按 k1…k3 读）与新的
+            # 归一化读取方（`load_mono` 优先认 dist）都能拿到全量。
+            # 少写一份就得让某一方去猜另一份的顺序，那是第二份真相。
+            "dist": dist,
             "rms_px": self.rms_px,
+            # `usable` / `grade` 是**给人看也给人判**的两个键：读取方不必知道
+            # 门限是多少就能回答"这份能不能用"（门限本身仍只有 QUALITY 一份）。
+            "usable": bool(self.usable),
+            "grade": self.grade,
             "image_size": list(self.image_size),
             "board": dict(self.board),
             "per_view_rms": list(self.per_view_rms),
@@ -215,11 +239,31 @@ class MonoCalib:
             "fx_spread_mode": self.fx_spread_mode,
             "camera": self.camera,
             "camera_source": self.camera_source,
+            "camera_serial": self.camera_serial,
+            "camera_model": self.camera_model,
             "device_identity": self.device_identity,
             "created_at": self.created_at,
             "source_dir": self.source_dir,
             "quality": dict(QUALITY),
         }
+
+    @property
+    def usable(self) -> bool:
+        """这份结果能不能用：**与本模块的两条判据同源**（不要另写一份口径）。
+
+        只有 ``calibrate_mono`` 通过判定才会返回对象，所以"存在即可用"；
+        但 ``grade`` 必须能表达"可用 / 不可用"，因为落盘文件要与
+        ``--axial-pairs`` 产物（同样是 ``grade="可用"``）对齐。
+        """
+        return self.grade != "不可用"
+
+    @property
+    def grade(self) -> str:
+        """质量档位（与 ``MonoCalib.usable`` 一一对应，供配置与报告读）。"""
+        return "可用" if (self.rms_px <= QUALITY["rms_px_max"]
+                          and (self.fx_spread < 0
+                               or self.fx_spread <= QUALITY["fx_spread_max"])) \
+            else "不可用"
 
     @classmethod
     def from_dict(cls, raw: dict) -> "MonoCalib":
@@ -232,10 +276,14 @@ class MonoCalib:
             v = raw.get(key, default)
             return float(v) if isinstance(v, (int, float)) else default
 
+        # 畸变一律走 `_dist_of_raw`：扁平（k1…k3）与列表（dist/D/distortion）
+        # 两种写法都认，且顺序只有一处定义。以前这里只读扁平键，于是
+        # "只写了 dist 的文件"读回来畸形系数全 0 —— 去畸变静默变成空操作。
+        dist = _dist_of_raw(raw)
         size = raw.get("image_size") or [0, 0]
         return cls(
             fx=_f("fx"), fy=_f("fy"), cx=_f("cx"), cy=_f("cy"),
-            k1=_f("k1"), k2=_f("k2"), p1=_f("p1"), p2=_f("p2"), k3=_f("k3"),
+            k1=dist[0], k2=dist[1], p1=dist[2], p2=dist[3], k3=dist[4],
             rms_px=_f("rms_px"),
             image_size=(int(size[0]), int(size[1])) if len(size) >= 2 else (0, 0),
             board=dict(raw.get("board") or {}),
@@ -258,6 +306,8 @@ class MonoCalib:
             camera_source=(str(raw.get("camera_source") or "unknown")
                            if raw.get("camera_source") in CAMERA_SOURCES
                            else "unknown"),
+            camera_serial=str(raw.get("camera_serial") or ""),
+            camera_model=str(raw.get("camera_model") or ""),
             device_identity=str(raw.get("device_identity") or ""),
             created_at=str(raw.get("created_at") or ""),
             source_dir=str(raw.get("source_dir") or ""),
@@ -696,16 +746,233 @@ def save_mono(calib: MonoCalib, path: str | Path) -> Path:
     return p
 
 
-def load_mono(path: str | Path) -> MonoCalib | None:
-    """读回来；文件不存在/坏掉返回 ``None``（**不抛** —— 调用方只想知道"有没有"）。"""
+class MonoFields(dict):
+    """归一化后的单目内参：**既是 dict、也能按属性读**。
+
+    为什么不是普通 dict（2026-12-02 统一读写格式时定）：``load_mono`` 原来返回
+    :class:`MonoCalib`，而 ``apps/_common.apply_mono_calibration`` 与
+    ``apps/tools/mono_vs_stereo`` 已经在用 ``calib.fx`` / ``calib.D`` 这种属性
+    写法读它。统一成 dict 之后如果只留 ``["fx"]``，这两处会在运行期
+    ``AttributeError``（而且只在"有标定文件"这条路上炸，最容易漏测）。
+    继承 ``dict`` 再加属性兜底，两边都不用改，且新增的归一化键（``dist`` /
+    ``usable`` / ``camera_serial`` …）对旧调用方完全透明。
+    """
+
+    #: ``MonoCalib.D`` 的同义属性；本类不存 ``D`` 键（键名统一成 ``dist``）。
+    @property
+    def D(self) -> np.ndarray:
+        return np.asarray(self["dist"], dtype=np.float64)
+
+    @property
+    def has_distortion(self) -> bool:
+        return bool(np.any(np.abs(self.D) > 1e-12))
+
+    def __getattr__(self, name: str):
+        # 只兜底"dict 本来没有的同名键"；缺键仍按 AttributeError 报，
+        # 免得 hasattr() 把所有拼错的字段都认成"存在"。
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(
+                f"{type(self).__name__} 没有字段 {name!r}"
+                f"（现有：{sorted(self)}）") from None
+
+
+def _dist_of_raw(raw: dict) -> list[float]:
+    """从扁平（k1/k2/p1/p2/k3）或列表（dist/distortion/D/dist_coeffs）取 5 元畸变。
+
+    列表优先：``dist`` 是**唯一能表达 5 项全量**的形态，扁平字段只是它的展开。
+    不足 5 项补 0（缺的那几项本来就是"没标"）。
+    """
+    for key in DIST_KEYS:
+        value = raw.get(key)
+        if isinstance(value, (list, tuple)) and value:
+            out: list[float] = []
+            for v in value[:5]:
+                try:
+                    out.append(float(v))
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f"{key} 里有非数字项 {v!r} —— 畸形畸变系数不能猜"
+                    ) from None
+            return out + [0.0] * (5 - len(out))
+    out = []
+    for key in _DIST_FLAT:
+        v = raw.get(key, 0.0)
+        out.append(float(v) if isinstance(v, (int, float)) else 0.0)
+    return out
+
+
+def _size_of_raw(raw: dict) -> list[int]:
+    """``image_size`` → ``[w, h]``；缺失/畸形给空列表（**不猜**一个尺寸）。"""
+    value = raw.get("image_size")
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        try:
+            return [int(value[0]), int(value[1])]
+        except (TypeError, ValueError):
+            return []
+    return []
+
+
+def load_mono(path: str | Path, *, strict: bool = False) -> "MonoFields | None":
+    """读一份单目内参，**归一化成统一字段**（扁平 / 列表两种写法都认）。
+
+    返回的 :class:`MonoFields` 一定包含：``fx, fy, cx, cy, k1, k2, p1, p2, k3,
+    dist``（5 元 float 列表）、``image_size``（2 元 int 列表，缺失为 ``[]``）、
+    ``usable``（bool）、``camera``、``camera_serial``、``camera_model``、
+    ``rms_px``。原始 JSON 的其余键（``quality`` / ``board`` / ``dz_verify_mm`` …）
+    **原样保留**，读的一方不必为"多一个字段"写第二份解析。
+
+    ``strict`` 决定"文件不在 / 读不动 / 缺 fx"时怎么办，这是**两种真实调用场景**：
+
+    * ``strict=False``（默认，保持既有契约）：返回 ``None``。
+      运行期读默认路径 ``config/mono_calibration.json`` 时，"还没标定"不是错误
+      —— ``run_realtime``/``run_video`` 要照常跑、只是按 hfov 估焦距。
+      这里抛异常会让"没标过"直接变成启动失败。
+    * ``strict=True``：抛 ``ValueError`` 并带清晰中文说明。离线工具
+      （``merge_mono_intrinsics`` 等）要的就是"输入不对就立刻停"，而不是拿
+      ``None`` 继续算出一份没有内参的结果。
+
+    非 JSON 对象、缺 ``fx/fy/cx/cy`` 在任何模式下都算**格式不对**；
+    区别只是 ``strict=False`` 静默给 ``None``（调用方自己决定要不要报）。
+    """
     p = Path(path)
     if not p.is_file():
+        if strict:
+            raise ValueError(
+                f"找不到单目内参文件：{p}\n"
+                f"  先标一次：python apps/calibrate_mono.py --dir <标定图目录>")
         return None
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
-        return MonoCalib.from_dict(raw)
-    except (OSError, ValueError, MonoCalibError, KeyError, TypeError):
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(
+                f"读不了单目内参文件 {p}：{type(exc).__name__}: {exc}") from exc
         return None
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(
+                f"{p} 不是 JSON 对象（收到 {type(raw).__name__}）"
+                f"—— 单目内参文件必须是一个对象")
+        return None
+
+    required = ("fx", "fy", "cx", "cy")
+    missing = [k for k in required
+               if not isinstance(raw.get(k), (int, float))]
+    if missing:
+        if strict:
+            raise ValueError(
+                f"{p} 缺字段 {', '.join(missing)}（或不是数字）"
+                f"—— 不是 calibrate_mono / merge_mono_intrinsics 的产物？")
+        return None
+
+    dist = _dist_of_raw(raw)
+    grade = str(raw.get("grade") or "")
+    if not grade and isinstance(raw.get("quality"), dict):
+        grade = str(raw["quality"].get("grade") or "")
+    if isinstance(raw.get("usable"), bool):
+        usable = bool(raw["usable"])
+    else:
+        # 老文件没有 usable 键：按 grade 推断。**没有 grade 视为可用** ——
+        # 能写出来的正式产物本来就只有"通过质量判定"才会有（判不过抛异常，
+        # 另存旁路文件）。
+        usable = grade != "不可用"
+
+    out = MonoFields(raw)
+    out.update({
+        "fx": float(raw["fx"]), "fy": float(raw["fy"]),
+        "cx": float(raw["cx"]), "cy": float(raw["cy"]),
+        "k1": dist[0], "k2": dist[1], "p1": dist[2],
+        "p2": dist[3], "k3": dist[4],
+        "dist": dist,
+        "image_size": _size_of_raw(raw),
+        "usable": usable,
+        "grade": grade or ("可用" if usable else "不可用"),
+        "camera": str(raw.get("camera") or ""),
+        "camera_serial": str(raw.get("camera_serial") or ""),
+        "camera_model": str(raw.get("camera_model") or ""),
+        "rms_px": (float(raw["rms_px"])
+                   if isinstance(raw.get("rms_px"), (int, float)) else 0.0),
+        # `views` 不在"必含"清单里，但旧调用方拿它拼说明文字，缺了会在
+        # f-string 里 AttributeError —— 归一化时就补 0，别把坑留给调用方。
+        "views": (int(raw["views"])
+                  if isinstance(raw.get("views"), (int, float)) else 0),
+    })
+    return out
+
+
+def derive_roi_mono(mono: dict, dst_size: tuple[int, int], *,
+                    offset_x: int | None = None,
+                    offset_y: int | None = None) -> dict:
+    """把一份单目内参**精确搬到居中裁剪后的 ROI 坐标系**，返回新的 dict。
+
+    裁剪只平移主点：``cx' = cx - ox``、``cy' = cy - oy``，``fx/fy/dist`` 一字不动
+    （推导见 :func:`calib.subgrid_axial.crop_intrinsics_roi`）。所以这里**不重算
+    几何**，只把那份实现调一次 —— 同样的变换在库里有第二份手写版本，迟早
+    会出现"一边减了 offset、一边忘了减"。
+
+    ``dst_size`` 与 ``offset_x/offset_y`` 的语义与
+    :func:`~calib.subgrid_axial.crop_intrinsics_roi` 完全一致：偏移不给 = 居中裁剪。
+
+    Parameters
+    ----------
+    mono : 至少含 ``fx, fy, cx, cy`` 与 ``image_size=[w, h]`` 的 dict
+        （:func:`load_mono` 的产物直接可用）。
+    dst_size : ROI ``(宽, 高)``。
+
+    Returns
+    -------
+    新 dict（原 dict 不被修改）：``image_size`` 改成 ``[dst_w, dst_h]``，
+    并写 ``"roi_derived_from": {"source_size": [src_w, src_h],
+    "offset": [ox, oy]}`` —— 下游必须能看出"这份内参是从全画幅裁出来的"，
+    否则拿它去配全画幅画面，主点会稳定偏一个 ``(ox, oy)``。
+
+    Raises
+    ------
+    ValueError
+        缺 ``image_size``（不知道源坐标系就没法裁）、或 ROI 越界
+        （具体原因由 ``crop_intrinsics_roi`` 给出）。
+    """
+    src = _size_of_raw(mono)
+    if len(src) != 2 or src[0] <= 0 or src[1] <= 0:
+        raise ValueError(
+            f"这份单目内参没有可用的 image_size（收到 {mono.get('image_size')!r}）"
+            f"—— 不知道源画幅大小就无法计算 ROI 偏移")
+    for key in ("fx", "fy", "cx", "cy"):
+        if not isinstance(mono.get(key), (int, float)):
+            raise ValueError(f"单目内参缺字段 {key}（或不是数字）")
+
+    # 惰性 import：subgrid_axial 会拉起 scipy（约 1 s）。单目主链路
+    # （run_realtime）只调 load_mono，不该为一次 ROI 派生背这份代价。
+    from .subgrid_axial import crop_intrinsics_roi
+
+    K = np.array([[float(mono["fx"]), 0.0, float(mono["cx"])],
+                  [0.0, float(mono["fy"]), float(mono["cy"])],
+                  [0.0, 0.0, 1.0]], dtype=np.float64)
+    D = np.asarray(_dist_of_raw(mono), dtype=np.float64)
+    src_size = (int(src[0]), int(src[1]))
+    dst_w, dst_h = int(dst_size[0]), int(dst_size[1])
+    K_new, D_new, (ox, oy) = crop_intrinsics_roi(
+        K, D, src_size, (dst_w, dst_h),
+        offset_x=offset_x, offset_y=offset_y)
+
+    out = dict(mono)
+    dist = [float(v) for v in np.asarray(D_new, np.float64).ravel()[:5]]
+    dist += [0.0] * (5 - len(dist))
+    out.update({
+        "fx": float(K_new[0, 0]), "fy": float(K_new[1, 1]),
+        "cx": float(K_new[0, 2]), "cy": float(K_new[1, 2]),
+        "k1": dist[0], "k2": dist[1], "p1": dist[2],
+        "p2": dist[3], "k3": dist[4],
+        "dist": dist,
+        "image_size": [dst_w, dst_h],
+        "roi_derived_from": {
+            "source_size": [src_size[0], src_size[1]],
+            "offset": [int(ox), int(oy)],
+        },
+    })
+    return out
 
 
 def apply_to(calib: MonoCalib, camera) -> None:
