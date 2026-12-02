@@ -457,7 +457,13 @@ def _electron_action_checks() -> list[tuple[str, bool]]:
         if (ROOT / "config" / "cameras.json").is_file():
             roles = json.loads((ROOT / "config" / "cameras.json").read_text(
                 encoding="utf-8")).get("roles") or {}
-        bound = all(isinstance(roles.get(role), dict) and roles[role].get("identity")
+        bound_all = roles
+        # 「绑没绑」必须与产品代码**同一个判据**：`camera_registry.role_binding`。
+        # 这里原来写 `roles[role].get("identity")`，GenTL 角色会被判成没绑
+        # （它们的身份是 backend=gentl+serial），于是这条判据和 preflight 打架
+        # ——2026-12-02 工业相机评审时就是这么红的。
+        from sphere_tracker.camera_registry import role_binding  # noqa: PLC0415
+        bound = all(role_binding(bound_all.get(role))[0]
                     for role in ("left", "right"))
         check = next((c for c in report.get("checks", [])
                       if c.get("id") == "cameras-bound"), None)

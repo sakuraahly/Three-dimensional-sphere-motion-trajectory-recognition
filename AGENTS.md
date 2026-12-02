@@ -342,7 +342,7 @@ calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（47 个，改动后必跑）
+tests/            回归测试（48 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -352,7 +352,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 47 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 48 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -467,6 +467,7 @@ outputs/chain_frames/
 | **相机 / 标定**（12） | `cameras.py` `list_cameras.py` `camera_quality.py` `capture_board.py` `check_stereo_setup.py` `check_chain_inputs.py` `measure_fov.py` `make_calibration_board.py` `calibrate_color.py` `calibrate_focal.py` `export_calibration.py` `set_world_frame.py` | 课题主线（含"按空格存棋盘图"的采集工具，供链式/单板标定用；"**chain 输入自检**：拍完先跑，5 秒查出姿态覆盖不足、参考段板动了、双板同框图检不出两块板"；"**量两路固有视场差**：从一段双目录像取一帧存进装置档案，之后平行标定直接复用，不必每次重估"；以及"拍一张地面棋盘图定世界系"） |
 | **开题报告 PPT**（8） | `build_opening_report.py` `check_opening_report.py` `preview_pptx.py` `_preview_lib.py` `check_overflow.py` `build_opening_ppt.py` `check_opening_ppt.py` `preview_opening_ppt.py` | 与运行链路**无关** |
 | **文档与事实**（6） | `sync_facts.py` `check_standards.py` `check_doc_claims.py` `check_silent_failure.py` `check_test_count.py` `build_sbom.py` | 校验派生事实（计数 / 清单）、规范落差（引用 / 来源 / 计数 / 待办 / **文档事实**）、静默失效（没出口的字段 / 吞异常 / 阈值散落）、生成 / 更新 SBOM。`check_doc_claims` = **B-25 的落地**：把 `docs/API.md` 里**本来就要维护的表格**（插件成员/默认、配置默认值）与 `AGENTS.md §7` 的判据清单当成可执行事实，真跑 `plugins.names/default` 与 `dataclass()` 逐项比对 —— 散文没法验，表格可以 |
+| **内参合并**（1） | `merge_mono_intrinsics.py` | **左右两次单目标定 → 一份中轴 90° 模式能吃的双目内参**（2026-12-02 用户报"中轴模式跑通很困难/不知道怎么指定内参"）。缺口很具体：单目产物只有 `K/D` 一份，而 `calibrate_device90` 的 `--intrinsics` 要 `StereoRig` 基线名、**必须同时含 K1/D1/K2/D2**，两者之间原本没有任何工具连接。产物写 `.npz`（矩阵，`StereoRig.load` 只从这读）+ `.json`（元数据），并标 `intrinsics_only: true` / `extrinsics_source: placeholder` —— R/T 是占位，**不许**当普通标定结果喂给三维重建 |
 | **数据 / 会话**（4） | `check_dataset.py` `migrate_data_layout.py` `estimate_radius.py` `export_motion.py` | 校验录制会话（视频 / 标定 / 同步）；把旧布局 `data/sessions/*` 搬到 `data/stereo/*`（可 `--dry-run`，同名绝不覆盖，幂等可重跑）；**从图上复核 seed 半径**：把 `estimate_radius_px()` 的估计与 `seeds.json` 原值并排打印（`--overlay` 出圈图），两者不一致时不替人改，只标出来；**轨迹 → 运动量导出**：位置 / 速度 / 加速度逐点落盘（缺值写空串、按段切开、窗口按秒给），口径与已知局限写进 `motion_meta.json`，供下游做卡尔曼 / S-G 滤波（`docs/运动数据交付说明.md`） |
 | **性能 / 剖析**（1） | `profile_stages.py` | 分段计时（读帧 / 检测 / 跟踪 / 配对 / 三角测量）：给"优化哪里"提供数据，**先量再决定** |
 | **单目 / 对比**（1） | `mono_vs_stereo.py` | 单目按球径先验估深 vs 双目三角测量，逐帧比 Z / X / Y；球径未知时反推等效直径 `D_eff = 2rZ/f` 并看它稳不稳（**不瞎填一个 40 mm 然后下结论**） |
@@ -701,11 +702,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：47 个回归测试
+## 7. 质量底线：48 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 47 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 48 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -758,6 +759,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_window_mode.py` | 窗口全屏：**所有**视频窗口都接上 `apps/_window.py`；Esc 在全屏时只退全屏、不关程序；不抢已用的键；**每个 Tk 窗口的标准标题栏三按钮**（§7.1）；**内容分区可拖动**（§7.2）；**GUI 验证必须点真按钮**（§7.3） |
 | `selftest_highspeed.py` | 高帧率 / 高分辨率扩容的**不变量**（9 组 72 项）：自动协商梯子 `probe_order(None)` 与扩容前**逐项相同**（5K/8K 不进自动协商）、`DEFAULT`/`RECORD_DEFAULT` 是**对象引用**而非 `PROFILES[下标]`（源码扫描，剥注释后再扫）、`fps_type("29.97")` 不被截成 29、**24/30 fps 下门限逐项等于旧常量**（`default_max_skew_ms` 恒 60 ms、`config_for_fps` 恒 180/30）、带宽按**单路**判、`timestamp_tolerance_s` 固定 0.033 **不按帧率派生** |
 | `selftest_electron_gentl_render.js` | **Electron 相机页必须渲染工业相机**（12 项，用 `node` 跑）：`renderCameras()` 以前只读 `data.devices`（Windows PnP 枚举），而 GenTL 设备不属于 Camera 设备类、也没有 OpenCV 编号 → **插着 Hikrobot 也一片空白**，用户只能回 Tk 相机管理找。判据用最小 DOM stub 加载**真实的** `electron/src/app.js`（不启动 Electron —— GUI 在无人值守环境起不来，但渲染逻辑可以单独验）：有 GenTL 设备时渲染出行、显示型号与 serial、身份是 `gentl:<serial>`（不伪造编号）、已绑定角色 pill 亮起、下拉框含工业相机、「开始预览」不被 `devices.length` 卡住、后端不可用时说出原因、老后端缺 `gentl` 键不崩 |
+| `selftest_board_limits.py` | **标定板规格不设无依据的上限 + 大板不拖死界面**（14 项；2026-12-02 用户那块 37×30 内角点 / 15 mm 的板）：`BoardSpec._RANGES` 的上限从 30 提到 60 —— 30 只是当初"常见板不超过 30"的猜测，真正的物理约束只有"每方向 ≥3 才成格"，角点多的代价是**耗时**，该提示而不该替用户判定他的板非法（`cost_note()` 会说明并用 `--gate-width` 给出口）。**实测卡顿不是 Python 慢**：同为 1920 宽、`work_width=960`，8×5 是 28 ms/帧、37×30 是 81 ms/帧，每帧都检测就把循环拖到 12 fps；`capture_board` 改成按 `GATE_EVERY_S=0.2` 节流后 37×30 到 258 fps（**20.9x**），而按键/连稳/状态翻转仍立刻重算。反向自证：61 仍被拒、37×30 真能检出 1110 点、节流耗时必须比每帧检测小一个数量级。同一次变更还扫出 `gui_main.py` 三处硬编码 `3, 30`（AGENTS.md 自己警告过的"范围抄多份"），改成从 `BoardSpec._RANGES` 读 |
 | `selftest_doc_claims.py` | **文档声称的值 = 代码实际的值**（63 项；B-25）。A–D 类查的是结构（文件在不在 / 计数对不对 / 待办登记没登记），查不出「`API.md` 说默认 `fusion`、代码是 `color`」这类**语义**漂移 —— 那种漂移每条单独看都"文档写得很清楚"，读者照着写就会用错，症状是"结果看着还行但不对"。做法：把 `docs/API.md` 里**本来就要维护的两张表**（插件成员/默认、配置默认值）与 `AGENTS.md §7` 的判据清单当可执行事实，真跑 `plugins.names/default()` 与 `dataclass()` 逐项比对；**散文不解析**（没有稳定形态，硬解只会写出爱误报的东西）。落地第一天抓到两处真漂移：`detector` 成员表少 `metal`/`generic`（文档 7 个、代码 9 个）、`CameraConfig.ball_diameter_m` 文档写 `0.04` 而代码是 `None`（后者**有意**不给默认数，写死会让单目深度按 1:1 错掉）。**反向自证是重点**：插件成员漂移 / 插件默认漂移 / 配置默认漂移 / 文档写了不存在的字段，四种都必须变红且**点名正确对象**；还原后必须重新变绿且文件逐字相同（`finally` + 断言） |
 | `selftest_launcher_env.py` | **Python 探测只有一份产地**（20 项；B-244）：`run.bat env` 输出机器可读的 `PY=`/`SOURCE=`/`VERSION=`/`OPENCV=`；`run.bat` 候选表**无重复行**且含 `ProgramData\anaconda3`（以前只有 Go 侧有）、bat 有 `python3` 而 Go 没有 —— 两边不一致会导致「exe 说没环境、bat 却启动成功」；**`main.go` 的 `pythonCandidates`/`probe` 已删除**（否则又是一份产地），`findPython` 改成读 `run.bat env` 的 `PY=` 行。另守失败语义：`legacy` 返回 **4**（以前恒 0，分不清成功与已废止）、`gui` 的 rc=2（单实例冲突）与 rc=3（提权被拒）各有专门说明 ——以前一律报「启动器异常退出」，用户看不出真实原因；登记环境失效时给警告与下一步（以前静默跳过）；主 GUI 路径提示日志位置 |
 | `selftest_elevation.py` | **统一提权关口**（15 项；2026-12-01 用户裁决「提权是设计需要」）：`run.bat` 的模式按「**会不会开相机**」分两类 —— `gui/guiw/run/setup/check/precheck/calibrate/verify/diag/doctor` 必须申请提权，`install/test/standards/gate/i18n-guard/cli/legacy` 一律不提（`install` 尤其不能提：提权装出来的 conda 环境归 Administrators，普通账户之后反而用不了）；关口必须在 **Python 探测之前**；`--elevated` 幂等、`--no-elevate` 逃生门（排障时确认「是不是权限导致的」）；**与 electron 分支不重叠**（后者在关口之前就 `goto :do_electron`，否则会两次 UAC）。**验的是真实输出**：会提权的模式打印「本程序需要管理员权限」、不提权的打印「普通权限」提示 —— 比替换脚本片段可靠（那种探针两次都没插对位置）。**不验**「提权后真的是管理员」（那要 UAC 交互） |

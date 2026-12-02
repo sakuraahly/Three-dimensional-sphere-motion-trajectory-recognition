@@ -1327,13 +1327,16 @@ class Launcher(tk.Tk):
                                        "换个有写权限的工作目录再试。")
                 return
         _sub, side, target = next(s for s in CHAIN_STAGES if s[0] == stage)
-        cols = self._read_int(self.calib_cols, "内角点·列", 3, 30)
+        cols = self._read_int(self.calib_cols, "内角点·列",
+                             *self._board_range("cols"))
         if cols is None:
             return
-        rows = self._read_int(self.calib_rows, "内角点·行", 3, 30)
+        rows = self._read_int(self.calib_rows, "内角点·行",
+                             *self._board_range("rows"))
         if rows is None:
             return
-        square = self._read_int(self.calib_square, "方格边长 mm", 5, 500)
+        square = self._read_int(self.calib_square, "方格边长 mm",
+                               *self._board_range("square_mm"))
         if square is None:
             return
         # 参考段是双路同拍，没有"这一路用哪个相机号"的问题，两个都传不进去。
@@ -1382,13 +1385,16 @@ class Launcher(tk.Tk):
                                    + "。先把三段都拍上，再点这个按钮。")
             self._chain_refresh()
             return
-        cols = self._read_int(self.calib_cols, "内角点·列", 3, 30)
+        cols = self._read_int(self.calib_cols, "内角点·列",
+                             *self._board_range("cols"))
         if cols is None:
             return
-        rows = self._read_int(self.calib_rows, "内角点·行", 3, 30)
+        rows = self._read_int(self.calib_rows, "内角点·行",
+                             *self._board_range("rows"))
         if rows is None:
             return
-        square = self._read_int(self.calib_square, "方格边长 mm", 5, 500)
+        square = self._read_int(self.calib_square, "方格边长 mm",
+                               *self._board_range("square_mm"))
         if square is None:
             return
         target = self._read_int(self.calib_target, "目标对数", 4, 200)
@@ -2285,6 +2291,27 @@ class Launcher(tk.Tk):
         return True
 
     # ---------- 读取 / 校验参数面板 ----------
+    @staticmethod
+    def _board_range(name: str) -> tuple[float, float]:
+        """标定板某个字段的合法范围，**从 `BoardSpec` 读**。
+
+        为什么不在 GUI 里写死 `3, 30`（2026-12-02）：`AGENTS.md` §7 那条
+        "范围只准有一个产地"就是为这个写的 —— 可这里的 3 处 `3, 30` 还是抄的。
+        后果很具体：`BoardSpec` 的上限从 30 提到 60（用户那块 37×30 的板），
+        GUI 仍然拦在 30，于是**命令行能用、界面说非法**。
+
+        读不到（导入失败）就回落到一个宽松范围 —— GUI 不该因为拿不到
+        规格表就把用户挡在外面，真正的把关在 `BoardSpec.__post_init__`。
+        """
+        try:
+            from calib.board import BoardSpec  # noqa: PLC0415
+            for key, lo, hi in BoardSpec._RANGES:  # noqa: SLF001
+                if key == name:
+                    return lo, hi
+        except Exception:                                  # noqa: BLE001
+            pass
+        return (3, 60) if name in ("cols", "rows") else (5.0, 500.0)
+
     def _read_int(self, entry: ttk.Entry, label: str, lo: int, hi: int) -> int | None:
         """读一个整数并校验范围。非法时弹窗并把焦点放回该输入框。"""
         raw = entry.get().strip()
@@ -2341,13 +2368,16 @@ class Launcher(tk.Tk):
         minp = self._read_int(self.calib_minpairs, "最少对数", 3, 200)
         if minp is None:
             return None
-        cols = self._read_int(self.calib_cols, "内角点·列", 3, 30)
+        cols = self._read_int(self.calib_cols, "内角点·列",
+                             *self._board_range("cols"))
         if cols is None:
             return None
-        rows = self._read_int(self.calib_rows, "内角点·行", 3, 30)
+        rows = self._read_int(self.calib_rows, "内角点·行",
+                             *self._board_range("rows"))
         if rows is None:
             return None
-        square = self._read_int(self.calib_square, "方格边长 mm", 5, 500)
+        square = self._read_int(self.calib_square, "方格边长 mm",
+                               *self._board_range("square_mm"))
         if square is None:
             return None
         if minp > target:

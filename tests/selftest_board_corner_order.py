@@ -355,34 +355,82 @@ def test_boardspec_range_guard() -> bool:
     此前 GUI 把同一套范围抄了 3 份、CLI 四处零校验：``--cols 31`` 能直接
     构造出"检测永远返回 0 张"的板且不解释。钉在 ``__post_init__ 之后，
     越界构造必须当场炸、消息必须写清范围与实际值。
+
+    ⚠ **范围从 `BoardSpec._RANGES` 读，不许在这里写死**（2026-12-02）：
+    上限从 30 提到 60 之后，这一节原本写死的 `cols=31 必须被拒` 立刻变成
+    假红 —— 而它测的东西（"越界要炸"）其实没坏。写死数值的判据会在
+    规范合理演进时误报，误报几次就没人信它了。
+    现在按实际范围现算越界样本，规范改到哪判据跟到哪。
     """
-    print("----- 5. BoardSpec 范围校验（3≤cols/rows≤30，5≤square_mm≤500） -----")
-    ranges = {"cols": (3, 30), "rows": (3, 30), "square_mm": (5.0, 500.0)}
+    live = {name: (lo, hi) for name, lo, hi in BoardSpec._RANGES}  # noqa: SLF001
+    print("----- 5. BoardSpec 范围校验"
+          f"（cols {live['cols']} / rows {live['rows']} / "
+          f"square_mm {live['square_mm']}） -----")
+    checks: list[tuple[str, bool]] = []
+
+    def below(name: str) -> float:
+        return live[name][0] - 1
+
+    def above(name: str) -> float:
+        return live[name][1] + 1
+
     bad = [
-        ("cols=2（下界外）", dict(cols=2, rows=5, square_mm=25.0), "cols", 2),
-        ("cols=31（上界外）", dict(cols=31, rows=5, square_mm=25.0), "cols", 31),
-        ("rows=2（下界外）", dict(cols=8, rows=2, square_mm=25.0), "rows", 2),
-        ("rows=31（上界外）", dict(cols=8, rows=31, square_mm=25.0), "rows", 31),
-        ("square_mm=4（下界外）", dict(cols=8, rows=5, square_mm=4.0), "square_mm", 4.0),
-        ("square_mm=501（上界外）", dict(cols=8, rows=5, square_mm=501.0), "square_mm", 501.0),
+        (f"cols={below('cols'):g}（下界外）",
+         dict(cols=int(below("cols")), rows=5, square_mm=25.0), "cols"),
+        (f"cols={above('cols'):g}（上界外）",
+         dict(cols=int(above("cols")), rows=5, square_mm=25.0), "cols"),
+        (f"rows={below('rows'):g}（下界外）",
+         dict(cols=8, rows=int(below("rows")), square_mm=25.0), "rows"),
+        (f"rows={above('rows'):g}（上界外）",
+         dict(cols=8, rows=int(above("rows")), square_mm=25.0), "rows"),
+        (f"square_mm={below('square_mm'):g}（下界外）",
+         dict(cols=8, rows=5, square_mm=float(below("square_mm"))), "square_mm"),
+        (f"square_mm={above('square_mm'):g}（上界外）",
+         dict(cols=8, rows=5, square_mm=float(above("square_mm"))), "square_mm"),
     ]
-    checks = []
-    for label, kw, field, value in bad:
-        lo, hi = ranges[field]
+    for label, kw, field in bad:
+        lo, hi = live[field]
+        value = kw[field]
         try:
             BoardSpec(**kw)
             checks.append((f"越界 {label} 必须抛 ValueError", False))
         except ValueError as exc:
             msg = str(exc)
-            got = (field in msg and f"[{lo}, {hi}]" in msg and str(value) in msg)
+            # 消息里的数值形态由 f-string 决定（int 写 "4"，float 写 "4.0"），
+            # 所以两种写法都要认；比对的是"值确实被点名"，不是格式。
+            forms = {str(value), f"{value:g}", f"{float(value):g}"}
+            if isinstance(value, float) and float(value).is_integer():
+                forms.add(str(float(value)))
+            ok = (field in msg and f"[{lo}, {hi}]" in msg
+                  and any(f in msg for f in forms))
             print(f"    {label} -> {msg}")
-            checks.append((f"越界 {label} 抛 ValueError 且消息含范围与实际值", got))
+            checks.append((f"越界 {label} 抛 ValueError 且消息含范围与实际值", ok))
+
+    c_lo, c_hi = live["cols"]
+    r_lo, r_hi = live["rows"]
+    s_lo, s_hi = live["square_mm"]
     for label, kw in (
-            ("下界本身 cols=3,rows=3,square=5", dict(cols=3, rows=3, square_mm=5.0)),
-            ("上界本身 cols=30,rows=30,square=500", dict(cols=30, rows=30, square_mm=500.0)),
+            (f"下界本身 cols={c_lo:g},rows={r_lo:g},square={s_lo:g}",
+             dict(cols=int(c_lo), rows=int(r_lo), square_mm=float(s_lo))),
+            (f"上界本身 cols={c_hi:g},rows={r_hi:g},square={s_hi:g}",
+             dict(cols=int(c_hi), rows=int(r_hi), square_mm=float(s_hi))),
             ("默认 8x5x25", dict())):
-        BoardSpec(**kw)
-        checks.append((f"合法 {label} 可正常构造", True))
+        try:
+            BoardSpec(**kw)
+            checks.append((f"合法 {label} 可正常构造", True))
+        except ValueError as exc:
+            print(f"    {label} -> 竟然被拒：{exc}")
+            checks.append((f"合法 {label} 可正常构造", False))
+
+    # 用户实际那块板（37×30 内角点 / 15 mm）—— 2026-12-02 报障的直接原因。
+    try:
+        user = BoardSpec(cols=37, rows=30, square_mm=15.0)
+        checks.append(("用户实际板 37×30 / 15 mm 可构造", True))
+        print(f"    用户板 -> {user.describe()}，{user.n_points} 个角点")
+    except ValueError as exc:
+        print(f"    用户板 -> 被拒：{exc}")
+        checks.append(("用户实际板 37×30 / 15 mm 可构造", False))
+
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")
     return all(ok for _n, ok in checks)

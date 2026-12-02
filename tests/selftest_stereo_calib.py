@@ -2704,15 +2704,24 @@ def test_board_spec_validity() -> bool:
         and isinstance(meta.get("board"), str) and "8x5" in meta["board"]))
 
     # 6. 越界输入是友好错误而非 traceback
+    #
+    # ⚠ 越界值必须**从 BoardSpec 的当前范围现算**，不能写死 31（2026-12-02）：
+    # 上限从 30 提到 60 之后，"cols=31 必须报错"立刻变成假红 —— 而它真正要
+    # 守的东西（越界要给出友好错误、不要 traceback）根本没坏。
+    from calib.board import BoardSpec as _BSp  # noqa: PLC0415
+    _cols_hi = next(hi for k, _lo, hi in _BSp._RANGES if k == "cols")  # noqa: SLF001
+    _too_many = _cols_hi + 1
     buf = io.StringIO()
     with redirect_stdout(buf):
-        spec_d, code_d = app.make_board_spec({"cols": 31, "rows": 5, "square_mm": 25})
+        spec_d, code_d = app.make_board_spec(
+            {"cols": _too_many, "rows": 5, "square_mm": 25})
     out_d = buf.getvalue()
-    print(f"  越界 cols=31: code={code_d} spec={spec_d} -> {out_d.strip()}")
+    print(f"  越界 cols={_too_many}: code={code_d} spec={spec_d} -> {out_d.strip()}")
     checks.append((
-        "越界 BoardSpec(cols=31) -> [参数错误] + 返回 2，不抛 traceback",
+        f"越界 BoardSpec(cols={_too_many}) -> [参数错误] + 返回 2，不抛 traceback",
         code_d == 2 and spec_d is None
-        and "[参数错误]" in out_d and "31" in out_d and "Traceback" not in out_d))
+        and "[参数错误]" in out_d and str(_too_many) in out_d
+        and "Traceback" not in out_d))
 
     # 7. AST 扫 GUI 标定回调里的会话规格比对（不是脆弱字符串 includes）
     gui_src = (ROOT / "apps" / "_gui_stereo.py").read_text(encoding="utf-8")

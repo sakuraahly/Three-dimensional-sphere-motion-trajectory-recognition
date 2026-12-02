@@ -189,6 +189,59 @@ def diagnose_frame(gray: np.ndarray, work_width: int = 640) -> str:
     return ""
 
 
+def partial_board_hint(gray: np.ndarray, spec: BoardSpec,
+                       work_width: int = 640) -> str:
+    """板"大部分在"但检不全时，指出**少了哪一边**。
+
+    ## 为什么需要（2026-12-02，用户照片里的 T 型夹具）
+
+    `findChessboardCorners*` 要求**全部内角点可见**，缺一个就整体返回 false。
+    用户那块 37×30 的板底部被夹具压住，于是每张都"检不出完整棋盘" ——
+    界面只说这一句，用户完全不知道是夹具，会一直去调光照、调距离。
+
+    做法：把目标规格在两个方向各缩一格（`cols-1` 或 `rows-1`）再检一次。
+    能检出就说明板确实在画面里、只是**某一边缺了**，据此说出方向。
+    全部四种都检不出 → 返回空串（那是"板不在/规格不符"，由 `diagnose_frame`
+    或规格提示负责，不在这里猜）。
+
+    ⚠ 这只是**诊断**，返回的字符串只用于显示；不参与任何判定，
+    也不会把"残缺检出"当成可保存的帧 —— 标定必须用完整板。
+
+    `work_width` 给的是**诊断用**的降采样宽度：这一步只在检出失败后跑一次，
+    不在每帧路径上，所以用 640 即可（比全分辨率快 8 倍）。
+    """
+    if spec.cols < 4 or spec.rows < 4:
+        return ""
+    trials = (
+        ("cols", BoardSpec(cols=spec.cols - 1, rows=spec.rows,
+                           square_mm=spec.square_mm), "水平方向"),
+        ("rows", BoardSpec(cols=spec.cols, rows=spec.rows - 1,
+                           square_mm=spec.square_mm), "垂直方向"),
+    )
+    hits: list[str] = []
+    for _key, smaller, direction in trials:
+        try:
+            obs = detect_board(gray, smaller, work_width=work_width,
+                               exhaustive=False, use_sb=True)
+        except Exception:                                  # noqa: BLE001
+            continue
+        if obs.found:
+            hits.append(direction)
+    if not hits:
+        return ""
+    if len(hits) == 2:
+        # 两个方向各差一条都能检出 → 角上缺，或板比规格大（行列数填错）
+        return ("画面里像是有这块板，但比设定规格多出一行/一列可见 —— "
+                "确认 cols/rows 填的是**内角点数**（= 方格数 − 1）")
+    if hits[0] == "水平方向":
+        return ("板在画面里，但**左边或右边**至少缺一列角点 —— "
+                "把板整体往中间挪，或退后一点让整块板进画面"
+                "（夹具/手指压住边缘也会这样）")
+    return ("板在画面里，但**上边或下边**至少缺一行角点 —— "
+            "把板整体往中间挪，或退后一点让整块板进画面"
+            "（夹具/手指压住边缘也会这样）")
+
+
 class AutoPairCollector:
     """自动收集标定图像对。
 
@@ -402,6 +455,14 @@ class AutoPairCollector:
                     note = diagnose_frame(gray, cfg.gate_work_width)
                     if note:
                         notes.append(f"{name}：{note}")
+                    # 全局统计看不出毛病时，再问一句"是不是只缺了一边" ——
+                    # 夹具/手指压住板边就是这种形态（用户 2026-12-02 的照片）。
+                    # 只在**这里**跑（检出失败后），不在每帧路径上。
+                    else:
+                        hint = partial_board_hint(gray, spec,
+                                                  work_width=cfg.gate_work_width)
+                        if hint:
+                            notes.append(f"{name}：{hint}")
             if notes:
                 why += "｜" + "；".join(notes)
             return self._reject(why)

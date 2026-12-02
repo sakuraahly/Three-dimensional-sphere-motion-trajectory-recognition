@@ -86,6 +86,12 @@ _FOCUS_DEFAULTS = CaptureConfig()
 
 # 粗检用的宽度：960 宽在 1440p 上约 30~50 ms，够实时对准；精确复核仍用全分辨率。
 GATE_WORK_WIDTH = 960
+#: 单板 HUD 的**检测**节流周期（秒）。显示仍每帧刷新，只有棋盘检测按这个频率跑。
+#:
+#: 为什么需要（2026-12-02 用户报「拍标定图十分卡顿」）：每帧都检测的话，
+#: 37×30 的板在 640 宽下要 55 ms（8×5 只要 17 ms），37×30 全宽要 142 ms ——
+#: 卡的是这一步，不是 Python。而"板停稳了没有"是秒级判断，5 Hz 完全够。
+GATE_EVERY_S = 0.2
 
 # 同框图（`--pair`）取景窗的实时双板 HUD：缩到这个宽度跑 `detect_two_boards`
 # （与 `detect_two_boards` 在 960 宽 5/5 BOTH 的实测口径一致），每 0.4 s 一次。
@@ -1005,6 +1011,12 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
     last_save_ts: float | None = None
     last_cat = ""
     last_print = 0.0
+    # 检测节流状态（2026-12-02）：见主循环里 `must_recompute` 的说明。
+    last_gate_ts = 0.0
+    last_obs = None
+    last_can = False
+    last_reason = ""
+    pressed_prev = -1
     t0 = time.perf_counter()
 
     try:
@@ -1018,9 +1030,37 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
                 break
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            obs, still, can, reason, prev_corners = gate_frame(
-                gray, spec, prev_corners, args.stationary_px, args.min_sharpness,
-                focus_hist)
+            # 检测**节流**（2026-12-02 用户报"拍标定图十分卡顿"）。
+            #
+            # 实测（`selftest_board_limits.py` 的计时用例，1920 宽的合成图）：
+            #   8×5   全分辨率 82 ms → 640 宽 17 ms
+            #   37×30 全分辨率 142 ms → 640 宽 55 ms
+            # 也就是说每帧检测一次，37×30 的板最多 18 fps，8×5 也只有 60 fps 且
+            # 全被这一步吃掉。用户的板正是 37×30 —— 卡的是这一步，不是 Python。
+            #
+            # 判据本身不需要 60 Hz：`judge_capture` 要的是"板停稳了没有"，
+            # 而人摆板是秒级动作。所以按 `GATE_EVERY_S` 节流，但**保住三处必须立刻重算**：
+            #   ① 有按键（空格保存前必须知道当前帧到底能不能存）；
+            #   ② 状态从"不可存"变成可存（不能因为节流而漏掉可存窗口）；
+            #   ③ 已连稳、正要自动存（`stable` 的推进不能靠旧观测）。
+            # 显示仍每帧刷新 —— 画面跟手，只是角点标注最多 5 Hz 更新。
+            now_gate = time.perf_counter()
+            must_recompute = (
+                pressed_prev == 32                     # 上一次是空格
+                or now_gate - last_gate_ts >= GATE_EVERY_S
+                or last_obs is None
+                or stable > 0                          # 正在连稳：需要连续观测
+            )
+            if must_recompute:
+                obs, still, can, reason, prev_corners = gate_frame(
+                    gray, spec, prev_corners, args.stationary_px,
+                    args.min_sharpness, focus_hist)
+                last_gate_ts = now_gate
+                last_obs, last_can, last_reason = obs, can, reason
+            else:
+                # 沿用上一次的判定，但**角点来源标明是旧的**：
+                # `_compose` 用 obs 画角点，而画面已经换了 —— 不标会画错位置。
+                obs, can, reason = last_obs, last_can, last_reason
             stable = stable + 1 if can else 0
 
             since = float("inf") if last_save_ts is None else ts - last_save_ts
