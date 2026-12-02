@@ -644,8 +644,21 @@ class MonoWindow(tk.Toplevel):
         # 存过的值可能已失效（角色改名、换端口导致名字变）：先整体匹配，
         # 再按 `#N` 认编号 —— 认不出才用默认值，别把失效的串带进命令行。
         _saved = self._match_saved_camera(prefs.get_str("mono.camera", ""), _values)
+        self._camera_saved_raw = prefs.get_str("mono.camera", "")
         _default = self._default_camera(_values)
-        self._camera_note = ""
+        # 单目窗存成 left/right 是历史遗留（那时下拉里没有 main，见
+        # `_camera_values` 的说明）。这两个角色是**双目**语义，用户明确要求
+        # "单目用 main"，所以这里把遗留值迁移掉并说明。
+        # 只在自己没动过下拉时迁移 —— 动过就尊重用户的选择（关闭窗口时
+        # `_camera_touched` 会把他的选择写回）。判断依据用**已保存的原始串**
+        # 而不是我编一个 pref 键：那个键从来没人写过（第一版就是这么错的）。
+        _migrated_from = ""
+        if _saved in ("left", "right") and "main" in _values:
+            _migrated_from = _saved
+            _saved = ""
+        self._camera_note = (
+            f"单目录制默认改用 main（原来的 {_migrated_from} 是双目角色）；"
+            f"想用别的相机在下拉里选" if _migrated_from else "")
         if _saved and not _saved.startswith("#") and self._role_online(_saved) is False:
             # 上次选的角色现在不在线（现场就有这种：left 指向的那台没插）。
             # 沿用会让人一进窗口就拿着一个开不出画面的选项；静默改掉又不解释更糟，
@@ -1667,12 +1680,28 @@ class MonoWindow(tk.Toplevel):
         self._camera_touched = True
 
     def _camera_values(self) -> list[str]:
-        """下拉候选：角色在前、在线设备在后（``#N 名字``）。
+        """下拉候选：``main`` → 其它角色 → 在线设备（``#N 名字``）。
+
+        ## 为什么 ``main`` 必须始终在列表里（2026-12-02 用户报障）
+
+        单目窗的语义是"用**这一台**相机"，而 `main` 就是为单目准备的角色。
+        原来的写法是"只列 `camera_roles()` 里已存在的角色" —— 于是当配置里
+        只有 `left`/`right`（双目装置）时，下拉里**根本没有 `main`**，
+        默认值 `_default_camera()` 里那句 `if "main" in values` 永远不成立，
+        界面只能默认选中 `left`（用户截图就是这个状态）。
+
+        现在 `main` 无条件排在第一位，即使还没绑定 —— 选中它会得到
+        "main 未绑定"的明确提示（`_camera_text` 会说），而不是让用户
+        在 left/right 里挑一个本不属于单目语义的角色。
 
         两组靠前缀区分（角色是裸名字、设备以 ``#`` 开头），不另做分组控件 ——
         只读下拉里插不了分隔行，而"值本身就能直接传给 ``--camera``"更重要。
         """
-        values: list[str] = [str(r) for r in self.app.state.camera_roles().keys()]
+        values: list[str] = ["main"]
+        for role in self.app.state.camera_roles().keys():
+            name = str(role)
+            if name and name not in values:
+                values.append(name)
         # 只列**实测过采集索引**的角色。`dev.order` 是 PnP 位次，不能当
         # `--camera N` 用；原来把 `#order 名字` 塞进下拉，选中就等于拿位次
         # 开相机（"显示的相机 ≠ 真实相机"的入口之一）。
