@@ -100,6 +100,10 @@ const DICT = {
     monoNeedCam: '没有可用的单目相机：先在「相机」页把一台设备绑为 main，或在上面直接选一台设备。',
     monoDirect: '直接指定设备（可选，覆盖角色）', monoCheck: '单目预检', monoNoMain: 'main 角色未绑定',
     monoHeadless: 'Electron 不弹 Python 预览窗；录制仍由 record_mono.py 真跑。',
+    capModeTitle: '录制哪一路',
+    capModeHint: '先选单目还是双目，下面只显示这一套参数 —— 不再三块面板并列。',
+    capModeStereoS: '双目', capModeStereoSub: '两台相机同时录，用于三维重建',
+    capModeMonoS: '单目', capModeMonoSub: '一台相机，只出像素轨迹',
     calPairs: '标定图像对', calPairCount: '对', calCols: '列（内角点）', calRows: '行（内角点）',
     calSquare: '方格边长（mm）', calForce: '质量不过也强制保存', calStart: '开始标定',
     calQualityHint: '少于 20 对时只能验证通路，不建议出正式数据。', calSelectPair: '选择一组图像',
@@ -224,6 +228,10 @@ const DICT = {
     monoNeedCam: 'No mono camera available: bind a device as main on the Cameras page, or pick one above.',
     monoDirect: 'Explicit device (optional, overrides the role)', monoCheck: 'Mono preflight', monoNoMain: 'main role not bound',
     monoHeadless: 'Electron does not open a Python preview window; record_mono.py still does the real work.',
+    capModeTitle: 'Which path to record',
+    capModeHint: 'Pick mono or stereo first; only that set of parameters is shown.',
+    capModeStereoS: 'Stereo', capModeStereoSub: 'Two cameras at once, for 3D reconstruction',
+    capModeMonoS: 'Mono', capModeMonoSub: 'One camera, pixel trajectory only',
     calPairs: 'Calibration pairs', calPairCount: 'pairs', calCols: 'Cols (inner corners)', calRows: 'Rows (inner corners)',
     calSquare: 'Square size (mm)', calForce: 'Force save even if quality fails', calStart: 'Start calibration',
     calQualityHint: 'Below 20 pairs only proves the path works; not for production data.', calSelectPair: 'Select a pair',
@@ -287,6 +295,9 @@ const state = {
   cameras: null, pairs: null,
   preflight: {},
   record: { label: '', duration: '10', fps: '', width: '', height: '' },
+  // 录制页先选一路（stereo / mono），只渲染那一路的参数。
+  // 与 Tk 的两个独立模式窗同一语义：模式是"你进的是哪条路"，不是并存的下拉框。
+  captureMode: 'stereo',
   mono: { camera: 'main', device: '' },
   // stage / capTarget 是「拍标定板图」用的（2026-11-29 新增）。
   // 板规格 cols/rows/square 与标定共用 —— 两处不同是最难查的错。
@@ -1142,6 +1153,30 @@ function renderCapture() {
   // 单目：后端（apps/tools/app_command.py:312 `record-mono`）早就实现了，
   // 渲染层却一个入口都没有 —— 用户原话"完全没有可以执行的功能"。
   // 这里和双目共用同一套 UX：预检 → 开始 → 轮询日志 → 停止。
+  //
+  // 2026-12-02 用户反馈「单目/双目等选择没有那么明晰方便」：上一版把双目、
+  // 单目、会话三块**并列**铺在同一页，参数各占一张卡，看不出"我现在到底要录
+  // 哪一路"。现在改成**先选一路，只渲染那一路的参数**（与 Tk 的两个独立模式窗
+  // 同一语义：模式 = 你进的是哪个窗口，不是页面上的一个下拉框）。
+  // 会话列表两路共用，留在下面。
+  const capMode = state.captureMode === 'mono' ? 'mono' : 'stereo';
+  const modePick = `<div class="panel">
+      <div class="panel-head"><div><h2>${esc(t('capModeTitle'))}</h2><p>${esc(t('capModeHint'))}</p></div></div>
+      <div class="mode-pick">
+        <button class="mode-card ${capMode === 'stereo' ? 'on' : ''}" data-cap-mode="stereo" ${task && task.running ? 'disabled' : ''}>
+          <svg><use href="#i-camera"/></svg>
+          <strong>${esc(t('capModeStereoS'))}</strong>
+          <span>${esc(t('capModeStereoSub'))}</span>
+        </button>
+        <button class="mode-card ${capMode === 'mono' ? 'on' : ''}" data-cap-mode="mono" ${task && task.running ? 'disabled' : ''}>
+          <svg><use href="#i-record"/></svg>
+          <strong>${esc(t('capModeMonoS'))}</strong>
+          <span>${esc(t('capModeMonoSub'))}</span>
+        </button>
+      </div>
+    </div>`;
+  // 单目/双目各自的预检报告与任务。`monoReport` 必须在这里定义 ——
+  // 上面那段只算 `blocked`，别把它当成已经取过。
   const monoReport = state.preflight['record-mono'];
   const monoBlocked = !!monoReport && monoReport.ok === false;
   const monoTask = task && task.action === 'record-mono' ? task : null;
@@ -1153,8 +1188,8 @@ function renderCapture() {
   const devOptions = [`<option value="">${esc(t('monoDirect'))}</option>`]
     .concat(devices.map((device) => `<option value="id:${esc(device.identity)}" ${state.mono.device === `id:${device.identity}` ? 'selected' : ''}>#${device.order} ${esc(device.name || '')}</option>`))
     .join('');
-  stage.innerHTML = `<div class="panel">
-      <div class="panel-head"><div><h2>${esc(t('recParams'))}</h2><p>${esc(t('recHeadless'))}</p></div></div>
+  const stereoPanel = `<div class="panel">
+      <div class="panel-head"><div><h2>${esc(t('recParams'))}</h2><p>${esc(t('recHeadless'))}</p></div><span class="panel-tag">STEREO</span></div>
       <div class="form-grid">
         <label>${esc(t('recLabel'))}<input id="rec-label" value="${esc(state.record.label)}" placeholder="ball-a"></label>
         <label>${esc(t('recDuration'))}<input id="rec-duration" value="${esc(state.record.duration)}"></label>
@@ -1171,8 +1206,8 @@ function renderCapture() {
       </div>
       <div class="log-head"><h3>${esc(t('recLog'))}</h3><span class="mono" id="record-log-path">${task ? esc(task.log || '') : ''}</span></div>
       <pre class="log-box" id="record-log">${task && task.lines.length ? esc(task.lines.join('\n')) : esc(t('recNoLog'))}</pre>
-    </div>
-    <div class="panel">
+    </div>`;
+  const monoPanel = `<div class="panel">
       <div class="panel-head"><div><h2>${esc(t('monoTitle'))}</h2><p>${esc(t('monoSub'))}</p></div><span class="panel-tag">MONO</span></div>
       <div class="form-grid tight">
         <label>${esc(t('monoCamera'))}<select id="mono-role">${roleOptions}</select></label>
@@ -1188,7 +1223,9 @@ function renderCapture() {
       <div class="cam-note">${esc(t('monoHeadless'))}</div>
       <div class="log-head"><h3>${esc(t('recLog'))}</h3><span class="mono">${monoTask ? esc(monoTask.log || '') : ''}</span></div>
       <pre class="log-box short" id="mono-log">${monoTask && monoTask.lines.length ? esc(monoTask.lines.join('\n')) : esc(t('recNoLog'))}</pre>
-    </div>
+    </div>`;
+  stage.innerHTML = `${modePick}
+    ${capMode === 'mono' ? monoPanel : stereoPanel}
     <div class="panel">
       <div class="panel-head"><div><h2>${esc(t('stageSessions'))}</h2><p>${esc(t('recentSessionsSub'))}</p></div><span class="panel-tag">${state.data.sessions ? state.data.sessions.total : 0}</span></div>
       <label class="side-search stage-search"><svg><use href="#i-search"/></svg><input id="stage-filter-capture" type="search" placeholder="${esc(t('filterNav'))}"></label>
@@ -1846,6 +1883,16 @@ function bind() {
       const device = findCameraForPreview();
       if (device) void snapshotPreview('cameras', device);
       else toast(t('camNone'));
+      return;
+    }
+    // 录制页：先选单目/双目那一张卡，再只显示那一套参数。
+    // 任务在跑时不许切（参数表会消失，正在跑的那条就找不到停止按钮了）。
+    if (event.target.closest('[data-cap-mode]')) {
+      const pick = event.target.closest('[data-cap-mode]').dataset.capMode;
+      if (pick !== state.captureMode) {
+        state.captureMode = pick === 'mono' ? 'mono' : 'stereo';
+        renderAll();
+      }
       return;
     }
     if (event.target.closest('#record-check')) { void refreshChecks('record-stereo', recordParams()); return; }

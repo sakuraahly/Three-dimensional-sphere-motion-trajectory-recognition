@@ -744,6 +744,26 @@ svg {
 .role-pill { justify-self: start; padding: 2px 8px; border-radius: 999px; font-size: 10px; letter-spacing: .6px; color: var(--muted-2); background: var(--panel-3); }
 .role-pill.on { color: var(--good); background: color-mix(in srgb, var(--good) 14%, transparent); }
 
+/* 录制页：先选单目 / 双目（2026-12-02）。
+   上一版把两套参数+会话三块并列，用户看不出"我现在录的是哪一路"；
+   现在一次只显示一路，这两张卡就是那一步的选择器。 */
+.mode-pick { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.mode-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  padding: 14px 16px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--panel-2); color: var(--text); text-align: left;
+  cursor: pointer; transition: border-color .12s, background .12s;
+}
+.mode-card:hover:not(:disabled) { border-color: var(--accent); }
+.mode-card:disabled { opacity: .5; cursor: default; }
+.mode-card.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
+}
+.mode-card svg { width: 18px; height: 18px; color: var(--accent); }
+.mode-card strong { font-size: 13px; }
+.mode-card span { font-size: 11px; color: var(--muted); }
+
 /* 表单 / 检查 / 日志 */
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; margin-bottom: 14px; }
 .form-grid.tight { margin-top: 12px; }
