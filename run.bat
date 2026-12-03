@@ -94,7 +94,10 @@ if /i not "%SM_ELEVATED%"=="1" (
     rem —— 轻则反复弹 UAC，重则（提权失败时）永远起不来。
     rem 改成扫整个命令行，与 `--no-elevate` 的判法一致。
     set "SM_ALREADY_ELEV="
-    echo %SM_ORIG_ARGS% | findstr /i /c:"--elevated" >nul 2>nul
+    rem ⚠ 参数必须**加引号再送管道**：没有参数时裸写成 `echo  | findstr`
+    rem 会让 findstr 变成"从 stdin 读"，而空行会让它卡住等输入；
+    rem 参数里带 `|` / `&` / 空格时更会直接把管道拆开。
+    echo "%SM_ORIG_ARGS%" | findstr /i /c:"--elevated" >nul 2>nul
     if not errorlevel 1 set "SM_ALREADY_ELEV=1"
     if not defined SM_ALREADY_ELEV (
         rem 逃生门：参数里出现 --no-elevate 就跳过提权判定。
@@ -102,15 +105,23 @@ if /i not "%SM_ELEVATED%"=="1" (
         rem errorlevel 的组合会误判（实测：没有该参数时也会置 1，
         rem 于是**所有**模式都不提权）。拆成两句，先执行再查 errorlevel。
         set "SM_SKIP_ELEV="
-        echo %SM_ORIG_ARGS% | findstr /i /c:"--no-elevate" >nul 2>nul
+        echo "%SM_ORIG_ARGS%" | findstr /i /c:"--no-elevate" >nul 2>nul
         if not errorlevel 1 set "SM_SKIP_ELEV=1"
         if not defined SM_SKIP_ELEV (
             call :needs_elevation "%MODE%"
             if errorlevel 1 (
                 call :ensure_elevated
+                rem ---------- 三态返回码，**顺序不能换**（2026-12-03）----------
+                rem   `if errorlevel N` 的语义是 **>= N**，所以必须先判 2 再判 1。
+                rem
+                rem   2 = 已拉起提权副本 → 父进程**正常退出**（副本接着干）。
+                rem   1 = UAC 被取消/失败 → 走 :elevation_failed（exit /b 3）。
+                rem   0 = **当前已经是管理员** → 绝不能退出！要继续往下探测 Python、
+                rem       启动程序。这里以前无条件 `exit /b 0`，于是双击
+                rem       requireAdministrator 的 launcher.exe（进来就是管理员）
+                rem       会直接退出，什么都没启动 —— 这就是"打不开"的真因。
+                if errorlevel 2 exit /b 0
                 if errorlevel 1 goto :elevation_failed
-                rem 提权请求已发出（新进程带 --elevated 重新进来）。
-                exit /b 0
             )
         )
     )
@@ -782,7 +793,25 @@ endlocal & set "SM_NEED=%NEED%"
 if defined SM_NEED (exit /b 1) else (exit /b 0)
 
 :ensure_elevated
-rem 已经是管理员就 errorlevel=0；否则拉起提权副本并 errorlevel=1。
+rem 返回码契约（三态，2026-12-03 定死 —— 调用方按 `>= N` 先判 2 再判 1）：
+rem   0 = 当前**已经是管理员**，调用方继续往下启动程序。
+rem   2 = 不是管理员，但**已成功拉起 UAC 提权副本**，调用方直接 `exit /b 0`。
+rem   1 = 不是管理员，且 UAC 被取消 / 被策略拦掉，调用方走 :elevation_failed。
+rem
+rem ## 为什么必须是三态（这是"打不开"的第二个根因）
+rem
+rem 以前"已提权"和"拉起副本成功"都返回 0，而调用点拿到 0 后**无条件退出**：
+rem   * 已经是管理员（双击 launcher.exe，清单是 requireAdministrator）
+rem     → 返回 0 → 退出 → 什么都没启动。
+rem   * 普通权限提权成功 → 老代码返回 1 → 调用点误判成失败并 pause。
+rem 两个方向都错，且症状都是"点了没反应"。
+rem
+rem ## 为什么 PowerShell 要包 try/catch
+rem
+rem `Start-Process` 失败是**非终止错误**：`$LASTEXITCODE` 仍是 0，
+rem powershell.exe 的退出码也是 0（本机实测）。于是"用户点了否"会被
+rem 认成"副本已拉起"，父进程安静退出、一个窗口都没有。
+rem 所以显式 try/catch 后自己 `exit 1`，这是唯一可靠的判据。
 rem
 rem 标记用 `--elevated` 参数（而不是环境变量）：`Start-Process -Verb RunAs`
 rem 会**继承**环境变量，子进程一看"已提权"就跳过检查，于是普通权限下
@@ -804,10 +833,12 @@ echo.
 echo   本程序需要管理员权限（相机 / 驱动 / 写盘都依赖它），正在申请...
 echo   若取消，程序不会启动 —— 这不是错误，是没拿到权限。
 echo   确实想用普通权限调试，运行：run.bat %MODE% --no-elevate
+rem ⚠ 必须 `exit 1`（不是 `exit 0`）：Start-Process 的非终止错误不会改退出码。
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "Start-Process -FilePath '%~f0' -ArgumentList %SM_ELEV_LIST% -Verb RunAs -WorkingDirectory '%~dp0'"
+  "try { Start-Process -FilePath '%~f0' -ArgumentList %SM_ELEV_LIST% -Verb RunAs -WorkingDirectory '%~dp0' -ErrorAction Stop } catch { exit 1 }"
 if errorlevel 1 exit /b 1
-exit /b 1
+rem 副本已经起来了（UAC 已同意）：父进程的任务到此为止。
+exit /b 2
 
 :elevation-cmd
 rem 打印"提权时会执行的 PowerShell 命令"（**不执行**），供判据验参数合法性。

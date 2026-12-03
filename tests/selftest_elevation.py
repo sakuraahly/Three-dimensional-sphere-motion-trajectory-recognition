@@ -225,6 +225,131 @@ ck("幂等标记扫整串，而不是只判 %~1", "--elevated" in src
    and 'if /i not "%~1"=="--elevated"' not in src)
 
 # ----------------------------------------------------------------------
+print("\n----- 4c. 三态提权返回码契约（2026-12-03「打不开」的两处真因）-----")
+# ## 两个致命缺陷（都已实测复现，见本节末尾的**真实跑一遍**）
+#
+# ① 调用点无条件 `exit /b 0`：`call :ensure_elevated` 之后不管返回值都退出。
+#    `:ensure_elevated` 在"**已经是管理员**"时返回 0（双击 launcher.exe 走的
+#    就是这条路 —— 它的清单是 requireAdministrator），于是进程直接退出，
+#    Python 没探测、GUI 没启动、也没有任何报错。用户看到的就是"打不开"。
+# ② `:ensure_elevated` 尾行写死 `exit /b 1`：普通权限下提权副本**成功**拉起，
+#    调用点却把它当成失败 → 跳 :elevation_failed → pause 报"未启动"。
+#
+# 两个方向都错，所以返回码必须是**三态**（0 已提权继续 / 2 已拉起副本 /
+# 1 失败），且调用点必须按 `>= N` 先判 2 再判 1。
+ck(":ensure_elevated 的三个返回码都在（0 / 1 / 2）",
+   "endlocal & exit /b 0" in code_elev
+   and "exit /b 1" in code_elev
+   and "exit /b 2" in code_elev,
+   " ".join(ln.strip() for ln in code_elev.splitlines()
+            if ln.strip().startswith("exit /b"))[:120])
+ck(":ensure_elevated 不再写死 `exit /b 1` 表示成功（旧 bug ②）",
+   code_elev.rstrip().splitlines()[-1].strip() == "exit /b 2",
+   code_elev.rstrip().splitlines()[-1].strip() if code_elev else "")
+
+# 调用点：从 `call :needs_elevation "%MODE%"` 往后取到匹配的 `)`。
+_gate = src.split('call :needs_elevation "%MODE%"', 1)
+call_block = _gate[1] if len(_gate) == 2 else ""
+_depth, _end = 0, len(call_block)
+for _i, _ch in enumerate(call_block):
+    if _ch == "(":
+        _depth += 1
+    elif _ch == ")":
+        _depth -= 1
+        if _depth == 0:
+            _end = _i
+            break
+call_code = "\n".join(ln for ln in call_block[:_end].splitlines()
+                      if not ln.lstrip().lower().startswith("rem"))
+ck("调用点找到了", "call :ensure_elevated" in call_code, call_code[:80])
+_i2 = call_code.find("if errorlevel 2 exit /b 0")
+_i1 = call_code.find("if errorlevel 1 goto :elevation_failed")
+ck("调用点先判 2 再判 1（`if errorlevel N` 是 >=N，顺序错了会把成功当失败）",
+   0 <= _i2 < _i1, f"two={_i2} one={_i1}")
+ck("调用点不再无条件 `exit /b 0`（旧 bug ①：不看返回值就退出）",
+   not re.search(r"^\s*exit /b 0\s*$", call_code, re.M),
+   " | ".join(ln.strip() for ln in call_code.splitlines()
+              if "exit /b" in ln)[:140])
+
+# PowerShell 失败必须能被 cmd 看见：Start-Process 的失败是**非终止错误**，
+# 不带 try/catch 时 powershell.exe 仍以 0 退出（本机实测）→ "用户点了否"
+# 会被当成"副本已拉起"，父进程安静退出、一个窗口都没有。
+ck("Start-Process 外面有 try/catch 并 exit 1（非终止错误不改退出码）",
+   "catch { exit 1 }" in code_elev and "-ErrorAction Stop" in code_elev,
+   code_elev[-160:].replace("\n", " "))
+
+# 参数进管道前必须加引号：没有参数时裸 `echo  | findstr` 会让 findstr
+# 从 stdin 读、卡住等输入；参数带 `|` / `&` 会拆开管道。
+ck("findstr 之前的 echo 加了引号（空参数/特殊字符不破坏管道）",
+   'echo "%SM_ORIG_ARGS%" | findstr' in src
+   and "echo %SM_ORIG_ARGS% | findstr" not in src)
+
+# ----------------------------------------------------------------------
+print("\n----- 4d. 三态**真实跑一遍**（替身掉 whoami / PowerShell，不弹 UAC）-----")
+# 静态断言只能证明"代码长得对"。这里把两条外部依赖换成替身：
+#   * whoami 判定 → 直接 set SM_HIGH=1（模拟"已经是管理员"）
+#   * powershell  → cmd /c exit 0|1（模拟"UAC 同意 / 取消"）
+# 然后真跑 cmd，看控制流与退出码。写在仓库根目录（.gitignore 的 `/*` 覆盖），
+# 用完立刻删 —— 判据不许在仓库里留垃圾。
+import subprocess as _sp
+import tempfile
+
+_WHOAMI = ('for /f "tokens=*" %%L in (\'whoami /groups ^| findstr '
+           '/c:"S-1-16-12288"\') do set "SM_HIGH=1"')
+_PS = ('powershell -NoProfile -ExecutionPolicy Bypass -Command ^\n'
+       '  "try { Start-Process -FilePath \'%~f0\' -ArgumentList %SM_ELEV_LIST% '
+       '-Verb RunAs -WorkingDirectory \'%~dp0\' -ErrorAction Stop } '
+       'catch { exit 1 }"\n'
+       'if errorlevel 1 exit /b 1\n'
+       'rem 副本已经起来了（UAC 已同意）：父进程的任务到此为止。\n'
+       'exit /b 2\n')
+_MARK = "\n:ui_gui\necho REACHED_LAUNCH=1\nexit /b 0\n"
+_flat = src.replace("\r\n", "\n")
+_anchor_ok = (_WHOAMI in _flat and _PS in _flat and _flat.count("\n:ui_gui\n") == 1
+              and 'call :needs_elevation "%MODE%"' in _flat)
+ck("三态探针的锚点都在（改了 run.bat 就要同步改这里）", _anchor_ok)
+
+
+def _run_case(text: str) -> tuple[int, bool]:
+    """跑一份探针，返回 (退出码, 是否走到了启动分支)。"""
+    with tempfile.NamedTemporaryFile("wb", suffix=".bat", prefix="_sm_elev_",
+                                     dir=str(ROOT), delete=False) as fh:
+        path = Path(fh.name)
+        fh.write(text.replace("\n", "\r\n").encode("utf-8"))
+    try:
+        r = _sp.run(["cmd", "/c", str(path), "guiw"], cwd=str(ROOT),
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=120, stdin=_sp.DEVNULL)
+        out = (r.stdout or "") + (r.stderr or "")
+        return r.returncode, "REACHED_LAUNCH=1" in out
+    finally:
+        path.unlink(missing_ok=True)
+
+
+if _anchor_ok:
+    # A：已是管理员 → :ensure_elevated 返回 0 → **必须继续**启动（旧 bug ①）
+    rc, reached = _run_case(
+        _flat.replace(_WHOAMI, 'set "SM_HIGH=1"')
+             .replace("\n:ui_gui\n", _MARK, 1))
+    ck("已是管理员时**继续启动**（旧 bug ①：无条件 exit /b 0 → 静默退出）",
+       rc == 0 and reached, f"rc={rc} reached={reached}")
+
+    # B：提权副本拉起成功 → 父进程退出 0，且不该自己再启动一遍
+    rc, reached = _run_case(
+        _flat.replace(_PS, 'cmd /c exit 0\nexit /b 2\n')
+             .replace("\n:ui_gui\n", _MARK, 1))
+    ck("拉起提权副本后父进程 exit 0（旧 bug ②：写死 exit /b 1 → 误报失败）",
+       rc == 0 and not reached, f"rc={rc} reached={reached}")
+
+    # C：UAC 被取消 → :elevation_failed → exit /b 3，且不启动
+    rc, reached = _run_case(
+        _flat.replace(_PS, 'cmd /c exit 1\nexit /b 1\n')
+             .replace("\n:ui_gui\n", _MARK, 1))
+    ck("UAC 取消时 exit 3 并说「未启动」",
+       rc == 3 and not reached, f"rc={rc} reached={reached}")
+
+
+# ----------------------------------------------------------------------
 print("\n----- 5. 护栏：tests/ 里不许真的触发 UAC -----")
 # 判据跑提权模式 = 弹 UAC = 需要人点。这是"测试为了什么"的问题，不是风格。
 #
