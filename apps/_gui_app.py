@@ -306,6 +306,9 @@ class AppState:
         parts = [p for p in (notes, infos) if p]
         if getattr(self, "first_run", False) and prof:
             parts.append(i18n.tf(FIRST_RUN_GUIDE, name=prof))
+        from apps import privilege
+        if sys.platform == "win32" and not privilege.is_admin():
+            parts.append(i18n.t("当前为普通权限（工业相机建议以管理员重启）"))
         text = head + (i18n.tf("｜{parts}", parts=sep.join(parts))
                        if parts else "")
         level = "warn" if (self.notes or (prof and self.rig is None)) else "info"
@@ -925,7 +928,26 @@ class App(tk.Tk):
             win.select_session(session)
         return win
 
-    # ---------- 退出 ----------
+    # ---------- 退出与提权重启 ----------
+    def restart_as_admin(self, *, dry_run: bool = False) -> tuple[bool, str]:
+        """以管理员权限重启本程序（走 ``apps/privilege.py`` 唯一产地）。
+
+        ``dry_run=True`` 只返回即将执行的命令，**不弹 UAC、不关窗**，供回归判据验收。
+        """
+        from apps import privilege
+
+        ok, msg = privilege.relaunch_as_admin("guiw", dry_run=dry_run)
+        if dry_run:
+            return ok, msg
+        if ok:
+            self.hub.status.set_status(
+                i18n.t("已请求以管理员权限重启，本窗口即将退出"), "info")
+            self.after(200, self.close_app)
+        else:
+            self.hub.status.set_status(
+                i18n.tf("管理员重启未执行：{reason}", reason=msg), "warn")
+        return ok, msg
+
     def close_app(self) -> None:
         running = self.tasks.running()
         if running:
@@ -998,9 +1020,24 @@ class HubWindow(tk.Toplevel):
         # 语言切换固定在右侧。pack 的分配顺序就是代码顺序：右侧这块必须先占住，
         # 左侧两行标题才能拿剩下的宽度；反过来会被挤成 0 宽。
         from apps import i18n
+        from apps import privilege
         from apps import run_policy
         right = tk.Frame(head, bg=ACCENT)
         right.pack(side="right", padx=(0, 20), pady=12)
+        # 权限身份 / 提权重启入口：放在品牌栏右侧，不占内容区高度预算。
+        priv = privilege.current_status()
+        if priv.is_admin:
+            tk.Label(right, text="[ADMIN]", bg=ACCENT, fg="#bbf7d0",
+                     font=(FONT_FAMILY, 10, "bold")).pack(
+                side="left", padx=(0, 10))
+        elif priv.can_elevate:
+            tk.Button(
+                right, text=i18n.t("管理员重启"), command=self.restart_as_admin,
+                bg="#1d4ed8", fg="white", activebackground="#1e40af",
+                activeforeground="white", relief="flat", bd=0,
+                padx=8, pady=2, cursor="hand2",
+                font=(FONT_FAMILY, 9, "bold"),
+            ).pack(side="left", padx=(0, 10))
         # 开发者模式常驻身份标识：纯 ASCII，不进词典、不随语言切换变化。
         # 放在品牌栏而不是窗口标题 —— 标题会被 i18n.apply 按整句翻译覆盖，
         # 加前缀会让英文模式反而留下中文（2026-11-24 踩过同类坑）。
@@ -1144,6 +1181,10 @@ class HubWindow(tk.Toplevel):
         # pack 容器，再加一块会把最右边挤出卡片。
 
     # ---------- 动作 ----------
+    def restart_as_admin(self, *, dry_run: bool = False) -> tuple[bool, str]:
+        """以管理员权限重新拉起本程序（委托 ``App.restart_as_admin``）。"""
+        return self.app.restart_as_admin(dry_run=dry_run)
+
     def _reload_state(self) -> None:
         self.app.state.reload()
         # 档案切到另一模式后，已开的双目窗必须跟着收敛；否则“重新读取标定”
@@ -1501,8 +1542,8 @@ def _raise_existing_window() -> bool:
     return False
 
 
-def _process_integrity_rank(pid: int) -> int:
-    """进程的完整性级别等级：0 = 读不到，1 = Medium(普通)，2 = High(管理员)。
+def _process_integrity_rank(pid: int | None = None) -> int:
+    """进程的完整性级别**等级**：0 = 读不到，1 = Medium(普通)，2 = High(管理员)。
 
     ## 为什么需要（2026-12-02 用户报"用管理员身份启动根本打不开"）
 
@@ -1512,72 +1553,29 @@ def _process_integrity_rank(pid: int) -> int:
 
     有了等级就能判断：占用者比当前进程低时，值得问一句"要不要结束它重开"。
 
-    用 `GetTokenInformation(TokenIntegrityLevel)`，不解析 `whoami` 文本：
-    后者要起子进程（~0.5 s）、还受语言影响。
+    ## 为什么现在是薄包装（2026-12-03）
+
+    Win32 `GetTokenInformation(TokenIntegrityLevel)` 的实现已收归
+    `apps/privilege.py` 唯一产地（那边返回 RID 本身，这里换算成 0/1/2）。
+    保留本函数名与签名，是因为 `tests/selftest_single_instance.py` 与
+    `run()` 都按它调用；实现不再自己 `ctypes`，否则又会有一份会和
+    `privilege.py` 漂移的 SID 解析。
     """
-    if sys.platform != "win32" or pid <= 0:
-        return 0
-    try:
-        import ctypes
-        from ctypes import wintypes
+    from apps import privilege
 
-        # SID 结构：rev / count / 6 字节 authority / count 个 DWORD 子权威。
-        # 完整性级别的 SID 形如 S-1-16-8192，最后一个子权威就是 8192。
-        class _SID(ctypes.Structure):
-            _fields_ = [("Revision", ctypes.c_ubyte),
-                        ("SubAuthorityCount", ctypes.c_ubyte),
-                        ("IdentifierAuthority", ctypes.c_ubyte * 6),
-                        ("SubAuthority", ctypes.c_ulong * 1)]
-
-        k32 = ctypes.windll.kernel32
-        adv = ctypes.windll.advapi32
-        # PROCESS_QUERY_LIMITED_INFORMATION：权限受限也能查，不必完全访问
-        handle = k32.OpenProcess(0x1000, False, int(pid))
-        if not handle:
-            return 0
-        try:
-            TOKEN_QUERY = 0x0008
-            tok = wintypes.HANDLE()
-            if not adv.OpenProcessToken(handle, TOKEN_QUERY, ctypes.byref(tok)):
-                return 0
-            try:
-                info_class = 25                     # TokenIntegrityLevel
-                size = wintypes.DWORD(0)
-                adv.GetTokenInformation(tok, info_class, None, 0,
-                                        ctypes.byref(size))
-                if size.value <= 0:
-                    return 0
-                buf = ctypes.create_string_buffer(size.value)
-                if not adv.GetTokenInformation(tok, info_class, buf, size,
-                                               ctypes.byref(size)):
-                    return 0
-                # TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES { PSID Sid; ...} }
-                sid_ptr = ctypes.cast(
-                    buf, ctypes.POINTER(ctypes.c_void_p)).contents.value
-                if not sid_ptr:
-                    return 0
-                sid = ctypes.cast(ctypes.c_void_p(sid_ptr),
-                                  ctypes.POINTER(_SID)).contents
-                count = int(sid.SubAuthorityCount)
-                if count <= 0:
-                    return 0
-                rid = int(sid.SubAuthority[count - 1])
-                # 完整性级别 SID 的取值（**别记错**）：
-                #   S-1-16-4096  Low     0x1000
-                #   S-1-16-8192  Medium  0x2000  ← 普通用户
-                #   S-1-16-12288 High    0x3000  ← 管理员令牌
-                #   S-1-16-16384 System  0x4000
-                # ⚠ 第一版写成 `rid >= 0x2000`，于是 Medium 被判成 High ——
-                # 自己也是 2，`owner_is_lower` 永远 False，整个修复静默失效。
-                # 判据：`tests/selftest_single_instance.py` 会拿真实
-                # `whoami /groups` 的输出对拍这个函数。
-                return 2 if rid >= 0x3000 else 1
-            finally:
-                k32.CloseHandle(tok)
-        finally:
-            k32.CloseHandle(handle)
-    except Exception:                                     # noqa: BLE001
+    rid = privilege.process_integrity_rank(pid)
+    if rid < 0:
         return 0
+    # 完整性级别 SID 的取值（**别记错**）：
+    #   S-1-16-4096  Low     0x1000
+    #   S-1-16-8192  Medium  0x2000  ← 普通用户
+    #   S-1-16-12288 High    0x3000  ← 管理员令牌
+    #   S-1-16-16384 System  0x4000
+    # ⚠ 第一版写成 `rid >= 0x2000`，于是 Medium 被判成 High ——
+    # 自己也是 2，`owner_is_lower` 永远 False，整个修复静默失效。
+    # 判据：`tests/selftest_single_instance.py` 会拿真实
+    # `whoami /groups` 的输出对拍这个函数。
+    return 2 if rid >= privilege.RID_HIGH else 1
 
 
 def _lock_owner_pid() -> int:

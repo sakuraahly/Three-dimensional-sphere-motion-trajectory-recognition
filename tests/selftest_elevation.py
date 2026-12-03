@@ -376,6 +376,50 @@ for p in sorted(tests_dir.glob("*.py")):
 ck("没有判据直接跑会提权的 run.bat 模式（否则必然弹 UAC）",
    not offenders, "; ".join(offenders[:3]))
 
+# ----------------------------------------------------------------------
+print("\n----- 6. 统一权限模块 apps/privilege.py 与 GUI 接线 -----")
+import json as _json
+import os as _os
+from apps import privilege as _priv
+from apps import _gui_app as _gui_app
+
+_st = _priv.current_status()
+ck("current_status() 返回 PrivilegeStatus 且 is_admin 口径一致",
+   isinstance(_st, _priv.PrivilegeStatus)
+   and _st.is_admin == (_st.integrity_rid >= _priv.RID_HIGH),
+   f"{_st}")
+
+_whoami = _sp.run(["whoami", "/groups"], capture_output=True, text=True,
+                  encoding="utf-8", errors="replace", timeout=30)
+_whoami_high = "S-1-16-12288" in (_whoami.stdout or "")
+ck("privilege.is_admin() 与真实 whoami /groups S-1-16-12288 一致",
+   _priv.is_admin() == _whoami_high and _st.is_admin == _whoami_high,
+   f"priv={_priv.is_admin()} whoami={_whoami_high} rid={_st.integrity_rid}")
+
+_rank_gui = _gui_app._process_integrity_rank(_os.getpid())
+_expected_rank = 2 if _st.integrity_rid >= _priv.RID_HIGH else 1
+ck("_gui_app._process_integrity_rank() 委托 privilege 且换算 1/2 正确",
+   _rank_gui == _expected_rank,
+   f"gui={_rank_gui} expected={_expected_rank}")
+
+_ok_dry, _cmd_dry = _priv.relaunch_as_admin("guiw", dry_run=True)
+ck("relaunch_as_admin(dry_run=True) 含 run.bat / guiw / --elevated 且不弹 UAC",
+   _ok_dry and "run.bat" in _cmd_dry and "guiw" in _cmd_dry
+   and "--elevated" in _cmd_dry,
+   _cmd_dry)
+
+_cli = _sp.run([sys.executable, "-B", str(ROOT / "apps" / "privilege.py"), "--json"],
+               cwd=str(ROOT), capture_output=True, text=True,
+               encoding="utf-8", errors="replace", timeout=30)
+_cli_data = _json.loads(_cli.stdout) if _cli.returncode == 0 and _cli.stdout.strip() else {}
+ck("apps/privilege.py --json 退出 0 且输出与 current_status() 一致",
+   _cli.returncode == 0 and _cli_data == _st.to_dict(),
+   f"rc={_cli.returncode} data={_cli_data}")
+
+ck("App 与 HubWindow 均提供 restart_as_admin 入口",
+   callable(getattr(_gui_app.App, "restart_as_admin", None))
+   and callable(getattr(_gui_app.HubWindow, "restart_as_admin", None)))
+
 print(f"\n共 {len(checks)} 项，不达标 {len(checks) - sum(1 for _, o in checks if o)} 项")
 print(f"判定结果：{'全部通过' if ok_all else '有不达标项'}")
 raise SystemExit(0 if ok_all else 1)

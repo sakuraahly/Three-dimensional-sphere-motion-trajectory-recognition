@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1244 条界面文案。
+扫描到 1248 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1244/1244 条已有译文
+# EN_US: 1248/1248 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -526,6 +526,7 @@ EN_US: dict[str, str] = {
     '已移到回收站': 'Moved to trash',
     '已经有一个「普通权限」的实例在运行（PID {pid}）。\n\n本次是用管理员权限启动的，但单实例锁不分权限，所以它把这次启动挡住了 —— 现在窗口里那个仍是普通权限。\n\n结束它并用管理员权限重新启动吗？（会中断旧窗口里的任务）': 'An instance with normal privileges is already running (PID {pid}).\n\nThis launch requested administrator rights, but the single-instance lock ignores privilege level, so that instance blocked it. The window you see is still the normal-privilege one.\n\nEnd it and restart with administrator rights? (Tasks in the old window will be interrupted.)',
     '已绑定 {role} = GenTL 序列号 {serial}（写入 {path}）': 'Bound {role} = GenTL serial {serial} (written to {path})',
+    '已请求以管理员权限重启，本窗口即将退出': 'Administrator restart requested; this window will close shortly',
     '已跳过标定': 'Calibration skipped',
     '已连接，等第一帧…': 'Connected, waiting for the first frame…',
     '已选 {chosen} / {total} 个会话\n预计原始数据 {size}': 'Selected {chosen} / {total} sessions\nEstimated raw data: {size}',
@@ -571,6 +572,7 @@ EN_US: dict[str, str] = {
     '强制通过·不可用': 'Forced pass - unusable',
     '强制通过标定（仅链路测试）…': 'Forced to pass calibration (link test only)…',
     '强制通过标定？': 'Force this calibration through?',
+    '当前为普通权限（工业相机建议以管理员重启）': 'Running with standard privileges (restart as administrator recommended for industrial cameras)',
     '当前会话': 'current session',
     '当前会话 {id} 有问题：{error}': 'Current session {id} has a problem: {error}',
     '当前会话 {id}：目录已就绪，还没录到视频（录制会写 clip.mkv）': 'Current session {id}: the directory is ready, but no video yet (recording writes clip.mkv)',
@@ -995,6 +997,8 @@ EN_US: dict[str, str] = {
     '等比例坐标（真实几何）': 'Proportional coordinates (real geometry)',
     '等轴测': 'Isometric',
     '筛选门限（自动挑相机用；不影响已绑定角色）': 'Filtering threshold (used for automatic camera selection; does not affect bound roles)',
+    '管理员重启': 'Restart as Admin',
+    '管理员重启未执行：{reason}': 'Administrator restart was not executed: {reason}',
     '约 Z = —（点完球边才有）': 'Approximately Z = — (only available after clicking on the edge of the ball)',
     '纯色塑料球': 'Solid-color plastic ball',
     '纯色塑料球靠颜色分割：球的颜色要和背景分得开（同色背景会把整片区域当成球）。颜色预设选「自动取色」（按画面估主色，不用知道球色）或选一个贴合的球色；不选则用配置里的白球预设。': 'Solid-color plastic balls are segmented by color: the ball color must stand out from the background (a same-color background becomes the ball). Choose Auto color in the color preset (estimates the dominant color from the frame; no need to know the ball color) or a matching ball color; otherwise the white-ball preset from config is used.',

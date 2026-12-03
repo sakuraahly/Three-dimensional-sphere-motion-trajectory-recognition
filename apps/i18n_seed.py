@@ -1544,6 +1544,13 @@ SEED: dict[str, str] = {
     "加载单目内参失败：{exc}": "Failed to load mono intrinsics: {exc}",
     "已加载单目内参 {name}（{size}，fx={fx:.1f} px）":
         "Loaded mono intrinsics {name} ({size}, fx={fx:.1f} px)",
+    "当前为普通权限（工业相机建议以管理员重启）":
+        "Running with standard privileges (restart as administrator recommended for industrial cameras)",
+    "已请求以管理员权限重启，本窗口即将退出":
+        "Administrator restart requested; this window will close shortly",
+    "管理员重启未执行：{reason}":
+        "Administrator restart was not executed: {reason}",
+    "管理员重启": "Restart as Admin",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是
