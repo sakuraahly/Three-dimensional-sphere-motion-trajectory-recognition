@@ -69,6 +69,7 @@
 !/electron/package.json
 !/electron/package-lock.json
 !/electron/src/**/*.js
+!/electron/src/**/*.d.ts
 !/electron/src/**/*.html
 !/electron/src/**/*.css
 

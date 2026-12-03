@@ -1,0 +1,410 @@
+"""Language-agnostic ``daemon_v1`` protocol contract.
+
+Defines:
+1. The fixed 24-byte binary media frame header (``MEDIA_HEADER_FORMAT``) plus
+   ``pack_media_frame`` / ``unpack_media_frame`` helpers for zero-copy-friendly
+   binary media streaming over WebSocket (``/ws/media``) with optional UTF-8
+   JSON overlay metadata.
+2. JSON-RPC 2.0 request / response helpers reusing :class:`apps.bridge.envelope.ErrorCode`
+   so every client (Electron, web, CLI, Rust, C++) gets the same stable error
+   codes and hint semantics.
+3. The canonical ``RPC_METHODS`` registry and ``export_schema()`` for
+   machine-readable contract discovery (``GET /schema``).
+
+Zero third-party dependencies — Python standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+from enum import IntEnum
+from typing import Any, Mapping
+
+from .envelope import Envelope, ErrorCode
+
+__all__ = [
+    "DAEMON_SCHEMA",
+    "PROTOCOL_VERSION",
+    "MEDIA_MAGIC",
+    "MEDIA_HEADER_FORMAT",
+    "MEDIA_HEADER_SIZE",
+    "MediaCodec",
+    "CODEC_JPEG",
+    "CODEC_H264",
+    "CODEC_NV12",
+    "CODEC_NAMES",
+    "pack_media_frame",
+    "unpack_media_frame",
+    "make_rpc_request",
+    "parse_rpc_request",
+    "make_rpc_ok",
+    "make_rpc_error",
+    "make_rpc_exception",
+    "RPC_METHODS",
+    "export_schema",
+]
+
+DAEMON_SCHEMA = "sphere-daemon-v1"
+PROTOCOL_VERSION = 1
+
+#: 2-byte magic prefix for every binary media frame ("SM" = SphereMotion).
+MEDIA_MAGIC = b"SM"
+
+#: Little-endian 24-byte media frame header:
+#:   magic (2s)        2 B
+#:   version (B)       1 B
+#:   stream_id (B)     1 B
+#:   codec (B)         1 B  (1=JPEG, 2=H264, 3=NV12)
+#:   flags (B)         1 B
+#:   width (H)         2 B
+#:   height (H)        2 B
+#:   seq (I)           4 B
+#:   timestamp_us (Q)  8 B
+#:   meta_len (H)      2 B
+#: Total = 24 bytes.
+MEDIA_HEADER_FORMAT = "<2sBBBBHHIQH"
+MEDIA_HEADER_SIZE = struct.calcsize(MEDIA_HEADER_FORMAT)
+assert MEDIA_HEADER_SIZE == 24, f"Expected 24-byte media header, got {MEDIA_HEADER_SIZE}"
+
+
+class MediaCodec(IntEnum):
+    JPEG = 1
+    H264 = 2
+    NV12 = 3
+
+
+CODEC_JPEG = int(MediaCodec.JPEG)
+CODEC_H264 = int(MediaCodec.H264)
+CODEC_NV12 = int(MediaCodec.NV12)
+
+CODEC_NAMES: dict[int, str] = {
+    CODEC_JPEG: "jpeg",
+    CODEC_H264: "h264",
+    CODEC_NV12: "nv12",
+}
+
+_VALID_CODES: frozenset[str] = frozenset(c.value for c in ErrorCode)
+
+
+def pack_media_frame(
+    stream_id: int,
+    codec: int,
+    width: int,
+    height: int,
+    seq: int,
+    timestamp_us: int,
+    payload: bytes | bytearray | memoryview,
+    meta: Mapping[str, Any] | list[Any] | bytes | bytearray | None = None,
+    flags: int = 0,
+) -> bytes:
+    """Pack a 24-byte ``daemon_v1`` header + optional UTF-8 JSON meta + binary payload."""
+    if not (0 <= stream_id <= 0xFF):
+        raise ValueError(f"stream_id out of uint8 range: {stream_id}")
+    if not (0 <= int(codec) <= 0xFF):
+        raise ValueError(f"codec out of uint8 range: {codec}")
+    if not (0 <= flags <= 0xFF):
+        raise ValueError(f"flags out of uint8 range: {flags}")
+    if not (0 <= width <= 0xFFFF) or not (0 <= height <= 0xFFFF):
+        raise ValueError(f"width/height out of uint16 range: {width}x{height}")
+    if not (0 <= seq <= 0xFFFFFFFF):
+        raise ValueError(f"seq out of uint32 range: {seq}")
+    if not (0 <= timestamp_us <= 0xFFFFFFFFFFFFFFFF):
+        raise ValueError(f"timestamp_us out of uint64 range: {timestamp_us}")
+
+    if meta is None:
+        meta_bytes = b""
+    elif isinstance(meta, (bytes, bytearray)):
+        meta_bytes = bytes(meta)
+    else:
+        meta_bytes = json.dumps(
+            meta, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+
+    meta_len = len(meta_bytes)
+    if meta_len > 0xFFFF:
+        raise ValueError(f"meta payload exceeds uint16 limit (65535): {meta_len}")
+
+    payload_bytes = bytes(payload)
+    header = struct.pack(
+        MEDIA_HEADER_FORMAT,
+        MEDIA_MAGIC,
+        PROTOCOL_VERSION,
+        int(stream_id),
+        int(codec),
+        int(flags),
+        int(width),
+        int(height),
+        int(seq),
+        int(timestamp_us),
+        meta_len,
+    )
+    return header + meta_bytes + payload_bytes
+
+
+def unpack_media_frame(raw: bytes | bytearray | memoryview) -> dict[str, Any]:
+    """Unpack a ``daemon_v1`` binary media frame into a structured dict."""
+    buf = bytes(raw)
+    if len(buf) < MEDIA_HEADER_SIZE:
+        raise ValueError(
+            f"Media frame too short: {len(buf)} < {MEDIA_HEADER_SIZE} bytes"
+        )
+    (
+        magic,
+        version,
+        stream_id,
+        codec,
+        flags,
+        width,
+        height,
+        seq,
+        timestamp_us,
+        meta_len,
+    ) = struct.unpack_from(MEDIA_HEADER_FORMAT, buf, 0)
+
+    if magic != MEDIA_MAGIC:
+        raise ValueError(f"Invalid media frame magic: {magic!r} != {MEDIA_MAGIC!r}")
+    if version != PROTOCOL_VERSION:
+        raise ValueError(
+            f"Unsupported media frame version: {version} != {PROTOCOL_VERSION}"
+        )
+
+    meta_end = MEDIA_HEADER_SIZE + meta_len
+    if len(buf) < meta_end:
+        raise ValueError(
+            f"Truncated media frame meta: need {meta_end} bytes, got {len(buf)}"
+        )
+
+    meta: Any = None
+    if meta_len > 0:
+        meta_raw = buf[MEDIA_HEADER_SIZE:meta_end]
+        try:
+            meta = json.loads(meta_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid UTF-8 JSON meta in media frame: {exc}") from exc
+
+    payload = buf[meta_end:]
+    return {
+        "version": version,
+        "stream_id": stream_id,
+        "codec": codec,
+        "flags": flags,
+        "width": width,
+        "height": height,
+        "seq": seq,
+        "timestamp_us": timestamp_us,
+        "meta_len": meta_len,
+        "meta": meta,
+        "payload": payload,
+    }
+
+
+# ---------------------------------------------------------------------------
+# JSON-RPC 2.0 request / response helpers
+# ---------------------------------------------------------------------------
+def make_rpc_request(
+    method: str,
+    params: Mapping[str, Any] | None = None,
+    req_id: Any = 1,
+) -> dict[str, Any]:
+    """Build a canonical JSON-RPC 2.0 request object."""
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError("RPC method must be a non-empty string")
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": method.strip(),
+        "params": dict(params) if params is not None else {},
+    }
+
+
+def parse_rpc_request(
+    raw: str | bytes | Mapping[str, Any],
+) -> tuple[Any, str, dict[str, Any]]:
+    """Parse and validate a JSON-RPC request into ``(req_id, method, params)``."""
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            doc = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON-RPC payload: {exc}") from exc
+    elif isinstance(raw, Mapping):
+        doc = raw
+    else:
+        raise ValueError(f"JSON-RPC request must be a JSON object, got {type(raw).__name__}")
+
+    if not isinstance(doc, Mapping):
+        raise ValueError("JSON-RPC request must be a JSON object")
+
+    req_id = doc.get("id")
+    method = doc.get("method")
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError("JSON-RPC 'method' must be a non-empty string")
+
+    params = doc.get("params")
+    if params is None:
+        clean_params: dict[str, Any] = {}
+    elif isinstance(params, Mapping):
+        clean_params = dict(params)
+    else:
+        raise ValueError("JSON-RPC 'params' must be an object or null")
+
+    return req_id, method.strip(), clean_params
+
+
+def make_rpc_ok(req_id: Any, data: Any = None) -> dict[str, Any]:
+    """Build a successful daemon_v1 RPC response."""
+    return {
+        "id": req_id,
+        "ok": True,
+        "code": ErrorCode.OK.value,
+        "data": data,
+        "error": "",
+        "hint": "",
+    }
+
+
+def make_rpc_error(
+    req_id: Any,
+    code: ErrorCode | str,
+    error: str,
+    *,
+    hint: str = "",
+    data: Any = None,
+) -> dict[str, Any]:
+    """Build a failed daemon_v1 RPC response with a validated ErrorCode."""
+    code_val = code.value if isinstance(code, ErrorCode) else str(code)
+    if code_val not in _VALID_CODES:
+        raise ValueError(
+            f"Invalid daemon_v1 error code {code_val!r}; allowed: {sorted(_VALID_CODES)}"
+        )
+    return {
+        "id": req_id,
+        "ok": False,
+        "code": code_val,
+        "data": data,
+        "error": str(error or code_val),
+        "hint": str(hint or ""),
+    }
+
+
+def make_rpc_exception(req_id: Any, exc: BaseException) -> dict[str, Any]:
+    """Convert any exception to a daemon_v1 RPC error response via Envelope."""
+    env = Envelope.from_exception(exc)
+    return {
+        "id": req_id,
+        "ok": False,
+        "code": env.code,
+        "data": None,
+        "error": env.error,
+        "hint": env.hint,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Canonical RPC method registry & schema export
+# ---------------------------------------------------------------------------
+RPC_METHODS: dict[str, dict[str, Any]] = {
+    "system.ping": {
+        "summary": "Liveness and protocol version probe.",
+        "params": {},
+        "required": [],
+        "returns": {"type": "object", "properties": ["pong", "protocol", "pid"]},
+    },
+    "system.status": {
+        "summary": "Current runtime, camera binding, calibration, profile, and privilege status.",
+        "params": {},
+        "required": [],
+        "returns": {"type": "object"},
+    },
+    "profile.list": {
+        "summary": "List all valid rig profiles and the active profile name.",
+        "params": {},
+        "required": [],
+        "returns": {"type": "object", "properties": ["active", "items", "total"]},
+    },
+    "profile.get_active": {
+        "summary": "Return the active RigProfile dict, or null if none is active.",
+        "params": {},
+        "required": [],
+        "returns": {"type": ["object", "null"]},
+    },
+    "profile.set_active": {
+        "summary": "Validate and switch the active rig profile (or null to clear).",
+        "params": {
+            "name": {
+                "type": ["string", "null"],
+                "description": "Profile name to activate, or null to clear active profile.",
+            }
+        },
+        "required": ["name"],
+        "returns": {"type": ["object", "null"]},
+    },
+    "session.list": {
+        "summary": "Enumerate recorded mono and stereo sessions on disk.",
+        "params": {},
+        "required": [],
+        "returns": {"type": "object", "properties": ["items", "total"]},
+    },
+    "task.list": {
+        "summary": "Return recent background task records from the task registry.",
+        "params": {},
+        "required": [],
+        "returns": {"type": "object", "properties": ["items", "total"]},
+    },
+    "media.echo_test": {
+        "summary": "Pack and return a valid 24-byte framed daemon_v1 binary media packet for contract testing.",
+        "params": {
+            "stream_id": {"type": "integer", "default": 0},
+            "codec": {"type": "integer", "default": CODEC_JPEG},
+            "width": {"type": "integer", "default": 640},
+            "height": {"type": "integer", "default": 480},
+            "seq": {"type": "integer", "default": 1},
+            "timestamp_us": {"type": "integer", "default": 0},
+            "flags": {"type": "integer", "default": 0},
+            "meta": {"type": ["object", "null"], "default": None},
+            "payload_b64": {"type": "string", "default": ""},
+        },
+        "required": [],
+        "returns": {"type": "object", "properties": ["frame_b64", "byte_length", "header_size"]},
+    },
+}
+
+
+def export_schema() -> dict[str, Any]:
+    """Return the complete machine-readable ``daemon_v1`` contract schema."""
+    return {
+        "schema": DAEMON_SCHEMA,
+        "protocol": PROTOCOL_VERSION,
+        "error_codes": [c.value for c in ErrorCode],
+        "endpoints": {
+            "health": {"method": "GET", "path": "/health", "auth": False},
+            "schema": {"method": "GET", "path": "/schema", "auth": False},
+            "rpc": {"method": "POST", "path": "/rpc", "auth": True},
+            "ws_rpc": {"method": "GET", "path": "/ws/rpc", "upgrade": "websocket", "auth": True},
+            "ws_media": {"method": "GET", "path": "/ws/media", "upgrade": "websocket", "auth": True},
+        },
+        "rpc_envelope": {
+            "request_keys": ["id", "method", "params"],
+            "response_keys": ["id", "ok", "code", "data", "error", "hint"],
+        },
+        "methods": RPC_METHODS,
+        "media_frame": {
+            "magic": MEDIA_MAGIC.decode("ascii"),
+            "version": PROTOCOL_VERSION,
+            "header_format": MEDIA_HEADER_FORMAT,
+            "header_size": MEDIA_HEADER_SIZE,
+            "codecs": {str(k): v for k, v in CODEC_NAMES.items()},
+            "fields": [
+                {"name": "magic", "type": "char[2]", "offset": 0, "size": 2},
+                {"name": "version", "type": "uint8", "offset": 2, "size": 1},
+                {"name": "stream_id", "type": "uint8", "offset": 3, "size": 1},
+                {"name": "codec", "type": "uint8", "offset": 4, "size": 1},
+                {"name": "flags", "type": "uint8", "offset": 5, "size": 1},
+                {"name": "width", "type": "uint16_le", "offset": 6, "size": 2},
+                {"name": "height", "type": "uint16_le", "offset": 8, "size": 2},
+                {"name": "seq", "type": "uint32_le", "offset": 10, "size": 4},
+                {"name": "timestamp_us", "type": "uint64_le", "offset": 14, "size": 8},
+                {"name": "meta_len", "type": "uint16_le", "offset": 22, "size": 2},
+            ],
+        },
+    }

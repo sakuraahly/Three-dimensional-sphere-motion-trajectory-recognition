@@ -571,6 +571,177 @@ def test_capture_board_high_speed() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# ⑪ 热路径快赢：局部 ROI Sobel + 双目采集事件驱动唤醒
+# ---------------------------------------------------------------------------
+def test_hotpath_roi_sobel_and_event_wakeup() -> bool:
+    """验证 1080p 下 ROI Sobel 耗时与精度，以及 CameraPairReader 事件唤醒延迟。"""
+    print("----- ⑪ 热路径优化：ROI Sobel（1080p）+ 双目事件驱动唤醒 -----")
+    checks: list[tuple[str, bool]] = []
+
+    import threading
+    import time
+    import cv2
+    import numpy as np
+
+    from sphere_tracker.geometry import (
+        circle_radial_gradient_stats,
+        refine_circle_subpixel_checked,
+    )
+    from stereo.pair_source import (
+        CAMERA_ALIGN_STEPS,
+        CameraPairReader,
+        _NotifyingLatestFrameCamera,
+    )
+
+    # (a) 1920x1080 合成圆：耗时 < 5 ms 且精度达标（含贴边圆 + 越界圆）
+    img = np.full((1080, 1920), 40, dtype=np.uint8)
+    cv2.circle(img, (960, 540), 45, 220, -1, lineType=cv2.LINE_AA)
+    img = cv2.GaussianBlur(img, (3, 3), 0.8)
+
+    # 预热一次
+    refine_circle_subpixel_checked(img, 960.5, 539.7, 44.6)
+    circle_radial_gradient_stats(img, 960.0, 540.0, 45.0)
+
+    n_iter = 20
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        fx, fy, fr, ok_ref = refine_circle_subpixel_checked(img, 960.5, 539.7, 44.6)
+    refine_ms = (time.perf_counter() - t0) * 1000.0 / n_iter
+
+    t1 = time.perf_counter()
+    for _ in range(n_iter):
+        supp, cons = circle_radial_gradient_stats(img, 960.0, 540.0, 45.0)
+    stats_ms = (time.perf_counter() - t1) * 1000.0 / n_iter
+
+    _ck(checks, "1080p refine_circle_subpixel_checked 耗时 < 5 ms",
+        refine_ms < 5.0, f"{refine_ms:.3f} ms/次")
+    _ck(checks, "1080p circle_radial_gradient_stats 耗时 < 5 ms",
+        stats_ms < 5.0, f"{stats_ms:.3f} ms/次")
+    _ck(checks, "1080p 中心圆亚像素细化成功且圆心误差 < 0.2 px",
+        ok_ref and abs(fx - 960.0) < 0.2 and abs(fy - 540.0) < 0.2 and abs(fr - 45.0) < 1.0,
+        f"({fx:.3f}, {fy:.3f}, r={fr:.3f}, ok={ok_ref})")
+    _ck(checks, "1080p 中心圆径向梯度支持度与一致性 >= 0.95",
+        supp >= 0.95 and cons >= 0.95, f"support={supp:.3f}, consistency={cons:.3f}")
+
+    # 贴边圆（圆弧超出左上角与右下角边界）与完全越界圆
+    img_edge = np.full((1080, 1920), 40, dtype=np.uint8)
+    cv2.circle(img_edge, (12, 14), 20, 220, -1, lineType=cv2.LINE_AA)
+    cv2.circle(img_edge, (1908, 1066), 20, 220, -1, lineType=cv2.LINE_AA)
+    img_edge = cv2.GaussianBlur(img_edge, (3, 3), 0.8)
+
+    efx, efy, efr, eok = refine_circle_subpixel_checked(img_edge, 12.3, 13.8, 19.8)
+    esupp, econs = circle_radial_gradient_stats(img_edge, 12.0, 14.0, 20.0)
+    _ck(checks, "贴边圆（左上角）细化与梯度统计均安全且准确",
+        eok and abs(efx - 12.0) < 0.3 and abs(efy - 14.0) < 0.3
+        and esupp >= 0.9 and econs >= 0.9,
+        f"({efx:.2f}, {efy:.2f}, r={efr:.2f}), supp={esupp:.2f}, cons={econs:.2f}")
+
+    bfx, bfy, bfr, bok = refine_circle_subpixel_checked(img_edge, 1907.7, 1066.2, 19.8)
+    bsupp, bcons = circle_radial_gradient_stats(img_edge, 1908.0, 1066.0, 20.0)
+    _ck(checks, "贴边圆（右下角）细化与梯度统计均安全且准确",
+        bok and abs(bfx - 1908.0) < 0.3 and abs(bfy - 1066.0) < 0.3
+        and bsupp >= 0.9 and bcons >= 0.9,
+        f"({bfx:.2f}, {bfy:.2f}, r={bfr:.2f}), supp={bsupp:.2f}, cons={bcons:.2f}")
+
+    _, _, _, oob_ok = refine_circle_subpixel_checked(img_edge, -100.0, -100.0, 10.0)
+    oob_stats = circle_radial_gradient_stats(img_edge, -100.0, -100.0, 10.0)
+    _ck(checks, "完全越界圆安全返回 False / (0.0, 0.0)",
+        (not oob_ok) and oob_stats == (0.0, 0.0), repr((oob_ok, oob_stats)))
+
+    # (b) CameraPairReader._wait_fresh_pair 事件驱动唤醒（无 time.sleep 轮询）
+    wait_code = _code_only(inspect.getsource(CameraPairReader._wait_fresh_pair))
+    _ck(checks, "_wait_fresh_pair 代码中不再调用 time.sleep 轮询",
+        "time.sleep" not in wait_code)
+    _ck(checks, "_wait_fresh_pair 使用 _frame_event.wait 事件驱动等待",
+        "_frame_event" in wait_code and ".wait(" in wait_code)
+
+    class _TriggeredSource:
+        """受控假相机源：只有收到信号才吐出一帧，便于精确测唤醒延迟。"""
+
+        def __init__(self) -> None:
+            self._gate = threading.Semaphore(0)
+            self._stopped = False
+            self._frame = np.zeros((16, 16, 3), dtype=np.uint8)
+
+        def push(self, count: int = 1) -> None:
+            for _ in range(count):
+                self._gate.release()
+
+        def read(self):
+            # 200 ms 超时远大于 20 ms 预备窗口（不会触发 _run 的 5 ms 退避），
+            # 又保证 c.stop() 时线程很快退出、不必等 1.5 s join 超时
+            if not self._gate.acquire(timeout=0.2):
+                return False, None, time.perf_counter()
+            if self._stopped:
+                return False, None, time.perf_counter()
+            return True, self._frame, time.perf_counter()
+
+        def release(self) -> None:
+            self._stopped = True
+            self._gate.release()
+
+    reader = object.__new__(CameraPairReader)
+    reader._frame_event = threading.Event()
+    reader._closed = False
+    reader._primed = True
+    src_l = _TriggeredSource()
+    src_r = _TriggeredSource()
+    reader.cams = [
+        _NotifyingLatestFrameCamera(src_l, reader._frame_event),
+        _NotifyingLatestFrameCamera(src_r, reader._frame_event),
+    ]
+    try:
+        # 先各喂一帧作为初始基线
+        src_l.push(1)
+        src_r.push(1)
+        t_init = time.perf_counter()
+        while (reader.cams[0].latest()[0] < 1 or reader.cams[1].latest()[0] < 1) \
+                and (time.perf_counter() - t_init < 1.0):
+            time.sleep(0.001)
+
+        # 测唤醒延迟：等线程进入 _wait_fresh_pair 阻塞后，再喂帧并计时
+        wake_t = [0.0]
+
+        def _waiter() -> None:
+            reader._wait_fresh_pair()
+            wake_t[0] = time.perf_counter()
+
+        th = threading.Thread(target=_waiter, daemon=True)
+        th.start()
+        time.sleep(0.02)
+
+        t_push = time.perf_counter()
+        src_l.push(1)
+        src_r.push(CAMERA_ALIGN_STEPS)
+        th.join(timeout=1.0)
+        wake_ms = (wake_t[0] - t_push) * 1000.0 if wake_t[0] > 0 else 9999.0
+        _ck(checks, "双目事件驱动唤醒延迟 < 5 ms",
+            (not th.is_alive()) and wake_ms < 5.0, f"{wake_ms:.3f} ms")
+
+        # 测关闭立即唤醒：不喂帧，调 release() 应立刻退出等待（远小于 5 s 超时）
+        close_t = [0.0]
+
+        def _waiter_close() -> None:
+            reader._wait_fresh_pair()
+            close_t[0] = time.perf_counter()
+
+        th2 = threading.Thread(target=_waiter_close, daemon=True)
+        th2.start()
+        time.sleep(0.02)
+        t_rel = time.perf_counter()
+        reader.release()
+        th2.join(timeout=1.0)
+        rel_ms = (close_t[0] - t_rel) * 1000.0 if close_t[0] > 0 else 9999.0
+        _ck(checks, "release() 立刻唤醒等待中的 _wait_fresh_pair（< 50 ms）",
+            (not th2.is_alive()) and rel_ms < 50.0, f"{rel_ms:.3f} ms")
+    finally:
+        if not reader._closed:
+            reader.release()
+
+    return all(ok for _n, ok in checks)
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 70)
     print("高帧率/高分辨率扩容自测（8K/5K 档不进自动协商、帧率浮点、门限按 fps 派生）")
@@ -585,7 +756,8 @@ def main() -> int:
                test_stream_bandwidth,
                test_timestamp_tolerance_fixed,
                test_fps_annotations,
-               test_capture_board_high_speed):
+               test_capture_board_high_speed,
+               test_hotpath_roi_sobel_and_event_wakeup):
         results.append(fn())
         print()
     ok = all(results)

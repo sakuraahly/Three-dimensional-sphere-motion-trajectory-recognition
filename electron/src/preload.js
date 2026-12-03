@@ -12,6 +12,9 @@ contextBridge.exposeInMainWorld('shell', Object.freeze({
   query: (command) => ipcRenderer.invoke('python:invoke', command),
   // 动作桥：命令与参数都在主进程再校验一遍；渲染层仍拿不到任意执行能力。
   call: (command, args) => ipcRenderer.invoke('python:call', command, args),
+  // daemon_v1 常驻通道：按需拉起本地认证 RPC 守护进程，不阻塞窗口启动。
+  daemonCall: (method, params) => ipcRenderer.invoke('daemon:call', method, params),
+  daemonInfo: () => ipcRenderer.invoke('daemon:info'),
   // 相机预览：主进程起 preview_host.py 推 JPEG 帧，渲染层只换 <img src>。
   // 仍然没有任意执行能力 —— slot / 分辨率 / 帧率都在主进程夹过范围。
   previewStart: (options) => ipcRenderer.invoke('preview:start', options),

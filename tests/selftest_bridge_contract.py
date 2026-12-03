@@ -305,9 +305,354 @@ def _raises(fn) -> bool:
 
 
 # --------------------------------------------------------------------------
+# ⑦ daemon_v1 协议 + 零依赖 asyncio Daemon 契约
+# --------------------------------------------------------------------------
+def _ws_connect(host: str, port: int, target: str, *,
+                headers: dict[str, str] | None = None,
+                timeout: float = 5.0) -> tuple[int, dict[str, str], object]:
+    """Minimal stdlib RFC 6455 WebSocket client handshake for contract tests."""
+    import base64
+    import hashlib
+    import os
+    import socket
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    sock.settimeout(timeout)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req_headers = {
+        "Host": f"{host}:{port}",
+        "Upgrade": "websocket",
+        "Connection": "Upgrade",
+        "Sec-WebSocket-Key": key,
+        "Sec-WebSocket-Version": "13",
+    }
+    if headers:
+        req_headers.update(headers)
+    raw_req = (
+        f"GET {target} HTTP/1.1\r\n"
+        + "".join(f"{k}: {v}\r\n" for k, v in req_headers.items())
+        + "\r\n"
+    ).encode("ascii")
+    sock.sendall(raw_req)
+
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    head, _rest = buf.split(b"\r\n\r\n", 1) if b"\r\n\r\n" in buf else (buf, b"")
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split(" ")[1]) if lines and len(lines[0].split(" ")) >= 2 else 0
+    resp_headers: dict[str, str] = {}
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            resp_headers[k.strip().lower()] = v.strip()
+    if status == 101:
+        expected = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if resp_headers.get("sec-websocket-accept") != expected:
+            sock.close()
+            raise AssertionError("Sec-WebSocket-Accept mismatch")
+    return status, resp_headers, sock
+
+
+def _ws_send_client(sock, opcode: int, payload: bytes) -> None:
+    """Send a single masked client-to-server RFC 6455 frame."""
+    import os
+    import struct
+
+    mask = os.urandom(4)
+    first = 0x80 | (opcode & 0x0F)
+    length = len(payload)
+    if length < 126:
+        head = struct.pack("!BB", first, 0x80 | length)
+    elif length <= 0xFFFF:
+        head = struct.pack("!BBH", first, 0x80 | 126, length)
+    else:
+        head = struct.pack("!BBQ", first, 0x80 | 127, length)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    sock.sendall(head + mask + masked)
+
+
+def _ws_recv_exact(sock, n: int) -> bytes:
+    out = bytearray()
+    while len(out) < n:
+        chunk = sock.recv(n - len(out))
+        if not chunk:
+            raise EOFError("WebSocket closed unexpectedly")
+        out.extend(chunk)
+    return bytes(out)
+
+
+def _ws_recv_server(sock) -> tuple[int, bytes]:
+    """Receive one unmasked server-to-client RFC 6455 frame."""
+    import struct
+
+    head = _ws_recv_exact(sock, 2)
+    opcode = head[0] & 0x0F
+    masked = bool(head[1] & 0x80)
+    length = head[1] & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", _ws_recv_exact(sock, 2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", _ws_recv_exact(sock, 8))
+    mask = _ws_recv_exact(sock, 4) if masked else b""
+    data = _ws_recv_exact(sock, length) if length else b""
+    if masked and data:
+        data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    return opcode, data
+
+
+def _http_json(host: str, port: int, method: str, path: str, *,
+               body: dict | None = None,
+               headers: dict[str, str] | None = None,
+               timeout: float = 20.0) -> tuple[int, dict]:
+    import http.client
+
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        req_headers = dict(headers or {})
+        raw = b""
+        if body is not None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=raw if body is not None else None, headers=req_headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        doc = json.loads(data.decode("utf-8")) if data else {}
+        return resp.status, doc
+    finally:
+        conn.close()
+
+
+def test_daemon_v1_contract() -> bool:
+    print("----- ⑦ daemon_v1 协议 + 零依赖 asyncio Daemon 契约 -----")
+    import os
+    import secrets
+    import struct
+    import subprocess
+    import threading
+    import time
+
+    from apps.bridge.daemon_v1 import (
+        CODEC_JPEG,
+        MEDIA_HEADER_FORMAT,
+        MEDIA_HEADER_SIZE,
+        MEDIA_MAGIC,
+        PROTOCOL_VERSION,
+        export_schema,
+        pack_media_frame,
+        unpack_media_frame,
+    )
+
+    ok = True
+
+    # (a) 24-byte media header & pack/unpack round-trip
+    ok &= ck("MEDIA_HEADER_FORMAT 精确 24 字节",
+             struct.calcsize(MEDIA_HEADER_FORMAT) == 24 and MEDIA_HEADER_SIZE == 24,
+             f"fmt={MEDIA_HEADER_FORMAT}, size={MEDIA_HEADER_SIZE}")
+
+    meta_in = {"ball": [320.5, 240.25], "label": "红球", "ok": True}
+    payload_in = b"\xff\xd8TEST_JPEG_PAYLOAD\xff\xd9"
+    packed = pack_media_frame(
+        stream_id=2,
+        codec=CODEC_JPEG,
+        width=1280,
+        height=720,
+        seq=42,
+        timestamp_us=1_700_000_000_123_456,
+        payload=payload_in,
+        meta=meta_in,
+        flags=3,
+    )
+    ok &= ck("packed 帧头以 MEDIA_MAGIC 开头", packed[:2] == MEDIA_MAGIC)
+    unpacked = unpack_media_frame(packed)
+    ok &= ck("pack/unpack 全部字段原样往返（含中文 JSON overlay meta + 二进制负载）",
+             unpacked["version"] == PROTOCOL_VERSION
+             and unpacked["stream_id"] == 2
+             and unpacked["codec"] == CODEC_JPEG
+             and unpacked["flags"] == 3
+             and unpacked["width"] == 1280
+             and unpacked["height"] == 720
+             and unpacked["seq"] == 42
+             and unpacked["timestamp_us"] == 1_700_000_000_123_456
+             and unpacked["meta"] == meta_in
+             and unpacked["payload"] == payload_in)
+
+    no_meta = pack_media_frame(0, CODEC_JPEG, 640, 480, 1, 100, b"\x01\x02\x03")
+    ok &= ck("无 meta 时总长 == 24 + len(payload)",
+             len(no_meta) == 24 + 3 and unpack_media_frame(no_meta)["meta"] is None)
+    ok &= ck("非法 magic / 截断帧会被 unpack_media_frame 拒绝",
+             _raises(lambda: unpack_media_frame(b"XX" + packed[2:]))
+             and _raises(lambda: unpack_media_frame(packed[:10])))
+
+    schema_local = export_schema()
+    ok &= ck("export_schema() 含 protocol=1 / error_codes / methods / 24B media_frame",
+             schema_local.get("protocol") == 1
+             and set(schema_local.get("error_codes") or ()) == {c.value for c in ErrorCode}
+             and "system.ping" in (schema_local.get("methods") or {})
+             and (schema_local.get("media_frame") or {}).get("header_size") == 24)
+
+    # (b) Spawn apps/daemon/server.py --watch-stdin with random SM_DAEMON_TOKEN
+    token = secrets.token_hex(16)
+    env = dict(os.environ, SM_DAEMON_TOKEN=token, PYTHONIOENCODING="utf-8")
+    server_script = ROOT / "apps" / "daemon" / "server.py"
+    proc = subprocess.Popen(
+        [sys.executable, "-B", str(server_script), "--watch-stdin"],
+        cwd=str(ROOT),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        # Read single JSON handshake line with timeout
+        line_box: list[bytes] = []
+
+        def _read_handshake() -> None:
+            assert proc.stdout is not None
+            line_box.append(proc.stdout.readline())
+
+        reader_t = threading.Thread(target=_read_handshake, daemon=True)
+        reader_t.start()
+        reader_t.join(timeout=8.0)
+        raw_line = line_box[0].decode("utf-8", errors="replace").strip() if line_box else ""
+        hs = json.loads(raw_line) if raw_line else {}
+        port = int(hs.get("port") or 0)
+        ok &= ck("daemon 启动握手 JSON 合法（ok=True, protocol=1, port>0, pid 匹配）",
+                 hs.get("ok") is True
+                 and hs.get("protocol") == 1
+                 and port > 0
+                 and hs.get("pid") == proc.pid,
+                 raw_line[:120])
+        if port <= 0:
+            return False
+
+        host = "127.0.0.1"
+        auth_headers = {"Authorization": f"Bearer {token}"}
+
+        # Health & Schema
+        st, doc = _http_json(host, port, "GET", "/health")
+        ok &= ck("GET /health 返回 200 且 protocol=1",
+                 st == 200 and doc.get("ok") is True and doc.get("protocol") == 1)
+
+        st, doc = _http_json(host, port, "GET", "/schema")
+        ok &= ck("GET /schema 返回 200 且含 media_frame(24B) 与 methods",
+                 st == 200
+                 and doc.get("protocol") == 1
+                 and (doc.get("media_frame") or {}).get("header_size") == 24
+                 and "system.ping" in (doc.get("methods") or {}))
+
+        # Auth rejection (401)
+        st_no, _ = _http_json(host, port, "POST", "/rpc",
+                              body={"id": 1, "method": "system.ping", "params": {}})
+        st_bad, _ = _http_json(host, port, "POST", "/rpc",
+                               body={"id": 1, "method": "system.ping", "params": {}},
+                               headers={"Authorization": "Bearer wrong-token"})
+        ok &= ck("HTTP /rpc 缺 token 或错 token 返回 401",
+                 st_no == 401 and st_bad == 401, f"no={st_no}, bad={st_bad}")
+
+        # HTTP RPC: system.ping / profile.list / system.status
+        st, doc = _http_json(host, port, "POST", "/rpc",
+                             body={"id": 10, "method": "system.ping", "params": {}},
+                             headers=auth_headers)
+        ok &= ck("HTTP POST /rpc system.ping 返回 pong=True",
+                 st == 200 and doc.get("ok") is True and doc.get("id") == 10
+                 and doc.get("code") == "ok"
+                 and (doc.get("data") or {}).get("pong") is True
+                 and (doc.get("data") or {}).get("pid") == proc.pid)
+
+        st, doc = _http_json(host, port, "POST", "/rpc",
+                             body={"id": 11, "method": "profile.list", "params": {}},
+                             headers=auth_headers)
+        ok &= ck("HTTP POST /rpc profile.list 返回 items 与 active",
+                 st == 200 and doc.get("ok") is True and doc.get("code") == "ok"
+                 and isinstance((doc.get("data") or {}).get("items"), list)
+                 and "active" in (doc.get("data") or {}))
+
+        st, doc = _http_json(host, port, "POST", "/rpc",
+                             body={"id": 12, "method": "system.status", "params": {}},
+                             headers=auth_headers)
+        ok &= ck("HTTP POST /rpc system.status 返回真实运行时状态",
+                 st == 200 and doc.get("ok") is True and doc.get("code") == "ok"
+                 and bool((doc.get("data") or {}).get("python"))
+                 and isinstance((doc.get("data") or {}).get("camera_roles"), list))
+
+        # WebSocket auth rejection (401)
+        ws_bad_st, _, ws_bad_sock = _ws_connect(host, port, "/ws/rpc?token=wrong")
+        ws_bad_sock.close()
+        ok &= ck("WS /ws/rpc 错 token 返回 401", ws_bad_st == 401, f"status={ws_bad_st}")
+
+        # WebSocket /ws/rpc ping round-trip
+        ws_st, _, ws_sock = _ws_connect(host, port, f"/ws/rpc?token={token}")
+        try:
+            _ws_send_client(
+                ws_sock,
+                0x1,
+                json.dumps({"id": 77, "method": "system.ping", "params": {}}).encode("utf-8"),
+            )
+            op, raw_resp = _ws_recv_server(ws_sock)
+            ws_doc = json.loads(raw_resp.decode("utf-8"))
+            ok &= ck("RFC 6455 WS /ws/rpc system.ping 往返成功",
+                     ws_st == 101 and op == 0x1 and ws_doc.get("id") == 77
+                     and ws_doc.get("ok") is True
+                     and (ws_doc.get("data") or {}).get("pong") is True)
+            _ws_send_client(ws_sock, 0x8, b"")
+        finally:
+            ws_sock.close()
+
+        # WebSocket /ws/media 24-byte binary frame round-trip
+        wm_st, _, wm_sock = _ws_connect(host, port, f"/ws/media?token={token}")
+        try:
+            _ws_send_client(wm_sock, 0x2, packed)
+            op_bin, echoed_bytes = _ws_recv_server(wm_sock)
+            echoed = unpack_media_frame(echoed_bytes)
+            ok &= ck("RFC 6455 WS /ws/media 24B 二进制帧往返一致",
+                     wm_st == 101 and op_bin == 0x2
+                     and echoed["seq"] == 42
+                     and echoed["width"] == 1280 and echoed["height"] == 720
+                     and echoed["meta"] == meta_in
+                     and echoed["payload"] == payload_in)
+
+            # Also verify media.echo_test text command yields a 24B binary frame
+            _ws_send_client(
+                wm_sock,
+                0x1,
+                json.dumps({"id": 88, "method": "media.echo_test", "params": {"seq": 88}}).encode("utf-8"),
+            )
+            op_echo, echo_bin = _ws_recv_server(wm_sock)
+            echo_frame = unpack_media_frame(echo_bin)
+            ok &= ck("WS /ws/media media.echo_test 返回合法 24B 二进制帧",
+                     op_echo == 0x2 and echo_frame["seq"] == 88 and len(echo_bin) >= 24)
+            _ws_send_client(wm_sock, 0x8, b"")
+        finally:
+            wm_sock.close()
+
+        # Stdin EOF -> clean exit within 2 seconds (zero orphans)
+        t0 = time.monotonic()
+        assert proc.stdin is not None
+        proc.stdin.close()
+        try:
+            rc = proc.wait(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            ok &= ck("关闭 stdin 后 daemon 2 秒内干净退出（零孤儿）",
+                     rc == 0 and elapsed <= 2.0, f"rc={rc}, {elapsed:.2f}s")
+        except subprocess.TimeoutExpired:
+            ok &= ck("关闭 stdin 后 daemon 2 秒内干净退出（零孤儿）", False, "timeout > 2s")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return ok
+
+
+# --------------------------------------------------------------------------
 def main() -> int:
     print("=" * 74)
-    print("新桥标准契约判据（信封 / 错误码 / 自描述清单）")
+    print("新桥标准契约判据（信封 / 错误码 / 自描述清单 / daemon_v1）")
     print("=" * 74)
     test_envelope_shape()
     print()
@@ -318,6 +663,8 @@ def main() -> int:
     test_describe_is_derived()
     print()
     test_contract_shape()
+    print()
+    test_daemon_v1_contract()
     print()
 
     for label, good in CHECKS:

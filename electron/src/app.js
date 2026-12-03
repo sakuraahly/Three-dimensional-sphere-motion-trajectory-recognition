@@ -1462,7 +1462,7 @@ function renderPrivilege() {
   const chip = $('#priv-chip');
   const label = $('#priv-label');
   if (!chip || !label) return;
-  const priv = (state.status && state.status.privilege) || null;
+  const priv = (state.data && state.data.status && state.data.status.privilege) || null;
   if (!priv) {
     chip.hidden = true;
     return;
@@ -1740,7 +1740,7 @@ function rigParams() {
   // 装置模式（parallel / angled）来自装置档案的状态，**没有就留空** ——
   // 留空等于"用脚本默认"，不要在这里猜一个 parallel（猜错会让 angled 装置
   // 按极线水平去找对应点，配对率恒 0 而不报错）。
-  const st = state.status || {};
+  const st = (state.data && state.data.status) || {};
   const mode = String(st.stereo_mode || st.profile_mode || '').trim();
   return {
     cols: state.calib.cols, rows: state.calib.rows, square: state.calib.square,

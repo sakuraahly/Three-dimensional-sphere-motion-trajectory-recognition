@@ -120,6 +120,31 @@ def refine_circle_subpixel(
     return x, y, r
 
 
+def _sobel_roi(
+    gray: np.ndarray,
+    cx: float,
+    cy: float,
+    margin: float,
+) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+    """仅对 ``(cx, cy)`` 周围 ``±margin`` 的局部 ROI 计算 3x3 Sobel，返回 ``(gx, gy, x0, y0)``。
+
+    ``margin`` 至少比最大采样半径大 2 px 以上（调用方取 ``+ 4.0``），使所有采样点的
+    3x3 邻域都落在 ROI 内部（贴图边时 ROI 边与原图边重合，``BORDER_DEFAULT`` 行为一致），
+    数值与整帧 Sobel 严格等价，但在 1080p 等大图上避免整帧卷积开销。
+    """
+    h, w = gray.shape[:2]
+    x0 = max(0, int(math.floor(cx - margin)))
+    y0 = max(0, int(math.floor(cy - margin)))
+    x1 = min(w, int(math.ceil(cx + margin)) + 1)
+    y1 = min(h, int(math.ceil(cy + margin)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    roi = gray[y0:y1, x0:x1]
+    gx = cv2.Sobel(roi, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(roi, cv2.CV_32F, 0, 1, ksize=3)
+    return gx, gy, x0, y0
+
+
 def refine_circle_subpixel_checked(
     gray: np.ndarray,
     cx: float,
@@ -140,19 +165,21 @@ def refine_circle_subpixel_checked(
     """
     if radius < 3.0 or gray.size == 0:
         return cx, cy, radius, False
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    mag = cv2.magnitude(gx, gy)
     n_samples = int(2 * search / step) + 1
     offsets = radius - search + step * np.arange(n_samples)
     if offsets[0] <= 1.0:
         return cx, cy, radius, False
+    sobel = _sobel_roi(gray, cx, cy, radius + search + 4.0)
+    if sobel is None:
+        return cx, cy, radius, False
+    gx, gy, rx0, ry0 = sobel
+    mag = cv2.magnitude(gx, gy)
     angles = np.linspace(0.0, 2.0 * math.pi, n_rays, endpoint=False)
     cos_a = np.cos(angles)
     sin_a = np.sin(angles)
     # 一次性把所有射线、所有采样点都算出来（向量化，比逐条射线快一个量级）
-    xs = cx + np.outer(cos_a, offsets)
-    ys = cy + np.outer(sin_a, offsets)
+    xs = (cx - rx0) + np.outer(cos_a, offsets)
+    ys = (cy - ry0) + np.outer(sin_a, offsets)
     prof = _bilinear(mag, xs, ys)                      # (n_rays, n_samples)
     peaks = np.argmax(prof, axis=1)
     rows = np.arange(n_rays)
@@ -213,8 +240,10 @@ def circle_radial_gradient_stats(
     """
     if radius <= 1.5 or gray.size == 0:
         return 0.0, 0.0
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    sobel = _sobel_roi(gray, cx, cy, radius + 4.0)
+    if sobel is None:
+        return 0.0, 0.0
+    gx, gy, rx0, ry0 = sobel
     h, w = gray.shape[:2]
     angles = np.linspace(0.0, 2.0 * math.pi, samples, endpoint=False)
     hit = 0
@@ -226,8 +255,8 @@ def circle_radial_gradient_stats(
         if x < 1 or y < 1 or x >= w - 1 or y >= h - 1:
             continue
         valid += 1
-        dx = float(gx[y, x])
-        dy = float(gy[y, x])
+        dx = float(gx[y - ry0, x - rx0])
+        dy = float(gy[y - ry0, x - rx0])
         mag = math.hypot(dx, dy)
         if mag < min_magnitude:
             continue

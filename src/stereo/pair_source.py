@@ -468,6 +468,42 @@ class ImageDirFrameReader(FrameReader):
         pass
 
 
+class _NotifyingLatestFrameCamera(LatestFrameCamera):
+    """LatestFrameCamera 的事件通知子类：每次存下新帧或停止时立刻唤醒等待线程。"""
+
+    def __init__(self, source, on_frame: threading.Event | None = None) -> None:
+        self._on_frame = on_frame
+        super().__init__(source)
+
+    def _run(self) -> None:
+        while not self._stop:
+            try:
+                ok, frame, t_cap = self.source.read()
+            except Exception:
+                self.read_errors += 1
+                time.sleep(0.05)
+                continue
+            if not ok or frame is None:
+                self.read_errors += 1
+                time.sleep(0.005)
+                continue
+            with self._lock:
+                self._frame = frame
+                self._seq += 1
+                self._t_cap = t_cap
+                self.read_errors = 0
+                self.last_ok_t = time.monotonic()
+            if self._on_frame is not None:
+                self._on_frame.set()
+
+    def stop(self) -> None:
+        try:
+            super().stop()
+        finally:
+            if self._on_frame is not None:
+                self._on_frame.set()
+
+
 class CameraPairReader(FrameReader):
     """两台实时相机（各自一个后台采集线程，取"最新帧"）。
 
@@ -504,6 +540,8 @@ class CameraPairReader(FrameReader):
     ) -> None:
         if left_index == right_index:
             raise RuntimeError("左右相机不能是同一个索引（都是同一个编号）")
+        self._frame_event = threading.Event()
+        self._closed = False
         self.label = f"camera {left_index} / {right_index}"
         self._left_index, self._right_index = int(left_index), int(right_index)
         self._left_role = str(left_role or "").strip()
@@ -653,7 +691,8 @@ class CameraPairReader(FrameReader):
                 # 库层不该依赖 apps（依赖方向），所以输出用库层的 print；
                 # 措辞与 `apps/_gentl_report.py` 同一口径，由测试钉住。
                 _print_rejected(src, side)
-            self.cams = [LatestFrameCamera(src) for src in sources]
+            self.cams = [_NotifyingLatestFrameCamera(src, self._frame_event)
+                         for src in sources]
             frames, why = _probe_real_frames(self.cams)
             if frames is None:
                 raise RuntimeError(f"GenTL 相机已打开但取不到真帧：{why}")
@@ -706,7 +745,7 @@ class CameraPairReader(FrameReader):
                         optimize=False, capture_api=self._capture_api)
                     print(f"[{role}] 采集后端：{src.info.backend} "
                           f"({spec.port or spec.identity})", flush=True)
-                    return LatestFrameCamera(src)
+                    return _NotifyingLatestFrameCamera(src, self._frame_event)
                 except Exception as exc:                 # noqa: BLE001
                     if self._capture_api == "mf":
                         raise
@@ -718,9 +757,9 @@ class CameraPairReader(FrameReader):
                     "不是已绑定的角色（没有 identity/port）；"
                     "显式数字编号请用 --capture-api opencv")
         try:
-            return LatestFrameCamera(CameraSource(
+            return _NotifyingLatestFrameCamera(CameraSource(
                 index=idx, width=rw, height=rh, fps=self._fps, backend=api,
-                optimize=False))
+                optimize=False), self._frame_event)
         except RuntimeError:
             backup = self._backup_camera
             if backup is None or backup == idx:
@@ -728,9 +767,9 @@ class CameraPairReader(FrameReader):
             print(f"[警告] {role}相机 {idx} 打不开，改用备用相机 {backup}")
             print("       注意：备用相机与被替换的那台型号/视野都不同，"
                   "标定结果只对当前这个组合有效")
-            return LatestFrameCamera(CameraSource(
+            return _NotifyingLatestFrameCamera(CameraSource(
                 index=backup, width=rw, height=rh, fps=self._fps,
-                backend=api, optimize=False))
+                backend=api, optimize=False), self._frame_event)
 
     def _try_open_pair(self, name: str, api: int, rw: int, rh: int,
                        errors: list[str], deadline: float | None = None,
@@ -946,7 +985,12 @@ class CameraPairReader(FrameReader):
 
         snap = [c.latest() for c in self.cams]
         deadline = time.perf_counter() + CAMERA_WAIT_TIMEOUT
-        while True:
+        ev = getattr(self, "_frame_event", None)
+        if ev is None:
+            ev = threading.Event()
+            self._frame_event = ev
+
+        def _ready() -> bool:
             # 左路必须出新帧（否则主循环会拿到同一帧空转）；
             # 右路要连续走 CAMERA_ALIGN_STEPS 帧，才说明它的时间也确实往前了 ——
             # 两路采集线程独立跑，右路只动一下不代表它追上了左路。
@@ -954,9 +998,20 @@ class CameraPairReader(FrameReader):
             left_fresh = self.cams[0].latest()[0] > snap[0][0]
             right_fresh = all(c.latest()[0] > s[0] + CAMERA_ALIGN_STEPS - 1
                               for c, s in zip(self.cams[1:], snap[1:]))
-            if (left_fresh and right_fresh) or time.perf_counter() >= deadline:
+            return left_fresh and right_fresh
+
+        while True:
+            if _ready() or getattr(self, "_closed", False):
                 return
-            time.sleep(CAMERA_POLL_INTERVAL)
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0.0:
+                return
+            # 事件驱动唤醒（消除 Windows 5–15.6 ms 定时轮询抖动）：
+            # 先 clear 再二次检查，避免"判断未就绪后、wait 前"的漏唤醒。
+            ev.clear()
+            if _ready() or getattr(self, "_closed", False):
+                return
+            ev.wait(timeout=min(remaining, 0.05))
 
     def read(self) -> tuple[bool, np.ndarray | None, np.ndarray | None]:
         self._wait_fresh_pair()
@@ -1020,6 +1075,10 @@ class CameraPairReader(FrameReader):
         raise NotImplementedError("实时相机不能按帧号定位（帧号没有共同基准）")
 
     def release(self) -> None:
+        self._closed = True
+        ev = getattr(self, "_frame_event", None)
+        if ev is not None:
+            ev.set()
         for c in self.cams:
             c.stop()
 

@@ -7,6 +7,7 @@ const { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } = require('ele
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { DaemonClient } = require('./daemon_client');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const CONFIG_DIR = path.join(ROOT, 'config');
@@ -427,6 +428,21 @@ ipcMain.handle('python:call', async (_event, command, rawArgs) => {
     });
   });
 });
+
+// ---------------- daemon_v1 守护进程桥（按需拉起） ----------------
+// 不阻塞窗口创建与 --smoke；仅在首次收到 daemon:call 时拉起
+// `apps/daemon/server.py --watch-stdin`，退出前在 before-quit 收干净。
+const daemonClient = new DaemonClient({
+  root: ROOT,
+  getPython: registeredPython,
+  trace,
+});
+
+ipcMain.handle('daemon:call', async (_event, method, params) => (
+  daemonClient.call(method, params)
+));
+
+ipcMain.handle('daemon:info', () => daemonClient.info());
 
 // ---------------- 相机预览（真画面） ----------------
 // 之前 Electron 只有"枚举 + 绑定"，看不到画面，用户原话"完全没有可以执行
@@ -868,9 +884,13 @@ if (!gotLock) {
   });
   app.on('window-all-closed', () => {
     stopAllPreviews();
+    daemonClient.stop();
     if (process.platform !== 'darwin') app.quit();
   });
-  app.on('before-quit', () => { stopAllPreviews(); });
+  app.on('before-quit', () => {
+    stopAllPreviews();
+    daemonClient.stop();
+  });
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
