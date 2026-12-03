@@ -7,15 +7,21 @@
 `_process_integrity_rank`、以及各处的 `whoami` 文本解析。三份产地必然漂移，
 而漂移的后果是**静默**的 —— 判错的唯一症状是"相机打不开"或"UAC 反复弹"。
 
-这里只做四件事，全部**不弹窗、不启动进程**（除了显式调 `relaunch_as_admin`）：
+这里只做五件事，全部**不弹窗、不启动进程**（除了显式调 `relaunch_as_admin`
+/ `relaunch_electron`）：
 
-1. 读完整性级别 RID（`GetTokenInformation(TokenIntegrityLevel)`）；
+1. 读完整性级别 RID（`GetTokenInformation(TokenIntegrityLevel)`），
+   可以指定 PID（`current_status(pid)` / `electron_status(pid)`）；
 2. 把它翻译成 `PrivilegeStatus`（是否管理员 / 标签 / 入口 / 能否提权）；
+   RID 查不到时 `known=False`，**不许**把 `is_admin=False` 当成"普通权限"；
 3. 用**同一个** `integrity_rid >= RID_HIGH` 判定管理员 —— 绝不用
    `net session` / `fltmc`：本机实测它们在**普通权限**下也会返回 0，
    拿它们判断会把"未提权"认成"已提权"→ 静默不开相机；
 4. 构造指向 `run.bat` 的提权命令（带 `--elevated` 防循环），`dry_run=True`
-   时只返回字符串，供判据验收而**不触发 UAC**。
+   时只返回字符串，供判据验收而**不触发 UAC**；
+5. Electron 管理员重启走**固定**的 `run.bat electron electron-elevated
+   --wait-electron-parent <PID> --handoff-ticket <ticket>`，由 ShellExecuteW(runas)
+   提交请求，等待提权副本复核令牌及启动文件。
 
 ## 完整性级别 SID（别记错）
 
@@ -37,13 +43,15 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 __all__ = [
     "RID_LOW", "RID_MEDIUM", "RID_HIGH", "RID_SYSTEM",
     "PrivilegeStatus", "process_integrity_rank", "current_status",
-    "is_admin", "relaunch_as_admin", "PROJECT_ROOT",
+    "is_admin", "electron_status", "relaunch_as_admin",
+    "relaunch_electron", "PROJECT_ROOT",
 ]
 
 #: 完整性级别 SID 的最后一个子权威（RID）。
@@ -63,70 +71,104 @@ _LABELS = {
 }
 
 
+def _win32_integrity_rid(pid: int) -> int:
+    """Win32 实现：查指定进程的完整性级别 RID；失败抛异常。
+
+    显式声明 Win32 签名，让句柄和指针保留平台原生宽度。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    # SID 结构：rev / count / 6 字节 authority / count 个 DWORD 子权威。
+    class _SID(ctypes.Structure):
+        _fields_ = [("Revision", ctypes.c_ubyte),
+                    ("SubAuthorityCount", ctypes.c_ubyte),
+                    ("IdentifierAuthority", ctypes.c_ubyte * 6),
+                    ("SubAuthority", ctypes.c_uint32 * 1)]
+
+    class _SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p),
+                    ("Attributes", wintypes.DWORD)]
+
+    class _TOKEN_MANDATORY_LABEL(ctypes.Structure):
+        _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL,
+                                wintypes.DWORD)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k32.CloseHandle.restype = wintypes.BOOL
+    adv.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD,
+                                     ctypes.POINTER(wintypes.HANDLE))
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.GetTokenInformation.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+    adv.GetTokenInformation.restype = wintypes.BOOL
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    TOKEN_QUERY = 0x0008
+    TokenIntegrityLevel = 25
+
+    # PROCESS_QUERY_LIMITED_INFORMATION：权限受限也能查，不必完全访问
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        raise OSError(ctypes.get_last_error(), "OpenProcess failed")
+    try:
+        tok = wintypes.HANDLE()
+        if not adv.OpenProcessToken(handle, TOKEN_QUERY, ctypes.byref(tok)):
+            raise OSError(ctypes.get_last_error(), "OpenProcessToken failed")
+        try:
+            size = wintypes.DWORD(0)
+            adv.GetTokenInformation(tok, TokenIntegrityLevel, None, 0,
+                                    ctypes.byref(size))
+            if size.value <= 0:
+                raise OSError("GetTokenInformation returned no size")
+            buf = ctypes.create_string_buffer(size.value)
+            if not adv.GetTokenInformation(tok, TokenIntegrityLevel, buf,
+                                           size, ctypes.byref(size)):
+                raise OSError(ctypes.get_last_error(),
+                              "GetTokenInformation failed")
+            # TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES { PSID Sid; ... } }
+            label = ctypes.cast(
+                buf, ctypes.POINTER(_TOKEN_MANDATORY_LABEL)).contents
+            sid_ptr = label.Label.Sid
+            if not sid_ptr:
+                raise OSError("token has no integrity SID")
+            sid = ctypes.cast(ctypes.c_void_p(sid_ptr),
+                              ctypes.POINTER(_SID)).contents
+            count = int(sid.SubAuthorityCount)
+            if count <= 0:
+                raise OSError("integrity SID has no sub-authority")
+            # SID 头 8 字节之后是 DWORD 子权威数组；最后一个就是 RID。
+            words = ctypes.cast(ctypes.c_void_p(sid_ptr),
+                                ctypes.POINTER(ctypes.c_uint32))
+            return int(words[2 + count - 1])
+        finally:
+            k32.CloseHandle(tok)
+    finally:
+        k32.CloseHandle(handle)
+
+
 def process_integrity_rank(pid: int | None = None) -> int:
     """进程的完整性级别 RID：`0x1000/0x2000/0x3000/0x4000`；查不到返回 `-1`。
 
-    ``pid=None`` 查当前进程（不必先 `os.getpid()`）。
-
-    用 `GetTokenInformation(TokenIntegrityLevel)`，不解析 `whoami` 文本：
-    后者要起子进程（约 0.5 s）、还受系统语言影响。
-
-    迁移自 `apps/_gui_app.py` 的同名实现（2026-12-03 收归唯一产地）。
+    ``pid=None`` 查当前进程（不必先 `os.getpid()`）。查不到（进程已退出、
+    权限不足、非 Windows）一律返回 `-1` —— 调用方必须用
+    `PrivilegeStatus.known` 区分"查不到"与"普通权限"。
     """
     if sys.platform != "win32":
         return -1
-    target = os.getpid() if pid is None else int(pid)
-    if target <= 0:
+    try:
+        target = os.getpid() if pid is None else int(pid)
+    except (TypeError, ValueError):
+        return -1
+    if not 0 < target <= 0xFFFFFFFF:
         return -1
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        # SID 结构：rev / count / 6 字节 authority / count 个 DWORD 子权威。
-        # 完整性级别的 SID 形如 S-1-16-8192，最后一个子权威就是 8192。
-        class _SID(ctypes.Structure):
-            _fields_ = [("Revision", ctypes.c_ubyte),
-                        ("SubAuthorityCount", ctypes.c_ubyte),
-                        ("IdentifierAuthority", ctypes.c_ubyte * 6),
-                        ("SubAuthority", ctypes.c_ulong * 1)]
-
-        k32 = ctypes.windll.kernel32
-        adv = ctypes.windll.advapi32
-        # PROCESS_QUERY_LIMITED_INFORMATION：权限受限也能查，不必完全访问
-        handle = k32.OpenProcess(0x1000, False, target)
-        if not handle:
-            return -1
-        try:
-            TOKEN_QUERY = 0x0008
-            tok = wintypes.HANDLE()
-            if not adv.OpenProcessToken(handle, TOKEN_QUERY, ctypes.byref(tok)):
-                return -1
-            try:
-                info_class = 25                     # TokenIntegrityLevel
-                size = wintypes.DWORD(0)
-                adv.GetTokenInformation(tok, info_class, None, 0,
-                                        ctypes.byref(size))
-                if size.value <= 0:
-                    return -1
-                buf = ctypes.create_string_buffer(size.value)
-                if not adv.GetTokenInformation(tok, info_class, buf, size,
-                                               ctypes.byref(size)):
-                    return -1
-                # TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES { PSID Sid; ...} }
-                sid_ptr = ctypes.cast(
-                    buf, ctypes.POINTER(ctypes.c_void_p)).contents.value
-                if not sid_ptr:
-                    return -1
-                sid = ctypes.cast(ctypes.c_void_p(sid_ptr),
-                                  ctypes.POINTER(_SID)).contents
-                count = int(sid.SubAuthorityCount)
-                if count <= 0:
-                    return -1
-                return int(sid.SubAuthority[count - 1])
-            finally:
-                k32.CloseHandle(tok)
-        finally:
-            k32.CloseHandle(handle)
+        return _win32_integrity_rid(target)
     except Exception:                                     # noqa: BLE001
         return -1
 
@@ -152,11 +194,18 @@ class PrivilegeStatus:
             "integrity_label": self.integrity_label,
             "entry": self.entry,
             "can_elevate": self.can_elevate,
+            "known": self.known,
         }
+
+    @property
+    def known(self) -> bool:
+        """RID 是否真的查到了。False 时 `is_admin=False` **不是结论**。"""
+        return self.integrity_rid >= 0
 
     def summary(self) -> str:
         """一句话说清"现在是什么权限、从哪进来的"（命令行与诊断用）。"""
-        level = "管理员" if self.is_admin else "普通权限"
+        level = ("管理员" if self.is_admin
+                 else "未知" if not self.known else "普通权限")
         rid = (f"0x{self.integrity_rid:X}"
                if self.integrity_rid >= 0 else "未知")
         return (f"{level}（{self.integrity_label}，RID {rid}）；"
@@ -164,13 +213,14 @@ class PrivilegeStatus:
                 + ("可以提权重启" if self.can_elevate else "本平台不支持提权"))
 
 
-def current_status() -> PrivilegeStatus:
-    """读一次当前进程的权限快照。
+def current_status(pid: int | None = None) -> PrivilegeStatus:
+    """读一次指定进程（``None`` = 当前进程）的权限快照。
 
     **管理员判定的唯一判据**是 `integrity_rid >= RID_HIGH` —— 不用
     `net session` / `fltmc`（实测在普通权限下也返回 0，会静默误判）。
+    `known=False` 表示 RID 查不到，此时 `is_admin=False` 不能当结论。
     """
-    rid = process_integrity_rank()
+    rid = process_integrity_rank(pid)
     return PrivilegeStatus(
         is_admin=rid >= RID_HIGH,
         integrity_rid=rid,
@@ -180,9 +230,80 @@ def current_status() -> PrivilegeStatus:
     )
 
 
-def is_admin() -> bool:
-    """当前进程是不是管理员。等价的简写，口径与 ``current_status()`` 同一份。"""
-    return current_status().is_admin
+def is_admin(pid: int | None = None) -> bool:
+    """进程是不是管理员（``None`` = 当前进程）；口径与 ``current_status()`` 同一份。"""
+    return current_status(pid).is_admin
+
+
+def electron_status(pid: int) -> dict:
+    """Electron 主进程 + 诊断 worker 的权限快照（纯读取，不弹 UAC）。
+
+    返回 ``{"ok": True, "main": ..., "worker": ...}``：
+      * ``main``   = 调用方给的 Electron 主进程 PID；
+      * ``worker`` = 本进程（由 Electron 拉起的只读诊断子进程）。
+
+    任一 RID < 0 时对应快照的 ``known=False`` / ``integrity_label="Unknown"``
+    —— 明确表示**查不到**，界面不能把它显示成"普通权限"。
+    """
+    target = int(pid)
+    if not 0 < target <= 0xFFFFFFFF:
+        raise ValueError(f"PID 必须是正整数：{pid!r}")
+    return {
+        "ok": True,
+        "main": current_status(target).to_dict(),
+        "worker": current_status().to_dict(),
+    }
+
+
+def _shell_execute_runas(arg_list: list[str]) -> int:
+    """用 ShellExecuteW(..., "runas") 提交一次提权请求；返回值 >32 表示已接受。
+
+    判据通过替换本函数验收
+    "同意 / 取消"两条路径（见 `tests/selftest_elevation.py`），
+    绝不真的弹 UAC。
+
+    `ShellExecuteW` 返回 `HINSTANCE`（指针宽度），默认 `c_int` 会截断，
+    所以这里显式声明 `restype` / `argtypes`。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    bat = PROJECT_ROOT / "run.bat"
+    params = subprocess.list2cmdline(arg_list)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ShellExecuteW.argtypes = (
+        wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int)
+    shell32.ShellExecuteW.restype = wintypes.HANDLE
+    cmd = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+    rc = shell32.ShellExecuteW(
+        None, "runas", str(cmd),
+        f'/d /s /c ""{bat}" {params}"', str(PROJECT_ROOT), 1)
+    return int(rc) if rc is not None else 0
+
+
+def _start_elevated_electron(arg_list: list[str]) -> tuple[int, bool]:
+    """保留一个仅供本次交接使用的 Windows 事件，等待启动器检查完成。"""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL,
+                                   wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    ticket = uuid.uuid4().hex
+    event = kernel.CreateEventW(None, True, False, "Local\\SphereMotionRestart-" + ticket)
+    if not event:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        rc = _shell_execute_runas([*arg_list, "--handoff-ticket", ticket])
+        return rc, rc > 32 and kernel.WaitForSingleObject(event, 12000) == 0
+    finally:
+        kernel.CloseHandle(event)
 
 
 def relaunch_as_admin(mode: str = "gui", *,
@@ -223,14 +344,8 @@ def relaunch_as_admin(mode: str = "gui", *,
         return False, f"找不到启动脚本：{bat}"
 
     try:
-        import ctypes
-
-        # ShellExecuteW 的 lpParameters 是**一整串**参数，不带 exe 路径。
-        params = subprocess.list2cmdline(arg_list)
         # 返回值 > 32 才算成功（0..32 都是错误码，SE_ERR_*）。
-        rc = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", "cmd.exe", f"/c \"{bat}\" {params}",
-            str(PROJECT_ROOT), 1)
+        rc = _shell_execute_runas(arg_list)
         if rc > 32:
             return True, f"已用管理员权限重新启动（ShellExecuteW={rc}）"
         return False, (f"提权被取消或失败（ShellExecuteW={rc}）："
@@ -239,9 +354,100 @@ def relaunch_as_admin(mode: str = "gui", *,
         return False, f"提权启动失败：{type(exc).__name__}: {exc}"
 
 
+def relaunch_electron(pid: int, *, dry_run: bool = False) -> tuple[bool, str]:
+    """请求用管理员权限重启 Electron，并等待旧主进程退出。
+
+    固定走 ``run.bat electron electron-elevated --wait-electron-parent <PID>``：
+
+    * ``electron-elevated`` 只是**请求标记**，`run.bat` 会重新验证
+      真实 High/System 令牌，不能凭它跳过检查；
+    * ``--wait-electron-parent`` 让提权副本**先等旧 PID 退出**再开窗口，
+      避开单实例锁竞态（旧窗口还没退，新窗口已经起来）。
+
+    ``dry_run=True`` 只返回命令字符串，不弹 UAC、不启动进程 —— 判据靠它。
+    旧窗口等到启动器完成令牌与文件检查的信号后再退出。Windows
+    拒绝请求或启动器未回执时，调用方保留窗口。
+    """
+    try:
+        target = int(pid)
+    except (TypeError, ValueError):
+        return False, f"无效的 Electron 主进程 PID：{pid!r}"
+    if not 0 < target <= 0xFFFFFFFF:
+        return False, f"无效的 Electron 主进程 PID：{pid!r}"
+
+    bat = PROJECT_ROOT / "run.bat"
+    arg_list = ["electron", "electron-elevated",
+                "--wait-electron-parent", str(target)]
+    shown = "cmd /c " + " ".join([f'"{bat}"', *arg_list, "--handoff-ticket", "<ticket>"])
+
+    if dry_run:
+        return True, shown
+    if sys.platform != "win32":
+        return False, "本平台不支持提权重启（只有 Windows 有 UAC）"
+    if not bat.is_file():
+        return False, f"找不到启动脚本：{bat}"
+    try:
+        rc, ready = _start_elevated_electron(arg_list)
+        if ready:
+            return True, "管理员启动器已通过启动前检查"
+        if rc > 32:
+            return False, "管理员启动器未确认就绪，当前窗口已保留"
+        return False, (f"提权请求被取消或失败（ShellExecuteW={rc}）："
+                       "UAC 被点了「否」，或系统策略不允许提权")
+    except Exception as exc:                               # noqa: BLE001
+        return False, f"提权启动失败：{type(exc).__name__}: {exc}"
+
+
+def _pid_arg(args: list[str], flag: str) -> tuple[int | None, str | None]:
+    """从命令行取一个正整数 PID；非法返回 ``(None, 原因)``。"""
+    try:
+        i = args.index(flag)
+    except ValueError:
+        return None, f"缺少 {flag}"
+    if i + 1 >= len(args):
+        return None, f"{flag} 缺少 PID"
+    raw = args[i + 1]
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= 10
+            and 0 < int(raw) <= 0xFFFFFFFF):
+        return None, f"{flag} 需要正整数 PID，拿到的是 {raw!r}"
+    return int(raw), None
+
+
 def _main(argv: list[str] | None = None) -> int:
-    """``python apps/privilege.py [--json]`` —— 打印当前权限状态。"""
+    """``python apps/privilege.py`` 的三种查询（都不弹 UAC，除显式重启）。
+
+    ``--json`` / 不带参数：当前进程的权限快照（保持旧输出兼容）；
+    ``--electron-status PID``：Electron 主进程 + 本 worker 两份快照；
+    ``--restart-electron PID [--dry-run]``：提交管理员重启请求。
+    """
     args = sys.argv[1:] if argv is None else argv
+
+    if "--electron-status" in args:
+        pid, err = _pid_arg(args, "--electron-status")
+        if err:
+            print(json.dumps({"ok": False, "error": err},
+                             ensure_ascii=False))
+            return 2
+        print(json.dumps(electron_status(pid), ensure_ascii=False))
+        return 0
+
+    if "--restart-electron" in args:
+        pid, err = _pid_arg(args, "--restart-electron")
+        if err:
+            print(json.dumps({"ok": False, "error": err},
+                             ensure_ascii=False))
+            return 2
+        dry = "--dry-run" in args
+        ok, detail = relaunch_electron(pid, dry_run=dry)
+        payload: dict = {"ok": ok}
+        if not ok:
+            payload["error"] = detail
+        elif dry:
+            payload["dry_run"] = True
+            payload["command"] = detail
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0 if ok else 1
+
     status = current_status()
     if "--json" in args:
         print(json.dumps(status.to_dict(), ensure_ascii=False, indent=2))

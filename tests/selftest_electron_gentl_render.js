@@ -71,7 +71,7 @@ global.clearInterval = () => {};
 let probe = null;
 try {
   // 普通脚本：用 new Function 给它隔离作用域，只导出要验的符号。
-  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t, findCameraForPreview };')();
+  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t, findCameraForPreview, previewError, applyPreviewEvent };')();
   probe = globalThis.__probe;
 } catch (err) {
   console.log(`  [不达标] 加载 electron/src/app.js 失败：` +
@@ -248,6 +248,18 @@ for (const n of [3, packet.length - 2]) {
   ck(`截断在 ${n} 字节时 EOF 报错`, rejects(() => decoder.finish(), /Truncated/));
 }
 const previewMain = fs.readFileSync(path.join(ROOT, 'electron/src/main.js'), 'utf8');
+probe.state.preview.errors.cameras = '相机读取失败';
+probe.state.preview.status.cameras = 'error';
+probe.applyPreviewEvent({ type: 'exit', slot: 'cameras', code: 3,
+  tail: ['Media Foundation ActivateObject: HRESULT 0x80070005'] });
+const denied = probe.previewError('cameras');
+ck('相机访问被拒时保留底层错误，并显示相机权限的排查步骤',
+   denied.reason.includes('0x80070005') && denied.next === probe.t('prevAccessDenied'));
+probe.state.preview.errors.cameras = '无法打开相机\n下一步：确认采集索引';
+ck('其他预览错误保留后端给出的原排查步骤',
+   probe.previewError('cameras').next === '确认采集索引');
+delete probe.state.preview.errors.cameras;
+delete probe.state.preview.status.cameras;
 ck('实时预览显式开启二进制模式，抓拍保留原入口',
    previewMain.includes("previewArgv(raw, ['--watch-stdin', '--binary-preview'])") &&
    previewMain.includes("previewArgv(raw, ['--snapshot', target])"));

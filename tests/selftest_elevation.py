@@ -92,6 +92,41 @@ ck("electron 在关口之前就分流（不会被二次提权）",
 ck("两个幂等标记不同名（各认各的）",
    "electron-elevated" in src and "--elevated" in src)
 
+print("\n----- 2b. Electron 管理员重启续跑：真实令牌 + 有界等待 -----")
+_el_start = src.find("\n:do_electron\n")
+_el_end = src.find("\n:direct\n")
+_el_src = src[_el_start:_el_end] if 0 <= _el_start < _el_end else ""
+_el_code = "\n".join(ln for ln in _el_src.splitlines()
+                     if not ln.lstrip().lower().startswith("rem"))
+ck("找到 :do_electron 分支", bool(_el_src))
+ck("解析 --wait-electron-parent（canonical 续跑参数）",
+   '"%~3"=="--wait-electron-parent"' in _el_code
+   and '"%~5"=="--handoff-ticket"' in _el_code)
+ck("续跑 PID 只接受正整数并通过环境变量传递",
+   "$env:SM_WAIT_PID -notmatch" in _el_code
+   and "[int]::TryParse" in _el_code)
+ck("旧实例未按时退出会终止管理员续跑",
+   "Wait-Process -InputObject $old -Timeout 20 -ErrorAction Stop" in _el_code
+   and "call :wait_electron_parent\n    if errorlevel 1" in _el_code)
+ck("提权副本通过启动文件检查后才通知旧实例",
+   _el_code.find('if not exist "src\\main.js" exit /b 3')
+   < _el_code.find("call :wait_electron_parent")
+   and 0 <= _el_code.find("$signal.Set()") < _el_code.find("Wait-Process -InputObject"))
+ck("续跑前重新验证真实 High/System 令牌（不凭 electron-elevated 标记）",
+   "S-1-16-12288" in _el_code and "S-1-16-16384" in _el_code
+   and 'if /i "%~2"=="electron-elevated" set "SM_NO_ELEVATE=1"' not in _el_code)
+_token_i = _el_code.find("S-1-16-12288")
+_wait_i = _el_code.find("call :wait_electron_parent")
+ck("令牌检查发生在等待旧 PID 之前",
+   0 <= _token_i < _wait_i, f"token={_token_i} wait={_wait_i}")
+ck("打开 Electron 前有有界等待（Wait-Process -Timeout 20）",
+   "Wait-Process" in _el_code and "-Timeout 20" in _el_code)
+ck("缺权限 / UAC 取消返回 3",
+   _el_code.count("exit /b 3") >= 2,
+   f"count={_el_code.count('exit /b 3')}")
+ck("electron-skip-uac 仍是显式逃生门",
+   '"%~1"=="electron-skip-uac"' in _el_code)
+
 # ----------------------------------------------------------------------
 print("\n----- 3. 决策：`elevation-plan` 逐模式核对（不提权）-----")
 plan_i = src.find("goto :do_elevation_plan")
@@ -418,6 +453,89 @@ _cli_data = _json.loads(_cli.stdout) if _cli.returncode == 0 and _cli.stdout.str
 ck("apps/privilege.py --json 退出 0 且输出与 current_status() 一致",
    _cli.returncode == 0 and _cli_data == _st.to_dict(),
    f"rc={_cli.returncode} data={_cli_data}")
+
+
+def _priv_cli(*args: str) -> tuple[int, dict]:
+    _p = _sp.run([sys.executable, "-B", str(ROOT / "apps" / "privilege.py"),
+                  *args],
+                 cwd=str(ROOT), capture_output=True, text=True,
+                 encoding="utf-8", errors="replace", timeout=30,
+                 stdin=_sp.DEVNULL)
+    try:
+        _payload = _json.loads((_p.stdout or "").strip() or "{}")
+    except _json.JSONDecodeError:
+        _payload = {}
+    return _p.returncode, _payload
+
+
+print("\n----- 6a. --electron-status：真实 PID / 未知 / 非法 -----")
+# main 用**真实存在的进程**（本判据自己）；worker 是 CLI 子进程它自己。
+_rc, _es = _priv_cli("--electron-status", str(_os.getpid()))
+_main = _es.get("main") if isinstance(_es, dict) else None
+_worker = _es.get("worker") if isinstance(_es, dict) else None
+ck("--electron-status <真实 PID> 退出 0 且 ok=true",
+   _rc == 0 and isinstance(_es, dict) and _es.get("ok") is True,
+   f"rc={_rc} {str(_es)[:100]}")
+ck("main 是真实主进程令牌（与 whoami/current_status 一致，不冒充普通权限）",
+   _main == _st.to_dict() and bool(_main and _main.get("known")),
+   f"main={_main} st={_st.to_dict()}")
+ck("worker 是诊断进程自己的令牌（与 current_status() 一致）",
+   _worker == _st.to_dict(), f"worker={_worker}")
+
+_rc, _unk = _priv_cli("--electron-status", "99999999")
+_um = _unk.get("main") if isinstance(_unk, dict) else None
+ck("不存在的 PID → ok=true，但 main 明确 Unknown（RID<0，known=false）",
+   _rc == 0 and _unk.get("ok") is True
+   and bool(_um) and _um.get("known") is False
+   and _um.get("integrity_rid") == -1
+   and _um.get("integrity_label") == "Unknown",
+   f"rc={_rc} main={_um}")
+
+for _bad_pid in ("0", "abc", "-1", "4294967296"):
+    _rc, _bad = _priv_cli("--electron-status", _bad_pid)
+    ck(f"--electron-status {_bad_pid!r} 被拒绝（ok=false，退出非 0）",
+       _rc != 0 and isinstance(_bad, dict) and _bad.get("ok") is False,
+       f"rc={_rc} {_bad}")
+
+print("\n----- 6b. --restart-electron：dry / 模拟 UAC 同意与取消（不弹 UAC）-----")
+_ok, _shown = _priv.relaunch_electron(_os.getpid(), dry_run=True)
+ck("dry_run 用固定 run.bat + canonical 参数，且不弹 UAC",
+   _ok and "run.bat" in _shown
+   and "electron electron-elevated --wait-electron-parent" in _shown
+   and str(_os.getpid()) in _shown, _shown)
+
+_orig_start = _priv._start_elevated_electron
+_seen: list[list[str]] = []
+try:
+    def _fake_accept(arg_list):
+        _seen.append(list(arg_list))
+        return 42, True
+
+    _priv._start_elevated_electron = _fake_accept
+    _ok_acc, _msg_acc = _priv.relaunch_electron(4321)
+    ck("模拟 UAC 同意：ok=true，参数是 canonical 续跑形式",
+       _ok_acc and _seen and _seen[-1] == ["electron", "electron-elevated",
+                                           "--wait-electron-parent", "4321"],
+       f"{_seen[-1] if _seen else None} {_msg_acc}")
+
+    _priv._start_elevated_electron = lambda _arg_list: (5, False)
+    _ok_deny, _msg_deny = _priv.relaunch_electron(4321)
+    ck("模拟 UAC 取消：ok=false 且说明是取消/权限问题（不抛异常）",
+       not _ok_deny and ("取消" in _msg_deny or "失败" in _msg_deny),
+       _msg_deny)
+    _priv._start_elevated_electron = lambda _arg_list: (42, False)
+    _ok_wait, _msg_wait = _priv.relaunch_electron(4321)
+    ck("Windows 接受但启动器未回执：保留当前窗口",
+       not _ok_wait and "保留" in _msg_wait, _msg_wait)
+finally:
+    _priv._start_elevated_electron = _orig_start
+
+_rc, _rd = _priv_cli("--restart-electron", "4321", "--dry-run")
+ck("--restart-electron --dry-run 输出 ok=true + canonical 命令（不弹 UAC）",
+   _rc == 0 and isinstance(_rd, dict) and _rd.get("ok") is True
+   and "electron electron-elevated --wait-electron-parent 4321"
+   in str(_rd.get("command", "")),
+   f"rc={_rc} {_rd}")
 
 ck("App 与 HubWindow 均提供 restart_as_admin 入口",
    callable(getattr(_gui_app.App, "restart_as_admin", None))

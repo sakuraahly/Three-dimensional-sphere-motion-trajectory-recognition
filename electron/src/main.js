@@ -4,7 +4,7 @@
 // 查询是按需短命令（不常驻、不开端口）；不碰相机、不写回配置。
 
 const { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } = require('electron');
-const { spawn, spawnSync } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DaemonClient } = require('./daemon_client');
@@ -726,29 +726,61 @@ ipcMain.handle('dialog:openFile', async (_event, rawOpts) => {
   }
 });
 
-// 提权重启：走 run.bat 的统一入口（与 launcher.exe / Tk 门厅同一条路），
-// 不自己拼 pythonw 命令 —— 否则又变成"权限取决于入口"。run.bat 的 electron
-// 分支自带完整性检查与防循环标记，这里只负责把进程拉起来再退自己。
-// 注意：这会弹 UAC，**只由用户点顶栏的「管理员重启」触发**，自动化不会调它。
-ipcMain.handle('shell:relaunchAsAdmin', async () => {
-  if (process.platform !== 'win32') {
-    return { ok: false, error: 'unsupported platform' };
+function callPrivilegeTool(flag, timeout) {
+  const exe = registeredPython();
+  if (!exe) {
+    return Promise.resolve({ ok: false, error: 'Python not registered (config/python_env.txt)' });
   }
-  try {
-    const bat = path.join(ROOT, 'run.bat');
-    const child = spawn('cmd.exe', ['/c', bat, 'electron'], {
+  const script = path.join(ROOT, 'apps', 'privilege.py');
+  return new Promise((resolve) => {
+    execFile(exe, ['-B', script, flag, String(process.pid)], {
       cwd: ROOT,
-      detached: true,                  // 父进程退出后新窗口继续活着
-      stdio: 'ignore',
       windowsHide: true,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024,
+      timeout,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    }, (error, stdout) => {
+      let payload;
+      try {
+        payload = JSON.parse(stdout);
+      } catch {
+        resolve({
+          ok: false,
+          error: error?.killed ? 'Windows permission request timed out' : 'Permission helper did not return a result',
+        });
+        return;
+      }
+      if (error || payload?.ok !== true) {
+        resolve({ ok: false, error: payload?.error || 'Windows permission request failed' });
+        return;
+      }
+      resolve(payload);
     });
-    child.unref();
-    // 给新进程一点时间完成 UAC 判定再退自己：立即 quit 会让提权副本
-    // 与旧实例抢单实例锁。
-    setTimeout(() => app.quit(), 250);
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: String(err) };
+  });
+}
+
+ipcMain.handle('shell:getPrivilegeInfo', () => callPrivilegeTool('--electron-status', 5000));
+
+let restartPending = false;
+ipcMain.handle('shell:relaunchAsAdmin', async (event) => {
+  if (process.platform !== 'win32') return { ok: false, error: 'Unsupported platform' };
+  if (event.sender !== mainWindow?.webContents) return { ok: false, error: 'Invalid window' };
+  if (restartPending) return { ok: false, error: 'An administrator restart is already pending' };
+
+  restartPending = true;
+  let accepted = false;
+  try {
+    const result = await callPrivilegeTool('--restart-electron', 120000);
+    accepted = result.ok;
+    if (accepted) {
+      // The elevated launcher confirmed preflight and is waiting for our single-instance lock.
+      setTimeout(() => { restartPending = false; }, 22000).unref();
+      setImmediate(() => app.quit());
+    }
+    return result;
+  } finally {
+    if (!accepted) restartPending = false;
   }
 });
 

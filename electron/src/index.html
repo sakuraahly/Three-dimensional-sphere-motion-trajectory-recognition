@@ -76,27 +76,27 @@
       <div class="side-scroll" id="nav-tree">
         <div class="tree-group">
           <div class="group-label" data-i18n="groupWorkspace">工作空间</div>
-          <button class="nav-item active" data-nav="overview"><svg><use href="#i-grid"/></svg><span data-i18n="navOverview">总览</span><em>01</em></button>
-          <button class="nav-item" data-nav="cameras"><svg><use href="#i-camera"/></svg><span data-i18n="navCameras">相机</span><em>02</em></button>
-          <button class="nav-item" data-nav="realtime"><svg><use href="#i-activity"/></svg><span data-i18n="navRealtime">实时检测</span><em>03</em></button>
+          <button class="nav-item active" data-nav="overview"><svg><use href="#i-grid"/></svg><span data-i18n="navOverview">总览</span></button>
+          <button class="nav-item" data-nav="cameras"><svg><use href="#i-camera"/></svg><span data-i18n="navCameras">相机</span></button>
+          <button class="nav-item" data-nav="realtime"><svg><use href="#i-activity"/></svg><span data-i18n="navRealtime">实时预览</span></button>
         </div>
         <div class="tree-group">
           <div class="group-label" data-i18n="groupPipeline">采集与重建</div>
-          <button class="nav-item" data-nav="capture"><svg><use href="#i-record"/></svg><span data-i18n="navCapture">录制会话</span><em>04</em></button>
-          <button class="nav-item" data-nav="calibration"><svg><use href="#i-target"/></svg><span data-i18n="navCalibration">双目标定</span><em>05</em></button>
-          <button class="nav-item" data-nav="mono"><svg><use href="#i-mono"/></svg><span data-i18n="navMono">单目模式</span><em>06</em></button>
-          <button class="nav-item" data-nav="profiles"><svg><use href="#i-layers"/></svg><span data-i18n="navProfiles">装置档案</span><em>07</em></button>
-          <button class="nav-item" data-nav="viewer3d"><svg><use href="#i-cube"/></svg><span data-i18n="navViewer3d">3D 轨迹</span><em>08</em></button>
+          <button class="nav-item" data-nav="capture"><svg><use href="#i-record"/></svg><span data-i18n="navCapture">录制会话</span></button>
+          <button class="nav-item" data-nav="calibration"><svg><use href="#i-target"/></svg><span data-i18n="navCalibration">双目标定</span></button>
+          <button class="nav-item" data-nav="mono"><svg><use href="#i-mono"/></svg><span data-i18n="navMono">单目模式</span></button>
+          <button class="nav-item" data-nav="profiles"><svg><use href="#i-layers"/></svg><span data-i18n="navProfiles">装置档案</span></button>
+          <button class="nav-item" data-nav="viewer3d"><svg><use href="#i-cube"/></svg><span data-i18n="navViewer3d">3D 轨迹</span></button>
         </div>
         <div class="tree-group">
           <div class="group-label" data-i18n="groupSystem">系统</div>
-          <button class="nav-item" data-nav="data"><svg><use href="#i-database"/></svg><span data-i18n="navData">数据管理</span><em>09</em></button>
-          <button class="nav-item" data-nav="console"><svg><use href="#i-terminal"/></svg><span data-i18n="navConsole">任务台</span><em>10</em></button>
-          <button class="nav-item" data-nav="settings"><svg><use href="#i-sliders"/></svg><span data-i18n="navSettings">设置</span><em>11</em></button>
+          <button class="nav-item" data-nav="data"><svg><use href="#i-database"/></svg><span data-i18n="navData">数据管理</span></button>
+          <button class="nav-item" data-nav="console"><svg><use href="#i-terminal"/></svg><span data-i18n="navConsole">任务台</span></button>
+          <button class="nav-item" data-nav="settings"><svg><use href="#i-sliders"/></svg><span data-i18n="navSettings">设置</span></button>
         </div>
       </div>
       <div class="side-foot">
-        <div class="env-pill"><span class="pulse"></span><span data-i18n="liveData">REAL DATA · ACTION BRIDGE</span></div>
+        <div class="env-pill"><span class="pulse"></span><span data-i18n="sideFoot">本地查询 · 按需执行</span></div>
       </div>
     </aside>
 
@@ -118,7 +118,7 @@
             <button data-lang="zh-CN">中</button>
             <button data-lang="en-US" class="active">EN</button>
           </div>
-          <button class="mode-chip" id="priv-chip" hidden><span class="mode-dot"></span><span id="priv-label">ADMIN</span></button>
+          <button class="mode-chip unknown" id="priv-chip"><span class="mode-dot"></span><span id="priv-label">权限未知</span></button>
           <button class="mode-chip" id="mode-chip" data-i18n-title="switchMode">
             <span class="mode-dot"></span><span id="mode-label">USER</span>
           </button>
@@ -136,37 +136,37 @@
         <section class="page active" data-page="overview">
           <div class="page-head">
             <div>
-              <div class="eyebrow"><span data-i18n="eyebrowOverview">SYSTEM OVERVIEW</span><span class="live-badge">LIVE</span></div>
               <h1 data-i18n="overviewTitle">工作台总览</h1>
-              <p data-i18n="overviewSubtitle">从采集到三维轨迹重建，一切就绪。</p>
+              <p data-i18n="overviewSubtitle">查看运行条件、进入采集与重建流程。</p>
             </div>
             <div class="page-actions">
               <button class="btn" id="refresh-overview"><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button>
-              <button class="btn primary" id="overview-capture"><svg><use href="#i-record"/></svg><span data-i18n="quickCaptureTitle">双目录制</span></button>
+              <button class="btn primary" data-goto="cameras"><svg><use href="#i-camera"/></svg><span data-i18n="verifyCameras">验证相机</span></button>
             </div>
           </div>
 
+          <section class="panel readiness-panel" aria-labelledby="readiness-heading">
+            <div class="panel-head">
+              <div><h2 id="readiness-heading" data-i18n="systemHealth">运行条件</h2><p data-i18n="systemHealthSub">权限、相机绑定与标定文件分别检查</p></div>
+            </div>
+            <div class="readiness-grid" aria-live="polite">
+              <div><span data-i18n="privHost">Electron 主进程</span><strong id="readiness-host">—</strong></div>
+              <div><span data-i18n="privWorker">Python 诊断进程</span><strong id="readiness-python">—</strong></div>
+              <div><span data-i18n="healthCapture">相机绑定</span><strong id="readiness-camera">—</strong></div>
+              <div><span data-i18n="readinessCalib">双目标定文件</span><strong id="readiness-calib">—</strong></div>
+            </div>
+            <p class="readiness-hint" data-i18n="readinessHint">相机权限和出帧需要在相机页验证。绑定与标定文件状态只反映已读取的配置。</p>
+          </section>
+
           <div class="stats">
             <article class="stat-card">
-              <div class="stat-top"><span class="stat-icon blue"><svg><use href="#i-camera"/></svg></span><span class="stat-trend" id="camera-trend">—</span></div>
-              <div class="stat-label" data-i18n="statCameraLink">相机链路</div>
-              <div class="stat-value" id="camera-value">—</div>
-              <div class="stat-foot" id="camera-foot">—</div>
-            </article>
-            <article class="stat-card">
-              <div class="stat-top"><span class="stat-icon cyan"><svg><use href="#i-activity"/></svg></span><span class="stat-trend" data-i18n="statRecent">RECENT</span></div>
+              <div class="stat-top"><span class="stat-icon cyan"><svg><use href="#i-activity"/></svg></span></div>
               <div class="stat-label" data-i18n="statSession">会话总数</div>
               <div class="stat-value" id="sessions-value">—</div>
               <div class="stat-foot" id="sessions-foot">—</div>
             </article>
             <article class="stat-card">
-              <div class="stat-top"><span class="stat-icon green"><svg><use href="#i-shield"/></svg></span><span class="stat-trend" id="calib-trend">—</span></div>
-              <div class="stat-label" data-i18n="statCalib">标定状态</div>
-              <div class="stat-value mono small-value" id="calib-value">—</div>
-              <div class="stat-foot" id="calib-foot">—</div>
-            </article>
-            <article class="stat-card">
-              <div class="stat-top"><span class="stat-icon purple"><svg><use href="#i-terminal"/></svg></span><span class="stat-trend" data-i18n="statReady">READY</span></div>
+              <div class="stat-top"><span class="stat-icon purple"><svg><use href="#i-terminal"/></svg></span></div>
               <div class="stat-label" data-i18n="runtime">运行环境</div>
               <div class="stat-value mono small-value" id="python-value">—</div>
               <div class="stat-foot" id="python-foot">—</div>
@@ -175,7 +175,7 @@
 
           <div class="overview-grid">
             <section class="panel">
-              <div class="panel-head"><div><h2 data-i18n="quickStart">快速开始</h2><p data-i18n="quickStartSub">常用流程一键直达</p></div><span class="panel-tag">4</span></div>
+              <div class="panel-head"><div><h2 data-i18n="quickStart">快速开始</h2><p data-i18n="quickStartSub">常用流程一键直达</p></div></div>
               <div class="quick-grid">
                 <button class="quick-card" data-goto="cameras"><span class="quick-icon blue"><svg><use href="#i-camera"/></svg></span><strong data-i18n="quickCameraTitle">连接相机</strong><span data-i18n="quickCameraDesc">认出左右两路，绑定到角色</span><svg class="quick-arrow"><use href="#i-arrow-right"/></svg></button>
                 <button class="quick-card" data-goto="capture"><span class="quick-icon cyan"><svg><use href="#i-record"/></svg></span><strong data-i18n="quickCaptureTitle">双目录制</strong><span data-i18n="quickCaptureDesc">左右同步，写好会话档案</span><svg class="quick-arrow"><use href="#i-arrow-right"/></svg></button>
@@ -185,18 +185,7 @@
             </section>
 
             <section class="panel">
-              <div class="panel-head"><div><h2 data-i18n="systemHealth">系统健康</h2><p data-i18n="systemHealthSub">来自本机的真实状态</p></div><svg class="head-icon"><use href="#i-activity"/></svg></div>
-              <div class="health-list">
-                <div class="health-row"><span data-i18n="healthCapture">采集链路</span><div class="bar"><i id="bar-camera" style="width:0%"></i></div><b id="health-camera">—</b></div>
-                <div class="health-row"><span data-i18n="healthStereo">双目配对</span><div class="bar"><i id="bar-calib" style="width:0%"></i></div><b id="health-calib">—</b></div>
-                <div class="health-row"><span data-i18n="healthStorage">会话数据</span><div class="bar"><i id="bar-sessions" style="width:0%"></i></div><b id="health-sessions">—</b></div>
-                <div class="health-row"><span data-i18n="healthDetect">检测延迟</span><div class="bar warn"><i style="width:0%"></i></div><b>—</b></div>
-              </div>
-              <div class="health-note"><svg><use href="#i-warn"/></svg><span data-i18n="readOnlyNote">相机 / 标定 / 录制 / 三维都是真实任务，会占用相机与磁盘。</span></div>
-            </section>
-
-            <section class="panel">
-              <div class="panel-head"><div><h2 data-i18n="taskQueue">任务队列</h2><p data-i18n="taskQueueSub">来自 logs/tasks 的真实记录</p></div><span class="panel-tag" id="task-count">0</span></div>
+              <div class="panel-head"><div><h2 data-i18n="taskQueue">任务队列</h2><p data-i18n="taskQueueSub">来自 logs/tasks 的真实记录</p></div><span class="panel-tag" id="task-count">—</span></div>
               <div class="task-table" id="task-rows">
                 <div class="task-row head"><span data-i18n="taskName">任务</span><span data-i18n="taskState">状态</span><span data-i18n="taskProgress">用时</span><span data-i18n="taskTime">来源</span></div>
               </div>
@@ -221,59 +210,59 @@
         </section>
 
         <section class="page" data-page="cameras">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowWorkspace">WORKSPACE</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navCameras">相机</h1><p data-i18n="pageCamerasSub">枚举设备、确认左右、写入角色绑定</p></div><div class="page-actions"><button class="btn" id="refresh-cameras"><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowWorkspace">WORKSPACE</span></div><h1 data-i18n="navCameras">相机</h1><p data-i18n="pageCamerasSub">枚举设备、确认左右、写入角色绑定</p></div><div class="page-actions"><button class="btn" id="refresh-cameras"><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button></div></div>
           <div class="stage" data-stage="cameras"></div>
         </section>
 
         <section class="page" data-page="realtime">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navRealtime">实时检测</h1><p data-i18n="pageRealtimeSub">单目检测与双目定位的实时视图</p></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span></div><h1 data-i18n="navRealtime">实时预览</h1><p data-i18n="pageRealtimeSub">查看各个相机角色的实时画面</p></div></div>
           <div class="stage" data-stage="realtime"></div>
         </section>
 
         <section class="page" data-page="capture">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navCapture">录制会话</h1><p data-i18n="pageCaptureSub">左右同步录制与会话目录</p></div><div class="page-actions"><button class="btn" data-refresh><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span></div><h1 data-i18n="navCapture">录制会话</h1><p data-i18n="pageCaptureSub">左右同步录制与会话目录</p></div><div class="page-actions"><button class="btn" data-refresh><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button></div></div>
           <div class="stage" data-stage="capture"></div>
         </section>
 
         <section class="page" data-page="calibration">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navCalibration">双目标定</h1><p data-i18n="pageCalibSub">按装置档案管理与复检标定</p></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span></div><h1 data-i18n="navCalibration">双目标定</h1><p data-i18n="pageCalibSub">按装置档案管理与复检标定</p></div></div>
           <div class="stage" data-stage="calibration"></div>
         </section>
 
         <section class="page" data-page="mono">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">DAEMON</span></div><h1 data-i18n="navMono">单目模式</h1><p data-i18n="pageMonoSub">单目测距误差预算计算器与单目内参标定</p></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span></div><h1 data-i18n="navMono">单目模式</h1><p data-i18n="pageMonoSub">单目测距误差预算计算器与单目内参标定</p></div></div>
           <div class="stage" data-stage="mono"></div>
         </section>
 
         <section class="page" data-page="profiles">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">DAEMON</span></div><h1 data-i18n="navProfiles">装置档案</h1><p data-i18n="pageProfilesSub">管理多套双目装置的采集档、标定路径、相机绑定与单目内参</p></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span></div><h1 data-i18n="navProfiles">装置档案</h1><p data-i18n="pageProfilesSub">管理多套双目装置的采集档、标定路径、相机绑定与单目内参</p></div></div>
           <div class="stage" data-stage="profiles"></div>
         </section>
 
         <section class="page" data-page="viewer3d">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navViewer3d">3D 轨迹</h1><p data-i18n="page3dSub">读取真实 traj3d.json，或从会话重建</p></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span></div><h1 data-i18n="navViewer3d">3D 轨迹</h1><p data-i18n="page3dSub">读取真实 traj3d.json，或从会话重建</p></div></div>
           <div class="stage" data-stage="viewer3d"></div>
         </section>
 
         <section class="page" data-page="data">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navData">数据管理</h1><p data-i18n="pageDataSub">会话分组与导出</p></div><div class="page-actions"><button class="btn" data-refresh><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span></div><h1 data-i18n="navData">数据管理</h1><p data-i18n="pageDataSub">会话分组与导出</p></div><div class="page-actions"><button class="btn" data-refresh><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button></div></div>
           <div class="stage" data-stage="data"></div>
         </section>
 
         <section class="page" data-page="console">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span><span class="live-badge">DAEMON</span></div><h1 data-i18n="navConsole">任务台</h1><p data-i18n="pageConsoleSub">查看运行中与历史任务，跟踪实时日志尾部或中止任务</p></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span></div><h1 data-i18n="navConsole">任务台</h1><p data-i18n="pageConsoleSub">查看运行中与历史任务，跟踪实时日志尾部或中止任务</p></div></div>
           <div class="stage" data-stage="console"></div>
         </section>
 
         <section class="page" data-page="settings">
-          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navSettings">设置</h1><p data-i18n="pageSettingsSub">语言、模式与界面偏好</p></div></div>
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span></div><h1 data-i18n="navSettings">设置</h1><p data-i18n="pageSettingsSub">语言、模式与界面偏好</p></div></div>
           <div class="stage" data-stage="settings"></div>
         </section>
       </main>
 
       <footer class="statusbar">
         <span class="status-left"><span class="status-dot" id="conn-dot"></span><span id="conn-text">连接中…</span><span class="daemon-pill mono" id="daemon-pill" hidden></span><span class="rust-pill mono" id="rust-pill" hidden></span><span class="status-sep">·</span><span id="status-style">Electron 工作台</span></span>
-        <span class="status-center" id="status-center">BRIDGE · READY</span>
+        <span class="status-center" id="status-center">宿主 — · Python —</span>
         <span class="status-right mono"><span id="clock">--:--:--</span><span class="status-sep">|</span><span id="version">v0.1.0</span></span>
       </footer>
     </div>

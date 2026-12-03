@@ -181,14 +181,15 @@ PE 资源（`BeginUpdateResource` + `RT_GROUP_ICON`）。现在任务栏 / Alt-T
 `electron_smoke.log`），并记录 `did-fail-load` / `render-process-gone` /
 `child-process-gone` / `ready-to-show` 5 秒超时兜底。
 
-**权限：提权只在 `launcher.exe` 那一层，Electron 曾被绕过（2026-11-26 用户问"是不是管理员"）**：
+**权限：按入口检查实际令牌（2026-12-03 更新）**：
 
 | 入口 | 提权？ | 为什么 |
 | --- | --- | --- |
 | `launcher.exe` | ✅ 强制 | `launcher.manifest` 的 `requireAdministrator`；`icon.rc` 的 `1 24` 把它编进 PE（光有 .manifest 文件不算） |
-| 直接双击 `run.bat` / Tk 主线 | ❌ | 没有提权逻辑；走 `launcher.exe` 时是继承来的令牌 |
-| **`run.bat electron`** | ✅（本轮修） | 自己判完整性级别，未提权就 `Start-Process -Verb RunAs` 重拉自己，带 `electron-elevated` 标记防循环 |
-| **Tk 门厅的「Electron 工作台」** | ✅（本轮修） | 改成走 `run.bat electron`，不再直接 `Popen` exe |
+| 直接双击 `run.bat` / Tk 主线 | 按模式 | 启动关口按模式判断，见 `run.bat elevation-plan` |
+| **`run.bat electron`** | ✅ | 低于 High 时请求 UAC，续跑仍须验证 High/System |
+| **Tk 门厅的「Electron 工作台」** | ✅ | 统一走 `run.bat electron` |
+| **Electron 顶栏「管理员重启」** | 由用户发起 | Windows 接受且启动器检查通过后，旧实例退出并释放单实例锁 |
 
 - `electron.exe` / `SphereMotion.exe` 的清单是 `asInvoker`，**继承调用者的令牌** ——
   所以"从哪个入口进"决定是不是管理员。不要给它们单独加 `requireAdministrator`
@@ -201,6 +202,9 @@ PE 资源（`BeginUpdateResource` + `RT_GROUP_ICON`）。现在任务栏 / Alt-T
   的结论 —— 见 `docs/安装包制作与交接.md` §1。
 - 判据：`tests/selftest_ci_gate.py::_elevation_checks()`（清单内容 + 真的编进 exe +
   run.bat 的提权分支 + 幂等标记 + 逃生门 + 门厅不绕过）。
+- Electron 总览分别读取主进程与 Python 诊断子进程的令牌。摄像头出帧与标定有效性各有实际判据。
+  管理员重启使用一次性 Windows 事件传回启动前检查结果，用户取消或回执超时保留窗口。
+  流程与验收见 `docs/planbooks/2026-12-03_Electron布局与运行条件.md`。
 
 **交付包不含 `docs/`：规范自查返回 2（跳过），不是 1（不通过）**：
 `docs/待办清单.md` 是开发期台账，`make_clean_bundle` 的公开文档白名单不含它。

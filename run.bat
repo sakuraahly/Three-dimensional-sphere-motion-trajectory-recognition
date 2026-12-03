@@ -21,7 +21,7 @@ rem    diag       相机画质 / 链路诊断（"某一路不清晰"先跑这个
 rem    doctor     相机体检（真开一遍：隐私开关/后端/能不能出图；只报告）
 rem    test       跑回归测试
 rem    electron   启动 Electron 实验界面原型（独立前端，不依赖 Python 探测；
-rem               会自动申请管理员权限，相机需要它）
+rem               会自动申请管理员权限）
 rem    electron-skip-uac  同上但不提权（提权被取消 / 只想看界面时用）
 rem
 rem  正文是 UTF-8，所以开头必须 chcp 65001 —— cmd.exe 按当前代码页解析
@@ -582,60 +582,60 @@ rem 退化成普通 Node 进程，或加载宿主 shim 后直接崩溃。
 set "ELECTRON_RUN_AS_NODE="
 set "NODE_OPTIONS="
 
-rem ---------- 提权（2026-11-26）----------
-rem 相机需要管理员权限。launcher.exe 带 requireAdministrator 清单，从它进来的
-rem 进程继承提权令牌；但 **run.bat electron / 门厅按钮都不是从 launcher 进来**，
-rem 它们继承的是调用者的普通令牌 —— 于是"用 Electron 就开不了相机"。
-rem 所以只对 Electron 这一条分支自提权：Tk 主线仍由 launcher 负责，不重复弹 UAC。
-rem
-rem 判据必须是**完整性级别**，不是 net session / fltmc：
-rem 这台机器上普通权限下那两条命令也返回 0（实测），拿它们判断会把
-rem "未提权"认成"已提权"，于是静默不开相机。whoami /groups 里的
-rem S-1-16-12288 = High（管理员），S-1-16-8192 = Medium（普通）。
-rem
-rem 注意：两个标记参数的位置不一样，**必须两个都看**：
-rem   * `electron-elevated` 是 Start-Process 追加的**第二个**参数（%~2）；
-rem   * `electron-skip-uac` 是用户直接敲的**第一个**参数（%~1）——
-rem     入口路由 `if /i "%MODE%"=="electron-skip-uac" goto :do_electron` 把 MODE 设成它，
-rem     所以走到这里时 %~1 就是 `electron-skip-uac`。
-rem
-rem 2026-11-29 修复：此前只判 %~2，于是用户按提示敲 `run.bat electron-skip-uac`
-rem （单参数）时 %~2 为空 → 仍然弹 UAC，**逃生门形同虚设**。
-rem 而旧判据只 grep 字符串是否存在，抓不到这个错。
-rem
-rem 仍要判 %~1=electron-elevated 之外的情况：直接 `run.bat electron-elevated`
-rem 没有意义（那是内部标记），所以只把 skip-uac 认在 %~1。
-set "SM_NO_ELEVATE="
-if /i "%~1"=="electron-skip-uac" set "SM_NO_ELEVATE=1"
-if /i "%~2"=="electron-elevated" set "SM_NO_ELEVATE=1"
-if /i "%~2"=="electron-skip-uac" set "SM_NO_ELEVATE=1"
-if not defined SM_NO_ELEVATE (
-    setlocal EnableDelayedExpansion
-    set "SM_HIGH="
-    for /f "tokens=*" %%L in ('whoami /groups ^| findstr /c:"S-1-16-12288"') do set "SM_HIGH=1"
-    if not defined SM_HIGH (
-        endlocal
-        echo   需要管理员权限才能打开相机，正在申请提权...
-        powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-          "Start-Process -FilePath '%~f0' -ArgumentList 'electron','electron-elevated' -Verb RunAs -WorkingDirectory '%~dp0'"
-        if errorlevel 1 (
-            echo   [失败] 提权被取消，Electron 没有启动。
-            echo          要跳过提权直接试，运行：run.bat electron-skip-uac
-            pause
-            rem 2026-11-29：以前这里 `exit /b 0` —— UAC 取消却报成功，
-            rem 而 Tk 门厅已经先显示了"已启动"。调用方以为起来了，其实什么都没有。
-            exit /b 3
-        )
-        rem 提权请求已发出（新进程会带 electron-elevated 标记重新进来）。
-        exit /b 0
-    )
-    endlocal
+rem 续跑标记只防止重复申请，High/System 令牌仍要通过实际检查。
+set "SM_ELECTRON_CONTINUATION="
+if /i "%~2"=="electron-elevated" set "SM_ELECTRON_CONTINUATION=1"
+if /i "%MODE%"=="electron-elevated" set "SM_ELECTRON_CONTINUATION=1"
+set "SM_WAIT_PID="
+set "SM_HANDOFF_TICKET="
+
+if not "%~3"=="" (
+    if not defined SM_ELECTRON_CONTINUATION exit /b 3
+    if /i not "%~3"=="--wait-electron-parent" exit /b 3
+    if /i not "%~5"=="--handoff-ticket" exit /b 3
+    if "%~4"=="" exit /b 3
+    if "%~6"=="" exit /b 3
+    if not "%~7"=="" exit /b 3
+    set "SM_WAIT_PID=%~4"
+    set "SM_HANDOFF_TICKET=%~6"
+)
+if not "%~2"=="" (
+    if /i not "%~2"=="electron-elevated" if /i not "%~2"=="electron-skip-uac" exit /b 3
+)
+if not defined SM_ELECTRON_CONTINUATION (
+    if /i "%~1"=="electron-skip-uac" goto :electron_launch
+    if /i "%~2"=="electron-skip-uac" goto :electron_launch
 )
 
-cd /d "%~dp0electron"
+set "SM_IS_HIGH="
+for /f "tokens=*" %%L in ('whoami /groups ^| findstr /c:"S-1-16-12288" /c:"S-1-16-16384"') do set "SM_IS_HIGH=1"
+if defined SM_ELECTRON_CONTINUATION (
+    if not defined SM_IS_HIGH (
+        echo   [失败] 管理员重启未拿到 High/System 令牌。
+        exit /b 3
+    )
+    goto :electron_launch
+)
+if defined SM_IS_HIGH goto :electron_launch
+
+echo   正在申请管理员权限启动 Electron...
+set "SM_ELECTRON_BAT=%~f0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "Start-Process -FilePath $env:SM_ELECTRON_BAT -ArgumentList 'electron','electron-elevated' -Verb RunAs -WorkingDirectory (Split-Path -LiteralPath $env:SM_ELECTRON_BAT) -ErrorAction Stop"
+if errorlevel 1 (
+    echo   [失败] 管理员启动被取消或失败。
+    echo          普通权限入口：run.bat electron-skip-uac
+    exit /b 3
+)
+exit /b 0
+
+:electron_launch
+
+cd /d "%~dp0electron" || exit /b 3
 set "DIST=node_modules\electron\dist"
 
 if not exist "%DIST%\electron.exe" (
+    if defined SM_HANDOFF_TICKET exit /b 3
     echo   首次运行：安装 Electron 依赖（约 200 MB），只装一次。
     where npm >nul 2>nul
     if errorlevel 1 (
@@ -673,11 +673,30 @@ if not exist "%DIST%\SphereMotion.exe" (
     echo   [提示] 没能创建 SphereMotion.exe（进程名会显示 electron），仍用 electron.exe 启动。
 )
 
+if defined SM_HANDOFF_TICKET (
+    if not exist "%EL_EXE%" exit /b 3
+    if not exist "package.json" exit /b 3
+    if not exist "src\main.js" exit /b 3
+    if not exist "src\preload.js" exit /b 3
+    if not exist "src\index.html" exit /b 3
+    call :wait_electron_parent
+    if errorlevel 1 (
+        echo   [失败] 无法完成 Electron 管理员重启交接。
+        exit /b 3
+    )
+)
+
 rem 直接起 exe，不再经过 npm：npm 不在 PATH 时旧写法会"什么都不发生"。
 "%EL_EXE%" . --no-sandbox
 set "RC=%ERRORLEVEL%"
 cd /d "%~dp0"
 exit /b %RC%
+
+:wait_electron_parent
+rem 先通知旧实例启动前检查通过，再等它退出并释放单实例锁。
+powershell -NoProfile -Command ^
+  "$ErrorActionPreference = 'Stop'; $oldId = 0; if ($env:SM_WAIT_PID -notmatch '^[1-9][0-9]{0,9}$' -or -not [int]::TryParse($env:SM_WAIT_PID, [ref]$oldId) -or $env:SM_HANDOFF_TICKET -notmatch '^[0-9a-f]{32}$') { exit 3 }; $old = Get-Process -Id $oldId; $signal = [Threading.EventWaitHandle]::OpenExisting(('Local\SphereMotionRestart-' + $env:SM_HANDOFF_TICKET), [Security.AccessControl.EventWaitHandleRights]::Modify); try { if (-not $signal.Set()) { exit 3 } } finally { $signal.Dispose() }; Wait-Process -InputObject $old -Timeout 20 -ErrorAction Stop"
+exit /b %ERRORLEVEL%
 
 :direct
 echo [3/3] %DTITLE%

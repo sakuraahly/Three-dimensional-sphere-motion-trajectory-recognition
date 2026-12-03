@@ -8,31 +8,36 @@ const DICT = {
     sideSubtitle: '三维轨迹识别工作台', filterNav: '筛选导航…',
     groupWorkspace: '工作空间', groupPipeline: '采集与重建', groupSystem: '系统',
     liveData: '真实数据 · 可执行任务', navOverview: '总览', navCameras: '相机',
-    navRealtime: '实时检测', navCapture: '录制会话', navCalibration: '双目标定',
+    navRealtime: '实时预览', navCapture: '录制会话', navCalibration: '双目标定',
     navMono: '单目模式',
     navProfiles: '装置档案', navViewer3d: '3D 轨迹', navData: '数据管理',
     navConsole: '任务台', navSettings: '设置', crumbRoot: '工作台',
     searchGlobal: '搜索功能…', switchMode: '切换用户 / 开发者模式', switchModeNow: '切换模式',
     themeToggle: '切换深浅主题', collapseSidebar: '收起侧边栏', expandSidebar: '展开侧边栏',
     minimize: '最小化', maximize: '最大化 / 还原', close: '关闭', openLauncher: '打开启动器',
-    eyebrowOverview: 'SYSTEM OVERVIEW', eyebrowWorkspace: 'WORKSPACE',
+    eyebrowWorkspace: 'WORKSPACE',
     eyebrowPipeline: 'CAPTURE PIPELINE', eyebrowSystem: 'SYSTEM',
-    overviewTitle: '工作台总览', overviewSubtitle: '从采集到三维轨迹重建，一切就绪。',
-    refresh: '刷新', statReady: 'READY', statRecent: 'RECENT', statCameraLink: '相机链路',
-    statSession: '会话总数', statCalib: '标定状态', statCameraFoot: '左 / 右 · 角色绑定', runtime: '运行环境',
+    overviewTitle: '工作台总览', overviewSubtitle: '查看运行条件、进入采集与重建流程。',
+    refresh: '刷新', verifyCameras: '验证相机', statSession: '会话总数', runtime: '运行环境',
     quickStart: '快速开始', quickStartSub: '常用流程一键直达',
     quickCameraTitle: '连接相机', quickCameraDesc: '认出左右两路，绑定到角色',
     quickCaptureTitle: '双目录制', quickCaptureDesc: '左右同步，写好会话档案',
     quickCalibTitle: '双目标定', quickCalibDesc: '按装置档案分别标定',
     quick3dTitle: '3D 轨迹', quick3dDesc: '重建、平滑并回放轨迹',
-    systemHealth: '系统健康', systemHealthSub: '来自本机的真实状态',
-    healthCapture: '相机绑定', healthStereo: '双目标定', healthStorage: '会话数据',
-    healthDetect: '检测延迟', readOnlyNote: '相机 / 标定 / 录制 / 三维都是真实任务，会占用相机与磁盘。',
+    systemHealth: '运行条件', systemHealthSub: '权限、相机绑定与标定文件分别检查',
+    sideFoot: '本地查询 · 按需执行',
+    privHost: 'Electron 主进程', privWorker: 'Python 诊断进程',
+    privUnknown: '权限未知', privAdmin: '管理员', privStandard: '普通权限', privLow: '低完整性',
+    privRestart: '管理员重启', privRequesting: '等待 Windows 确认',
+    privRestartFailed: '管理员重启失败',
+    readinessCalib: '双目标定文件',
+    readinessHint: '相机权限和出帧需要在相机页验证。绑定与标定文件状态只反映已读取的配置。',
+    healthCapture: '相机绑定', healthStereo: '双目标定',
     taskQueue: '任务队列', taskQueueSub: '来自 logs/tasks 的真实记录',
     taskName: '任务', taskState: '状态', taskProgress: '用时', taskTime: '来源',
     recentSessions: '最近会话', recentSessionsSub: '按时间倒序',
     pageCamerasSub: '枚举设备、确认左右、写入角色绑定',
-    pageRealtimeSub: '实时取帧：确认左右两路都在出画面',
+    pageRealtimeSub: '查看各个相机角色的实时画面',
     pageCaptureSub: '左右同步录制与会话目录', pageCalibSub: '用已拍图像对做真标定',
     pageMonoSub: '单目测距误差预算计算器与单目内参标定',
     pageProfilesSub: '管理多套双目装置的采集档、标定路径、相机绑定与单目内参',
@@ -49,7 +54,7 @@ const DICT = {
     stageTrajectory: '轨迹可视化', stageSelect: '选择会话', stageGroups: '分组统计',
     stageDetails: '会话详情', stageRuntime: '运行环境', stagePrefs: '界面偏好',
     notStarted: '未启动', noHardware: '实时预览不在这一层：它需要连续取帧与 Python 预览窗。',
-    bound: '已绑定', unbound: '未绑定', present: '已就绪', missing: '缺失',
+    unbound: '未绑定', present: '已找到', missing: '缺失',
     sessionsFound: '段会话', frames: '帧', created: '创建时间', group: '分组', schema: '类型',
     stateDone: '完成', stateFailed: '失败', stateRunning: '运行中', stateUnknown: '状态未知',
     fromRegistry: '来自任务注册表', sessionTrend: '会话帧数分布', noSessions: '未找到会话目录',
@@ -88,6 +93,7 @@ const DICT = {
     prevNote: '预览会占着相机：录制或标定前先停止预览，否则会报设备被占用。若一直打不开，用 Python 门厅的「相机设备」预览（同一条采集链路）。',
     prevSnapped: '已抓拍：', prevFail: '预览失败：', prevStopped: '预览已结束',
     prevErrTitle: '预览打不开', prevErrHint: '下一步', prevErrDismiss: '知道了（隐藏这条）',
+    prevAccessDenied: '尝试打开相机时收到访问拒绝。检查 Windows 桌面应用的相机访问权限，并关闭正在使用相机的程序，再重试。',
     prevNeedRole: '这台相机还没绑定角色，因此没有实测过的采集索引（capture_index）。',
     prevNeedRoleNext: '先在左边「设备」里点「绑为左 / 右 / 主」，再回这里点「开始预览」。',
     prevNeedIdentify: '采集索引未实测：PnP 枚举位次不等于 cv2 的采集索引，程序不许拿它去猜。',
@@ -147,31 +153,36 @@ const DICT = {
     sideSubtitle: '3D trajectory workspace', filterNav: 'Filter navigation…',
     groupWorkspace: 'WORKSPACE', groupPipeline: 'CAPTURE & RECONSTRUCTION', groupSystem: 'SYSTEM',
     liveData: 'REAL DATA · ACTION BRIDGE', navOverview: 'Overview', navCameras: 'Cameras',
-    navRealtime: 'Real-time', navCapture: 'Recording', navCalibration: 'Stereo calibration',
+    navRealtime: 'Live preview', navCapture: 'Recording', navCalibration: 'Stereo calibration',
     navMono: 'Mono Mode',
     navProfiles: 'Rig Profiles', navViewer3d: '3D trajectory', navData: 'Data manager',
     navConsole: 'Task Console', navSettings: 'Settings', crumbRoot: 'Workspace',
     searchGlobal: 'Search actions…', switchMode: 'Switch user / developer mode', switchModeNow: 'Switch mode',
     themeToggle: 'Toggle light / dark theme', collapseSidebar: 'Collapse sidebar', expandSidebar: 'Expand sidebar',
     minimize: 'Minimize', maximize: 'Maximize / restore', close: 'Close', openLauncher: 'Open launcher',
-    eyebrowOverview: 'SYSTEM OVERVIEW', eyebrowWorkspace: 'WORKSPACE',
+    eyebrowWorkspace: 'WORKSPACE',
     eyebrowPipeline: 'CAPTURE PIPELINE', eyebrowSystem: 'SYSTEM',
-    overviewTitle: 'Workspace overview', overviewSubtitle: 'Everything ready, from capture to 3D reconstruction.',
-    refresh: 'Refresh', statReady: 'READY', statRecent: 'RECENT', statCameraLink: 'Camera link',
-    statSession: 'Sessions', statCalib: 'Calibration', statCameraFoot: 'left / right · role binding', runtime: 'Runtime',
+    overviewTitle: 'Workspace overview', overviewSubtitle: 'Check run conditions and open capture or reconstruction.',
+    refresh: 'Refresh', verifyCameras: 'Check cameras', statSession: 'Sessions', runtime: 'Runtime',
     quickStart: 'Quick start', quickStartSub: 'One click to the usual workflows',
     quickCameraTitle: 'Connect cameras', quickCameraDesc: 'Identify both lenses and bind roles',
     quickCaptureTitle: 'Stereo recording', quickCaptureDesc: 'Synced left / right with a session record',
     quickCalibTitle: 'Stereo calibration', quickCalibDesc: 'Calibrate from captured pairs',
     quick3dTitle: '3D trajectory', quick3dDesc: 'Reconstruct, smooth and replay motion',
-    systemHealth: 'System health', systemHealthSub: 'Live status read from this machine',
-    healthCapture: 'Camera binding', healthStereo: 'Stereo calibration', healthStorage: 'Session data',
-    healthDetect: 'Detection latency', readOnlyNote: 'Camera, calibration, recording and 3D are real tasks; they use hardware and disk.',
+    systemHealth: 'Run conditions', systemHealthSub: 'Process permissions, camera bindings and calibration files are checked separately',
+    sideFoot: 'Local queries and tasks',
+    privHost: 'Electron host', privWorker: 'Python diagnostic process',
+    privUnknown: 'Permissions unknown', privAdmin: 'Administrator', privStandard: 'Standard access', privLow: 'Low integrity',
+    privRestart: 'Restart as admin', privRequesting: 'Waiting for Windows',
+    privRestartFailed: 'Administrator restart failed',
+    readinessCalib: 'Stereo calibration file',
+    readinessHint: 'Test frame access on the Cameras page. The binding and calibration rows show the configuration read from disk.',
+    healthCapture: 'Camera binding', healthStereo: 'Stereo calibration',
     taskQueue: 'Task queue', taskQueueSub: 'Real records from logs/tasks',
     taskName: 'Task', taskState: 'State', taskProgress: 'Elapsed', taskTime: 'Source',
     recentSessions: 'Recent sessions', recentSessionsSub: 'Newest first',
     pageCamerasSub: 'Enumerate devices, identify left / right, write role binding',
-    pageRealtimeSub: 'Live frames: confirm both left and right are actually producing images',
+    pageRealtimeSub: 'View camera feeds for the assigned roles',
     pageCaptureSub: 'Synchronized recording and session folders', pageCalibSub: 'Calibrate from captured image pairs',
     pageMonoSub: 'Mono depth error budget calculator and mono intrinsics calibration',
     pageProfilesSub: 'Manage capture settings, calibration paths, camera bindings and intrinsics',
@@ -188,7 +199,7 @@ const DICT = {
     stageTrajectory: 'Trajectory view', stageSelect: 'Select session', stageGroups: 'Groups',
     stageDetails: 'Session details', stageRuntime: 'Runtime', stagePrefs: 'Preferences',
     notStarted: 'NOT STARTED', noHardware: 'Live preview is not in this layer: it needs continuous frames and the Python preview window.',
-    bound: 'BOUND', unbound: 'UNBOUND', present: 'READY', missing: 'MISSING',
+    unbound: 'UNBOUND', present: 'Found', missing: 'Missing',
     sessionsFound: 'sessions', frames: 'frames', created: 'Created', group: 'Group', schema: 'Schema',
     stateDone: 'Done', stateFailed: 'Failed', stateRunning: 'Running', stateUnknown: 'Unknown',
     fromRegistry: 'From task registry', sessionTrend: 'Frame count by session', noSessions: 'No session directories found',
@@ -227,6 +238,7 @@ const DICT = {
     prevNote: 'Preview holds the camera: stop it before recording or calibrating. If it never opens, use the Python launcher\'s camera manager (same capture path).',
     prevSnapped: 'Snapshot saved:', prevFail: 'Preview failed:', prevStopped: 'Preview ended',
     prevErrTitle: 'Preview could not open the camera', prevErrHint: 'Next step', prevErrDismiss: 'Dismiss',
+    prevAccessDenied: 'A camera open attempt was denied. Check Windows camera access for desktop apps, close other apps using the camera, then retry.',
     prevNeedRole: 'This camera is not bound to a role, so it has no verified capture index.',
     prevNeedRoleNext: 'Bind it as left / right / main under Devices, then press Start preview again.',
     prevNeedIdentify: 'The capture index has not been measured; a PnP order is not a cv2 capture index and is never guessed.',
@@ -484,7 +496,7 @@ function setMode(mode, quiet = false) {
   $('#mode-label').textContent = developer ? 'DEV' : 'USER';
   $('#dev-panel').hidden = !developer;
   $('#dev-mode').textContent = state.mode;
-  $('#status-center').textContent = developer ? 'DEVELOPER · action bridge' : 'LIVE · action bridge';
+  renderPrivilege();
   renderAll();
   // 切到开发者模式时补拉一次诊断 —— 启动时用户模式没拉（省那 120 秒），
   // 现在切过来面板是空的，不补会让人以为"诊断坏了"。
@@ -797,6 +809,8 @@ function previewTag(slot) {
 // 为什么不能只 toast：toast 2.8 秒后就没了，而"打不开相机"是用户必须照着
 // 做点什么的失败 —— 上一版就是 toast 一闪 + 空状态只剩"选一台相机"，
 // 用户原话"点了没反应"。这里保留全文（多行原因）+ 下一步，直到重试或换设备。
+const PREVIEW_ACCESS_DENIED = /\b0x80070005\b/i;
+
 function previewError(slot) {
   const text = state.preview.errors[slot];
   if (!text) return null;
@@ -805,7 +819,7 @@ function previewError(slot) {
   const next = lines.find((line) => /^下一步[:：]/.test(line)) || '';
   return {
     reason: reason || String(text),
-    next: next.replace(/^下一步[:：]\s*/, ''),
+    next: PREVIEW_ACCESS_DENIED.test(reason) ? t('prevAccessDenied') : next.replace(/^下一步[:：]\s*/, ''),
   };
 }
 
@@ -887,6 +901,11 @@ function applyPreviewEvent(message) {
           + `python apps/tools/cameras.py identify 确认这台相机能出图。`,
       ].filter(Boolean).join('\n');
       toast(`${t('prevFail')} ${t('prevErrTitle')}`);
+    } else if (hadError) {
+      const denialCode = (message.tail || []).join(' ').match(PREVIEW_ACCESS_DENIED);
+      if (denialCode && !PREVIEW_ACCESS_DENIED.test(state.preview.errors[slot])) {
+        state.preview.errors[slot] += `\nHRESULT ${denialCode[0]}`;
+      }
     } else if (wasRunning) {
       const tail = (message.tail || []).join(' ').slice(0, 180);
       if (message.code) toast(`${t('prevStopped')} (${message.code}) ${tail}`);
@@ -1032,40 +1051,33 @@ function renderOverview() {
   $('#sessions-foot').textContent = sessions
     ? `${t('sessionsFound')} · ${t('liveData')}` : t('notConnected');
 
-  const bound = status && status.camera_bound;
-  $('#camera-value').textContent = status ? `${status.camera_roles.length} / 2` : '—';
-  $('#camera-trend').textContent = status ? t(bound ? 'bound' : 'unbound') : '—';
-  $('#camera-trend').classList.toggle('good', !!bound);
-  $('#camera-foot').textContent = status
-    ? (status.camera_roles.length ? status.camera_roles.join(' · ') : t('unbound'))
-    : t('notConnected');
+  const roles = Array.isArray(status?.camera_roles) ? status.camera_roles : null;
+  const bindingLabel = roles ? (roles.join(' · ') || t('unbound')) : t('notConnected');
 
-  const stereo = status && status.calibration && status.calibration.stereo;
-  const calibOk = !!(stereo && stereo.present);
-  $('#calib-value').textContent = status ? (calibOk ? 'VALID' : 'MISSING') : '—';
-  $('#calib-trend').textContent = status ? t(calibOk ? 'present' : 'missing') : '—';
-  $('#calib-trend').classList.toggle('good', calibOk);
-  $('#calib-foot').textContent = status
-    ? `${t('stereo')} · ${t('mono')}: ${status.calibration.mono.present ? t('present') : t('missing')}`
-    : t('notConnected');
+  const stereoFile = status?.calibration?.stereo?.present;
 
-  $('#python-value').textContent = status ? status.python : '—';
-  $('#python-foot').textContent = status
-    ? `${status.versions.cv2} · ${status.versions.numpy}` : t('notConnected');
+  $('#python-value').textContent = status?.python ?? '—';
+  const versions = status?.versions;
+  $('#python-foot').textContent = versions
+    ? [versions.cv2, versions.numpy].filter(Boolean).join(' · ') || '—' : t('notConnected');
 
-  const setBar = (bar, label, pct) => {
-    const el = $(bar); if (el) el.style.width = `${Math.max(0, Math.min(100, pct))}%`;
-    const text = $(label); if (text) text.textContent = `${pct}%`;
-  };
-  setBar('#bar-camera', '#health-camera', bound ? 100 : 0);
-  setBar('#bar-calib', '#health-calib', calibOk ? 100 : 0);
-  setBar('#bar-sessions', '#health-sessions', sessions ? Math.min(100, sessions.total * 4) : 0);
+  const cameraReadiness = $('#readiness-camera');
+  const calibReadiness = $('#readiness-calib');
+  if (cameraReadiness) {
+    cameraReadiness.textContent = bindingLabel;
+  }
+  if (calibReadiness) {
+    calibReadiness.textContent = typeof stereoFile === 'boolean' ? t(stereoFile ? 'present' : 'missing') : '—';
+  }
 
   const rows = $('#task-rows');
   if (!rows) return;
   rows.innerHTML = `<div class="task-row head"><span>${esc(t('taskName'))}</span><span>${esc(t('taskState'))}</span><span>${esc(t('taskProgress'))}</span><span>${esc(t('taskTime'))}</span></div>`;
-  $('#task-count').textContent = tasks ? String(tasks.total) : '0';
-  if (!taskItems.length) rows.insertAdjacentHTML('beforeend', `<div class="empty-line">0 · ${esc(t('fromRegistry'))}</div>`);
+  $('#task-count').textContent = tasks?.total ?? '—';
+  if (!taskItems.length) {
+    const message = Array.isArray(tasks?.items) ? `0 · ${t('fromRegistry')}` : t('notConnected');
+    rows.insertAdjacentHTML('beforeend', `<div class="empty-line">${esc(message)}</div>`);
+  }
   taskItems.slice(0, 4).forEach((item) => {
     const stateKey = { done: 'stateDone', failed: 'stateFailed', running: 'stateRunning', unknown: 'stateUnknown' }[item.state] || 'stateUnknown';
     rows.insertAdjacentHTML('beforeend',
@@ -1591,35 +1603,54 @@ function renderSettings() {
     </div>`;
 }
 
+let privilegeEvidence = null;
+let privilegeRefreshing = false;
+let privilegeRestartPending = false;
+
+function privilegeLabel(snapshot) {
+  const rank = snapshot?.integrity_rid;
+  if (!Number.isInteger(rank) || rank < 0) return t('privUnknown');
+  if (rank < 0x2000) return t('privLow');
+  const level = snapshot.is_admin ? t('privAdmin') : t('privStandard');
+  return `${level} · ${snapshot.integrity_label || rank}`;
+}
+
+async function refreshPrivilege() {
+  if (privilegeRefreshing || !window.shell?.getPrivilegeInfo) return;
+  privilegeRefreshing = true;
+  try {
+    const result = await window.shell.getPrivilegeInfo();
+    privilegeEvidence = result?.ok ? result : null;
+  } catch {
+    privilegeEvidence = null;
+  } finally {
+    privilegeRefreshing = false;
+    renderPrivilege();
+  }
+}
+
 function renderPrivilege() {
+  const main = privilegeEvidence?.main;
+  const worker = privilegeEvidence?.worker;
+  const mainLabel = privilegeLabel(main);
+  const workerLabel = privilegeLabel(worker);
+  const mainCell = $('#readiness-host');
+  const workerCell = $('#readiness-python');
+  const center = $('#status-center');
+  if (mainCell) mainCell.textContent = mainLabel;
+  if (workerCell) workerCell.textContent = workerLabel;
+  if (center) center.textContent = `${t('privHost')} ${mainLabel} / ${t('privWorker')} ${workerLabel}`;
+
   const chip = $('#priv-chip');
   const label = $('#priv-label');
   if (!chip || !label) return;
-  const priv = (state.data && state.data.status && state.data.status.privilege) || null;
-  if (!priv) {
-    chip.hidden = true;
-    return;
-  }
-  const zh = state.lang === 'zh-CN';
-  if (priv.is_admin) {
-    chip.hidden = false;
-    label.textContent = 'ADMIN';
-    chip.disabled = true;
-    chip.classList.remove('developer');
-    chip.title = zh
-      ? `当前已是管理员权限（${priv.integrity_label || 'High'}）`
-      : `Running with administrator privileges (${priv.integrity_label || 'High'})`;
-  } else if (priv.can_elevate) {
-    chip.hidden = false;
-    label.textContent = zh ? '管理员重启' : 'Admin Restart';
-    chip.disabled = false;
-    chip.classList.add('developer');
-    chip.title = zh
-      ? '当前为普通权限，点击以管理员身份重新启动工作台'
-      : 'Standard privileges — click to restart as administrator';
-  } else {
-    chip.hidden = true;
-  }
+  const canRestart = main?.integrity_rid >= 0 && !main.is_admin && main.can_elevate;
+  chip.hidden = false;
+  chip.disabled = !canRestart || privilegeRestartPending;
+  label.textContent = privilegeRestartPending ? t('privRequesting')
+    : canRestart ? t('privRestart') : main?.is_admin ? t('privAdmin') : mainLabel;
+  chip.title = mainLabel;
+  chip.classList.toggle('unknown', !(main?.integrity_rid >= 0));
 }
 
 function renderAll() {
@@ -1958,11 +1989,17 @@ function bind() {
   const privChip = $('#priv-chip');
   if (privChip) {
     privChip.addEventListener('click', async () => {
-      if (privChip.disabled || !window.shell || !window.shell.relaunchAsAdmin) return;
-      const res = await window.shell.relaunchAsAdmin();
-      if (!res || !res.ok) {
-        const zh = state.lang === 'zh-CN';
-        toast((zh ? '管理员重启失败：' : 'Admin restart failed: ') + (res?.error || 'unknown'));
+      if (privChip.disabled || privilegeRestartPending || !window.shell?.relaunchAsAdmin) return;
+      privilegeRestartPending = true;
+      renderPrivilege();
+      try {
+        const result = await window.shell.relaunchAsAdmin();
+        if (!result?.ok) toast(t('privRestartFailed') + ' · ' + (result?.error || t('privUnknown')));
+      } catch {
+        toast(t('privRestartFailed'));
+      } finally {
+        privilegeRestartPending = false;
+        renderPrivilege();
       }
     });
   }
@@ -2001,6 +2038,7 @@ function bind() {
       $('#global-search').focus();
     }
   });
+  $('#refresh-overview').addEventListener('click', () => { void refreshPrivilege(); });
   $$('[data-refresh], #refresh-overview').forEach((button) => {
     button.addEventListener('click', () => { void loadAll(); });
   });
@@ -2011,7 +2049,6 @@ function bind() {
     }
   });
   attachPreviewEvents();
-  $('#overview-capture').addEventListener('click', () => navigate('capture'));
   $('#open-logs').addEventListener('click', async () => {
     if (!window.shell) { toast(t('toastNoShell')); return; }
     const result = await window.shell.openPath('logs');
@@ -2519,6 +2556,7 @@ async function init() {
   navigate('overview');
   startClock();
 
+  void refreshPrivilege();
   const params = new URLSearchParams(location.search);
   const smoke = params.has('smoke');
   const startPage = params.get('page');
