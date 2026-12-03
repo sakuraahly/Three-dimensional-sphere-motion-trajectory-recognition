@@ -187,7 +187,7 @@ const STYLE_PRESETS = {
 };
 const UI_MODULES = [
   'overview', 'cameras', 'realtime', 'capture',
-  'calibration', 'viewer3d', 'data', 'settings',
+  'calibration', 'profiles', 'viewer3d', 'data', 'console', 'settings',
 ];
 const UI_FILE = path.join(CONFIG_DIR, 'electron_ui.json');
 const UI_DEFAULT = {
@@ -660,6 +660,61 @@ ipcMain.handle('shell:openPath', async (_event, relative) => {
   }
   const error = await shell.openPath(target);
   return { ok: !error, error };
+});
+
+// 原生文件选择器：供装置档案选择标定文件 / 单目内参文件。
+// 仓库内的路径自动转为干净的 POSIX 相对路径（relPath），仓库外仅返回 absPath。
+ipcMain.handle('dialog:openFile', async (_event, rawOpts) => {
+  const opts = rawOpts && typeof rawOpts === 'object' ? rawOpts : {};
+  const title = typeof opts.title === 'string' && opts.title.trim()
+    ? opts.title.trim().slice(0, 120) : 'Select file';
+  let defaultPath = ROOT;
+  if (typeof opts.defaultPath === 'string' && opts.defaultPath.trim()) {
+    const raw = opts.defaultPath.trim();
+    const candidate = path.isAbsolute(raw) ? raw : path.resolve(ROOT, raw);
+    try {
+      if (fs.existsSync(candidate)) {
+        defaultPath = candidate;
+      } else if (fs.existsSync(path.dirname(candidate))) {
+        defaultPath = path.dirname(candidate);
+      }
+    } catch {
+      defaultPath = ROOT;
+    }
+  }
+  const filters = Array.isArray(opts.filters)
+    ? opts.filters
+      .filter((f) => f && typeof f.name === 'string' && Array.isArray(f.extensions))
+      .map((f) => ({
+        name: String(f.name).slice(0, 64),
+        extensions: f.extensions.map((e) => String(e).replace(/^\./, '').slice(0, 16)).filter(Boolean),
+      }))
+      .filter((f) => f.extensions.length > 0)
+    : undefined;
+  try {
+    const result = await dialog.showOpenDialog(mainWindow || undefined, {
+      title,
+      defaultPath,
+      filters: filters && filters.length ? filters : undefined,
+      properties: ['openFile'],
+    });
+    if (result.canceled || !result.filePaths || !result.filePaths.length) {
+      return { canceled: true, path: '', relPath: '' };
+    }
+    const chosen = path.resolve(result.filePaths[0]);
+    const posixAbs = chosen.split(path.sep).join('/');
+    const rootNorm = process.platform === 'win32' ? ROOT.toLowerCase() : ROOT;
+    const chosenNorm = process.platform === 'win32' ? chosen.toLowerCase() : chosen;
+    const insideRoot = chosenNorm === rootNorm
+      || chosenNorm.startsWith(rootNorm + path.sep);
+    const relPath = insideRoot
+      ? path.relative(ROOT, chosen).split(path.sep).join('/')
+      : '';
+    return { canceled: false, path: posixAbs, relPath };
+  } catch (error) {
+    trace(`dialog:openFile failed: ${error && error.message ? error.message : error}`);
+    return { canceled: true, path: '', relPath: '', error: String(error && error.message || error) };
+  }
 });
 
 // 提权重启：走 run.bat 的统一入口（与 launcher.exe / Tk 门厅同一条路），

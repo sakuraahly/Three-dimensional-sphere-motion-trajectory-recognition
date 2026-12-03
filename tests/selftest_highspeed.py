@@ -742,6 +742,130 @@ def test_hotpath_roi_sobel_and_event_wakeup() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# ⑫ Rust 原生几何核心（sphere_core.dll）：C-ABI 数值一致性 + 射线三角化 + 延迟对比
+# ---------------------------------------------------------------------------
+def test_rust_native_core() -> bool:
+    """验证 Rust 原生核心 DLL 加载、与 Python ROI 数值一致性、射线三角化及耗时对比。"""
+    print("----- ⑫ Rust 原生几何核心（sphere_core.dll）-----")
+    checks: list[tuple[str, bool]] = []
+
+    import time
+    import cv2
+    import numpy as np
+
+    from sphere_tracker import _native_core
+    from sphere_tracker.geometry import (
+        _circle_radial_gradient_stats_py,
+        _refine_circle_subpixel_checked_py,
+        circle_radial_gradient_stats,
+        refine_circle_subpixel_checked,
+    )
+
+    avail = _native_core.available()
+    ver = _native_core.version()
+    _ck(checks, "_native_core.available() 为 True", avail, str(_native_core.dll_path()))
+    _ck(checks, "_native_core.version() == 1", ver == 1, repr(ver))
+    if not avail:
+        return False
+
+    # (a) 1080p 合成圆：Rust 与纯 Python ROI 数值一致性
+    img = np.full((1080, 1920), 40, dtype=np.uint8)
+    cv2.circle(img, (960, 540), 45, 220, -1, lineType=cv2.LINE_AA)
+    cv2.circle(img, (12, 14), 20, 220, -1, lineType=cv2.LINE_AA)
+    img = cv2.GaussianBlur(img, (3, 3), 0.8)
+
+    cases = (
+        ("1080p 中心圆", 960.5, 539.7, 44.6),
+        ("1080p 贴边圆", 12.3, 13.8, 19.8),
+    )
+    for label, cx, cy, rad in cases:
+        rx, ry, rr, rok = refine_circle_subpixel_checked(img, cx, cy, rad)
+        px, py, pr, pok = _refine_circle_subpixel_checked_py(img, cx, cy, rad)
+        dx = abs(rx - px)
+        dy = abs(ry - py)
+        dr = abs(rr - pr)
+        _ck(checks, f"{label} refine Rust vs Python 偏差 < 0.05 px",
+            rok and pok and dx < 0.05 and dy < 0.05 and dr < 0.05,
+            f"dx={dx:.2e}, dy={dy:.2e}, dr={dr:.2e}")
+
+        rs, rc = circle_radial_gradient_stats(img, cx, cy, rad)
+        ps, pc = _circle_radial_gradient_stats_py(img, cx, cy, rad)
+        ds = abs(rs - ps)
+        dc = abs(rc - pc)
+        _ck(checks, f"{label} radial_stats Rust vs Python 偏差 < 1e-3",
+            ds < 1e-3 and dc < 1e-3,
+            f"ds={ds:.2e}, dc={dc:.2e}")
+
+    # 越界圆与并行退化测试
+    oob_ref = _native_core.refine_circle_subpixel(img, -100.0, -100.0, 10.0)
+    oob_st = _native_core.circle_radial_gradient_stats(img, -100.0, -100.0, 10.0)
+    _ck(checks, "越界圆 Rust 安全返回 False / (0.0, 0.0)",
+        oob_ref is not None and (not oob_ref[3]) and oob_st == (0.0, 0.0),
+        repr((oob_ref, oob_st)))
+
+    # (b) 3D 射线三角化：90° 正交射线精确交点 + 平行射线拒绝
+    tri = _native_core.triangulate_rays(
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
+        [3.0, -4.0, 0.0], [0.0, 1.0, 0.0],
+    )
+    ok_tri = (
+        tri is not None
+        and float(np.linalg.norm(tri[0] - np.array([3.0, 0.0, 0.0]))) < 1e-9
+        and tri[1] < 1e-9
+        and abs(tri[2] - 90.0) < 1e-9
+    )
+    _ck(checks, "triangulate_rays 90° 正交射线精度（dist<1e-9, angle=90°）",
+        ok_tri,
+        f"pt={tri[0].tolist()}, dist={tri[1]:.2e}, angle={tri[2]:.6f}°" if tri else "None")
+
+    tri_par = _native_core.triangulate_rays(
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0], [1.0, 0.0, 0.0],
+    )
+    _ck(checks, "triangulate_rays 平行射线安全返回 None", tri_par is None, repr(tri_par))
+
+    # (c) 微秒级延迟对比基准（纯 Python ROI vs Rust DLL）
+    n_bench = 100
+    # 预热
+    refine_circle_subpixel_checked(img, 960.5, 539.7, 44.6)
+    _refine_circle_subpixel_checked_py(img, 960.5, 539.7, 44.6)
+    circle_radial_gradient_stats(img, 960.0, 540.0, 45.0)
+    _circle_radial_gradient_stats_py(img, 960.0, 540.0, 45.0)
+
+    t0 = time.perf_counter()
+    for _ in range(n_bench):
+        _refine_circle_subpixel_checked_py(img, 960.5, 539.7, 44.6)
+    py_ref_us = (time.perf_counter() - t0) * 1e6 / n_bench
+
+    t1 = time.perf_counter()
+    for _ in range(n_bench):
+        refine_circle_subpixel_checked(img, 960.5, 539.7, 44.6)
+    rs_ref_us = (time.perf_counter() - t1) * 1e6 / n_bench
+
+    t2 = time.perf_counter()
+    for _ in range(n_bench):
+        _circle_radial_gradient_stats_py(img, 960.0, 540.0, 45.0)
+    py_st_us = (time.perf_counter() - t2) * 1e6 / n_bench
+
+    t3 = time.perf_counter()
+    for _ in range(n_bench):
+        circle_radial_gradient_stats(img, 960.0, 540.0, 45.0)
+    rs_st_us = (time.perf_counter() - t3) * 1e6 / n_bench
+
+    print(f"  [基准] refine_circle_subpixel : Python ROI = {py_ref_us:7.1f} us | "
+          f"Rust DLL = {rs_ref_us:6.1f} us (加速 {py_ref_us / max(rs_ref_us, 1e-6):.1f}x)")
+    print(f"  [基准] radial_gradient_stats  : Python ROI = {py_st_us:7.1f} us | "
+          f"Rust DLL = {rs_st_us:6.1f} us (加速 {py_st_us / max(rs_st_us, 1e-6):.1f}x)")
+
+    _ck(checks, "Rust refine_circle_subpixel 快于 Python ROI",
+        rs_ref_us < py_ref_us, f"{rs_ref_us:.1f} us vs {py_ref_us:.1f} us")
+    _ck(checks, "Rust circle_radial_gradient_stats 快于 Python ROI",
+        rs_st_us < py_st_us, f"{rs_st_us:.1f} us vs {py_st_us:.1f} us")
+
+    return all(ok for _n, ok in checks)
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 70)
     print("高帧率/高分辨率扩容自测（8K/5K 档不进自动协商、帧率浮点、门限按 fps 派生）")
@@ -757,7 +881,8 @@ def main() -> int:
                test_timestamp_tolerance_fixed,
                test_fps_annotations,
                test_capture_board_high_speed,
-               test_hotpath_roi_sobel_and_event_wakeup):
+               test_hotpath_roi_sobel_and_event_wakeup,
+               test_rust_native_core):
         results.append(fn())
         print()
     ok = all(results)

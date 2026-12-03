@@ -317,7 +317,7 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
         "returns": {"type": "object"},
     },
     "profile.list": {
-        "summary": "List all valid rig profiles and the active profile name.",
+        "summary": "List all valid rig profiles (with calibration specs, status, and resolved intrinsics) and the active profile name.",
         "params": {},
         "required": [],
         "returns": {"type": "object", "properties": ["active", "items", "total"]},
@@ -339,6 +339,60 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
         "required": ["name"],
         "returns": {"type": ["object", "null"]},
     },
+    "profile.upsert": {
+        "summary": "Create or update a rig profile (preserving existing fov, fov_apply, and created on edit) and return the saved profile with specs/status.",
+        "params": {
+            "name": {"type": "string"},
+            "stereo_mode": {"type": "string", "default": "parallel"},
+            "width": {"type": ["integer", "null"], "default": None},
+            "height": {"type": ["integer", "null"], "default": None},
+            "fps": {"type": ["integer", "null"], "default": None},
+            "calibration_path": {"type": ["string", "null"], "default": None},
+            "left_camera": {"type": "string", "default": ""},
+            "right_camera": {"type": "string", "default": ""},
+            "left_intrinsics_path": {"type": ["string", "null"], "default": None},
+            "right_intrinsics_path": {"type": ["string", "null"], "default": None},
+            "notes": {"type": "string", "default": ""},
+            "replace_existing": {"type": "boolean", "default": False},
+        },
+        "required": ["name"],
+        "returns": {
+            "type": "object",
+            "properties": ["name", "stereo_mode", "specs", "specs_inline", "status", "intrinsics_resolved"],
+        },
+    },
+    "profile.delete": {
+        "summary": "Delete a rig profile by name and return deletion status plus current active profile.",
+        "params": {
+            "name": {"type": "string", "description": "Profile name to delete."},
+        },
+        "required": ["name"],
+        "returns": {"type": "object", "properties": ["deleted", "active"]},
+    },
+    "camera.list": {
+        "summary": "Discover connected cameras (PnP and GenTL) and return current role bindings and ignored devices in-process.",
+        "params": {},
+        "required": [],
+        "returns": {
+            "type": "object",
+            "properties": ["platform", "devices", "roles", "bound", "ignored", "gentl", "auto_bind_ready"],
+        },
+    },
+    "camera.pin": {
+        "summary": "Pin a camera role (left/right/main) in config/cameras.json via camera_registry.",
+        "params": {
+            "role": {"type": "string"},
+            "serial": {"type": "string", "default": ""},
+            "name": {"type": "string", "default": ""},
+            "identity": {"type": "string", "default": ""},
+            "port": {"type": "string", "default": ""},
+            "index": {"type": ["integer", "null"], "default": None},
+            "capture_index": {"type": ["integer", "null"], "default": None},
+            "backend": {"type": "string", "default": "opencv"},
+        },
+        "required": ["role"],
+        "returns": {"type": "object", "properties": ["role", "spec", "roles"]},
+    },
     "session.list": {
         "summary": "Enumerate recorded mono and stereo sessions on disk.",
         "params": {},
@@ -350,6 +404,32 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
         "params": {},
         "required": [],
         "returns": {"type": "object", "properties": ["items", "total"]},
+    },
+    "task.log": {
+        "summary": "Read tail lines and status of a task log from the task registry in-process.",
+        "params": {
+            "key": {"type": "string", "description": "Task registry key."},
+            "tail_lines": {"type": "integer", "default": 200},
+        },
+        "required": ["key"],
+        "returns": {
+            "type": "object",
+            "properties": ["key", "lines", "running", "exit_code", "stop_reason", "title", "log"],
+        },
+    },
+    "task.stop": {
+        "summary": "Stop a running background task PID tree by task registry key in-process.",
+        "params": {
+            "key": {"type": "string", "description": "Task registry key to stop."},
+        },
+        "required": ["key"],
+        "returns": {"type": "object", "properties": ["key", "stopped"]},
+    },
+    "i18n.catalog": {
+        "summary": "Return the active language and single-source en_US translation catalog.",
+        "params": {},
+        "required": [],
+        "returns": {"type": "object", "properties": ["lang", "en_US"]},
     },
     "media.echo_test": {
         "summary": "Pack and return a valid 24-byte framed daemon_v1 binary media packet for contract testing.",

@@ -47,8 +47,10 @@
         <button class="rail-btn" data-nav="realtime" data-i18n-title="navRealtime"><svg><use href="#i-activity"/></svg></button>
         <button class="rail-btn" data-nav="capture" data-i18n-title="navCapture"><svg><use href="#i-record"/></svg></button>
         <button class="rail-btn" data-nav="calibration" data-i18n-title="navCalibration"><svg><use href="#i-target"/></svg></button>
+        <button class="rail-btn" data-nav="profiles" data-i18n-title="navProfiles"><svg><use href="#i-layers"/></svg></button>
         <button class="rail-btn" data-nav="viewer3d" data-i18n-title="navViewer3d"><svg><use href="#i-cube"/></svg></button>
         <button class="rail-btn" data-nav="data" data-i18n-title="navData"><svg><use href="#i-database"/></svg></button>
+        <button class="rail-btn" data-nav="console" data-i18n-title="navConsole"><svg><use href="#i-terminal"/></svg></button>
         <button class="rail-btn" data-nav="settings" data-i18n-title="navSettings"><svg><use href="#i-sliders"/></svg></button>
       </nav>
       <div class="rail-bottom">
@@ -80,12 +82,14 @@
           <div class="group-label" data-i18n="groupPipeline">采集与重建</div>
           <button class="nav-item" data-nav="capture"><svg><use href="#i-record"/></svg><span data-i18n="navCapture">录制会话</span><em>04</em></button>
           <button class="nav-item" data-nav="calibration"><svg><use href="#i-target"/></svg><span data-i18n="navCalibration">双目标定</span><em>05</em></button>
-          <button class="nav-item" data-nav="viewer3d"><svg><use href="#i-cube"/></svg><span data-i18n="navViewer3d">3D 轨迹</span><em>06</em></button>
+          <button class="nav-item" data-nav="profiles"><svg><use href="#i-layers"/></svg><span data-i18n="navProfiles">装置档案</span><em>06</em></button>
+          <button class="nav-item" data-nav="viewer3d"><svg><use href="#i-cube"/></svg><span data-i18n="navViewer3d">3D 轨迹</span><em>07</em></button>
         </div>
         <div class="tree-group">
           <div class="group-label" data-i18n="groupSystem">系统</div>
-          <button class="nav-item" data-nav="data"><svg><use href="#i-database"/></svg><span data-i18n="navData">数据管理</span><em>07</em></button>
-          <button class="nav-item" data-nav="settings"><svg><use href="#i-sliders"/></svg><span data-i18n="navSettings">设置</span><em>08</em></button>
+          <button class="nav-item" data-nav="data"><svg><use href="#i-database"/></svg><span data-i18n="navData">数据管理</span><em>08</em></button>
+          <button class="nav-item" data-nav="console"><svg><use href="#i-terminal"/></svg><span data-i18n="navConsole">任务台</span><em>09</em></button>
+          <button class="nav-item" data-nav="settings"><svg><use href="#i-sliders"/></svg><span data-i18n="navSettings">设置</span><em>10</em></button>
         </div>
       </div>
       <div class="side-foot">
@@ -233,6 +237,11 @@
           <div class="stage" data-stage="calibration"></div>
         </section>
 
+        <section class="page" data-page="profiles">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">DAEMON</span></div><h1 data-i18n="navProfiles">装置档案</h1><p data-i18n="pageProfilesSub">管理多套双目装置的采集档、标定路径、相机绑定与单目内参</p></div></div>
+          <div class="stage" data-stage="profiles"></div>
+        </section>
+
         <section class="page" data-page="viewer3d">
           <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navViewer3d">3D 轨迹</h1><p data-i18n="page3dSub">读取真实 traj3d.json，或从会话重建</p></div></div>
           <div class="stage" data-stage="viewer3d"></div>
@@ -243,6 +252,11 @@
           <div class="stage" data-stage="data"></div>
         </section>
 
+        <section class="page" data-page="console">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span><span class="live-badge">DAEMON</span></div><h1 data-i18n="navConsole">任务台</h1><p data-i18n="pageConsoleSub">查看运行中与历史任务，跟踪实时日志尾部或中止任务</p></div></div>
+          <div class="stage" data-stage="console"></div>
+        </section>
+
         <section class="page" data-page="settings">
           <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span><span class="live-badge">LIVE</span></div><h1 data-i18n="navSettings">设置</h1><p data-i18n="pageSettingsSub">语言、模式与界面偏好</p></div></div>
           <div class="stage" data-stage="settings"></div>
@@ -250,7 +264,7 @@
       </main>
 
       <footer class="statusbar">
-        <span class="status-left"><span class="status-dot" id="conn-dot"></span><span id="conn-text">连接中…</span><span class="status-sep">·</span><span id="status-style">Electron 工作台</span></span>
+        <span class="status-left"><span class="status-dot" id="conn-dot"></span><span id="conn-text">连接中…</span><span class="daemon-pill mono" id="daemon-pill" hidden></span><span class="status-sep">·</span><span id="status-style">Electron 工作台</span></span>
         <span class="status-center" id="status-center">BRIDGE · READY</span>
         <span class="status-right mono"><span id="clock">--:--:--</span><span class="status-sep">|</span><span id="version">v0.1.0</span></span>
       </footer>
@@ -294,6 +308,8 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="views/profiles_view.js"></script>
+  <script src="views/console_view.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

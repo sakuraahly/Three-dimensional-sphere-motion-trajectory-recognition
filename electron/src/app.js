@@ -9,7 +9,8 @@ const DICT = {
     groupWorkspace: '工作空间', groupPipeline: '采集与重建', groupSystem: '系统',
     liveData: '真实数据 · 可执行任务', navOverview: '总览', navCameras: '相机',
     navRealtime: '实时检测', navCapture: '录制会话', navCalibration: '双目标定',
-    navViewer3d: '3D 轨迹', navData: '数据管理', navSettings: '设置', crumbRoot: '工作台',
+    navProfiles: '装置档案', navViewer3d: '3D 轨迹', navData: '数据管理',
+    navConsole: '任务台', navSettings: '设置', crumbRoot: '工作台',
     searchGlobal: '搜索功能…', switchMode: '切换用户 / 开发者模式', switchModeNow: '切换模式',
     themeToggle: '切换深浅主题', collapseSidebar: '收起侧边栏', expandSidebar: '展开侧边栏',
     minimize: '最小化', maximize: '最大化 / 还原', close: '关闭', openLauncher: '打开启动器',
@@ -32,7 +33,9 @@ const DICT = {
     pageCamerasSub: '枚举设备、确认左右、写入角色绑定',
     pageRealtimeSub: '实时取帧：确认左右两路都在出画面',
     pageCaptureSub: '左右同步录制与会话目录', pageCalibSub: '用已拍图像对做真标定',
+    pageProfilesSub: '管理多套双目装置的采集档、标定路径、相机绑定与单目内参',
     page3dSub: '读取真实 traj3d.json，或从会话重建', pageDataSub: '会话分组与导出',
+    pageConsoleSub: '查看运行中与历史任务，跟踪实时日志尾部或中止任务',
     pageSettingsSub: '语言、模式与界面偏好', statusPrototype: 'Electron 工作台',
     connecting: '连接中…', connected: 'Python 已连接', notConnected: 'Python 未连接',
     toastLang: '语言已切换（已写入 config/language.txt）', toastModeDev: '开发者模式（已写入 config/run_mode.txt）',
@@ -61,8 +64,8 @@ const DICT = {
     styleContrast: '高对比', styleContrastDesc: '琥珀强调 + 紧凑密度，强光下更清楚',
     modulePresetFull: '全部', modulePresetCapture: '采集优先', modulePresetAnalysis: '分析优先',
     moduleOverview: '总览', moduleCameras: '相机', moduleRealtime: '实时检测',
-    moduleCapture: '录制', moduleCalibration: '标定', moduleViewer3d: '3D',
-    moduleData: '数据', moduleSettings: '设置',
+    moduleCapture: '录制', moduleCalibration: '标定', moduleProfiles: '装置档案',
+    moduleViewer3d: '3D', moduleData: '数据', moduleConsole: '任务台', moduleSettings: '设置',
     camDevice: '设备', camOrder: '序号', camName: '名称', camIdentity: '身份',
     camRole: '角色', camBindLeft: '绑为左', camBindRight: '绑为右', camBindMain: '绑为主',
     gentlHint: 'GenTL（工业相机）按 serial 绑定，没有 OpenCV 编号；插上相机后刷新即可看到',
@@ -143,7 +146,8 @@ const DICT = {
     groupWorkspace: 'WORKSPACE', groupPipeline: 'CAPTURE & RECONSTRUCTION', groupSystem: 'SYSTEM',
     liveData: 'REAL DATA · ACTION BRIDGE', navOverview: 'Overview', navCameras: 'Cameras',
     navRealtime: 'Real-time', navCapture: 'Recording', navCalibration: 'Stereo calibration',
-    navViewer3d: '3D trajectory', navData: 'Data manager', navSettings: 'Settings', crumbRoot: 'Workspace',
+    navProfiles: 'Rig Profiles', navViewer3d: '3D trajectory', navData: 'Data manager',
+    navConsole: 'Task Console', navSettings: 'Settings', crumbRoot: 'Workspace',
     searchGlobal: 'Search actions…', switchMode: 'Switch user / developer mode', switchModeNow: 'Switch mode',
     themeToggle: 'Toggle light / dark theme', collapseSidebar: 'Collapse sidebar', expandSidebar: 'Expand sidebar',
     minimize: 'Minimize', maximize: 'Maximize / restore', close: 'Close', openLauncher: 'Open launcher',
@@ -166,7 +170,9 @@ const DICT = {
     pageCamerasSub: 'Enumerate devices, identify left / right, write role binding',
     pageRealtimeSub: 'Live frames: confirm both left and right are actually producing images',
     pageCaptureSub: 'Synchronized recording and session folders', pageCalibSub: 'Calibrate from captured image pairs',
+    pageProfilesSub: 'Manage capture settings, calibration paths, camera bindings and intrinsics',
     page3dSub: 'Read a real traj3d.json, or reconstruct from a session', pageDataSub: 'Session groups and exports',
+    pageConsoleSub: 'Monitor running tasks and history, inspect live logs or stop tasks',
     pageSettingsSub: 'Language, mode and shell preferences', statusPrototype: 'Electron workspace',
     connecting: 'Connecting…', connected: 'Python connected', notConnected: 'Python not connected',
     toastLang: 'Language switched (written to config/language.txt)', toastModeDev: 'Developer mode (written to config/run_mode.txt)',
@@ -195,8 +201,8 @@ const DICT = {
     styleContrast: 'High contrast', styleContrastDesc: 'Amber accent + compact density, readable in bright rooms',
     modulePresetFull: 'All', modulePresetCapture: 'Capture first', modulePresetAnalysis: 'Analysis first',
     moduleOverview: 'Overview', moduleCameras: 'Cameras', moduleRealtime: 'Real-time',
-    moduleCapture: 'Recording', moduleCalibration: 'Calibration', moduleViewer3d: '3D',
-    moduleData: 'Data', moduleSettings: 'Settings',
+    moduleCapture: 'Recording', moduleCalibration: 'Calibration', moduleProfiles: 'Rig Profiles',
+    moduleViewer3d: '3D', moduleData: 'Data', moduleConsole: 'Task Console', moduleSettings: 'Settings',
     camDevice: 'Device', camOrder: '#', camName: 'Name', camIdentity: 'Identity',
     camRole: 'Role', camBindLeft: 'Bind left', camBindRight: 'Bind right', camBindMain: 'Bind main',
     gentlHint: 'GenTL (industrial) cameras bind by serial and have no OpenCV index; refresh after plugging one in',
@@ -276,18 +282,22 @@ const DICT = {
 
 const NAV_KEYS = {
   overview: 'navOverview', cameras: 'navCameras', realtime: 'navRealtime',
-  capture: 'navCapture', calibration: 'navCalibration', viewer3d: 'navViewer3d',
-  data: 'navData', settings: 'navSettings',
+  capture: 'navCapture', calibration: 'navCalibration', profiles: 'navProfiles',
+  viewer3d: 'navViewer3d', data: 'navData', console: 'navConsole', settings: 'navSettings',
 };
-const MODULES = ['overview', 'cameras', 'realtime', 'capture', 'calibration', 'viewer3d', 'data', 'settings'];
+const MODULES = [
+  'overview', 'cameras', 'realtime', 'capture', 'calibration',
+  'profiles', 'viewer3d', 'data', 'console', 'settings',
+];
 const MODULE_KEYS = {
   overview: 'moduleOverview', cameras: 'moduleCameras', realtime: 'moduleRealtime',
-  capture: 'moduleCapture', calibration: 'moduleCalibration', viewer3d: 'moduleViewer3d',
-  data: 'moduleData', settings: 'moduleSettings',
+  capture: 'moduleCapture', calibration: 'moduleCalibration', profiles: 'moduleProfiles',
+  viewer3d: 'moduleViewer3d', data: 'moduleData', console: 'moduleConsole', settings: 'moduleSettings',
 };
 const MODULE_ICONS = {
   overview: '#i-grid', cameras: '#i-camera', realtime: '#i-activity', capture: '#i-record',
-  calibration: '#i-target', viewer3d: '#i-cube', data: '#i-database', settings: '#i-sliders',
+  calibration: '#i-target', profiles: '#i-layers', viewer3d: '#i-cube', data: '#i-database',
+  console: '#i-terminal', settings: '#i-sliders',
 };
 const STYLES = {
   industrial: { theme: 'dark', accent: 'indigo', density: 'comfortable' },
@@ -347,6 +357,7 @@ function toast(message) {
 
 function navigate(page) {
   if (!NAV_KEYS[page] || !$(`.page[data-page="${page}"]`)) return;
+  const prev = state.nav;
   state.nav = page;
   $$('.page').forEach((p) => p.classList.toggle('active', p.dataset.page === page));
   $$('[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === page));
@@ -354,6 +365,15 @@ function navigate(page) {
   applyI18n();
   paintStatusStyle();
   $('#content').scrollTop = 0;
+  if (prev === 'console' && page !== 'console' && window.Views && window.Views.console) {
+    window.Views.console.deactivate();
+  }
+  if (page === 'profiles' && state.booted && window.Views && window.Views.profiles) {
+    void window.Views.profiles.load(true);
+  }
+  if (page === 'console' && state.booted && window.Views && window.Views.console) {
+    window.Views.console.activate();
+  }
   if (page === 'viewer3d') requestAnimationFrame(drawCloud);
   // 预览会占着相机：离开对应页面就收掉，别让用户去录制时撞"设备被占用"。
   if (page !== 'cameras' && previewRunning('cameras')) void stopPreview('cameras');
@@ -614,6 +634,49 @@ async function call(command, args = {}) {
   }
 }
 
+const DAEMON_QUERY_MAP = {
+  status: 'system.status',
+  sessions: 'session.list',
+  tasks: 'task.list',
+};
+
+async function refreshDaemonPill() {
+  const pill = $('#daemon-pill');
+  if (!pill) return;
+  if (!window.shell || !window.shell.daemonInfo) {
+    pill.hidden = true;
+    return;
+  }
+  try {
+    const info = await window.shell.daemonInfo();
+    if (info && info.running && info.port) {
+      pill.textContent = `daemon_v${info.protocol || 1} :${info.port}`;
+      pill.title = `PID ${info.pid || '—'} · started ${info.startedAt || '—'}`;
+      pill.hidden = false;
+    } else {
+      pill.hidden = true;
+    }
+  } catch {
+    pill.hidden = true;
+  }
+}
+
+async function queryDaemonFirst(command) {
+  const rpcMethod = DAEMON_QUERY_MAP[command];
+  if (rpcMethod && window.shell && window.shell.daemonCall) {
+    try {
+      const res = await window.shell.daemonCall(rpcMethod, {});
+      if (res && res.ok) {
+        void refreshDaemonPill();
+        return res;
+      }
+    } catch {
+      // daemon 不可用时优雅回落到 legacy query
+    }
+  }
+  return query(command);
+}
+
 async function loadDiagnostics() {
   $('#dev-guard').textContent = 'checking…';
   $('#dev-standards').textContent = 'checking…';
@@ -629,9 +692,9 @@ async function loadAll(quiet = false, withDiagnostics = true) {
     ? ['sessions', 'status', 'tasks', 'diagnostics']
     : ['sessions', 'status', 'tasks'];
   const guard = new Promise((resolve) => setTimeout(
-    () => resolve(names.map(() => ({ status: 'rejected', reason: 'bridge timeout' }))), 8000));
+    () => resolve(names.map(() => ({ status: 'rejected', reason: 'bridge timeout' }))), 10000));
   const replies = await Promise.race([
-    Promise.allSettled(names.map(query)), guard,
+    Promise.allSettled(names.map(queryDaemonFirst)), guard,
   ]);
   let okCount = 0;
   replies.forEach((reply, index) => {
@@ -648,6 +711,7 @@ async function loadAll(quiet = false, withDiagnostics = true) {
     okCount === names.length ? t('connected')
       : okCount > 0 ? `${t('connected')} · ${okCount}/${names.length}`
         : t('notConnected'));
+  void refreshDaemonPill();
   renderAll();
   if (!quiet) toast(okCount > 0 ? t('toastRefreshed') : t('toastBridgeFail'));
 }
@@ -1419,6 +1483,8 @@ function renderStages() {
   renderViewer();
   renderData();
   renderSettings();
+  if (window.Views && window.Views.profiles) window.Views.profiles.render();
+  if (window.Views && window.Views.console) window.Views.console.render();
 }
 
 function renderData() {
@@ -2162,7 +2228,7 @@ async function runSmoke() {
   // 启动器：样式预设 + 功能组合真的能改界面
   openLauncher();
   check('启动器列出 4 种样式', $$('#style-grid .style-card').length === 4);
-  check('启动器列出 8 个功能模块', $$('#module-grid .module-chip').length === 8);
+  check(`启动器列出 ${MODULES.length} 个功能模块`, $$('#module-grid .module-chip').length === MODULES.length);
   click('[data-style="contrast"]');
   check('切换样式预设即时生效',
     $('#app').dataset.accent === 'amber' && $('#app').dataset.density === 'compact');
@@ -2350,6 +2416,14 @@ async function init() {
     }
   }
   applyProfile(state.profile);
+  const viewCtx = {
+    getLang: () => state.lang,
+    toast,
+    onChanged: () => { void loadAll(true, false); },
+    onDaemonActivity: () => { void refreshDaemonPill(); },
+  };
+  if (window.Views && window.Views.profiles) window.Views.profiles.init(viewCtx);
+  if (window.Views && window.Views.console) window.Views.console.init(viewCtx);
   bind();
   applyI18n();
   navigate('overview');

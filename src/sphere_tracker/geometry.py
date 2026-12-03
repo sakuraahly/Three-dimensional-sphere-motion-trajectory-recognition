@@ -7,6 +7,8 @@ import math
 import cv2
 import numpy as np
 
+from sphere_tracker import _native_core
+
 
 # --------------------------------------------------------------------------
 # 圆的拟合
@@ -145,7 +147,7 @@ def _sobel_roi(
     return gx, gy, x0, y0
 
 
-def refine_circle_subpixel_checked(
+def _refine_circle_subpixel_checked_py(
     gray: np.ndarray,
     cx: float,
     cy: float,
@@ -155,14 +157,7 @@ def refine_circle_subpixel_checked(
     step: float = 0.25,
     min_gradient: float = 15.0,
 ) -> tuple[float, float, float, bool]:
-    """:func:`refine_circle_subpixel` 的实现，末位多一个 **是否真的细化成功**。
-
-    为什么要这个布尔量：原函数的约定是"失败就把输入原样返回"（`docs/API.md`）。
-    调用方若想**只取圆心、不要它估的半径**（典型用途：双目要跨视图对应的
-    *轮廓圆心*，而半径另有出处），就必须能分辨"真的拟合出了一个圆"与
-    "压根没找到足够梯度"。靠比对"输出是否与输入逐位相同"来分辨，是把语义
-    压在浮点相等上；这里直接给出判据。
-    """
+    """纯 Python / OpenCV 局部 ROI 实现（作为 Rust 原生核心不可用或非 uint8 输入的回退）。"""
     if radius < 3.0 or gray.size == 0:
         return cx, cy, radius, False
     n_samples = int(2 * search / step) + 1
@@ -200,6 +195,56 @@ def refine_circle_subpixel_checked(
     return fx, fy, fr, True
 
 
+def refine_circle_subpixel_checked(
+    gray: np.ndarray,
+    cx: float,
+    cy: float,
+    radius: float,
+    n_rays: int = 72,
+    search: float = 2.5,
+    step: float = 0.25,
+    min_gradient: float = 15.0,
+) -> tuple[float, float, float, bool]:
+    """:func:`refine_circle_subpixel` 的实现，末位多一个 **是否真的细化成功**。
+
+    为什么要这个布尔量：原函数的约定是"失败就把输入原样返回"（`docs/API.md`）。
+    调用方若想**只取圆心、不要它估的半径**（典型用途：双目要跨视图对应的
+    *轮廓圆心*，而半径另有出处），就必须能分辨"真的拟合出了一个圆"与
+    "压根没找到足够梯度"。靠比对"输出是否与输入逐位相同"来分辨，是把语义
+    压在浮点相等上；这里直接给出判据。
+    """
+    if radius < 3.0 or gray.size == 0:
+        return cx, cy, radius, False
+    if (
+        _native_core.available()
+        and isinstance(gray, np.ndarray)
+        and gray.ndim == 2
+        and gray.dtype == np.uint8
+    ):
+        res = _native_core.refine_circle_subpixel(
+            gray,
+            cx,
+            cy,
+            radius,
+            search_band=search,
+            n_rays=n_rays,
+            step=step,
+            min_gradient=min_gradient,
+        )
+        if res is not None:
+            return res
+    return _refine_circle_subpixel_checked_py(
+        gray,
+        cx,
+        cy,
+        radius,
+        n_rays=n_rays,
+        search=search,
+        step=step,
+        min_gradient=min_gradient,
+    )
+
+
 def contour_circularity(contour: np.ndarray) -> float:
     area = cv2.contourArea(contour)
     peri = cv2.arcLength(contour, True)
@@ -222,7 +267,7 @@ def radial_consistency(points: np.ndarray, cx: float, cy: float, radius: float) 
     return float(max(0.0, 1.0 - float(d.std()) / radius))
 
 
-def circle_radial_gradient_stats(
+def _circle_radial_gradient_stats_py(
     gray: np.ndarray,
     cx: float,
     cy: float,
@@ -231,13 +276,7 @@ def circle_radial_gradient_stats(
     min_magnitude: float = 40.0,
     min_alignment: float = 0.65,
 ) -> tuple[float, float]:
-    """返回 (沿半径方向梯度的比例, 梯度符号一致性)。
-
-    符号一致性是识别"真实物体边界"的关键：球体边缘要么全是
-    "由暗到亮"、要么全是"由亮到暗"，符号统一；
-    而霍夫圆在纹理、直线、角点上凑出来的假圆，梯度方向正负混杂，
-    符号一致性会很低。这一项能把霍夫的乱检压下去一大截。
-    """
+    """纯 Python / OpenCV 局部 ROI 实现（作为 Rust 原生核心不可用或非 uint8 输入的回退）。"""
     if radius <= 1.5 or gray.size == 0:
         return 0.0, 0.0
     sobel = _sobel_roi(gray, cx, cy, radius + 4.0)
@@ -272,6 +311,52 @@ def circle_radial_gradient_stats(
     arr = np.asarray(signs, dtype=np.float64)
     consistency = float(abs(arr.mean()))
     return support, consistency
+
+
+def circle_radial_gradient_stats(
+    gray: np.ndarray,
+    cx: float,
+    cy: float,
+    radius: float,
+    samples: int = 96,
+    min_magnitude: float = 40.0,
+    min_alignment: float = 0.65,
+) -> tuple[float, float]:
+    """返回 (沿半径方向梯度的比例, 梯度符号一致性)。
+
+    符号一致性是识别"真实物体边界"的关键：球体边缘要么全是
+    "由暗到亮"、要么全是"由亮到暗"，符号统一；
+    而霍夫圆在纹理、直线、角点上凑出来的假圆，梯度方向正负混杂，
+    符号一致性会很低。这一项能把霍夫的乱检压下去一大截。
+    """
+    if radius <= 1.5 or gray.size == 0:
+        return 0.0, 0.0
+    if (
+        _native_core.available()
+        and isinstance(gray, np.ndarray)
+        and gray.ndim == 2
+        and gray.dtype == np.uint8
+    ):
+        res = _native_core.circle_radial_gradient_stats(
+            gray,
+            cx,
+            cy,
+            radius,
+            n_samples=samples,
+            min_magnitude=min_magnitude,
+            min_alignment=min_alignment,
+        )
+        if res is not None:
+            return res
+    return _circle_radial_gradient_stats_py(
+        gray,
+        cx,
+        cy,
+        radius,
+        samples=samples,
+        min_magnitude=min_magnitude,
+        min_alignment=min_alignment,
+    )
 
 
 def circle_gradient_support(

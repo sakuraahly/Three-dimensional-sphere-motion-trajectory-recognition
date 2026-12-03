@@ -540,11 +540,20 @@ def test_daemon_v1_contract() -> bool:
                  st == 200 and doc.get("ok") is True and doc.get("protocol") == 1)
 
         st, doc = _http_json(host, port, "GET", "/schema")
-        ok &= ck("GET /schema 返回 200 且含 media_frame(24B) 与 methods",
+        schema_methods = doc.get("methods") or {}
+        expected_new_methods = (
+            "profile.upsert", "profile.delete",
+            "camera.list", "camera.pin",
+            "task.log", "task.stop",
+            "i18n.catalog",
+        )
+        ok &= ck("GET /schema 返回 200 且含 media_frame(24B) 与完整 methods",
                  st == 200
                  and doc.get("protocol") == 1
                  and (doc.get("media_frame") or {}).get("header_size") == 24
-                 and "system.ping" in (doc.get("methods") or {}))
+                 and "system.ping" in schema_methods
+                 and all(m in schema_methods for m in expected_new_methods),
+                 f"missing={[m for m in expected_new_methods if m not in schema_methods]}")
 
         # Auth rejection (401)
         st_no, _ = _http_json(host, port, "POST", "/rpc",
@@ -580,6 +589,119 @@ def test_daemon_v1_contract() -> bool:
                  st == 200 and doc.get("ok") is True and doc.get("code") == "ok"
                  and bool((doc.get("data") or {}).get("python"))
                  and isinstance((doc.get("data") or {}).get("camera_roles"), list))
+
+        # HTTP RPC: profile.upsert (create + edit preserving fov_apply/created) + enriched profile.list + profile.delete
+        test_rig = "_zz_daemon_test_rig"
+        try:
+            # Clean any stale leftover before creating
+            _http_json(host, port, "POST", "/rpc",
+                       body={"id": 13, "method": "profile.delete", "params": {"name": test_rig}},
+                       headers=auth_headers)
+
+            st_up1, doc_up1 = _http_json(
+                host, port, "POST", "/rpc",
+                body={
+                    "id": 14,
+                    "method": "profile.upsert",
+                    "params": {
+                        "name": test_rig,
+                        "stereo_mode": "parallel",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 30,
+                        "notes": "daemon contract test initial",
+                        "fov_apply": True,
+                        "replace_existing": False,
+                    },
+                },
+                headers=auth_headers,
+            )
+            created_rec = doc_up1.get("data") or {}
+            created_ts = created_rec.get("created")
+            ok &= ck("HTTP POST /rpc profile.upsert 新建档案返回完整结构与 specs/status",
+                     st_up1 == 200 and doc_up1.get("ok") is True and doc_up1.get("code") == "ok"
+                     and created_rec.get("name") == test_rig
+                     and created_rec.get("fov_apply") is True
+                     and isinstance(created_rec.get("specs"), dict)
+                     and isinstance(created_rec.get("specs_inline"), str)
+                     and isinstance(created_rec.get("status"), dict)
+                     and isinstance(created_rec.get("intrinsics_resolved"), dict),
+                     f"st={st_up1}, ok={doc_up1.get('ok')}, err={doc_up1.get('error')}")
+
+            # Verify profile.list includes specs_inline, status, and intrinsics_resolved on items
+            st_pl, doc_pl = _http_json(host, port, "POST", "/rpc",
+                                       body={"id": 15, "method": "profile.list", "params": {}},
+                                       headers=auth_headers)
+            pl_items = (doc_pl.get("data") or {}).get("items") or []
+            matched_item = next((it for it in pl_items if it.get("name") == test_rig), None)
+            ok &= ck("HTTP POST /rpc profile.list 每项含 specs_inline / status / intrinsics_resolved",
+                     st_pl == 200 and doc_pl.get("ok") is True
+                     and matched_item is not None
+                     and isinstance(matched_item.get("specs_inline"), str)
+                     and isinstance(matched_item.get("status"), dict)
+                     and {"state", "label", "detail"} <= set((matched_item.get("status") or {}).keys())
+                     and isinstance(matched_item.get("intrinsics_resolved"), dict)
+                     and {"left", "right", "left_exists", "right_exists"} <= set((matched_item.get("intrinsics_resolved") or {}).keys()),
+                     f"found={matched_item is not None}")
+
+            # Edit with replace_existing=True without passing fov_apply/created -> must preserve both
+            st_up2, doc_up2 = _http_json(
+                host, port, "POST", "/rpc",
+                body={
+                    "id": 16,
+                    "method": "profile.upsert",
+                    "params": {
+                        "name": test_rig,
+                        "stereo_mode": "parallel",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 60,
+                        "notes": "daemon contract test edited",
+                        "replace_existing": True,
+                    },
+                },
+                headers=auth_headers,
+            )
+            edited_rec = doc_up2.get("data") or {}
+            ok &= ck("HTTP POST /rpc profile.upsert(replace_existing=True) 保留原有 fov_apply 与 created",
+                     st_up2 == 200 and doc_up2.get("ok") is True and doc_up2.get("code") == "ok"
+                     and edited_rec.get("width") == 1920
+                     and edited_rec.get("notes") == "daemon contract test edited"
+                     and edited_rec.get("fov_apply") is True
+                     and edited_rec.get("created") == created_ts,
+                     f"fov_apply={edited_rec.get('fov_apply')}, created_match={edited_rec.get('created') == created_ts}")
+
+            # Delete test profile
+            st_del, doc_del = _http_json(
+                host, port, "POST", "/rpc",
+                body={"id": 17, "method": "profile.delete", "params": {"name": test_rig}},
+                headers=auth_headers,
+            )
+            del_data = doc_del.get("data") or {}
+            ok &= ck("HTTP POST /rpc profile.delete 删除测试档案并返回 deleted=True 与 active",
+                     st_del == 200 and doc_del.get("ok") is True and doc_del.get("code") == "ok"
+                     and del_data.get("deleted") is True
+                     and "active" in del_data,
+                     f"del_data={del_data}")
+        finally:
+            try:
+                _http_json(host, port, "POST", "/rpc",
+                           body={"id": 18, "method": "profile.delete", "params": {"name": test_rig}},
+                           headers=auth_headers)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # HTTP RPC: i18n.catalog returns en_US dict with > 1000 entries
+        st_i18n, doc_i18n = _http_json(host, port, "POST", "/rpc",
+                                       body={"id": 19, "method": "i18n.catalog", "params": {}},
+                                       headers=auth_headers)
+        i18n_data_resp = doc_i18n.get("data") or {}
+        en_us_map = i18n_data_resp.get("en_US")
+        ok &= ck("HTTP POST /rpc i18n.catalog 返回 lang 与 >1000 条 en_US 词典",
+                 st_i18n == 200 and doc_i18n.get("ok") is True and doc_i18n.get("code") == "ok"
+                 and isinstance(i18n_data_resp.get("lang"), str) and bool(i18n_data_resp.get("lang"))
+                 and isinstance(en_us_map, dict) and len(en_us_map) > 1000,
+                 f"lang={i18n_data_resp.get('lang')!r}, count={len(en_us_map) if isinstance(en_us_map, dict) else 'N/A'}")
 
         # WebSocket auth rejection (401)
         ws_bad_st, _, ws_bad_sock = _ws_connect(host, port, "/ws/rpc?token=wrong")

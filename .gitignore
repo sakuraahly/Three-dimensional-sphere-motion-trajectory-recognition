@@ -95,6 +95,10 @@
 !/native/launcher/icon.rc
 !/native/launcher/icon.ico
 !/native/launcher/launcher.manifest
+!/native/core_rs/
+!/native/core_rs/Cargo.toml
+!/native/core_rs/src/
+!/native/core_rs/src/**/*.rs
 
 # ---------- Windows 安装程序（Inno Setup）的重建源码 ----------
 # 2026-11-22：installer/ 只放"可重建 setup.exe"的脚本，不放产物 exe

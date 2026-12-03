@@ -252,10 +252,74 @@ def _rpc_system_status(_params: dict[str, Any]) -> dict[str, Any]:
     return query_app_state.COMMANDS["status"]()
 
 
+def _specs_to_dict(specs: Any) -> dict[str, Any]:
+    return {
+        "state": specs.state,
+        "path": str(specs.path) if specs.path is not None else None,
+        "baseline_mm": specs.baseline_mm,
+        "angle_deg": specs.angle_deg,
+        "rms_px": specs.rms_px,
+        "epipolar_rms_px": specs.epipolar_rms_px,
+        "epipolar_max_px": specs.epipolar_max_px,
+        "n_pairs_used": specs.n_pairs_used,
+        "n_pairs_in": specs.n_pairs_in,
+        "grade": specs.grade,
+        "created": specs.created,
+        "capture_size": list(specs.capture_size) if specs.capture_size is not None else None,
+        "depth_sigma_mm_0_6m": specs.depth_sigma_mm_0_6m,
+        "bound_profile": specs.bound_profile,
+        "board": specs.board,
+    }
+
+
+def _enrich_profile(profile: Any) -> dict[str, Any]:
+    from stereo import profiles
+
+    data = profile.to_dict()
+    specs = profiles.calibration_specs(profile)
+    st = profiles.profile_calibration_status(profile)
+    try:
+        l_path, r_path = profiles.resolve_intrinsics_paths(profile)
+    except profiles.ProfileError:
+        l_path, r_path = None, None
+    data["specs"] = _specs_to_dict(specs)
+    data["specs_inline"] = profiles.format_specs_inline(specs)
+    data["status"] = {
+        "state": st.state,
+        "label": profiles.CALIBRATION_STATUS_LABELS.get(st.state, st.state),
+        "detail": st.reason,
+    }
+    data["intrinsics_resolved"] = {
+        "left": str(l_path) if l_path is not None else None,
+        "right": str(r_path) if r_path is not None else None,
+        "left_exists": bool(l_path is not None and l_path.is_file()),
+        "right_exists": bool(r_path is not None and r_path.is_file()),
+    }
+    return data
+
+
+def _opt_int_param(value: Any, field_name: str) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"Parameter {field_name!r} must be an integer or null, got bool")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise ValueError(f"Parameter {field_name!r} must be an integer, got {value!r}") from exc
+    raise ValueError(f"Parameter {field_name!r} must be an integer or null, got {type(value).__name__}")
+
+
 def _rpc_profile_list(_params: dict[str, Any]) -> dict[str, Any]:
     from stereo import profiles
 
-    items = [p.to_dict() for p in profiles.list_profiles()]
+    items = [_enrich_profile(p) for p in profiles.list_profiles()]
     return {
         "active": profiles.active_name(),
         "items": items,
@@ -285,6 +349,203 @@ def _rpc_profile_set_active(params: dict[str, Any]) -> dict[str, Any] | None:
     return active.to_dict() if active is not None else None
 
 
+def _rpc_profile_upsert(params: dict[str, Any]) -> dict[str, Any]:
+    from stereo import profiles
+
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Missing or invalid required parameter 'name'")
+    replace_existing = bool(params.get("replace_existing", False))
+    existing = profiles.get_profile(name.strip()) if replace_existing else None
+
+    stereo_mode = params.get(
+        "stereo_mode",
+        existing.stereo_mode if existing is not None else "parallel",
+    )
+    fov = (
+        params["fov"]
+        if "fov" in params
+        else (existing.fov if existing is not None else None)
+    )
+    fov_apply = (
+        params["fov_apply"]
+        if "fov_apply" in params
+        else (existing.fov_apply if existing is not None else False)
+    )
+    created = (
+        existing.created
+        if existing is not None
+        else str(params.get("created") or "")
+    )
+
+    profile = profiles.RigProfile(
+        name=name.strip(),
+        stereo_mode=stereo_mode,
+        width=_opt_int_param(params.get("width"), "width"),
+        height=_opt_int_param(params.get("height"), "height"),
+        fps=_opt_int_param(params.get("fps"), "fps"),
+        calibration_path=params.get("calibration_path"),
+        notes="" if params.get("notes") is None else params.get("notes"),
+        created=created,
+        fov=fov,
+        fov_apply=fov_apply,
+        left_camera="" if params.get("left_camera") is None else params.get("left_camera"),
+        right_camera="" if params.get("right_camera") is None else params.get("right_camera"),
+        left_intrinsics_path=params.get("left_intrinsics_path"),
+        right_intrinsics_path=params.get("right_intrinsics_path"),
+    )
+    saved = profiles.upsert(profile, replace_existing=replace_existing)
+    return _enrich_profile(saved)
+
+
+def _rpc_profile_delete(params: dict[str, Any]) -> dict[str, Any]:
+    from stereo import profiles
+
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Missing or invalid required parameter 'name'")
+    deleted = profiles.delete(name.strip())
+    return {
+        "deleted": bool(deleted),
+        "active": profiles.active_name(),
+    }
+
+
+def _rpc_camera_list(_params: dict[str, Any]) -> dict[str, Any]:
+    from dataclasses import asdict
+
+    from sphere_tracker import camera_registry as cr
+
+    reg = cr.load_registry()
+    devices = cr.list_devices()
+    roles = {k: asdict(v) for k, v in reg.roles.items()}
+    ignored = [asdict(s) for s in reg.ignored]
+
+    bound: dict[str, dict[str, Any]] = {}
+    for role, info in roles.items():
+        is_bound, _key = cr.role_binding(info)
+        if not is_bound:
+            continue
+        bound[role] = {
+            "identity": info.get("identity", ""),
+            "name": info.get("name", ""),
+            "index": info.get("index"),
+            "capture_index": info.get("capture_index"),
+            "verified": bool(info.get("verified")),
+            "backend": str(info.get("backend") or "opencv").strip().lower() or "opencv",
+            "serial": info.get("serial", ""),
+        }
+
+    try:
+        from sphere_tracker.harvester_camera import list_devices as _gentl_list
+
+        found = _gentl_list()
+        gentl: dict[str, Any] = {
+            "available": True,
+            "error": "",
+            "devices": [
+                {
+                    "serial": d.serial,
+                    "model": d.model,
+                    "display_name": d.display_name,
+                    "tl_type": d.tl_type,
+                    "cti_path": d.cti_path,
+                }
+                for d in found
+            ],
+        }
+    except Exception as exc:  # noqa: BLE001
+        first = (str(exc).splitlines() or [type(exc).__name__])[0]
+        gentl = {"available": False, "error": first, "devices": []}
+
+    return {
+        "platform": cr.current_platform(),
+        "devices": [asdict(d) for d in devices],
+        "roles": roles,
+        "bound": bound,
+        "ignored": ignored,
+        "gentl": gentl,
+        "auto_bind_ready": len(bound) >= 2,
+    }
+
+
+def _rpc_camera_pin(params: dict[str, Any]) -> dict[str, Any]:
+    from dataclasses import asdict
+
+    from sphere_tracker import camera_registry as cr
+
+    role = str(params.get("role") or "").strip()
+    if not role or len(role) > 24 or not all(c.isalnum() or c in "-_" for c in role):
+        raise ValueError(f"Invalid camera role: {role!r}")
+
+    backend = str(params.get("backend") or "opencv").strip().lower() or "opencv"
+    serial = str(params.get("serial") or "").strip()
+    name = str(params.get("name") or "").strip()
+    identity = str(params.get("identity") or "").strip()
+    port = str(params.get("port") or "").strip()
+    index = _opt_int_param(params.get("index"), "index")
+    capture_index = _opt_int_param(params.get("capture_index"), "capture_index")
+
+    reg = cr.load_registry()
+    if backend == "gentl":
+        spec = cr.set_role(
+            reg,
+            role,
+            backend="gentl",
+            serial=serial,
+            name=name,
+            verified=bool(params.get("verified", True)),
+        )
+    else:
+        entry: cr.DeviceEntry | None = None
+        if identity or port or name:
+            entry = cr.DeviceEntry(
+                order=index if index is not None else 0,
+                name=name,
+                identity=identity,
+                port=port,
+                present=True,
+                source="rpc",
+            )
+        elif index is not None:
+            for dev in cr.list_devices():
+                if dev.order == index:
+                    entry = dev
+                    break
+        elif role in reg.roles and capture_index is not None:
+            old = reg.roles[role]
+            entry = cr.DeviceEntry(
+                order=old.index if old.index is not None else 0,
+                name=old.name,
+                identity=old.identity,
+                port=old.port,
+                present=True,
+                source="rpc",
+            )
+        else:
+            raise ValueError(
+                "At least one of 'identity', 'port', 'name', 'index', or 'capture_index' (for existing role) is required"
+            )
+        verified = bool(params.get("verified", capture_index is not None))
+        spec = cr.set_role(
+            reg,
+            role,
+            entry=entry,
+            index=index,
+            verified=verified,
+            capture_index=capture_index,
+            serial=serial,
+            name=name,
+            backend="opencv",
+        )
+    cr.save_registry(reg)
+    return {
+        "role": role,
+        "spec": asdict(spec),
+        "roles": {k: asdict(v) for k, v in reg.roles.items()},
+    }
+
+
 def _rpc_session_list(_params: dict[str, Any]) -> dict[str, Any]:
     from apps.tools import query_app_state
 
@@ -295,6 +556,38 @@ def _rpc_task_list(_params: dict[str, Any]) -> dict[str, Any]:
     from apps.tools import query_app_state
 
     return query_app_state.COMMANDS["tasks"]()
+
+
+def _rpc_task_log(params: dict[str, Any]) -> dict[str, Any]:
+    from apps.tools import app_command
+
+    key = params.get("key")
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("Missing or invalid required parameter 'key'")
+    raw_tail = params.get("tail_lines", params.get("tail", 200))
+    tail_lines = _opt_int_param(raw_tail, "tail_lines")
+    return app_command._task_log(key.strip(), 200 if tail_lines is None else tail_lines)
+
+
+def _rpc_task_stop(params: dict[str, Any]) -> dict[str, Any]:
+    from apps.tools import app_command
+
+    key = params.get("key")
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("Missing or invalid required parameter 'key'")
+    return app_command._stop(key.strip())
+
+
+def _rpc_i18n_catalog(_params: dict[str, Any]) -> dict[str, Any]:
+    from apps import i18n, i18n_data
+
+    en_us = dict(i18n.table("en-US"))
+    if not en_us:
+        en_us = dict(getattr(i18n_data, "EN_US", {}))
+    return {
+        "lang": i18n.language(),
+        "en_US": en_us,
+    }
 
 
 def _rpc_media_echo_test(params: dict[str, Any]) -> dict[str, Any]:
@@ -312,8 +605,15 @@ RPC_HANDLERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "profile.list": _rpc_profile_list,
     "profile.get_active": _rpc_profile_get_active,
     "profile.set_active": _rpc_profile_set_active,
+    "profile.upsert": _rpc_profile_upsert,
+    "profile.delete": _rpc_profile_delete,
+    "camera.list": _rpc_camera_list,
+    "camera.pin": _rpc_camera_pin,
     "session.list": _rpc_session_list,
     "task.list": _rpc_task_list,
+    "task.log": _rpc_task_log,
+    "task.stop": _rpc_task_stop,
+    "i18n.catalog": _rpc_i18n_catalog,
     "media.echo_test": _rpc_media_echo_test,
 }
 
@@ -390,13 +690,32 @@ class DaemonServer:
         writer.write(head + body)
         await writer.drain()
 
+    @staticmethod
+    def _sanitize_json(obj: Any) -> Any:
+        import math
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else None
+        if isinstance(obj, dict):
+            return {k: DaemonServer._sanitize_json(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [DaemonServer._sanitize_json(v) for v in obj]
+        return obj
+
+    @classmethod
+    def _strict_json_bytes(cls, payload: Any) -> bytes:
+        return json.dumps(
+            cls._sanitize_json(payload),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+
     async def _send_json(
         self,
         writer: asyncio.StreamWriter,
         status: int,
         payload: Any,
     ) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = self._strict_json_bytes(payload)
         await self._send_http(writer, status, body)
 
     async def _dispatch_rpc(self, raw_payload: str | bytes) -> dict[str, Any]:
@@ -442,7 +761,7 @@ class DaemonServer:
             await _ws_send(
                 writer,
                 0x1,
-                json.dumps(resp, ensure_ascii=False).encode("utf-8"),
+                self._strict_json_bytes(resp),
             )
 
     async def _handle_ws_media(
@@ -476,7 +795,7 @@ class DaemonServer:
                     await _ws_send(
                         writer,
                         0x1,
-                        json.dumps(err, ensure_ascii=False).encode("utf-8"),
+                        self._strict_json_bytes(err),
                     )
             elif opcode == 0x1:
                 # Support JSON command {"method": "media.echo_test", "params": {...}}
@@ -487,7 +806,7 @@ class DaemonServer:
                     await _ws_send(
                         writer,
                         0x1,
-                        json.dumps(err, ensure_ascii=False).encode("utf-8"),
+                        self._strict_json_bytes(err),
                     )
                     continue
                 if method == "media.echo_test":
@@ -499,14 +818,14 @@ class DaemonServer:
                         await _ws_send(
                             writer,
                             0x1,
-                            json.dumps(err, ensure_ascii=False).encode("utf-8"),
+                            self._strict_json_bytes(err),
                         )
                 else:
                     resp = await self._dispatch_rpc(payload)
                     await _ws_send(
                         writer,
                         0x1,
-                        json.dumps(resp, ensure_ascii=False).encode("utf-8"),
+                        self._strict_json_bytes(resp),
                     )
 
     async def _handle_client(
