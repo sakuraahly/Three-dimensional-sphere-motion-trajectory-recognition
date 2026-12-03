@@ -764,7 +764,7 @@ def test_rust_native_core() -> bool:
     avail = _native_core.available()
     ver = _native_core.version()
     _ck(checks, "_native_core.available() 为 True", avail, str(_native_core.dll_path()))
-    _ck(checks, "_native_core.version() == 1", ver == 1, repr(ver))
+    _ck(checks, "_native_core.version() >= 2", ver >= 2, repr(ver))
     if not avail:
         return False
 
@@ -866,6 +866,177 @@ def test_rust_native_core() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# ⑬ Rust 原生核心 v2：高速彩色球检测 + 批量 3D 射线三角化 + angled_geometry 一致性
+# ---------------------------------------------------------------------------
+def test_rust_core_v2_color_and_batch_triangulate() -> bool:
+    """验证 Rust v2 彩色球单遍检测、1000 对批量 3D 射线三角化及 angled_geometry 接入一致性。"""
+    print("----- ⑬ Rust 原生核心 v2：彩色球检测 + 批量三角化 + angled_geometry 一致性 -----")
+    checks: list[tuple[str, bool]] = []
+
+    import time
+    import cv2
+    import numpy as np
+
+    from sphere_tracker import _native_core
+    from stereo import angled_geometry as ag
+
+    avail = _native_core.available()
+    ver = _native_core.version()
+    _ck(checks, "_native_core.version() == 2", avail and ver == 2, repr(ver))
+    if not avail or ver < 2:
+        return False
+
+    # (a) 720x540 合成红球 (r=28)：精度 + 双色相区间 + 延迟基准 (< 2 ms)
+    w, h = 720, 540
+    true_cx, true_cy, true_r = 368, 254, 28
+    bgr = np.full((h, w, 3), (35, 38, 40), dtype=np.uint8)
+    # 加一个蓝色干扰圆与一个非圆形绿色矩形，确认只命中红球
+    cv2.circle(bgr, (140, 120), 26, (230, 60, 30), -1)
+    cv2.rectangle(bgr, (520, 360), (660, 400), (40, 210, 40), -1)
+    # 红色目标球（BGR = (20, 25, 230) -> OpenCV HSV H≈179/0, S≈233, V=230）
+    cv2.circle(bgr, (true_cx, true_cy), true_r, (20, 25, 230), -1)
+
+    # 预热
+    res = _native_core.color_mask_centroid(
+        bgr, h_lo1=0, h_hi1=10, h_lo2=170, h_hi2=179,
+        s_min=100, v_min=80, min_r=8.0, max_r=120.0,
+    )
+    _ck(checks, "color_mask_centroid 720x540 命中红球", res is not None, repr(res))
+    if res is not None:
+        cx, cy, rad, area, circ = res
+        err_c = float(np.hypot(cx - true_cx, cy - true_cy))
+        err_r = abs(rad - true_r)
+        _ck(checks, "color_mask_centroid 圆心误差 < 0.5 px",
+            err_c < 0.5, f"got=({cx:.2f}, {cy:.2f}), err={err_c:.3f} px")
+        _ck(checks, "color_mask_centroid 半径误差 < 1.0 px",
+            err_r < 1.0, f"got={rad:.2f}, err={err_r:.3f} px, area={area}, circ={circ:.3f}")
+        _ck(checks, "color_mask_centroid 圆度 >= 0.85",
+            0.85 <= circ <= 1.0, f"circ={circ:.3f}")
+
+        n_color = 50
+        t0 = time.perf_counter()
+        for _ in range(n_color):
+            _native_core.color_mask_centroid(
+                bgr, h_lo1=0, h_hi1=10, h_lo2=170, h_hi2=179,
+                s_min=100, v_min=80, min_r=8.0, max_r=120.0,
+            )
+        color_us = (time.perf_counter() - t0) * 1e6 / n_color
+        color_fps = 1e6 / max(color_us, 1e-6)
+        print(f"  [基准] color_mask_centroid (720x540): {color_us:7.1f} us/帧 ({color_fps:7.1f} fps)")
+        _ck(checks, "color_mask_centroid 720x540 单帧耗时 < 2000 us (2 ms)",
+            color_us < 2000.0, f"{color_us:.1f} us ({color_fps:.1f} fps)")
+
+    empty_bgr = np.full((h, w, 3), (35, 38, 40), dtype=np.uint8)
+    miss = _native_core.color_mask_centroid(
+        empty_bgr, h_lo1=0, h_hi1=10, h_lo2=170, h_hi2=179,
+        s_min=100, v_min=80, min_r=8.0, max_r=120.0,
+    )
+    _ck(checks, "color_mask_centroid 无目标帧安全返回 None", miss is None, repr(miss))
+
+    # (b) 1,000 对合成大角度射线批量三角化：精度 < 1e-9 + 总耗时基准
+    rng = np.random.default_rng(20261203)
+    n_rays = 1000
+    pts_gt = np.column_stack([
+        rng.uniform(-0.8, 0.8, n_rays),
+        rng.uniform(-0.5, 0.5, n_rays),
+        rng.uniform(0.8, 3.0, n_rays),
+    ])
+    o1 = np.zeros((n_rays, 3), dtype=np.float64)
+    o2 = np.tile(np.array([0.6, 0.0, 0.0], dtype=np.float64), (n_rays, 1))
+    d1 = pts_gt - o1
+    d2 = pts_gt - o2
+
+    # 预热 + 精度验证
+    batch = _native_core.triangulate_rays_batch(o1, d1, o2, d2)
+    _ck(checks, "triangulate_rays_batch 返回有效结果", batch is not None)
+    if batch is not None:
+        out_pts, out_dists, out_angles, out_ok = batch
+        max_err = float(np.max(np.linalg.norm(out_pts - pts_gt, axis=1)))
+        max_dist = float(np.max(out_dists))
+        _ck(checks, "triangulate_rays_batch 1000 对全部命中且 3D 最大误差 < 1e-9",
+            bool(np.all(out_ok)) and max_err < 1e-9 and max_dist < 1e-9
+            and bool(np.all(out_angles > 5.0)),
+            f"ok={int(out_ok.sum())}/{n_rays}, max_err={max_err:.2e}, max_dist={max_dist:.2e}")
+
+        n_b_iter = 50
+        t1 = time.perf_counter()
+        for _ in range(n_b_iter):
+            _native_core.triangulate_rays_batch(o1, d1, o2, d2)
+        batch_us = (time.perf_counter() - t1) * 1e6 / n_b_iter
+        batch_pps = n_rays * 1e6 / max(batch_us, 1e-6)
+        print(f"  [基准] triangulate_rays_batch (1000对): {batch_us:6.1f} us/批 "
+              f"({batch_us / n_rays * 1e3:.1f} ns/对, {batch_pps / 1e6:.2f} M对/s)")
+
+    # 批量退化项（平行射线）单独置 False，其余不受影响
+    o1_deg = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+    d1_deg = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    o2_deg = np.array([[3.0, -4.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    d2_deg = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    b_deg = _native_core.triangulate_rays_batch(o1_deg, d1_deg, o2_deg, d2_deg)
+    _ck(checks, "triangulate_rays_batch 混合有效/平行射线 ok 标志正确",
+        b_deg is not None and bool(b_deg[3][0]) and (not bool(b_deg[3][1])),
+        repr(b_deg[3].tolist()) if b_deg is not None else "None")
+
+    # (c) angled_geometry.triangulate_pixels 原生 Rust vs 纯 NumPy 回退逐项一致性
+    K = np.array([[800.0, 0.0, 360.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    D = np.zeros(5, dtype=np.float64)
+    R = cv2.Rodrigues(np.array([0.0, np.deg2rad(35.0), 0.0], dtype=np.float64))[0]
+    T = np.array([-0.55, 0.02, 0.15], dtype=np.float64)
+
+    max_xyz_diff = 0.0
+    max_res_diff = 0.0
+    max_ang_diff = 0.0
+    parity_ok = True
+    test_pts = [
+        np.array([0.10, -0.05, 1.20], dtype=np.float64),
+        np.array([-0.25, 0.18, 1.85], dtype=np.float64),
+        np.array([0.32, 0.04, 2.40], dtype=np.float64),
+    ]
+    for idx, xyz in enumerate(test_pts):
+        p_l = ag._project_pixel(xyz, K, D)
+        p_r = ag._project_pixel(R @ xyz + T, K, D)
+        # 对第 2/3 个点加微小像素噪声制造非零交错距，检验 residual_m 与加权解一致
+        if idx > 0:
+            p_r = p_r + np.array([0.4, -0.3], dtype=np.float64)
+
+        for use_w in (False, True):
+            kw = {"sigma_left": 0.5, "sigma_right": 1.2} if use_w else {}
+            res_rs = ag.triangulate_pixels(K, D, K, D, R, T, p_l, p_r, **kw)
+            orig_avail = _native_core.available
+            try:
+                _native_core.available = lambda: False
+                res_np = ag.triangulate_pixels(K, D, K, D, R, T, p_l, p_r, **kw)
+            finally:
+                _native_core.available = orig_avail
+            if res_rs is None or res_np is None:
+                parity_ok = False
+                continue
+            max_xyz_diff = max(max_xyz_diff, float(np.linalg.norm(res_rs.xyz - res_np.xyz)))
+            max_res_diff = max(max_res_diff, abs(res_rs.residual_m - res_np.residual_m))
+            max_ang_diff = max(max_ang_diff, abs(res_rs.angle_deg - res_np.angle_deg))
+
+    _ck(checks, "angled_geometry 原生 Rust vs 纯 NumPy 回退偏差 < 1e-12",
+        parity_ok and max_xyz_diff < 1e-12 and max_res_diff < 1e-12 and max_ang_diff < 1e-12,
+        f"xyz={max_xyz_diff:.2e}, res={max_res_diff:.2e}, ang={max_ang_diff:.2e}")
+
+    # 平行射线 / 交会角 < 5° 拒绝一致性
+    R_id = np.eye(3, dtype=np.float64)
+    T_tiny = np.array([-0.01, 0.0, 0.0], dtype=np.float64)
+    p_far = ag._project_pixel(np.array([0.0, 0.0, 10.0]), K, D)
+    rej_rs = ag.triangulate_pixels(K, D, K, D, R_id, T_tiny, p_far, p_far)
+    orig_avail = _native_core.available
+    try:
+        _native_core.available = lambda: False
+        rej_np = ag.triangulate_pixels(K, D, K, D, R_id, T_tiny, p_far, p_far)
+    finally:
+        _native_core.available = orig_avail
+    _ck(checks, "angled_geometry 平行/小角度射线双路径均返回 None",
+        rej_rs is None and rej_np is None, repr((rej_rs, rej_np)))
+
+    return all(ok for _n, ok in checks)
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     print("=" * 70)
     print("高帧率/高分辨率扩容自测（8K/5K 档不进自动协商、帧率浮点、门限按 fps 派生）")
@@ -882,7 +1053,8 @@ def main() -> int:
                test_fps_annotations,
                test_capture_board_high_speed,
                test_hotpath_roi_sobel_and_event_wakeup,
-               test_rust_native_core):
+               test_rust_native_core,
+               test_rust_core_v2_color_and_batch_triangulate):
         results.append(fn())
         print()
     ok = all(results)

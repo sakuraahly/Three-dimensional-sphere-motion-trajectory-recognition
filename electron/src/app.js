@@ -9,6 +9,7 @@ const DICT = {
     groupWorkspace: '工作空间', groupPipeline: '采集与重建', groupSystem: '系统',
     liveData: '真实数据 · 可执行任务', navOverview: '总览', navCameras: '相机',
     navRealtime: '实时检测', navCapture: '录制会话', navCalibration: '双目标定',
+    navMono: '单目模式',
     navProfiles: '装置档案', navViewer3d: '3D 轨迹', navData: '数据管理',
     navConsole: '任务台', navSettings: '设置', crumbRoot: '工作台',
     searchGlobal: '搜索功能…', switchMode: '切换用户 / 开发者模式', switchModeNow: '切换模式',
@@ -33,6 +34,7 @@ const DICT = {
     pageCamerasSub: '枚举设备、确认左右、写入角色绑定',
     pageRealtimeSub: '实时取帧：确认左右两路都在出画面',
     pageCaptureSub: '左右同步录制与会话目录', pageCalibSub: '用已拍图像对做真标定',
+    pageMonoSub: '单目测距误差预算计算器与单目内参标定',
     pageProfilesSub: '管理多套双目装置的采集档、标定路径、相机绑定与单目内参',
     page3dSub: '读取真实 traj3d.json，或从会话重建', pageDataSub: '会话分组与导出',
     pageConsoleSub: '查看运行中与历史任务，跟踪实时日志尾部或中止任务',
@@ -64,7 +66,7 @@ const DICT = {
     styleContrast: '高对比', styleContrastDesc: '琥珀强调 + 紧凑密度，强光下更清楚',
     modulePresetFull: '全部', modulePresetCapture: '采集优先', modulePresetAnalysis: '分析优先',
     moduleOverview: '总览', moduleCameras: '相机', moduleRealtime: '实时检测',
-    moduleCapture: '录制', moduleCalibration: '标定', moduleProfiles: '装置档案',
+    moduleCapture: '录制', moduleCalibration: '标定', moduleMono: '单目', moduleProfiles: '装置档案',
     moduleViewer3d: '3D', moduleData: '数据', moduleConsole: '任务台', moduleSettings: '设置',
     camDevice: '设备', camOrder: '序号', camName: '名称', camIdentity: '身份',
     camRole: '角色', camBindLeft: '绑为左', camBindRight: '绑为右', camBindMain: '绑为主',
@@ -146,6 +148,7 @@ const DICT = {
     groupWorkspace: 'WORKSPACE', groupPipeline: 'CAPTURE & RECONSTRUCTION', groupSystem: 'SYSTEM',
     liveData: 'REAL DATA · ACTION BRIDGE', navOverview: 'Overview', navCameras: 'Cameras',
     navRealtime: 'Real-time', navCapture: 'Recording', navCalibration: 'Stereo calibration',
+    navMono: 'Mono Mode',
     navProfiles: 'Rig Profiles', navViewer3d: '3D trajectory', navData: 'Data manager',
     navConsole: 'Task Console', navSettings: 'Settings', crumbRoot: 'Workspace',
     searchGlobal: 'Search actions…', switchMode: 'Switch user / developer mode', switchModeNow: 'Switch mode',
@@ -170,6 +173,7 @@ const DICT = {
     pageCamerasSub: 'Enumerate devices, identify left / right, write role binding',
     pageRealtimeSub: 'Live frames: confirm both left and right are actually producing images',
     pageCaptureSub: 'Synchronized recording and session folders', pageCalibSub: 'Calibrate from captured image pairs',
+    pageMonoSub: 'Mono depth error budget calculator and mono intrinsics calibration',
     pageProfilesSub: 'Manage capture settings, calibration paths, camera bindings and intrinsics',
     page3dSub: 'Read a real traj3d.json, or reconstruct from a session', pageDataSub: 'Session groups and exports',
     pageConsoleSub: 'Monitor running tasks and history, inspect live logs or stop tasks',
@@ -201,7 +205,7 @@ const DICT = {
     styleContrast: 'High contrast', styleContrastDesc: 'Amber accent + compact density, readable in bright rooms',
     modulePresetFull: 'All', modulePresetCapture: 'Capture first', modulePresetAnalysis: 'Analysis first',
     moduleOverview: 'Overview', moduleCameras: 'Cameras', moduleRealtime: 'Real-time',
-    moduleCapture: 'Recording', moduleCalibration: 'Calibration', moduleProfiles: 'Rig Profiles',
+    moduleCapture: 'Recording', moduleCalibration: 'Calibration', moduleMono: 'Mono', moduleProfiles: 'Rig Profiles',
     moduleViewer3d: '3D', moduleData: 'Data', moduleConsole: 'Task Console', moduleSettings: 'Settings',
     camDevice: 'Device', camOrder: '#', camName: 'Name', camIdentity: 'Identity',
     camRole: 'Role', camBindLeft: 'Bind left', camBindRight: 'Bind right', camBindMain: 'Bind main',
@@ -282,22 +286,24 @@ const DICT = {
 
 const NAV_KEYS = {
   overview: 'navOverview', cameras: 'navCameras', realtime: 'navRealtime',
-  capture: 'navCapture', calibration: 'navCalibration', profiles: 'navProfiles',
-  viewer3d: 'navViewer3d', data: 'navData', console: 'navConsole', settings: 'navSettings',
+  capture: 'navCapture', calibration: 'navCalibration', mono: 'navMono',
+  profiles: 'navProfiles', viewer3d: 'navViewer3d', data: 'navData',
+  console: 'navConsole', settings: 'navSettings',
 };
 const MODULES = [
-  'overview', 'cameras', 'realtime', 'capture', 'calibration',
+  'overview', 'cameras', 'realtime', 'capture', 'calibration', 'mono',
   'profiles', 'viewer3d', 'data', 'console', 'settings',
 ];
 const MODULE_KEYS = {
   overview: 'moduleOverview', cameras: 'moduleCameras', realtime: 'moduleRealtime',
-  capture: 'moduleCapture', calibration: 'moduleCalibration', profiles: 'moduleProfiles',
-  viewer3d: 'moduleViewer3d', data: 'moduleData', console: 'moduleConsole', settings: 'moduleSettings',
+  capture: 'moduleCapture', calibration: 'moduleCalibration', mono: 'moduleMono',
+  profiles: 'moduleProfiles', viewer3d: 'moduleViewer3d', data: 'moduleData',
+  console: 'moduleConsole', settings: 'moduleSettings',
 };
 const MODULE_ICONS = {
   overview: '#i-grid', cameras: '#i-camera', realtime: '#i-activity', capture: '#i-record',
-  calibration: '#i-target', profiles: '#i-layers', viewer3d: '#i-cube', data: '#i-database',
-  console: '#i-terminal', settings: '#i-sliders',
+  calibration: '#i-target', mono: '#i-mono', profiles: '#i-layers', viewer3d: '#i-cube',
+  data: '#i-database', console: '#i-terminal', settings: '#i-sliders',
 };
 const STYLES = {
   industrial: { theme: 'dark', accent: 'indigo', density: 'comfortable' },
@@ -368,13 +374,22 @@ function navigate(page) {
   if (prev === 'console' && page !== 'console' && window.Views && window.Views.console) {
     window.Views.console.deactivate();
   }
+  if (prev === 'viewer3d' && page !== 'viewer3d' && window.Views && window.Views.viewer3d) {
+    window.Views.viewer3d.deactivate();
+  }
   if (page === 'profiles' && state.booted && window.Views && window.Views.profiles) {
     void window.Views.profiles.load(true);
   }
   if (page === 'console' && state.booted && window.Views && window.Views.console) {
     window.Views.console.activate();
   }
-  if (page === 'viewer3d') requestAnimationFrame(drawCloud);
+  if (page === 'mono' && window.Views && window.Views.mono) {
+    window.Views.mono.activate();
+  }
+  if (page === 'viewer3d') {
+    if (window.Views && window.Views.viewer3d) window.Views.viewer3d.activate();
+    else requestAnimationFrame(drawCloud);
+  }
   // 预览会占着相机：离开对应页面就收掉，别让用户去录制时撞"设备被占用"。
   if (page !== 'cameras' && previewRunning('cameras')) void stopPreview('cameras');
   if (page !== 'realtime') {
@@ -640,6 +655,35 @@ const DAEMON_QUERY_MAP = {
   tasks: 'task.list',
 };
 
+let rustPillChecked = false;
+async function refreshRustPill(force = false) {
+  const pill = $('#rust-pill');
+  if (!pill) return;
+  if (rustPillChecked && !force) return;
+  if (!window.shell || !window.shell.daemonCall) {
+    pill.hidden = true;
+    return;
+  }
+  try {
+    const res = await window.shell.daemonCall('system.native_info', {});
+    if (res && res.ok && res.data && res.data.rust_core_available === true) {
+      rustPillChecked = true;
+      pill.textContent = 'Rust Core v2';
+      const meta = [
+        res.data.rust_core_version ? `v${res.data.rust_core_version}` : '',
+        res.data.simd ? `SIMD: ${res.data.simd}` : '',
+      ].filter(Boolean).join(' · ');
+      pill.title = meta || 'Native Rust acceleration core active';
+      pill.hidden = false;
+    } else {
+      if (res && res.ok) rustPillChecked = true;
+      pill.hidden = true;
+    }
+  } catch {
+    pill.hidden = true;
+  }
+}
+
 async function refreshDaemonPill() {
   const pill = $('#daemon-pill');
   if (!pill) return;
@@ -653,6 +697,7 @@ async function refreshDaemonPill() {
       pill.textContent = `daemon_v${info.protocol || 1} :${info.port}`;
       pill.title = `PID ${info.pid || '—'} · started ${info.startedAt || '—'}`;
       pill.hidden = false;
+      void refreshRustPill(false);
     } else {
       pill.hidden = true;
     }
@@ -942,6 +987,11 @@ async function loadPairs() {
 async function loadTrajectory(session) {
   if (!session) return null;
   state.trajSession = session;
+  if (window.Views && window.Views.viewer3d) {
+    const data = await window.Views.viewer3d.loadSession(session);
+    state.traj = data;
+    return state.traj;
+  }
   const result = await call('trajectory', { session });
   state.traj = result.ok ? result.data : null;
   renderViewer();
@@ -1387,7 +1437,11 @@ function renderCalibration() {
       <div class="kv-list">${statusRows()}</div>
       <div class="health-note"><svg><use href="#i-warn"/></svg><span>${esc(t('calOverwrite'))}</span></div>
       <ol class="checklist"><li>${esc(t('calSelectPair'))}</li><li>${esc(t('calCols'))} / ${esc(t('calRows'))} / ${esc(t('calSquare'))}</li><li>${esc(t('calStart'))}</li></ol>
-    </div>`;
+    </div>
+    <div id="calib-d90-mount" class="wide"></div>`;
+  if (window.Views && window.Views.calibrationD90) {
+    window.Views.calibrationD90.render();
+  }
 }
 
 function renderRealtime() {
@@ -1426,6 +1480,10 @@ function renderRealtime() {
 }
 
 function renderViewer() {
+  if (window.Views && window.Views.viewer3d) {
+    window.Views.viewer3d.render();
+    return;
+  }
   const stage = $('.stage[data-stage="viewer3d"]');
   if (!stage) return;
   const sessions = state.data.sessions && Array.isArray(state.data.sessions.items)
@@ -1485,6 +1543,7 @@ function renderStages() {
   renderSettings();
   if (window.Views && window.Views.profiles) window.Views.profiles.render();
   if (window.Views && window.Views.console) window.Views.console.render();
+  if (window.Views && window.Views.mono) window.Views.mono.render();
 }
 
 function renderData() {
@@ -1582,6 +1641,10 @@ function cloudTransform(point, width, height, scale, center) {
 }
 
 function drawCloud() {
+  if (window.Views && window.Views.viewer3d) {
+    window.Views.viewer3d.redraw();
+    return;
+  }
   const canvas = $('#cloud');
   const traj = state.traj;
   if (!canvas || !traj || !traj.points || !traj.points.length) return;
@@ -2162,29 +2225,31 @@ function bind() {
       void loadTrajectory(event.target.value);
     }
   });
-  const canvas = () => $('#cloud');
-  let drag = null;
-  document.addEventListener('mousedown', (event) => {
-    if (event.target.id !== 'cloud') return;
-    drag = { x: event.clientX, y: event.clientY };
-  });
-  document.addEventListener('mousemove', (event) => {
-    if (!drag) return;
-    state.view.yaw += (event.clientX - drag.x) * 0.01;
-    state.view.pitch = Math.max(-1.4, Math.min(1.4,
-      state.view.pitch - (event.clientY - drag.y) * 0.008));
-    drag = { x: event.clientX, y: event.clientY };
-    drawCloud();
-  });
-  document.addEventListener('mouseup', () => { drag = null; });
-  document.addEventListener('wheel', (event) => {
-    if (event.target.id !== 'cloud') return;
-    event.preventDefault();
-    state.view.zoom = Math.max(0.35, Math.min(3.2, state.view.zoom * (event.deltaY > 0 ? 0.92 : 1.08)));
-    drawCloud();
-  }, { passive: false });
-  window.addEventListener('resize', () => drawCloud());
-  if (canvas()) new ResizeObserver(() => drawCloud()).observe(canvas());
+  if (!(window.Views && window.Views.viewer3d)) {
+    const canvas = () => $('#cloud');
+    let drag = null;
+    document.addEventListener('mousedown', (event) => {
+      if (event.target.id !== 'cloud') return;
+      drag = { x: event.clientX, y: event.clientY };
+    });
+    document.addEventListener('mousemove', (event) => {
+      if (!drag) return;
+      state.view.yaw += (event.clientX - drag.x) * 0.01;
+      state.view.pitch = Math.max(-1.4, Math.min(1.4,
+        state.view.pitch - (event.clientY - drag.y) * 0.008));
+      drag = { x: event.clientX, y: event.clientY };
+      drawCloud();
+    });
+    document.addEventListener('mouseup', () => { drag = null; });
+    document.addEventListener('wheel', (event) => {
+      if (event.target.id !== 'cloud') return;
+      event.preventDefault();
+      state.view.zoom = Math.max(0.35, Math.min(3.2, state.view.zoom * (event.deltaY > 0 ? 0.92 : 1.08)));
+      drawCloud();
+    }, { passive: false });
+    window.addEventListener('resize', () => drawCloud());
+    if (canvas()) new ResizeObserver(() => drawCloud()).observe(canvas());
+  }
 }
 
 function startClock() {
@@ -2419,11 +2484,28 @@ async function init() {
   const viewCtx = {
     getLang: () => state.lang,
     toast,
+    navigate,
+    getSessions: () => (state.data.sessions && Array.isArray(state.data.sessions.items)
+      ? state.data.sessions.items : []),
+    getTask: () => state.task,
+    reconstruct: (sessionRel) => {
+      if (!sessionRel) return;
+      state.trajSession = sessionRel;
+      void startTask('reconstruct', { session: sessionRel }, 'viewer3d', t('rebuildTitle'))
+        .then((data) => { if (data) toast(t('tdRebuildStarted')); });
+    },
+    onTrajectoryLoaded: (sessionRel, data) => {
+      state.trajSession = sessionRel;
+      state.traj = data;
+    },
     onChanged: () => { void loadAll(true, false); },
     onDaemonActivity: () => { void refreshDaemonPill(); },
   };
   if (window.Views && window.Views.profiles) window.Views.profiles.init(viewCtx);
   if (window.Views && window.Views.console) window.Views.console.init(viewCtx);
+  if (window.Views && window.Views.calibrationD90) window.Views.calibrationD90.init(viewCtx);
+  if (window.Views && window.Views.mono) window.Views.mono.init(viewCtx);
+  if (window.Views && window.Views.viewer3d) window.Views.viewer3d.init(viewCtx);
   bind();
   applyI18n();
   navigate('overview');

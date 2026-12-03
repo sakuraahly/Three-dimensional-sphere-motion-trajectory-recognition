@@ -252,6 +252,479 @@ def _rpc_system_status(_params: dict[str, Any]) -> dict[str, Any]:
     return query_app_state.COMMANDS["status"]()
 
 
+def _rpc_system_native_info(_params: dict[str, Any]) -> dict[str, Any]:
+    try:
+        from sphere_tracker import _native_core
+
+        avail = bool(_native_core.available())
+        ver = int(_native_core.version())
+        dp = _native_core.dll_path()
+        dll_str = str(dp) if dp is not None else ""
+    except Exception:  # noqa: BLE001
+        avail = False
+        ver = 0
+        dll_str = ""
+    return {
+        "rust_core_available": avail,
+        "rust_core_version": ver,
+        "dll_path": dll_str,
+    }
+
+
+def _float_param(
+    params: dict[str, Any],
+    field_name: str,
+    *,
+    required: bool = False,
+    default: float | None = None,
+    positive: bool = False,
+    non_negative: bool = False,
+) -> float:
+    import math
+
+    raw = params.get(field_name)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if required:
+            raise ValueError(f"Missing required parameter {field_name!r}")
+        if default is None:
+            raise ValueError(f"Missing parameter {field_name!r}")
+        val = float(default)
+    elif isinstance(raw, bool):
+        raise ValueError(f"Parameter {field_name!r} must be a number, got bool")
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Parameter {field_name!r} must be a number, got {raw!r}") from exc
+
+    if not math.isfinite(val):
+        raise ValueError(f"Parameter {field_name!r} must be finite, got {raw!r}")
+    if positive and val <= 0.0:
+        raise ValueError(f"Parameter {field_name!r} must be > 0, got {val}")
+    if non_negative and val < 0.0:
+        raise ValueError(f"Parameter {field_name!r} must be >= 0, got {val}")
+    return val
+
+
+def _resolve_repo_path(raw: str) -> Path:
+    p = Path(raw)
+    if not p.is_absolute():
+        p = ROOT / p
+    return p.resolve()
+
+
+def _launch_detached_task(
+    argv: list[str],
+    title: str,
+    *,
+    key_prefix: str = "daemon",
+) -> dict[str, Any]:
+    import subprocess
+
+    from apps.tools import app_command
+    from sphere_tracker.paths import log_dir
+
+    key = f"{key_prefix}-{int(time.time() * 1000)}-{os.getpid()}"
+    log_path = log_dir("tasks") / f"{key}.log"
+    spec_path = ROOT / "logs" / "tasks" / "_specs" / f"{key}.json"
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    started_at = time.time()
+    spec_path.write_text(
+        json.dumps(
+            {
+                "key": key,
+                "title": title,
+                "argv": argv,
+                "log": str(log_path),
+                "cwd": str(ROOT),
+                "started_at": started_at,
+                "announced": True,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    flags = app_command._no_console()
+    if os.name == "nt":
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags |= getattr(subprocess, "DETACHED_PROCESS", 0)
+    child = subprocess.Popen(
+        [sys.executable, "-B", str(app_command.HOST), "--spec", str(spec_path)],
+        cwd=str(ROOT),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    try:
+        registry = app_command._registry()
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        with registry.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "key": key,
+                        "op": "start",
+                        "pid": child.pid,
+                        "tid": 1,
+                        "title": title,
+                        "owner": "daemon",
+                        "started": started_at,
+                        "ended": None,
+                        "exit_code": None,
+                        "stop_reason": None,
+                        "source": "daemon",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            fh.flush()
+    except OSError:
+        pass
+
+    rel_log = (
+        log_path.relative_to(ROOT).as_posix()
+        if log_path.is_relative_to(ROOT)
+        else str(log_path)
+    )
+    return {
+        "key": key,
+        "pid": int(child.pid),
+        "log_path": rel_log,
+        "argv": argv,
+    }
+
+
+def _rpc_mono_error_budget(params: dict[str, Any]) -> dict[str, Any]:
+    import math
+
+    d_mm = _float_param(params, "ball_diameter_mm", required=True, positive=True)
+    fx_px = _float_param(params, "fx_px", required=True, positive=True)
+    dist_m = _float_param(params, "distance_m", required=True, positive=True)
+    radius_noise_px = _float_param(params, "radius_noise_px", default=0.2, non_negative=True)
+    diameter_err_mm = _float_param(params, "diameter_err_mm", default=0.2, non_negative=True)
+    focal_err_pct = _float_param(params, "focal_err_pct", default=1.0, non_negative=True)
+
+    z_mm = dist_m * 1000.0
+    r_px = fx_px * (d_mm / 2.0) / z_mm
+    sigma_z_radius_mm = z_mm * (radius_noise_px / r_px)
+    sigma_z_diam_mm = z_mm * (diameter_err_mm / d_mm)
+    sigma_z_focal_mm = z_mm * (focal_err_pct / 100.0)
+    sigma_z_total_mm = math.sqrt(
+        sigma_z_radius_mm * sigma_z_radius_mm
+        + sigma_z_diam_mm * sigma_z_diam_mm
+        + sigma_z_focal_mm * sigma_z_focal_mm
+    )
+    rel_error_pct = 100.0 * sigma_z_total_mm / z_mm
+    return {
+        "ball_diameter_mm": d_mm,
+        "fx_px": fx_px,
+        "distance_m": dist_m,
+        "distance_mm": z_mm,
+        "radius_noise_px": radius_noise_px,
+        "diameter_err_mm": diameter_err_mm,
+        "focal_err_pct": focal_err_pct,
+        "r_px": r_px,
+        "sigma_z_radius_mm": sigma_z_radius_mm,
+        "sigma_z_diam_mm": sigma_z_diam_mm,
+        "sigma_z_focal_mm": sigma_z_focal_mm,
+        "sigma_z_total_mm": sigma_z_total_mm,
+        "rel_error_pct": rel_error_pct,
+    }
+
+
+def _rpc_calib_device90_start(params: dict[str, Any]) -> dict[str, Any]:
+    from apps import _actions
+
+    raw_root = str(params.get("root") or "").strip()
+    if not raw_root:
+        raise ValueError("Missing required parameter 'root'")
+    root_path = _resolve_repo_path(raw_root)
+    if not root_path.is_dir():
+        raise FileNotFoundError(f"Calibration root directory not found: {raw_root}")
+
+    left_dir = next(
+        (cand for cand in (root_path / "left", root_path / "a_board") if cand.is_dir()),
+        None,
+    )
+    right_dir = next(
+        (
+            cand
+            for cand in (root_path / "board_b", root_path / "right", root_path / "b_board")
+            if cand.is_dir()
+        ),
+        None,
+    )
+    if left_dir is None or right_dir is None:
+        raise FileNotFoundError(
+            f"Missing left/ (or a_board/) and board_b/ (or right/, b_board/) under {root_path}"
+        )
+
+    left_intr = str(params.get("left_intrinsics") or "").strip()
+    right_intr = str(params.get("right_intrinsics") or "").strip()
+    merged_intr = str(params.get("intrinsics") or "").strip()
+    if bool(left_intr) != bool(right_intr):
+        raise ValueError("Parameters 'left_intrinsics' and 'right_intrinsics' must be provided together")
+    if not (left_intr and right_intr) and not merged_intr:
+        raise ValueError("Must provide 'intrinsics' or both 'left_intrinsics' and 'right_intrinsics'")
+
+    axis = str(params.get("axis") or "y").strip().lower()
+    if axis not in ("x", "y", "z", "-x", "-y", "-z"):
+        raise ValueError(f"Invalid rotation axis {axis!r}; expected one of x, y, z, -x, -y, -z")
+
+    angle_deg = _float_param(params, "angle_deg", default=90.0)
+    board_cols = _opt_int_param(params.get("board_cols", 8), "board_cols")
+    board_rows = _opt_int_param(params.get("board_rows", 5), "board_rows")
+    if board_cols is None or board_cols < 2:
+        raise ValueError(f"Parameter 'board_cols' must be >= 2, got {board_cols!r}")
+    if board_rows is None or board_rows < 2:
+        raise ValueError(f"Parameter 'board_rows' must be >= 2, got {board_rows!r}")
+    square_mm = _float_param(params, "square_mm", default=25.0, positive=True)
+
+    argv = _actions.calibrate_device90_args(
+        left_dir=str(left_dir),
+        right_dir=str(right_dir),
+        intrinsics=merged_intr,
+        left_intrinsics=left_intr,
+        right_intrinsics=right_intr,
+        board={
+            "cols": str(board_cols),
+            "rows": str(board_rows),
+            "square": f"{square_mm:g}",
+        },
+        out=str(params.get("out") or "").strip(),
+        rot_axis=axis,
+        rot_angle=angle_deg,
+        z_a_mm=params.get("z_a_mm", ""),
+        z_b_mm=params.get("z_b_mm", ""),
+        expected_baseline_mm=params.get("expected_baseline_mm", ""),
+        force_save=bool(params.get("force_save", False)),
+    )
+    return _launch_detached_task(argv, f"calibrate-device90 · {root_path.name}")
+
+
+def _rpc_calib_mono_start(params: dict[str, Any]) -> dict[str, Any]:
+    from apps import _actions
+
+    raw_dir = str(params.get("dir") or "").strip()
+    if not raw_dir:
+        raise ValueError("Missing required parameter 'dir'")
+    dir_path = _resolve_repo_path(raw_dir)
+    if not dir_path.is_dir():
+        raise FileNotFoundError(f"Mono calibration directory not found: {raw_dir}")
+
+    board_cols = _opt_int_param(params.get("board_cols", 8), "board_cols")
+    board_rows = _opt_int_param(params.get("board_rows", 5), "board_rows")
+    if board_cols is None or board_cols < 2:
+        raise ValueError(f"Parameter 'board_cols' must be >= 2, got {board_cols!r}")
+    if board_rows is None or board_rows < 2:
+        raise ValueError(f"Parameter 'board_rows' must be >= 2, got {board_rows!r}")
+    square_mm = _float_param(params, "square_mm", default=25.0, positive=True)
+
+    argv = _actions.calibrate_mono(
+        frames_dir=str(dir_path),
+        cols=str(board_cols),
+        rows=str(board_rows),
+        square=f"{square_mm:g}",
+    )
+    out_str = str(params.get("out") or "").strip()
+    if out_str:
+        argv = [*argv, "--out", out_str]
+    cam_label = str(params.get("camera") or "").strip()
+    title = f"calibrate-mono · {cam_label or dir_path.name}"
+    return _launch_detached_task(argv, title)
+
+
+def _rpc_viewer_trajectory(params: dict[str, Any]) -> dict[str, Any]:
+    import math
+
+    import numpy as np
+
+    from stereo.motion import kinematics as compute_kinematics
+
+    raw_dir = str(params.get("session_dir") or "").strip()
+    if not raw_dir:
+        raise ValueError("Missing required parameter 'session_dir'")
+    session_path = _resolve_repo_path(raw_dir)
+    if not session_path.is_dir():
+        raise FileNotFoundError(f"Session directory not found: {raw_dir}")
+
+    derived_dir = session_path / "derived"
+    source_path = next(
+        (
+            cand
+            for cand in (derived_dir / "visualization.json", derived_dir / "traj3d.json")
+            if cand.is_file()
+        ),
+        None,
+    )
+    if source_path is None:
+        raise FileNotFoundError(
+            f"No derived/visualization.json or derived/traj3d.json in {session_path}"
+        )
+
+    doc = json.loads(source_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Trajectory JSON must be an object: {source_path}")
+
+    schema = str(doc.get("schema") or "unknown")
+    is_mono = schema == "sphere-mono-visualization" or doc.get("mode") == "mono"
+    do_smooth = bool(params.get("smooth", False))
+    max_points = _opt_int_param(params.get("max_points", 2000), "max_points")
+    if max_points is None or max_points < 1:
+        raise ValueError(f"Parameter 'max_points' must be >= 1, got {max_points!r}")
+
+    raw_items = doc.get("trajectory")
+    if not isinstance(raw_items, list):
+        raw_items = doc.get("samples") if isinstance(doc.get("samples"), list) else []
+
+    points_all: list[dict[str, Any]] = []
+    t_list: list[float] = []
+    xyz_list: list[list[float]] = []
+
+    for idx, rec in enumerate(raw_items):
+        if not isinstance(rec, dict):
+            continue
+        if "matched" in rec and not rec.get("matched"):
+            continue
+        xyz = rec.get("xyz")
+        if not (isinstance(xyz, (list, tuple)) and len(xyz) == 3):
+            continue
+        try:
+            x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            continue
+
+        frame_val = rec.get("frame")
+        try:
+            frame_int = int(frame_val) if frame_val is not None else idx
+        except (TypeError, ValueError):
+            frame_int = idx
+
+        t_raw = rec.get("t")
+        if t_raw is None:
+            t_raw = rec.get("timestamp")
+        if t_raw is None:
+            t_raw = rec.get("time")
+        try:
+            t_val = float(t_raw) if t_raw is not None else (frame_int / 30.0)
+        except (TypeError, ValueError):
+            t_val = frame_int / 30.0
+        if not math.isfinite(t_val):
+            t_val = frame_int / 30.0
+
+        confident = bool(rec.get("confident", True))
+        t_list.append(t_val)
+        xyz_list.append([x, y, z])
+        points_all.append(
+            {
+                "t": t_val,
+                "x": x,
+                "y": y,
+                "z": z,
+                "frame": frame_int,
+                "confident": confident,
+            }
+        )
+
+    n_total = len(points_all)
+    smoothed_all: list[dict[str, Any]] = []
+    speeds_all: list[float | None] = []
+    bounds: dict[str, list[float]] | None = None
+    any_smoothed = False
+
+    if n_total > 0:
+        t_arr = np.asarray(t_list, dtype=np.float64)
+        p_arr = np.asarray(xyz_list, dtype=np.float64)
+        bounds = {
+            "min": [float(v) for v in np.min(p_arr, axis=0)],
+            "max": [float(v) for v in np.max(p_arr, axis=0)],
+        }
+        apply_smooth = do_smooth and n_total >= 4
+        kin = compute_kinematics(t_arr, p_arr, smooth=apply_smooth)
+        p_used = kin["P"]
+        valid_mask = kin["smoothed"]
+        speed_arr = kin["speed"]
+        any_smoothed = bool(apply_smooth and np.any(valid_mask))
+
+        for i in range(n_total):
+            sp = float(speed_arr[i])
+            speeds_all.append(sp if math.isfinite(sp) else None)
+
+        if apply_smooth:
+            for i in range(n_total):
+                smoothed_all.append(
+                    {
+                        "t": t_list[i],
+                        "x": float(p_used[i, 0]),
+                        "y": float(p_used[i, 1]),
+                        "z": float(p_used[i, 2]),
+                        "valid": bool(valid_mask[i]),
+                    }
+                )
+
+    finite_speeds = [s for s in speeds_all if s is not None]
+    duration_s = (t_list[-1] - t_list[0]) if n_total >= 2 else 0.0
+
+    if n_total > max_points:
+        stride = max(1, n_total // max_points)
+        keep_idx = list(range(0, n_total, stride))
+        if keep_idx[-1] != n_total - 1:
+            keep_idx.append(n_total - 1)
+        points_out = [points_all[i] for i in keep_idx]
+        smoothed_out = [smoothed_all[i] for i in keep_idx] if smoothed_all else []
+        speeds_out = [speeds_all[i] for i in keep_idx]
+    else:
+        points_out = points_all
+        smoothed_out = smoothed_all
+        speeds_out = speeds_all
+
+    video_exts = {".mp4", ".mkv", ".avi", ".mov", ".webm"}
+    has_annotated_video = False
+    if derived_dir.is_dir():
+        for entry in derived_dir.iterdir():
+            if (
+                entry.is_file()
+                and entry.suffix.lower() in video_exts
+                and "annotated" in entry.name.lower()
+            ):
+                has_annotated_video = True
+                break
+
+    session_rel = (
+        session_path.relative_to(ROOT).as_posix()
+        if session_path.is_relative_to(ROOT)
+        else str(session_path)
+    )
+    summary = {
+        "n_total": n_total,
+        "n_returned": len(points_out),
+        "duration_s": float(duration_s),
+        "max_speed": max(finite_speeds) if finite_speeds else None,
+        "mean_speed": (sum(finite_speeds) / len(finite_speeds)) if finite_speeds else None,
+        "smoothed": any_smoothed,
+        "is_mono": is_mono,
+        "unit": str(doc.get("unit") or "m"),
+        "coordinate_system": str(doc.get("coordinate_system") or ""),
+    }
+    return {
+        "schema": schema,
+        "points": points_out,
+        "smoothed_points": smoothed_out,
+        "speeds": speeds_out,
+        "bounds": bounds,
+        "summary": summary,
+        "count": len(points_out),
+        "session_dir": session_rel,
+        "has_annotated_video": has_annotated_video,
+    }
+
+
 def _specs_to_dict(specs: Any) -> dict[str, Any]:
     return {
         "state": specs.state,
@@ -602,6 +1075,11 @@ def _rpc_media_echo_test(params: dict[str, Any]) -> dict[str, Any]:
 RPC_HANDLERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "system.ping": _rpc_system_ping,
     "system.status": _rpc_system_status,
+    "system.native_info": _rpc_system_native_info,
+    "mono.error_budget": _rpc_mono_error_budget,
+    "calib.device90.start": _rpc_calib_device90_start,
+    "calib.mono.start": _rpc_calib_mono_start,
+    "viewer.trajectory": _rpc_viewer_trajectory,
     "profile.list": _rpc_profile_list,
     "profile.get_active": _rpc_profile_get_active,
     "profile.set_active": _rpc_profile_set_active,

@@ -15,6 +15,7 @@ import numpy as np
 from sphere_tracker.paths import ROOT
 
 _C_U8_PTR = ctypes.POINTER(ctypes.c_uint8)
+_C_I32_PTR = ctypes.POINTER(ctypes.c_int32)
 _C_F64_PTR = ctypes.POINTER(ctypes.c_double)
 
 _CANDIDATE_DLLS: tuple[Path, ...] = (
@@ -108,6 +109,42 @@ def _configure_lib(lib: ctypes.CDLL) -> None:
         _C_F64_PTR,
     ]
     lib.sm_triangulate_rays.restype = ctypes.c_int32
+
+    if hasattr(lib, "sm_triangulate_rays_batch"):
+        lib.sm_triangulate_rays_batch.argtypes = [
+            ctypes.c_int32,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            _C_U8_PTR,
+        ]
+        lib.sm_triangulate_rays_batch.restype = ctypes.c_int32
+
+    if hasattr(lib, "sm_color_mask_centroid"):
+        lib.sm_color_mask_centroid.argtypes = [
+            _C_U8_PTR,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_double,
+            ctypes.c_double,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            _C_I32_PTR,
+            _C_F64_PTR,
+        ]
+        lib.sm_color_mask_centroid.restype = ctypes.c_int32
 
 
 def _ensure_loaded() -> ctypes.CDLL | None:
@@ -316,3 +353,127 @@ def triangulate_rays(
     if not ok:
         return None
     return out_pt, float(out_dist.value), float(out_angle.value)
+
+
+def triangulate_rays_batch(
+    o1: np.ndarray,
+    d1: np.ndarray,
+    o2: np.ndarray,
+    d2: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Batch-triangulate ``(N, 3)`` 3D ray pairs in a single Rust FFI call.
+
+    Returns ``(pts, dists, angles, ok)`` where ``pts`` has shape ``(N, 3)``,
+    ``dists`` and ``angles`` have shape ``(N,)`` (float64), and ``ok`` has
+    shape ``(N,)`` (bool). Returns ``None`` if unavailable or invalid shape.
+    """
+    lib = _ensure_loaded()
+    if lib is None or not hasattr(lib, "sm_triangulate_rays_batch"):
+        return None
+    a_o1 = np.ascontiguousarray(o1, dtype=np.float64)
+    a_d1 = np.ascontiguousarray(d1, dtype=np.float64)
+    a_o2 = np.ascontiguousarray(o2, dtype=np.float64)
+    a_d2 = np.ascontiguousarray(d2, dtype=np.float64)
+    if (
+        a_o1.ndim != 2
+        or a_o1.shape[1] != 3
+        or a_d1.shape != a_o1.shape
+        or a_o2.shape != a_o1.shape
+        or a_d2.shape != a_o1.shape
+    ):
+        return None
+    n = int(a_o1.shape[0])
+    out_pts = np.empty((n, 3), dtype=np.float64)
+    out_dists = np.empty(n, dtype=np.float64)
+    out_angles = np.empty(n, dtype=np.float64)
+    out_ok_u8 = np.empty(n, dtype=np.uint8)
+    if n == 0:
+        return out_pts, out_dists, out_angles, out_ok_u8.view(np.bool_)
+
+    valid = lib.sm_triangulate_rays_batch(
+        n,
+        a_o1.ctypes.data_as(_C_F64_PTR),
+        a_d1.ctypes.data_as(_C_F64_PTR),
+        a_o2.ctypes.data_as(_C_F64_PTR),
+        a_d2.ctypes.data_as(_C_F64_PTR),
+        out_pts.ctypes.data_as(_C_F64_PTR),
+        out_dists.ctypes.data_as(_C_F64_PTR),
+        out_angles.ctypes.data_as(_C_F64_PTR),
+        out_ok_u8.ctypes.data_as(_C_U8_PTR),
+    )
+    if valid < 0:
+        return None
+    return out_pts, out_dists, out_angles, out_ok_u8.view(np.bool_)
+
+
+def _as_bgr_view(bgr: np.ndarray) -> tuple[np.ndarray, int, int, int] | None:
+    """Return ``(buf, w, h, stride)`` for a 3-channel ``(H, W, 3)`` uint8 BGR image."""
+    if not isinstance(bgr, np.ndarray) or bgr.ndim != 3 or bgr.shape[2] != 3 or bgr.dtype != np.uint8:
+        return None
+    h, w = int(bgr.shape[0]), int(bgr.shape[1])
+    if h <= 0 or w <= 0:
+        return None
+    if bgr.strides[2] == 1 and bgr.strides[1] == 3 and bgr.strides[0] >= w * 3:
+        return bgr, w, h, int(bgr.strides[0])
+    contig = np.ascontiguousarray(bgr, dtype=np.uint8)
+    return contig, w, h, int(contig.strides[0])
+
+
+def color_mask_centroid(
+    bgr: np.ndarray,
+    h_lo1: int,
+    h_hi1: int,
+    h_lo2: int = 0,
+    h_hi2: int = 0,
+    s_min: int = 80,
+    v_min: int = 50,
+    min_r: float = 4.0,
+    max_r: float = 300.0,
+) -> tuple[float, float, float, int, float] | None:
+    """Native single-pass BGR -> HSV blob detector via Rust DLL.
+
+    Returns ``(cx, cy, radius, area, circularity)`` for the best circular blob
+    with equivalent radius in ``[min_r, max_r]``, or ``None`` if not found or
+    unavailable.
+    """
+    lib = _ensure_loaded()
+    if lib is None or not hasattr(lib, "sm_color_mask_centroid"):
+        return None
+    view = _as_bgr_view(bgr)
+    if view is None:
+        return None
+    buf, w, h, stride = view
+    out_cx = ctypes.c_double(0.0)
+    out_cy = ctypes.c_double(0.0)
+    out_r = ctypes.c_double(0.0)
+    out_area = ctypes.c_int32(0)
+    out_circ = ctypes.c_double(0.0)
+
+    found = lib.sm_color_mask_centroid(
+        buf.ctypes.data_as(_C_U8_PTR),
+        w,
+        h,
+        stride,
+        int(h_lo1) & 0xFF,
+        int(h_hi1) & 0xFF,
+        int(h_lo2) & 0xFF,
+        int(h_hi2) & 0xFF,
+        int(s_min) & 0xFF,
+        int(v_min) & 0xFF,
+        float(min_r),
+        float(max_r),
+        ctypes.byref(out_cx),
+        ctypes.byref(out_cy),
+        ctypes.byref(out_r),
+        ctypes.byref(out_area),
+        ctypes.byref(out_circ),
+    )
+    if not found:
+        return None
+    return (
+        float(out_cx.value),
+        float(out_cy.value),
+        float(out_r.value),
+        int(out_area.value),
+        float(out_circ.value),
+    )

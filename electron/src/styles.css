@@ -1142,3 +1142,276 @@ svg {
   min-height: 320px;
   max-height: 520px;
 }
+
+/* ---------- Phase 2: Rust pill + Axial 90° Panel + Mono Workbench + 60fps 3D Viewer ---------- */
+.rust-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #f97316 52%, var(--border));
+  background: color-mix(in srgb, #f97316 14%, transparent);
+  color: #fb923c;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .3px;
+}
+.app[data-theme="light"] .rust-pill {
+  color: #c2410c;
+  background: color-mix(in srgb, #f97316 12%, transparent);
+}
+
+/* Axial 90° Dual Intrinsics Calibration Panel */
+#calib-d90-mount.wide { grid-column: 1 / -1; }
+.d90-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.d90-form-grid .span-2-field { grid-column: 1 / -1; }
+.d90-form-grid select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+.d90-form-grid select:focus { border-color: var(--accent); }
+.d90-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel-2));
+}
+.d90-status-info {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+.d90-status-info small { color: var(--muted-2); font-size: 10.5px; }
+.d90-status-banner .btn.small { margin-top: 0; }
+
+/* Mono Workbench: Error Budget Calculator */
+.mono-eb-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.eb-kpi {
+  padding: 11px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.eb-kpi span {
+  display: block;
+  font-size: 10.5px;
+  color: var(--muted-2);
+}
+.eb-kpi strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 16px;
+  color: var(--text-strong);
+}
+.eb-kpi strong.good { color: var(--good); }
+.eb-kpi strong.warn { color: var(--warn); }
+.eb-kpi strong.bad { color: var(--danger); }
+
+.mono-eb-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.eb-bars-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.eb-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.eb-bar-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--muted);
+}
+.eb-bar-head small { color: var(--muted-2); }
+.eb-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+.eb-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width .2s ease;
+}
+.eb-bar-fill.cyan { background: #22d3ee; }
+.eb-bar-fill.indigo { background: var(--accent); }
+.eb-bar-fill.amber { background: #fbbf24; }
+.eb-bar-fill.danger { background: var(--danger); }
+
+/* Interactive 60fps 3D Viewer */
+.v3d-toolbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 9px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.v3d-select-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 210px;
+}
+.v3d-select-wrap select,
+.v3d-speed-select {
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 11.5px;
+  outline: none;
+}
+.v3d-select-wrap select:focus,
+.v3d-speed-select:focus { border-color: var(--accent); }
+.v3d-toolbar .btn.small { margin-top: 0; height: 30px; }
+.v3d-smooth-toggle {
+  margin: 0 4px 4px;
+  height: 26px;
+}
+.v3d-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.v3d-presets .chip {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+.v3d-presets .chip.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel-2));
+}
+.v3d-viewport #cloud { height: 440px; }
+.v3d-legend {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  border: 1px solid var(--border-soft);
+  font-size: 10px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.v3d-grad {
+  display: inline-block;
+  width: 68px;
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, hsl(198,88%,58%), hsl(135,88%,55%), hsl(42,90%,56%), hsl(4,88%,58%));
+}
+.v3d-timeline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+.v3d-timeline .btn.small { margin-top: 0; min-width: 76px; justify-content: center; }
+.v3d-scrubber {
+  flex: 1;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.v3d-readout {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--panel-2);
+  font-size: 11.5px;
+  color: var(--text);
+}
+.v3d-readout .v-val { color: #22d3ee; font-weight: 600; }
+.v3d-spark-wrap {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  background: var(--panel-2);
+}
+.v3d-spark-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.v3d-spark-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10.5px;
+}
+.v3d-spark-keys i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  margin-right: 3px;
+}
+.v3d-spark-keys .k-v { background: #22d3ee; }
+.v3d-spark-keys .k-z { background: #7c8cff; }
+#v3d-spark {
+  display: block;
+  width: 100%;
+  height: 88px;
+  cursor: crosshair;
+}

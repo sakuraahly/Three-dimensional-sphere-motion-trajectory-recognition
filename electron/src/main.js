@@ -187,7 +187,7 @@ const STYLE_PRESETS = {
 };
 const UI_MODULES = [
   'overview', 'cameras', 'realtime', 'capture',
-  'calibration', 'profiles', 'viewer3d', 'data', 'console', 'settings',
+  'calibration', 'mono', 'profiles', 'viewer3d', 'data', 'console', 'settings',
 ];
 const UI_FILE = path.join(CONFIG_DIR, 'electron_ui.json');
 const UI_DEFAULT = {
@@ -662,12 +662,15 @@ ipcMain.handle('shell:openPath', async (_event, relative) => {
   return { ok: !error, error };
 });
 
-// 原生文件选择器：供装置档案选择标定文件 / 单目内参文件。
+// 原生文件/目录选择器：供装置档案选择标定文件 / 单目内参文件，或标定页选择图像目录。
+// 支持 opts.directory === true 切换为目录选择模式。
 // 仓库内的路径自动转为干净的 POSIX 相对路径（relPath），仓库外仅返回 absPath。
 ipcMain.handle('dialog:openFile', async (_event, rawOpts) => {
   const opts = rawOpts && typeof rawOpts === 'object' ? rawOpts : {};
+  const isDirectory = Boolean(opts.directory);
   const title = typeof opts.title === 'string' && opts.title.trim()
-    ? opts.title.trim().slice(0, 120) : 'Select file';
+    ? opts.title.trim().slice(0, 120)
+    : (isDirectory ? 'Select folder' : 'Select file');
   let defaultPath = ROOT;
   if (typeof opts.defaultPath === 'string' && opts.defaultPath.trim()) {
     const raw = opts.defaultPath.trim();
@@ -682,7 +685,7 @@ ipcMain.handle('dialog:openFile', async (_event, rawOpts) => {
       defaultPath = ROOT;
     }
   }
-  const filters = Array.isArray(opts.filters)
+  const filters = !isDirectory && Array.isArray(opts.filters)
     ? opts.filters
       .filter((f) => f && typeof f.name === 'string' && Array.isArray(f.extensions))
       .map((f) => ({
@@ -696,7 +699,7 @@ ipcMain.handle('dialog:openFile', async (_event, rawOpts) => {
       title,
       defaultPath,
       filters: filters && filters.length ? filters : undefined,
-      properties: ['openFile'],
+      properties: [isDirectory ? 'openDirectory' : 'openFile'],
     });
     if (result.canceled || !result.filePaths || !result.filePaths.length) {
       return { canceled: true, path: '', relPath: '' };

@@ -36,6 +36,7 @@
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 6.7"/><path d="M20 4v7h-7"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M9 15l6-6M8 11 6 13a3.5 3.5 0 0 0 5 5l2-2M16 13l2-2a3.5 3.5 0 0 0-5-5l-2 2"/></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/></symbol>
+    <symbol id="i-mono" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1"/></symbol>
   </svg>
 
   <div class="app" id="app" data-theme="dark" data-accent="indigo" data-density="comfortable">
@@ -47,6 +48,7 @@
         <button class="rail-btn" data-nav="realtime" data-i18n-title="navRealtime"><svg><use href="#i-activity"/></svg></button>
         <button class="rail-btn" data-nav="capture" data-i18n-title="navCapture"><svg><use href="#i-record"/></svg></button>
         <button class="rail-btn" data-nav="calibration" data-i18n-title="navCalibration"><svg><use href="#i-target"/></svg></button>
+        <button class="rail-btn" data-nav="mono" data-i18n-title="navMono"><svg><use href="#i-mono"/></svg></button>
         <button class="rail-btn" data-nav="profiles" data-i18n-title="navProfiles"><svg><use href="#i-layers"/></svg></button>
         <button class="rail-btn" data-nav="viewer3d" data-i18n-title="navViewer3d"><svg><use href="#i-cube"/></svg></button>
         <button class="rail-btn" data-nav="data" data-i18n-title="navData"><svg><use href="#i-database"/></svg></button>
@@ -82,14 +84,15 @@
           <div class="group-label" data-i18n="groupPipeline">采集与重建</div>
           <button class="nav-item" data-nav="capture"><svg><use href="#i-record"/></svg><span data-i18n="navCapture">录制会话</span><em>04</em></button>
           <button class="nav-item" data-nav="calibration"><svg><use href="#i-target"/></svg><span data-i18n="navCalibration">双目标定</span><em>05</em></button>
-          <button class="nav-item" data-nav="profiles"><svg><use href="#i-layers"/></svg><span data-i18n="navProfiles">装置档案</span><em>06</em></button>
-          <button class="nav-item" data-nav="viewer3d"><svg><use href="#i-cube"/></svg><span data-i18n="navViewer3d">3D 轨迹</span><em>07</em></button>
+          <button class="nav-item" data-nav="mono"><svg><use href="#i-mono"/></svg><span data-i18n="navMono">单目模式</span><em>06</em></button>
+          <button class="nav-item" data-nav="profiles"><svg><use href="#i-layers"/></svg><span data-i18n="navProfiles">装置档案</span><em>07</em></button>
+          <button class="nav-item" data-nav="viewer3d"><svg><use href="#i-cube"/></svg><span data-i18n="navViewer3d">3D 轨迹</span><em>08</em></button>
         </div>
         <div class="tree-group">
           <div class="group-label" data-i18n="groupSystem">系统</div>
-          <button class="nav-item" data-nav="data"><svg><use href="#i-database"/></svg><span data-i18n="navData">数据管理</span><em>08</em></button>
-          <button class="nav-item" data-nav="console"><svg><use href="#i-terminal"/></svg><span data-i18n="navConsole">任务台</span><em>09</em></button>
-          <button class="nav-item" data-nav="settings"><svg><use href="#i-sliders"/></svg><span data-i18n="navSettings">设置</span><em>10</em></button>
+          <button class="nav-item" data-nav="data"><svg><use href="#i-database"/></svg><span data-i18n="navData">数据管理</span><em>09</em></button>
+          <button class="nav-item" data-nav="console"><svg><use href="#i-terminal"/></svg><span data-i18n="navConsole">任务台</span><em>10</em></button>
+          <button class="nav-item" data-nav="settings"><svg><use href="#i-sliders"/></svg><span data-i18n="navSettings">设置</span><em>11</em></button>
         </div>
       </div>
       <div class="side-foot">
@@ -237,6 +240,11 @@
           <div class="stage" data-stage="calibration"></div>
         </section>
 
+        <section class="page" data-page="mono">
+          <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">DAEMON</span></div><h1 data-i18n="navMono">单目模式</h1><p data-i18n="pageMonoSub">单目测距误差预算计算器与单目内参标定</p></div></div>
+          <div class="stage" data-stage="mono"></div>
+        </section>
+
         <section class="page" data-page="profiles">
           <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowPipeline">CAPTURE PIPELINE</span><span class="live-badge">DAEMON</span></div><h1 data-i18n="navProfiles">装置档案</h1><p data-i18n="pageProfilesSub">管理多套双目装置的采集档、标定路径、相机绑定与单目内参</p></div></div>
           <div class="stage" data-stage="profiles"></div>
@@ -264,7 +272,7 @@
       </main>
 
       <footer class="statusbar">
-        <span class="status-left"><span class="status-dot" id="conn-dot"></span><span id="conn-text">连接中…</span><span class="daemon-pill mono" id="daemon-pill" hidden></span><span class="status-sep">·</span><span id="status-style">Electron 工作台</span></span>
+        <span class="status-left"><span class="status-dot" id="conn-dot"></span><span id="conn-text">连接中…</span><span class="daemon-pill mono" id="daemon-pill" hidden></span><span class="rust-pill mono" id="rust-pill" hidden></span><span class="status-sep">·</span><span id="status-style">Electron 工作台</span></span>
         <span class="status-center" id="status-center">BRIDGE · READY</span>
         <span class="status-right mono"><span id="clock">--:--:--</span><span class="status-sep">|</span><span id="version">v0.1.0</span></span>
       </footer>
@@ -310,6 +318,9 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="views/profiles_view.js"></script>
   <script src="views/console_view.js"></script>
+  <script src="views/calibration_d90_view.js"></script>
+  <script src="views/mono_view.js"></script>
+  <script src="views/viewer3d_view.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

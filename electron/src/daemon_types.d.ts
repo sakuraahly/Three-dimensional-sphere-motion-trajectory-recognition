@@ -164,6 +164,109 @@ export interface TaskLogResult {
   log?: string;
 }
 
+export interface NativeInfoResult {
+  rust_core_available: boolean;
+  rust_core_version?: string | null;
+  backend?: string;
+  simd?: string | null;
+  features?: string[];
+  [key: string]: unknown;
+}
+
+export interface MonoErrorBudgetParams {
+  diameter_mm: number;
+  fx_px: number;
+  distance_m: number;
+  radius_noise_px?: number;
+  df_rel?: number;
+  diameter_err_mm?: number;
+  radius_bias?: number;
+}
+
+export interface MonoErrorBudgetBreakdown {
+  radius_noise_mm?: number;
+  focal_mm?: number;
+  diameter_mm?: number;
+  bias_mm?: number;
+  [key: string]: number | undefined;
+}
+
+export interface MonoErrorBudgetResult {
+  distance_m: number;
+  z_mm?: number;
+  radius_px?: number;
+  total_err_mm: number;
+  rel_err_pct: number;
+  breakdown?: MonoErrorBudgetBreakdown;
+  [key: string]: unknown;
+}
+
+export interface CalibDevice90StartParams {
+  left_intrinsics?: string;
+  right_intrinsics?: string;
+  intrinsics?: string;
+  capture_dir: string;
+  rot_axis?: 'x' | 'y';
+  rot_angle?: number;
+  expected_baseline_mm?: number | null;
+  cols?: number;
+  rows?: number;
+  square_mm?: number;
+  output?: string;
+  force_save?: boolean;
+}
+
+export interface CalibMonoStartParams {
+  image_dir: string;
+  role?: string;
+  cols?: number;
+  rows?: number;
+  square_mm?: number;
+  output?: string;
+  force_save?: boolean;
+}
+
+export interface CalibStartTaskResult {
+  key: string;
+  title?: string;
+  log?: string;
+  argv?: string[];
+  [key: string]: unknown;
+}
+
+export interface ViewerTrajectoryPoint {
+  frame?: number;
+  t?: number;
+  x: number;
+  y: number;
+  z: number;
+  v?: number;
+  vx?: number;
+  vy?: number;
+  vz?: number;
+  confident?: boolean | number;
+}
+
+export interface ViewerTrajectoryParams {
+  session_dir: string;
+  smooth?: boolean;
+}
+
+export interface ViewerTrajectoryResult {
+  session?: string;
+  rel?: string;
+  present: boolean;
+  smoothed?: boolean;
+  points: Array<ViewerTrajectoryPoint | number[]>;
+  total_points?: number;
+  bounds?: {
+    min: [number, number, number];
+    max: [number, number, number];
+  };
+  meta?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface DaemonRpcMethods {
   'system.ping': {
     params?: Record<string, never>;
@@ -177,6 +280,26 @@ export interface DaemonRpcMethods {
   'system.status': {
     params?: Record<string, never>;
     result: Record<string, unknown>;
+  };
+  'system.native_info': {
+    params?: Record<string, never>;
+    result: NativeInfoResult;
+  };
+  'mono.error_budget': {
+    params: MonoErrorBudgetParams;
+    result: MonoErrorBudgetResult;
+  };
+  'calib.device90.start': {
+    params: CalibDevice90StartParams;
+    result: CalibStartTaskResult;
+  };
+  'calib.mono.start': {
+    params: CalibMonoStartParams;
+    result: CalibStartTaskResult;
+  };
+  'viewer.trajectory': {
+    params: ViewerTrajectoryParams;
+    result: ViewerTrajectoryResult;
   };
   'profile.list': {
     params?: Record<string, never>;

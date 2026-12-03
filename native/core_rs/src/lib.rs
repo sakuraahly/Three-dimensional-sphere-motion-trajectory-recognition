@@ -12,7 +12,7 @@ const DEFAULT_MIN_GRADIENT: f64 = 15.0;
 
 #[no_mangle]
 pub extern "C" fn sm_core_version() -> u32 {
-    1
+    2
 }
 
 #[inline(always)]
@@ -581,6 +581,55 @@ pub unsafe extern "C" fn sm_refine_circle_subpixel_ex(
     )
 }
 
+#[inline(always)]
+fn triangulate_rays_impl(
+    o1v: [f64; 3],
+    d1v: [f64; 3],
+    o2v: [f64; 3],
+    d2v: [f64; 3],
+) -> Option<([f64; 3], f64, f64)> {
+    for arr in [&o1v, &d1v, &o2v, &d2v] {
+        if !arr[0].is_finite() || !arr[1].is_finite() || !arr[2].is_finite() {
+            return None;
+        }
+    }
+
+    let n1 = (d1v[0] * d1v[0] + d1v[1] * d1v[1] + d1v[2] * d1v[2]).sqrt();
+    let n2 = (d2v[0] * d2v[0] + d2v[1] * d2v[1] + d2v[2] * d2v[2]).sqrt();
+    if n1 < 1e-12 || n2 < 1e-12 {
+        return None;
+    }
+
+    let u1 = [d1v[0] / n1, d1v[1] / n1, d1v[2] / n1];
+    let u2 = [d2v[0] / n2, d2v[1] / n2, d2v[2] / n2];
+
+    let b = u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2];
+    let denom = 1.0 - b * b;
+    if denom < 1e-12 {
+        return None;
+    }
+
+    let w0 = [o1v[0] - o2v[0], o1v[1] - o2v[1], o1v[2] - o2v[2]];
+    let d = u1[0] * w0[0] + u1[1] * w0[1] + u1[2] * w0[2];
+    let e = u2[0] * w0[0] + u2[1] * w0[1] + u2[2] * w0[2];
+
+    let t1 = (b * e - d) / denom;
+    let t2 = (e - b * d) / denom;
+
+    let p1 = [o1v[0] + t1 * u1[0], o1v[1] + t1 * u1[1], o1v[2] + t1 * u1[2]];
+    let p2 = [o2v[0] + t2 * u2[0], o2v[1] + t2 * u2[1], o2v[2] + t2 * u2[2]];
+
+    let mid = [
+        0.5 * (p1[0] + p2[0]),
+        0.5 * (p1[1] + p2[1]),
+        0.5 * (p1[2] + p2[2]),
+    ];
+    let diff = [p1[0] - p2[0], p1[1] - p2[1], p1[2] - p2[2]];
+    let ray_dist = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt();
+    let angle_deg = b.clamp(-1.0, 1.0).acos().to_degrees();
+    Some((mid, ray_dist, angle_deg))
+}
+
 /// Closed-form 3D closest-point triangulation between two rays `(o1, d1)` and `(o2, d2)`.
 ///
 /// Writes midpoint to `out_pt[0..3]`, closest distance between the two rays to
@@ -605,45 +654,9 @@ pub unsafe extern "C" fn sm_triangulate_rays(
     let o2v = [*o2.add(0), *o2.add(1), *o2.add(2)];
     let d2v = [*d2.add(0), *d2.add(1), *d2.add(2)];
 
-    for arr in [&o1v, &d1v, &o2v, &d2v] {
-        if !arr[0].is_finite() || !arr[1].is_finite() || !arr[2].is_finite() {
-            return 0;
-        }
-    }
-
-    let n1 = (d1v[0] * d1v[0] + d1v[1] * d1v[1] + d1v[2] * d1v[2]).sqrt();
-    let n2 = (d2v[0] * d2v[0] + d2v[1] * d2v[1] + d2v[2] * d2v[2]).sqrt();
-    if n1 < 1e-12 || n2 < 1e-12 {
+    let Some((mid, ray_dist, angle_deg)) = triangulate_rays_impl(o1v, d1v, o2v, d2v) else {
         return 0;
-    }
-
-    let u1 = [d1v[0] / n1, d1v[1] / n1, d1v[2] / n1];
-    let u2 = [d2v[0] / n2, d2v[1] / n2, d2v[2] / n2];
-
-    let b = u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2];
-    let denom = 1.0 - b * b;
-    if denom < 1e-12 {
-        return 0;
-    }
-
-    let w0 = [o1v[0] - o2v[0], o1v[1] - o2v[1], o1v[2] - o2v[2]];
-    let d = u1[0] * w0[0] + u1[1] * w0[1] + u1[2] * w0[2];
-    let e = u2[0] * w0[0] + u2[1] * w0[1] + u2[2] * w0[2];
-
-    let t1 = (b * e - d) / denom;
-    let t2 = (e - b * d) / denom;
-
-    let p1 = [o1v[0] + t1 * u1[0], o1v[1] + t1 * u1[1], o1v[2] + t1 * u1[2]];
-    let p2 = [o2v[0] + t2 * u2[0], o2v[1] + t2 * u2[1], o2v[2] + t2 * u2[2]];
-
-    let mid = [
-        0.5 * (p1[0] + p2[0]),
-        0.5 * (p1[1] + p2[1]),
-        0.5 * (p1[2] + p2[2]),
-    ];
-    let diff = [p1[0] - p2[0], p1[1] - p2[1], p1[2] - p2[2]];
-    let ray_dist = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt();
-    let angle_deg = b.clamp(-1.0, 1.0).acos().to_degrees();
+    };
 
     if !out_pt.is_null() {
         *out_pt.add(0) = mid[0];
@@ -655,6 +668,349 @@ pub unsafe extern "C" fn sm_triangulate_rays(
     }
     if !out_angle_deg.is_null() {
         *out_angle_deg = angle_deg;
+    }
+    1
+}
+
+/// Batch closed-form 3D closest-point triangulation for `n` ray pairs in one FFI call.
+///
+/// Returns count of valid triangulated pairs, or `-1` on null/invalid arguments.
+#[no_mangle]
+pub unsafe extern "C" fn sm_triangulate_rays_batch(
+    n: i32,
+    o1: *const f64,
+    d1: *const f64,
+    o2: *const f64,
+    d2: *const f64,
+    out_pts: *mut f64,
+    out_dists: *mut f64,
+    out_angles: *mut f64,
+    out_ok: *mut u8,
+) -> i32 {
+    if n < 0 {
+        return -1;
+    }
+    if n == 0 {
+        return 0;
+    }
+    if o1.is_null() || d1.is_null() || o2.is_null() || d2.is_null() {
+        return -1;
+    }
+
+    let count = n as usize;
+    let mut valid_count: i32 = 0;
+
+    for i in 0..count {
+        let base = i * 3;
+        let o1v = [*o1.add(base), *o1.add(base + 1), *o1.add(base + 2)];
+        let d1v = [*d1.add(base), *d1.add(base + 1), *d1.add(base + 2)];
+        let o2v = [*o2.add(base), *o2.add(base + 1), *o2.add(base + 2)];
+        let d2v = [*d2.add(base), *d2.add(base + 1), *d2.add(base + 2)];
+
+        if let Some((mid, ray_dist, angle_deg)) = triangulate_rays_impl(o1v, d1v, o2v, d2v) {
+            if !out_pts.is_null() {
+                *out_pts.add(base) = mid[0];
+                *out_pts.add(base + 1) = mid[1];
+                *out_pts.add(base + 2) = mid[2];
+            }
+            if !out_dists.is_null() {
+                *out_dists.add(i) = ray_dist;
+            }
+            if !out_angles.is_null() {
+                *out_angles.add(i) = angle_deg;
+            }
+            if !out_ok.is_null() {
+                *out_ok.add(i) = 1;
+            }
+            valid_count += 1;
+        } else {
+            if !out_pts.is_null() {
+                *out_pts.add(base) = 0.0;
+                *out_pts.add(base + 1) = 0.0;
+                *out_pts.add(base + 2) = 0.0;
+            }
+            if !out_dists.is_null() {
+                *out_dists.add(i) = 0.0;
+            }
+            if !out_angles.is_null() {
+                *out_angles.add(i) = 0.0;
+            }
+            if !out_ok.is_null() {
+                *out_ok.add(i) = 0;
+            }
+        }
+    }
+
+    valid_count
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlobComp {
+    area: u32,
+    sum_x: u64,
+    sum_y: u64,
+    shared_ortho: u32,
+    shared_diag: u32,
+}
+
+#[inline(always)]
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    let mut root = x;
+    while parent[root as usize] != root {
+        root = parent[root as usize];
+    }
+    while parent[x as usize] != root {
+        let next = parent[x as usize];
+        parent[x as usize] = root;
+        x = next;
+    }
+    root
+}
+
+#[inline(always)]
+fn uf_union(parent: &mut [u32], comps: &mut [BlobComp], a: u32, b: u32) -> u32 {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra == rb {
+        return ra;
+    }
+    let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+    parent[drop as usize] = keep;
+    let d = comps[drop as usize];
+    let k = &mut comps[keep as usize];
+    k.area += d.area;
+    k.sum_x += d.sum_x;
+    k.sum_y += d.sum_y;
+    k.shared_ortho += d.shared_ortho;
+    k.shared_diag += d.shared_diag;
+    keep
+}
+
+/// Single-pass native BGR -> OpenCV-compatible HSV thresholding (`H in 0..=179`,
+/// `S, V in 0..=255`) with optional dual hue ranges, 4-connected scanline
+/// union-find blob labeling, and Cauchy-Crofton circularity estimation.
+///
+/// Selects the best circular blob whose equivalent radius `sqrt(area / pi)` lies
+/// in `[min_r, max_r]`. Returns `1` if found, `0` otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn sm_color_mask_centroid(
+    bgr: *const u8,
+    w: i32,
+    h: i32,
+    stride: i32,
+    h_lo1: u8,
+    h_hi1: u8,
+    h_lo2: u8,
+    h_hi2: u8,
+    s_min: u8,
+    v_min: u8,
+    min_r: f64,
+    max_r: f64,
+    out_cx: *mut f64,
+    out_cy: *mut f64,
+    out_r: *mut f64,
+    out_area: *mut i32,
+    out_circularity: *mut f64,
+) -> i32 {
+    if bgr.is_null()
+        || w <= 0
+        || h <= 0
+        || stride < w * 3
+        || !min_r.is_finite()
+        || !max_r.is_finite()
+        || min_r < 0.0
+        || max_r < min_r
+    {
+        return 0;
+    }
+
+    let w_u = w as usize;
+    let h_u = h as usize;
+    let stride_u = stride as usize;
+    let use_range2 = h_hi2 >= h_lo2 && h_hi2 > 0;
+    let s_min_u32 = s_min as u32;
+
+    // L1-cache-resident row label buffers (0 = background, >0 = component index + 1).
+    let mut prev_row: Vec<u32> = vec![0u32; w_u];
+    let mut curr_row: Vec<u32> = vec![0u32; w_u];
+    let mut parent: Vec<u32> = Vec::with_capacity(256);
+    let mut comps: Vec<BlobComp> = Vec::with_capacity(256);
+
+    for y in 0..h_u {
+        let row_ptr = bgr.add(y * stride_u);
+        let y_u64 = y as u64;
+        let prev_ptr = prev_row.as_ptr();
+        let curr_ptr = curr_row.as_mut_ptr();
+
+        let mut left_lbl: u32 = 0;
+
+        for x in 0..w_u {
+            let p = row_ptr.add(x * 3);
+            let b = *p;
+            let g = *p.add(1);
+            let r = *p.add(2);
+
+            let v = b.max(g).max(r);
+            if v < v_min {
+                *curr_ptr.add(x) = 0;
+                left_lbl = 0;
+                continue;
+            }
+
+            let mn = b.min(g).min(r);
+            let delta = v - mn;
+            // OpenCV S = round(255 * delta / v); avoid division in hot loop.
+            let v_u32 = v as u32;
+            if (delta as u32) * 255 + (v_u32 >> 1) < s_min_u32 * v_u32 {
+                *curr_ptr.add(x) = 0;
+                left_lbl = 0;
+                continue;
+            }
+
+            // Compute OpenCV-compatible Hue in 0..=179 only for S/V-passing pixels.
+            let h_u8: u8 = if delta == 0 {
+                0
+            } else {
+                let d_i = delta as i32;
+                let half_d = d_i >> 1;
+                let (base, num) = if v == r {
+                    (0, (g as i32) - (b as i32))
+                } else if v == g {
+                    (60, (b as i32) - (r as i32))
+                } else {
+                    (120, (r as i32) - (g as i32))
+                };
+                let scaled = 30 * num;
+                let q = if scaled >= 0 {
+                    (scaled + half_d) / d_i
+                } else {
+                    (scaled - half_d) / d_i
+                };
+                let mut hv = base + q;
+                if hv < 0 {
+                    hv += 180;
+                } else if hv >= 180 {
+                    hv -= 180;
+                }
+                hv as u8
+            };
+
+            let in_hue = (h_u8 >= h_lo1 && h_u8 <= h_hi1)
+                || (use_range2 && h_u8 >= h_lo2 && h_u8 <= h_hi2);
+            if !in_hue {
+                *curr_ptr.add(x) = 0;
+                left_lbl = 0;
+                continue;
+            }
+
+            let up_lbl = *prev_ptr.add(x);
+            let root: u32 = if left_lbl == 0 && up_lbl == 0 {
+                let id = comps.len() as u32;
+                parent.push(id);
+                comps.push(BlobComp::default());
+                id
+            } else if left_lbl != 0 && up_lbl == 0 {
+                uf_find(&mut parent, left_lbl - 1)
+            } else if left_lbl == 0 && up_lbl != 0 {
+                uf_find(&mut parent, up_lbl - 1)
+            } else {
+                uf_union(&mut parent, &mut comps, left_lbl - 1, up_lbl - 1)
+            };
+
+            let mut ortho_inc = 0u32;
+            if left_lbl != 0 {
+                ortho_inc += 1;
+            }
+            if up_lbl != 0 {
+                ortho_inc += 1;
+            }
+            let mut diag_inc = 0u32;
+            if x > 0 && *prev_ptr.add(x - 1) != 0 {
+                diag_inc += 1;
+            }
+            if x + 1 < w_u && *prev_ptr.add(x + 1) != 0 {
+                diag_inc += 1;
+            }
+
+            let c = comps.get_unchecked_mut(root as usize);
+            c.area += 1;
+            c.sum_x += x as u64;
+            c.sum_y += y_u64;
+            c.shared_ortho += ortho_inc;
+            c.shared_diag += diag_inc;
+
+            let lbl = root + 1;
+            *curr_ptr.add(x) = lbl;
+            left_lbl = lbl;
+        }
+
+        std::mem::swap(&mut prev_row, &mut curr_row);
+    }
+
+    let min_area = (PI * min_r * min_r).floor().max(1.0) as u32;
+    let max_area = (PI * max_r * max_r).ceil() as u64;
+
+    let mut found = false;
+    let mut best_score = -1.0f64;
+    let mut best_cx = 0.0f64;
+    let mut best_cy = 0.0f64;
+    let mut best_r = 0.0f64;
+    let mut best_area = 0i32;
+    let mut best_circ = 0.0f64;
+
+    for (idx, c) in comps.iter().enumerate() {
+        if parent[idx] != idx as u32 {
+            continue;
+        }
+        if c.area < min_area || (c.area as u64) > max_area {
+            continue;
+        }
+        let area_f = c.area as f64;
+        let eq_r = (area_f / PI).sqrt();
+        if eq_r < min_r || eq_r > max_r {
+            continue;
+        }
+
+        let ortho_edges = (4u64 * (c.area as u64)).saturating_sub(2u64 * (c.shared_ortho as u64)) as f64;
+        let diag_edges = (4u64 * (c.area as u64)).saturating_sub(2u64 * (c.shared_diag as u64)) as f64;
+        let perim = (PI / 8.0) * (ortho_edges + diag_edges * std::f64::consts::FRAC_1_SQRT_2);
+        let circ = if perim > 1e-9 {
+            (4.0 * PI * area_f / (perim * perim)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Prefer highest circularity; break ties by larger area.
+        let score = circ + (area_f * 1e-12);
+        if !found || score > best_score {
+            found = true;
+            best_score = score;
+            best_cx = (c.sum_x as f64) / area_f;
+            best_cy = (c.sum_y as f64) / area_f;
+            best_r = eq_r;
+            best_area = c.area as i32;
+            best_circ = circ;
+        }
+    }
+
+    if !found {
+        return 0;
+    }
+
+    if !out_cx.is_null() {
+        *out_cx = best_cx;
+    }
+    if !out_cy.is_null() {
+        *out_cy = best_cy;
+    }
+    if !out_r.is_null() {
+        *out_r = best_r;
+    }
+    if !out_area.is_null() {
+        *out_area = best_area;
+    }
+    if !out_circularity.is_null() {
+        *out_circularity = best_circ;
     }
     1
 }

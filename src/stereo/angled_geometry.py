@@ -22,6 +22,7 @@ import numpy as np
 # 共享公式下沉在 `sphere_tracker.geometry`：`calib/` 低于 `stereo/`（AGENTS.md §5），
 # `calib/params.py` 的 angled 复检也要用同一套点线距，不能再各写一份。
 # 这里 import 后 re-export，既有调用点（`from .angled_geometry import ...`）不变。
+from sphere_tracker import _native_core
 from sphere_tracker.geometry import (  # noqa: F401  (re-export)
     epipolar_line,
     point_line_distance,
@@ -40,6 +41,88 @@ _MIN_TRIANGULATION_ANGLE_DEG = 5.0
 #: 不是可调业务阈值；用户把 --min-angle-deg 调到更低时，实际生效的是它。
 MIN_TRIANGULATION_ANGLE_DEG = _MIN_TRIANGULATION_ANGLE_DEG
 _OPTICAL_AXIS = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+_ZERO_ORIGIN = np.zeros(3, dtype=np.float64)
+
+
+def _closest_rays_numpy(
+    d1: np.ndarray,
+    origin2: np.ndarray,
+    d2: np.ndarray,
+) -> tuple[np.ndarray, float, float, float, float] | None:
+    """Pure-NumPy closest-point solve for left ray ``(0, d1)`` and right ray ``(origin2, d2)``."""
+    a = float(d1 @ d1)
+    b = float(d1 @ d2)
+    c = float(d2 @ d2)
+    if a <= _EPS or c <= _EPS:
+        return None
+
+    # 交会角先算：上层有 5° 门，这里也拒一次，免得近平行的病态解走到
+    # 加权 solve 里被 1/depth^2 放大。0°/1° 在此明确返回 None，不抛异常。
+    cos_angle = b / float(np.sqrt(a * c))
+    cos_angle = float(np.clip(cos_angle, -1.0, 1.0))
+    angle_deg = float(np.degrees(np.arccos(cos_angle)))
+    if not np.isfinite(angle_deg) or angle_deg < _MIN_TRIANGULATION_ANGLE_DEG:
+        return None
+
+    # sin^2(angle) * |d1|^2 * |d2|^2.  Reject both parallel and
+    # anti-parallel rays, where the closest-point solve is singular.
+    determinant = a * c - b * b
+    if not np.isfinite(determinant) or determinant <= _PARALLEL_SIN2_EPS * a * c:
+        return None
+
+    # Closest points P1 = s*d1 and P2 = origin2 + t*d2 solve
+    # [a -b; b -c] [s, t]^T = [d1.origin2, d2.origin2]^T.
+    d = float(d1 @ origin2)
+    e = float(d2 @ origin2)
+    s = (c * d - b * e) / determinant
+    t = (b * d - a * e) / determinant
+    if not np.isfinite(s) or not np.isfinite(t):
+        return None
+
+    # With normalized rays z=1, s and t are exactly the left/right
+    # camera-space depths of the closest points.
+    if s <= 0.0 or t <= 0.0:
+        return None
+
+    point_left = s * d1
+    point_right = origin2 + t * d2
+    # residual_m 的语义固定为"两射线最近点间距的一半"，与权重无关：
+    # 另一 worker 拿它接门控，必须保持旧含义。
+    residual = 0.5 * float(np.linalg.norm(point_left - point_right))
+    if not np.isfinite(residual):
+        return None
+    midpoint = np.asarray(0.5 * (point_left + point_right), dtype=np.float64)
+    return midpoint, residual, angle_deg, s, t
+
+
+def _closest_rays(
+    d1: np.ndarray,
+    origin2: np.ndarray,
+    d2: np.ndarray,
+) -> tuple[np.ndarray, float, float, float, float] | None:
+    """Closest-point ray solve, using native Rust core when available."""
+    if _native_core.available():
+        res = _native_core.triangulate_rays(_ZERO_ORIGIN, d1, origin2, d2)
+        if res is None:
+            return None
+        midpoint, ray_dist, angle_deg = res
+        if not np.isfinite(angle_deg) or angle_deg < _MIN_TRIANGULATION_ANGLE_DEG:
+            return None
+        a = float(d1 @ d1)
+        c = float(d2 @ d2)
+        if a <= _EPS or c <= _EPS:
+            return None
+        # Since (point_left - midpoint) is orthogonal to both d1 and d2,
+        # orthogonal projection recovers the exact camera-space depths s and t.
+        s = float(midpoint @ d1) / a
+        t = float((midpoint - origin2) @ d2) / c
+        if not np.isfinite(s) or not np.isfinite(t) or s <= 0.0 or t <= 0.0:
+            return None
+        residual = 0.5 * float(ray_dist)
+        if not np.isfinite(residual):
+            return None
+        return np.asarray(midpoint, dtype=np.float64), residual, float(angle_deg), s, t
+    return _closest_rays_numpy(d1, origin2, d2)
 
 
 @dataclass(frozen=True)
@@ -303,47 +386,10 @@ def triangulate_pixels(
     if not _finite(d1, d2, origin2):
         return None
 
-    a = float(d1 @ d1)
-    b = float(d1 @ d2)
-    c = float(d2 @ d2)
-    if a <= _EPS or c <= _EPS:
+    solved = _closest_rays(d1, origin2, d2)
+    if solved is None:
         return None
-
-    # 交会角先算：上层有 5° 门，这里也拒一次，免得近平行的病态解走到
-    # 加权 solve 里被 1/depth^2 放大。0°/1° 在此明确返回 None，不抛异常。
-    cos_angle = b / float(np.sqrt(a * c))
-    cos_angle = float(np.clip(cos_angle, -1.0, 1.0))
-    angle_deg = float(np.degrees(np.arccos(cos_angle)))
-    if not np.isfinite(angle_deg) or angle_deg < _MIN_TRIANGULATION_ANGLE_DEG:
-        return None
-
-    # sin^2(angle) * |d1|^2 * |d2|^2.  Reject both parallel and
-    # anti-parallel rays, where the closest-point solve is singular.
-    determinant = a * c - b * b
-    if not np.isfinite(determinant) or determinant <= _PARALLEL_SIN2_EPS * a * c:
-        return None
-
-    # Closest points P1 = s*d1 and P2 = origin2 + t*d2 solve
-    # [a -b; b -c] [s, t]^T = [d1.origin2, d2.origin2]^T.
-    d = float(d1 @ origin2)
-    e = float(d2 @ origin2)
-    s = (c * d - b * e) / determinant
-    t = (b * d - a * e) / determinant
-    if not np.isfinite(s) or not np.isfinite(t):
-        return None
-
-    # With normalized rays z=1, s and t are exactly the left/right
-    # camera-space depths of the closest points.
-    if s <= 0.0 or t <= 0.0:
-        return None
-
-    point_left = s * d1
-    point_right = origin2 + t * d2
-    # residual_m 的语义固定为"两射线最近点间距的一半"，与权重无关：
-    # 另一 worker 拿它接门控，必须保持旧含义。
-    residual = 0.5 * float(np.linalg.norm(point_left - point_right))
-    if not np.isfinite(residual):
-        return None
+    midpoint, residual, angle_deg, s, t = solved
 
     C1 = _sigma_covariance(K1_arr, sigma_left, "sigma_left")
     C2 = _sigma_covariance(K2_arr, sigma_right, "sigma_right")
@@ -351,7 +397,7 @@ def triangulate_pixels(
                        or weight_left != weight_right)
     if not has_uncertainty:
         # 两路等权（无可用不确定度）=> 闭式退化为最近点中点，和旧实现逐位一致。
-        xyz = np.asarray(0.5 * (point_left + point_right), dtype=np.float64)
+        xyz = midpoint
         weighted = False
     else:
         # 加权最小二乘。左路残差 r1 = B1 @ X，右路 r2 = B2 @ X + c2，

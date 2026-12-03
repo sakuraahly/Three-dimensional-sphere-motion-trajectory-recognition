@@ -546,6 +546,11 @@ def test_daemon_v1_contract() -> bool:
             "camera.list", "camera.pin",
             "task.log", "task.stop",
             "i18n.catalog",
+            "system.native_info",
+            "mono.error_budget",
+            "calib.device90.start",
+            "calib.mono.start",
+            "viewer.trajectory",
         )
         ok &= ck("GET /schema 返回 200 且含 media_frame(24B) 与完整 methods",
                  st == 200
@@ -702,6 +707,108 @@ def test_daemon_v1_contract() -> bool:
                  and isinstance(i18n_data_resp.get("lang"), str) and bool(i18n_data_resp.get("lang"))
                  and isinstance(en_us_map, dict) and len(en_us_map) > 1000,
                  f"lang={i18n_data_resp.get('lang')!r}, count={len(en_us_map) if isinstance(en_us_map, dict) else 'N/A'}")
+
+        # HTTP RPC: system.native_info
+        st_nat, doc_nat = _http_json(host, port, "POST", "/rpc",
+                                     body={"id": 20, "method": "system.native_info", "params": {}},
+                                     headers=auth_headers)
+        nat_data = doc_nat.get("data") or {}
+        ok &= ck("HTTP POST /rpc system.native_info 返回 rust_core_available(bool) 与 rust_core_version(int)",
+                 st_nat == 200 and doc_nat.get("ok") is True and doc_nat.get("code") == "ok"
+                 and isinstance(nat_data.get("rust_core_available"), bool)
+                 and isinstance(nat_data.get("rust_core_version"), int)
+                 and not isinstance(nat_data.get("rust_core_version"), bool)
+                 and isinstance(nat_data.get("dll_path"), str),
+                 f"data={nat_data}")
+
+        # HTTP RPC: mono.error_budget (D=40mm, fx=1000, Z=1.5m)
+        st_eb, doc_eb = _http_json(
+            host, port, "POST", "/rpc",
+            body={
+                "id": 21,
+                "method": "mono.error_budget",
+                "params": {"ball_diameter_mm": 40.0, "fx_px": 1000.0, "distance_m": 1.5},
+            },
+            headers=auth_headers,
+        )
+        eb_data = doc_eb.get("data") or {}
+        sig_total = eb_data.get("sigma_z_total_mm")
+        rel_pct = eb_data.get("rel_error_pct")
+        ok &= ck("HTTP POST /rpc mono.error_budget 计算合理的正 sigma_z_total_mm 与 rel_error_pct",
+                 st_eb == 200 and doc_eb.get("ok") is True and doc_eb.get("code") == "ok"
+                 and isinstance(sig_total, (int, float)) and 20.0 < sig_total < 40.0
+                 and isinstance(rel_pct, (int, float)) and 1.0 < rel_pct < 3.0,
+                 f"sigma_z_total_mm={sig_total}, rel_error_pct={rel_pct}")
+
+        # HTTP RPC: viewer.trajectory (NOT_FOUND on missing dir + synthetic temp traj3d.json with smooth=True)
+        st_vnf, doc_vnf = _http_json(
+            host, port, "POST", "/rpc",
+            body={
+                "id": 22,
+                "method": "viewer.trajectory",
+                "params": {"session_dir": "data/_nonexistent_session_dir_for_selftest"},
+            },
+            headers=auth_headers,
+        )
+        ok &= ck("HTTP POST /rpc viewer.trajectory 对不存在目录返回 NOT_FOUND",
+                 st_vnf == 200 and doc_vnf.get("ok") is False
+                 and doc_vnf.get("code") == ErrorCode.NOT_FOUND.value,
+                 f"ok={doc_vnf.get('ok')}, code={doc_vnf.get('code')}")
+
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="sm_viewer_traj_") as tmpdir:
+            tmp_sess = Path(tmpdir)
+            derived = tmp_sess / "derived"
+            derived.mkdir(parents=True, exist_ok=True)
+            synth_samples = [
+                {
+                    "frame": i,
+                    "t": round(i / 30.0, 6),
+                    "matched": True,
+                    "confident": True,
+                    "xyz": [0.1 * (i / 30.0), 0.2 * (i / 30.0), 1.5 - 0.05 * (i / 30.0)],
+                }
+                for i in range(15)
+            ]
+            (derived / "traj3d.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "sphere-stereo-trajectory",
+                        "version": 1,
+                        "unit": "m",
+                        "coordinate_system": "left-camera",
+                        "samples": synth_samples,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            st_vt, doc_vt = _http_json(
+                host, port, "POST", "/rpc",
+                body={
+                    "id": 23,
+                    "method": "viewer.trajectory",
+                    "params": {"session_dir": str(tmp_sess), "smooth": True, "max_points": 2000},
+                },
+                headers=auth_headers,
+            )
+            vt_data = doc_vt.get("data") or {}
+            vt_pts = vt_data.get("points") or []
+            vt_bounds = vt_data.get("bounds") or {}
+            vt_speeds = vt_data.get("speeds") or []
+            ok &= ck("HTTP POST /rpc viewer.trajectory 读取临时 traj3d.json(smooth=True) 返回 points/bounds/speeds",
+                     st_vt == 200 and doc_vt.get("ok") is True and doc_vt.get("code") == "ok"
+                     and vt_data.get("schema") == "sphere-stereo-trajectory"
+                     and vt_data.get("count") == 15
+                     and len(vt_pts) == 15
+                     and isinstance(vt_data.get("smoothed_points"), list)
+                     and len(vt_data.get("smoothed_points")) == 15
+                     and isinstance(vt_bounds.get("min"), list) and len(vt_bounds.get("min")) == 3
+                     and isinstance(vt_bounds.get("max"), list) and len(vt_bounds.get("max")) == 3
+                     and len(vt_speeds) == 15
+                     and any(isinstance(s, (int, float)) and s > 0 for s in vt_speeds)
+                     and vt_data.get("has_annotated_video") is False,
+                     f"count={vt_data.get('count')}, bounds={vt_bounds}, err={doc_vt.get('error')}")
 
         # WebSocket auth rejection (401)
         ws_bad_st, _, ws_bad_sock = _ws_connect(host, port, "/ws/rpc?token=wrong")
