@@ -443,7 +443,7 @@ def _debt_guards(ck) -> None:
     mono = src("apps/_gui_mono.py")
     stereo = src("apps/_gui_stereo.py")
     sv = src("apps/run_stereo_video.py")
-    rt = src("apps/run_tests.py")
+    rt = src("tests/runner.py")
     ms = src("apps/_mono_sessions.py")
     rv = src("apps/run_video.py")
     wt = src("apps/tools/gui_walkthrough.py")

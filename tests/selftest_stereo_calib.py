@@ -1747,9 +1747,11 @@ def test_angled_weighted_triangulation() -> bool:
     print(f"  数值稳定：近平行均明确无效 = {stable}")
     checks.append(("0°/1° 不抛异常且明确无效", stable))
 
-    # 旧自测入口仍全绿（无噪声时加权路径不是必须的，旧结果不能被破坏）。
-    ag._self_test()
-    checks.append(("angled_geometry 模块自测全绿", True))
+    # 旧自测入口仍全绿（已从 stereo/angled_geometry.py 迁至 tests/_angled_unit.py）。
+    from tests._angled_unit import test_angled_geometry
+
+    test_angled_geometry()
+    checks.append(("angled_geometry 几何单元测试全绿", True))
 
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")

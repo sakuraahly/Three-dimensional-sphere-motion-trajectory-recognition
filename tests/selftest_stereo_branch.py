@@ -646,27 +646,31 @@ def test_angled_self_tests() -> bool:
     装置不同不影响它），所以 angled 没有单独的渲染测试 —— 这是有意省略，
     不是忘了。真机 90° 一轮仍然是 `B-08`（要相机）。
     """
-    print("----- 90° 三模块的自带自测（几何：真值投影 -> 匹配 -> 三角） -----")
+    print("----- 90° 三模块的几何单元测试（已抽离至 tests/_angled_unit.py） -----")
     import contextlib
-    import importlib
     import io
 
+    from tests import _angled_unit
+
     ok = True
-    for name in ("stereo.angled", "stereo.angled_geometry", "calib.angled_quality"):
-        mod = importlib.import_module(name)
+    for name, fn in (
+        ("stereo.angled", _angled_unit.test_angled),
+        ("stereo.angled_geometry", _angled_unit.test_angled_geometry),
+        ("calib.angled_quality", _angled_unit.test_angled_quality),
+    ):
         buf = io.StringIO()
         try:
             # 吞掉它们自己的 PASS 行（每模块十几行），失败时再把尾部打出来
             with contextlib.redirect_stdout(buf):
-                mod._self_test()                       # noqa: SLF001 —— 它就是这个模块的验证入口
+                fn()
         except Exception as exc:                       # noqa: BLE001
-            print(f"  [不达标] {name}._self_test 抛出 {type(exc).__name__}: {exc}")
+            print(f"  [不达标] {name} 单元测试抛出 {type(exc).__name__}: {exc}")
             for line in buf.getvalue().splitlines()[-3:]:
                 print(f"           {line}")
             ok = False
             continue
         n = len([ln for ln in buf.getvalue().splitlines() if ln.strip()])
-        print(f"  [通过] {name}._self_test（{n} 条断言全过）")
+        print(f"  [通过] {name} 几何单元测试（{n} 条断言全过）")
     return ok
 
 

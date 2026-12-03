@@ -114,7 +114,7 @@ def test_runner_failure_digest() -> bool:
            '        ("after" script)'])
     old_lines = _tail(sample)
     new_lines = _digest(sample)
-    src = _read(RUNNER)
+    src = _read(ROOT / "tests" / "runner.py")
     checks = [
         ("旧 `_tail` 确实会丢掉判据行（证明问题存在）",
          not any("[不达标]" in ln for ln in old_lines)),

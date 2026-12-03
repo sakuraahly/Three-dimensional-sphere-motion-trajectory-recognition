@@ -893,6 +893,15 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 `GetLayeredWindowAttributes`，并**按进程创建时间过滤**掉用户自己开着的窗口 ——
 只看"本次测试期间新建、且不是全透明"的窗口。实测 9 个 GUI 判据全程 0 个。
 
+### 7.5 测试与业务代码严格分离（2026-12-03 架构铁律）
+
+> 蓝本见 `docs/planbooks/2026-12-03_项目代码管理架构重构计划.md`。
+
+1. **业务目录零测试代码**：`sphere_tracker/`、`calib/`、`stereo/`、`apps/` 内**禁止**定义内联 `def _self_test()` / `def self_test()`；大角度三模块原有的 600 行内联单测已迁出至 `tests/_angled_unit.py`。
+2. **禁止反向依赖测试层**：核心业务库（`sphere_tracker/`、`calib/`、`stereo/`）内**禁止** `import tests`。
+3. **测试运行器归属 `tests/`**：唯一实现在 `tests/runner.py`（支持递归发现 `tests/**/selftest_*.py`）；`apps/run_tests.py` 仅保留兼容转发垫片直至后续阶段退役。
+4. **可执行守卫**：上述三条由 `tests/selftest_ci_gate.py` 用 AST 自动检查，违者直接红灯。
+
 ---
 
 ## 8. 提交与分支规范（LTS）

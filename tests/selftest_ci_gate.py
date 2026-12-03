@@ -611,6 +611,49 @@ def _electron_execution_checks() -> list[tuple[str, bool]]:
     return checks
 
 
+def _code_architecture_checks() -> list[tuple[str, bool]]:
+    """2026-12-03 架构阶段 1 守卫：测试代码与业务代码严格分离（AGENTS.md §7.5）。"""
+    import ast as _ast
+
+    checks: list[tuple[str, bool]] = []
+    inline_self_tests: list[str] = []
+    core_imports_tests: list[str] = []
+
+    for pkg in ("sphere_tracker", "calib", "stereo", "apps"):
+        for pyf in sorted((ROOT / pkg).rglob("*.py")):
+            rel = pyf.relative_to(ROOT).as_posix()
+            try:
+                tree = _ast.parse(pyf.read_text(encoding="utf-8", errors="replace"))
+            except SyntaxError:
+                continue
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.FunctionDef) and node.name in ("_self_test", "self_test"):
+                    inline_self_tests.append(f"{rel}:{node.lineno}")
+                if pkg != "apps":
+                    if isinstance(node, _ast.Import):
+                        for alias in node.names:
+                            if alias.name == "tests" or alias.name.startswith("tests."):
+                                core_imports_tests.append(f"{rel}:{node.lineno}")
+                    elif isinstance(node, _ast.ImportFrom):
+                        mod = node.module or ""
+                        if mod == "tests" or mod.startswith("tests."):
+                            core_imports_tests.append(f"{rel}:{node.lineno}")
+
+    checks.append((f"业务目录无内联 _self_test/self_test（违例 {inline_self_tests[:3]}）",
+                   not inline_self_tests))
+    checks.append((f"核心业务库（sphere_tracker/calib/stereo）零反向 import tests（违例 {core_imports_tests[:3]}）",
+                   not core_imports_tests))
+    checks.append(("大角度几何单测已独立存放于 tests/_angled_unit.py",
+                   (ROOT / "tests" / "_angled_unit.py").is_file()))
+    runner_src = (ROOT / "apps" / "run_tests.py").read_text(encoding="utf-8")
+    checks.append(("测试运行器唯一实现已迁至 tests/runner.py，apps/run_tests.py 仅作薄垫片",
+                   (ROOT / "tests" / "runner.py").is_file()
+                   and ("from tests.runner import" in runner_src
+                        or "from tests import runner" in runner_src)
+                   and len(runner_src.splitlines()) <= 30))
+    return checks
+
+
 def main() -> int:
     checks: list[tuple[str, bool]] = []
 
@@ -647,6 +690,7 @@ def main() -> int:
     checks.extend(_identity_and_preview_discovery_checks())
     checks.extend(_elevation_checks())
     checks.extend(_ui_blocking_checks())
+    checks.extend(_code_architecture_checks())
 
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")
