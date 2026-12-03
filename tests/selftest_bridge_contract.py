@@ -1083,6 +1083,159 @@ def test_preview_host_binary_preview() -> bool:
                  and not nope.exists(), f"rc={proc.returncode} {err}")
     return ok
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# ⑨ daemon_v1 有界 JPEG 发布
+# --------------------------------------------------------------------------
+def test_daemon_v1_media_stream() -> bool:
+    import asyncio
+    import socket
+    from unittest.mock import patch
+
+    import cv2
+    import numpy as np
+    from apps.bridge.daemon_v1 import CODEC_H264, CODEC_JPEG, pack_media_frame
+    from apps.daemon import server as daemon
+
+    print("----- ⑨ daemon_v1 有界 JPEG 发布（合成图 + 真实回环）-----")
+    encoded, jpeg = cv2.imencode(".jpg", np.full((24, 32, 3), 73, dtype=np.uint8))
+    if not ck("合成 JPEG 可编码", encoded):
+        return False
+    payload = jpeg.tobytes()
+
+    def packet(seq: int, stream: int = 0, codec: int = CODEC_JPEG) -> bytes:
+        return pack_media_frame(stream, codec, 32, 24, seq, 1_000 + seq, payload)
+
+    async def exercise() -> bool:
+        app = daemon.DaemonServer(token="synthetic-live-token")
+        port = await app.start()
+        sockets = []
+        done = True
+
+        async def connect(query: str, valid_token: bool = True):
+            auth = {"Authorization": "Bearer synthetic-live-token"} if valid_token else None
+            status, _, sock = await asyncio.to_thread(
+                _ws_connect, "127.0.0.1", port, f"/ws/media{query}", headers=auth, timeout=4.0
+            )
+            sockets.append(sock)
+            return status, sock
+
+        async def recv(sock):
+            return await asyncio.to_thread(_ws_recv_server, sock)
+
+        async def ping(sock, body=b"ready"):
+            await asyncio.to_thread(_ws_send_client, sock, 0x9, body)
+            return await recv(sock)
+
+        async def unsubscribed(frame: bytes) -> bool:
+            for _ in range(100):
+                if app.publish_media_frame(frame) == 0:
+                    return True
+                await asyncio.sleep(0.02)
+            return False
+
+        try:
+            status, _ = await connect("?stream=0", valid_token=False)
+            done &= ck("实时订阅继承 WebSocket 鉴权", status == 401, f"HTTP {status}")
+            for query in ("?stream=", "?stream=256", "?stream=no", "?stream=0&stream=1"):
+                status, _ = await connect(query)
+                done &= ck(f"拒绝无效 stream {query}", status == 400, f"HTTP {status}")
+
+            done &= ck("无订阅时丢弃且不缓存旧帧", app.publish_media_frame(packet(77)) == 0)
+            done &= ck("发布拒绝截断、超限和非 JPEG 帧",
+                       _raises(lambda: app.publish_media_frame(b"SM"))
+                       and _raises(lambda: app.publish_media_frame(b"x" * (8 * 1024 * 1024 + 1)))
+                       and _raises(lambda: app.publish_media_frame(packet(0, codec=CODEC_H264))))
+
+            slow_status, slow = await connect("?stream=0")
+            fast_status, fast = await connect("?stream=0")
+            other_status, other = await connect("?stream=255")
+            if not ck("两个同路客户端和一个独立流均可升级",
+                      (slow_status, fast_status, other_status) == (101, 101, 101)):
+                return False
+            for sock in (slow, fast, other):
+                if not ck("直播连接响应 WebSocket Ping 且不回放旧帧", await ping(sock) == (0xA, b"ready")):
+                    return False
+
+            # Stub only the slow socket's binary send. The receiving peer, handshake, queue,
+            # control frames and all fast-stream sends use real loopback sockets.
+            slow_port = slow.getsockname()[1]
+            entered = asyncio.Event()
+            allow_send = asyncio.Event()
+            actual_send = daemon._ws_send
+
+            async def stalled_once(writer, opcode, body, *args, **kwargs):
+                if opcode == 2 and writer.get_extra_info("peername")[1] == slow_port and not entered.is_set():
+                    entered.set()
+                    await allow_send.wait()
+                await actual_send(writer, opcode, body, *args, **kwargs)
+
+            with patch.object(daemon, "_ws_send", stalled_once), patch.object(daemon, "_MEDIA_SEND_TIMEOUT_S", 4.0):
+                first = packet(0)
+                assert app.publish_media_frame(first) == 2
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+                done &= ck("同路快客户端收到原始二进制包", await recv(fast) == (2, first))
+                other_frame = packet(91, stream=255)
+                assert app.publish_media_frame(other_frame) == 1
+                done &= ck("不同 stream 单独接收自己的帧", await recv(other) == (2, other_frame))
+                for seq in range(1, 13):
+                    next_frame = packet(seq)
+                    assert app.publish_media_frame(next_frame) == 2
+                    if await recv(fast) != (2, next_frame):
+                        return ck("慢订阅发送挂起时快订阅仍逐帧接收", False, f"seq={seq}")
+                done &= ck("慢订阅发送挂起时快订阅仍逐帧接收", True)
+                allow_send.set()
+                older = await recv(slow)
+                latest = await recv(slow)
+                done &= ck("慢连接只保留发送中帧与最新待发送帧",
+                           older == (2, first) and latest == (2, packet(12)))
+                done &= ck("积压中间帧没有排队等待", await ping(slow) == (0xA, b"ready"))
+
+            for sock in (slow, fast):
+                await asyncio.to_thread(_ws_send_client, sock, 0x8, b"\x03\xe8")
+                done &= ck("正常关闭返回 WebSocket Close", (await recv(sock))[0] == 0x8)
+            done &= ck("两条快慢连接关闭后发布者不再匹配", await unsubscribed(packet(13)))
+
+            status, timed = await connect("?stream=4")
+            if not ck("超时样本成功订阅", status == 101 and await ping(timed) == (0xA, b"ready")):
+                return False
+            timed_port = timed.getsockname()[1]
+            timed_entered = asyncio.Event()
+            never = asyncio.Event()
+
+            async def stalled_forever(writer, opcode, body, *args, **kwargs):
+                if opcode == 2 and writer.get_extra_info("peername")[1] == timed_port:
+                    timed_entered.set()
+                    await never.wait()
+                await actual_send(writer, opcode, body, *args, **kwargs)
+
+            with patch.object(daemon, "_ws_send", stalled_forever), patch.object(daemon, "_MEDIA_SEND_TIMEOUT_S", 0.15):
+                timed_frame = packet(20, stream=4)
+                assert app.publish_media_frame(timed_frame) == 1
+                await asyncio.wait_for(timed_entered.wait(), timeout=2.0)
+                done &= ck("写超时后连接自动退订", await unsubscribed(timed_frame))
+                try:
+                    await recv(timed)
+                except (EOFError, ConnectionError, OSError) as exc:
+                    # A read deadline is a test failure, not evidence of socket termination.
+                    done &= ck("写超时关闭回环套接字", not isinstance(exc, socket.timeout))
+                else:
+                    done &= ck("写超时关闭回环套接字", False)
+
+            # Leave subscribed stream 255 open to exercise daemon-driven cleanup.
+            return done
+        finally:
+            try:
+                await asyncio.wait_for(app.close(), timeout=2.0)
+            finally:
+                for sock in sockets:
+                    sock.close()
+
+    try:
+        return asyncio.run(asyncio.wait_for(exercise(), timeout=12.0))
+    except (AssertionError, OSError, EOFError, TimeoutError) as exc:
+        return ck("有界推流回环与清理", False, f"{type(exc).__name__}: {exc}")
+
+
 def main() -> int:
     print("=" * 74)
     print("新桥标准契约判据（信封 / 错误码 / 自描述清单 / daemon_v1）")
@@ -1100,6 +1253,8 @@ def main() -> int:
     test_daemon_v1_contract()
     print()
     test_preview_host_binary_preview()
+    print()
+    test_daemon_v1_media_stream()
     print()
 
     for label, good in CHECKS:

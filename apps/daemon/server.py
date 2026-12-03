@@ -67,6 +67,8 @@ _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_HEADER_BYTES = 64 * 1024
 _MAX_BODY_BYTES = 16 * 1024 * 1024
 _MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+_MEDIA_MAX_PACKET_BYTES = 8 * 1024 * 1024
+_MEDIA_SEND_TIMEOUT_S = 2.0
 
 _STATUS_TEXT = {
     101: "Switching Protocols",
@@ -110,12 +112,18 @@ async def _ws_send(writer: asyncio.StreamWriter, opcode: int, payload: bytes) ->
 async def _ws_read_message(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
+    *,
+    max_bytes: int = _MAX_WS_FRAME_BYTES,
+    send_timeout: float | None = None,
 ) -> tuple[int, bytes] | None:
     """Read one complete WebSocket message (handling ping/pong/close & fragmentation).
 
     Returns ``(opcode, payload)`` for text (``0x1``) or binary (``0x2``),
     or ``None`` on clean close / EOF.
     """
+    async def send_control(opcode: int, payload: bytes) -> None:
+        await asyncio.wait_for(_ws_send(writer, opcode, payload), send_timeout)
+
     msg_opcode: int | None = None
     chunks: list[bytes] = []
     total_len = 0
@@ -143,8 +151,8 @@ async def _ws_read_message(
             except (asyncio.IncompleteReadError, ConnectionError, OSError):
                 return None
 
-        if length > _MAX_WS_FRAME_BYTES:
-            await _ws_send(writer, 0x8, struct.pack("!H", 1009))
+        if length > max_bytes:
+            await send_control(0x8, struct.pack("!H", 1009))
             return None
 
         mask_key = b""
@@ -168,13 +176,13 @@ async def _ws_read_message(
         # Control frames (RFC 6455 §5.5) may be interleaved with fragmented messages
         if opcode == 0x8:  # Close
             try:
-                await _ws_send(writer, 0x8, data[:2] if len(data) >= 2 else b"")
+                await send_control(0x8, data[:2] if len(data) >= 2 else b"")
             except (ConnectionError, OSError):
                 pass
             return None
         if opcode == 0x9:  # Ping
             try:
-                await _ws_send(writer, 0xA, data)
+                await send_control(0xA, data)
             except (ConnectionError, OSError):
                 return None
             continue
@@ -184,20 +192,20 @@ async def _ws_read_message(
         if opcode in (0x1, 0x2):
             if msg_opcode is not None:
                 # Protocol error: new data frame while fragmented message in progress
-                await _ws_send(writer, 0x8, struct.pack("!H", 1002))
+                await send_control(0x8, struct.pack("!H", 1002))
                 return None
             msg_opcode = opcode
         elif opcode == 0x0:
             if msg_opcode is None:
-                await _ws_send(writer, 0x8, struct.pack("!H", 1002))
+                await send_control(0x8, struct.pack("!H", 1002))
                 return None
         else:
-            await _ws_send(writer, 0x8, struct.pack("!H", 1003))
+            await send_control(0x8, struct.pack("!H", 1003))
             return None
 
         total_len += len(data)
-        if total_len > _MAX_WS_FRAME_BYTES:
-            await _ws_send(writer, 0x8, struct.pack("!H", 1009))
+        if total_len > max_bytes:
+            await send_control(0x8, struct.pack("!H", 1009))
             return None
         chunks.append(data)
 
@@ -1118,6 +1126,7 @@ class DaemonServer:
         self._bound_port: int = 0
         self._client_tasks: set[asyncio.Task[Any]] = set()
         self._shutdown_event: asyncio.Event | None = None
+        self._media_subscribers: dict[int, set[asyncio.Queue[bytes]]] = {}
 
     @property
     def bound_port(self) -> int:
@@ -1306,11 +1315,70 @@ class DaemonServer:
                         self._strict_json_bytes(resp),
                     )
 
+    def publish_media_frame(self, packet: bytes) -> int:
+        """Offer a JPEG to matching subscribers from the daemon's event loop."""
+        if not isinstance(packet, bytes):
+            raise TypeError("media packet must be immutable bytes")
+        if len(packet) > _MEDIA_MAX_PACKET_BYTES:
+            raise ValueError("media packet is too large")
+        frame = unpack_media_frame(packet)
+        if frame["codec"] != CODEC_JPEG or not frame["width"] or not frame["height"] or not frame["payload"]:
+            raise ValueError("live media requires a nonempty JPEG frame with positive dimensions")
+        subscribers = self._media_subscribers.get(frame["stream_id"], ())
+        for pending in subscribers:
+            if pending.full():
+                pending.get_nowait()
+            pending.put_nowait(packet)
+        return len(subscribers)
+
+    async def _handle_ws_media_live(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, stream_id: int,
+    ) -> None:
+        pending: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+        subscribers = self._media_subscribers.setdefault(stream_id, set())
+        subscribers.add(pending)
+
+        async def send_latest() -> None:
+            while True:
+                packet = await pending.get()
+                await asyncio.wait_for(_ws_send(writer, 0x2, packet), _MEDIA_SEND_TIMEOUT_S)
+
+        receive = asyncio.create_task(_ws_read_message(
+            reader, writer, max_bytes=125, send_timeout=_MEDIA_SEND_TIMEOUT_S,
+        ))
+        send = asyncio.create_task(send_latest())
+        incoming = None
+        try:
+            done, _ = await asyncio.wait({receive, send}, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if receive in done:
+                incoming = receive.result()
+        except asyncio.CancelledError:
+            writer.transport.abort()
+            raise
+        except (TimeoutError, ConnectionError, OSError):
+            writer.transport.abort()
+        finally:
+            subscribers.discard(pending)
+            if not subscribers:
+                self._media_subscribers.pop(stream_id, None)
+            receive.cancel()
+            send.cancel()
+            await asyncio.gather(receive, send, return_exceptions=True)
+
+        if incoming is not None:
+            try:
+                await asyncio.wait_for(_ws_send(writer, 0x8, struct.pack("!H", 1003)), _MEDIA_SEND_TIMEOUT_S)
+            except (TimeoutError, ConnectionError, OSError):
+                writer.transport.abort()
+
     async def _handle_client(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        live_stream: int | None = None
         task = asyncio.current_task()
         if task is not None:
             self._client_tasks.add(task)
@@ -1353,7 +1421,7 @@ class DaemonServer:
             raw_target = parts[1]
             parsed = urlsplit(raw_target)
             path = parsed.path
-            query = parse_qs(parsed.query, keep_blank_values=False)
+            query = parse_qs(parsed.query, keep_blank_values=True)
 
             headers: dict[str, str] = {}
             for line in lines[1:]:
@@ -1399,6 +1467,18 @@ class DaemonServer:
                     )
                     return
 
+                if path == "/ws/media" and "stream" in query:
+                    values = query["stream"]
+                    value = values[0] if len(values) == 1 else ""
+                    if not (0 < len(value) <= 3 and value.isascii() and value.isdecimal()
+                            and int(value) <= 255):
+                        await self._send_json(
+                            writer, 400,
+                            make_rpc_error(None, ErrorCode.BAD_PARAMS, "stream must be one integer from 0 to 255"),
+                        )
+                        return
+                    live_stream = int(value)
+
                 accept = _ws_accept_key(headers["sec-websocket-key"])
                 upgrade_resp = (
                     "HTTP/1.1 101 Switching Protocols\r\n"
@@ -1412,6 +1492,8 @@ class DaemonServer:
 
                 if path == "/ws/rpc":
                     await self._handle_ws_rpc(reader, writer)
+                elif live_stream is not None:
+                    await self._handle_ws_media_live(reader, writer, live_stream)
                 else:
                     await self._handle_ws_media(reader, writer)
                 return
@@ -1503,7 +1585,13 @@ class DaemonServer:
                 self._client_tasks.discard(task)
             try:
                 writer.close()
-                await writer.wait_closed()
+                if live_stream is None:
+                    await writer.wait_closed()
+                else:
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), _MEDIA_SEND_TIMEOUT_S)
+                    except TimeoutError:
+                        writer.transport.abort()
             except Exception:  # noqa: BLE001
                 pass
 
