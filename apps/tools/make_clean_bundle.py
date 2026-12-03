@@ -86,6 +86,7 @@ INSTALLER_FILES = (
     "installer/sphere_motion.iss",
     "installer/ChineseSimplified.isl",
     "installer/build_installer.bat",
+    "installer/build_runtime.py",
     "installer/verify_payload.py",
     "installer/stop_app.ps1",
 )

@@ -637,6 +637,71 @@ def test_rig_profiles_are_validated_and_persisted() -> bool:
         checks.append(("被拒后半对档案没落盘",
                        rp.get_profile("rig-half", path) is None))
 
+        # 9) 相机绑定与单目内参路径（left_camera / right_camera / left_intrinsics_path / right_intrinsics_path）
+        rig_cam = rp.RigProfile(
+            name="rig-cam",
+            stereo_mode="angled",
+            left_camera="left",
+            right_camera="right",
+            left_intrinsics_path="config/calib/left_mono.json",
+            right_intrinsics_path="config/calib/right_mono.npz",
+            notes="双目带内参",
+        )
+        # to_dict / from_dict 往返
+        rebuilt = rp.RigProfile.from_dict(rig_cam.to_dict())
+        checks.append(("新字段 to_dict/from_dict 往返一致",
+                       rebuilt.left_camera == "left"
+                       and rebuilt.right_camera == "right"
+                       and rebuilt.left_intrinsics_path == "config/calib/left_mono.json"
+                       and rebuilt.right_intrinsics_path == "config/calib/right_mono.npz"))
+        # save_store / load_store 往返（经 upsert / get_profile + 直接 save_store / load_store）
+        rp.upsert(rig_cam, path=path)
+        store_data = rp.load_store(path)
+        path2 = Path(tmp) / "profiles_copy.json"
+        rp.save_store(store_data, path2)
+        reloaded_cam = rp.get_profile("rig-cam", path2)
+        checks.append(("新字段 save_store/load_store 往返一致",
+                       reloaded_cam is not None
+                       and reloaded_cam.left_camera == "left"
+                       and reloaded_cam.right_camera == "right"
+                       and reloaded_cam.left_intrinsics_path == "config/calib/left_mono.json"
+                       and reloaded_cam.right_intrinsics_path == "config/calib/right_mono.npz"))
+        # 老最小记录向后兼容
+        legacy_min = rp.RigProfile.from_dict({"name": "legacy"})
+        checks.append(("旧最小记录 RigProfile.from_dict({'name': 'legacy'}) 默认值安全",
+                       legacy_min.name == "legacy"
+                       and legacy_min.left_camera == ""
+                       and legacy_min.right_camera == ""
+                       and legacy_min.left_intrinsics_path is None
+                       and legacy_min.right_intrinsics_path is None))
+        # .. 路径穿越被拒
+        checks.append(("left_intrinsics_path 含 '..' 被拒",
+                       rejects(lambda: rp.upsert(
+                           rp.RigProfile(name="bad-li", left_intrinsics_path="../secret.json"),
+                           path=path))))
+        checks.append(("right_intrinsics_path 含中间 '..' 被拒",
+                       rejects(lambda: rp.upsert(
+                           rp.RigProfile(name="bad-ri", right_intrinsics_path="config/../secret.json"),
+                           path=path))))
+        checks.append(("left_camera 超长或含换行被拒",
+                       rejects(lambda: rp.validate_profile(
+                           rp.RigProfile(name="bad-cam1", left_camera="a" * 65)))
+                       and rejects(lambda: rp.validate_profile(
+                           rp.RigProfile(name="bad-cam2", right_camera="cam\n1")))))
+        # resolve_intrinsics_paths：相对路径相对 ROOT 解析，绝对路径原样，未设返回 None
+        abs_right = Path(tmp) / "abs_right.json"
+        rig_res = rp.RigProfile(
+            name="rig-res",
+            left_intrinsics_path="config/calib/left_mono.json",
+            right_intrinsics_path=str(abs_right),
+        )
+        l_path, r_path = rp.resolve_intrinsics_paths(rig_res)
+        l_none, r_none = rp.resolve_intrinsics_paths(rp.RigProfile(name="rig-none"))
+        checks.append(("resolve_intrinsics_paths 相对路径按 ROOT 解析、绝对路径原样、未设返回 None",
+                       l_path == (rp.ROOT / "config" / "calib" / "left_mono.json")
+                       and r_path == Path(abs_right.as_posix())
+                       and l_none is None and r_none is None))
+
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")
     return all(ok for _n, ok in checks)

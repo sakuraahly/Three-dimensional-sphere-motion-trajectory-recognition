@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import sys
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -37,6 +37,35 @@ DEFAULT_PROFILES = (
     ("平行装置", "parallel"),
     ("90度装置", "angled"),
 )
+
+
+def _to_repo_rel_posix(p: Path) -> str:
+    """若路径在仓库 ROOT 下，转为仓库相对 POSIX 路径；否则返回 POSIX 路径。"""
+    try:
+        return p.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return p.as_posix()
+
+
+def _default_calib_dir() -> str:
+    """默认标定/内参文件浏览目录（优先 config/calib，其次 config）。"""
+    calib_dir = ROOT / "config" / "calib"
+    if calib_dir.is_dir():
+        return str(calib_dir)
+    cfg_dir = ROOT / "config"
+    if cfg_dir.is_dir():
+        return str(cfg_dir)
+    return str(ROOT)
+
+
+def _available_camera_roles() -> list[str]:
+    """从 camera_registry 读取已登记的相机角色名（失败则返回空列表）。"""
+    try:
+        from sphere_tracker import camera_registry
+        reg = camera_registry.load_registry()
+        return sorted(reg.roles.keys())
+    except Exception:
+        return []
 
 
 def ensure_default_profiles() -> int:
@@ -109,6 +138,8 @@ class ProfileDialog(tk.Toplevel):
         ttk.Button(bar, text="新建装置…", command=self._new_profile).pack(side="left")
         ttk.Button(bar, text="编辑…", command=self._edit_profile).pack(
             side="left", padx=(6, 0))
+        ttk.Button(bar, text=i18n.t("删除…"), command=self._delete_profile).pack(
+            side="left", padx=(6, 0))
         ttk.Button(bar, text="设为当前", command=self._apply).pack(side="right")
         ttk.Button(bar, text="清除当前", command=self._clear).pack(side="right", padx=(0, 6))
 
@@ -135,7 +166,7 @@ class ProfileDialog(tk.Toplevel):
             # 看不出是哪份）；路径本身放悬停提示，列里只留短标记。
             calib = label if p.calibration_path else f"{label} · 顶层"
             self._calib_tips[p.name] = self._calib_tip_text(
-                label, path, status, specs)
+                label, path, status, specs, profile=p)
             if p.width and p.height:
                 cap = f"{p.width}x{p.height}" + (f"@{p.fps}" if p.fps else "")
             else:
@@ -153,12 +184,13 @@ class ProfileDialog(tk.Toplevel):
                 text=i18n.t("还没有装置档案 —— 点「新建装置…」建一条"
                             "（如「平行装置」「90度装置」），各配一份标定"))
 
-    # ---------- 标定列悬停提示（状态 · 路径 + 实测数值 + 四态原因） ----------
+    # ---------- 标定列悬停提示（状态 · 路径 + 实测数值 + 绑定/内参 + 四态原因） ----------
     @staticmethod
     def _calib_tip_text(label: str, path: str,
                         status: profiles.CalibrationStatus,
-                        specs: profiles.CalibrationSpecs) -> str:
-        """悬停提示正文。四段：状态·路径 / 实测数值 / 一句原因 / 文件。
+                        specs: profiles.CalibrationSpecs,
+                        profile: profiles.RigProfile | None = None) -> str:
+        """悬停提示正文。状态·路径 / 实测数值 / 相机绑定与内参 / 一句原因。
 
         数值段整体来自 ``profiles.format_specs_tooltip()``（唯一产地，缺的项
         它自己会跳过）；``include_path=False`` 是因为首行已经写了路径，
@@ -168,17 +200,29 @@ class ProfileDialog(tk.Toplevel):
         specs_txt = profiles.format_specs_tooltip(specs, include_path=False)
         if specs_txt:
             parts.append(specs_txt)
+        if profile is not None:
+            if profile.left_camera or profile.right_camera:
+                parts.append(i18n.tf(
+                    "相机绑定：左={left} / 右={right}",
+                    left=profile.left_camera or "—",
+                    right=profile.right_camera or "—",
+                ))
+            if profile.left_intrinsics_path:
+                parts.append(i18n.tf("左内参：{path}", path=profile.left_intrinsics_path))
+            if profile.right_intrinsics_path:
+                parts.append(i18n.tf("右内参：{path}", path=profile.right_intrinsics_path))
+            if profile.notes:
+                parts.append(i18n.tf("备注：{notes}", notes=profile.notes))
         # 原因只在非已标定时有意义（已标定的 reason 就是"已标定"，与首行重复）。
         if status.state != profiles.CALIB_STATUS_CALIBRATED and status.reason:
             parts.append(status.reason)
         return "\n".join(parts)
 
     def _on_calib_motion(self, event) -> None:
-        """在「标定」或「标定实测」列（#4 / #5）悬停时弹详情。"""
+        """悬停列表行时弹详情（标定状态、实测指标、相机绑定与内参）。"""
         iid = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
-        text = (self._calib_tips.get(iid)
-                if col in ("#4", "#5") else None)
+        text = self._calib_tips.get(iid) if (iid and col) else None
         if not text:
             self._hide_calib_tip()
             return
@@ -242,6 +286,27 @@ class ProfileDialog(tk.Toplevel):
             return
         self._profile_form(name)
 
+    def _delete_profile(self) -> None:
+        """删除选中的档案（二次确认；不删标定文件）。"""
+        name = self._selected()
+        if not name:
+            self.status.configure(
+                text=i18n.t("先在列表里选一个装置"), foreground="#b45309")
+            return
+        if not messagebox.askyesno(
+            i18n.t("确认删除"),
+            i18n.tf("确定要删除装置档案「{name}」吗？（不会删除标定文件）", name=name),
+            parent=self,
+        ):
+            return
+        was_active = (profiles.active_name() == name)
+        profiles.delete(name)
+        self._load()
+        self.status.configure(
+            text=i18n.tf("已删除装置：{name}", name=name), foreground=MUTED)
+        if self.on_changed and was_active:
+            self.on_changed()
+
     def _profile_form(self, name: str | None = None) -> None:
         """新建 / 编辑表单（``name`` 为空 = 新建）。
 
@@ -272,6 +337,15 @@ class ProfileDialog(tk.Toplevel):
         w_var = tk.StringVar(value=str(cur.width) if (cur and cur.width) else "")
         h_var = tk.StringVar(value=str(cur.height) if (cur and cur.height) else "")
         fps_var = tk.StringVar(value=str(cur.fps) if (cur and cur.fps) else "")
+        calib_var = tk.StringVar(
+            value=(cur.calibration_path or "") if editing and cur else "")
+        left_cam_var = tk.StringVar(value=cur.left_camera if cur else "")
+        right_cam_var = tk.StringVar(value=cur.right_camera if cur else "")
+        left_intr_var = tk.StringVar(
+            value=(cur.left_intrinsics_path or "") if cur else "")
+        right_intr_var = tk.StringVar(
+            value=(cur.right_intrinsics_path or "") if cur else "")
+        notes_var = tk.StringVar(value=cur.notes if cur else "")
 
         ttk.Label(body, text="名称（如「平行装置」「90度装置」）").pack(anchor="w")
         name_entry = ttk.Entry(body, textvariable=name_var, width=32)
@@ -298,10 +372,102 @@ class ProfileDialog(tk.Toplevel):
                              "双路建议 1920×1080（2560 双开会让一路掉线）",
                   foreground=MUTED, wraplength=430).pack(anchor="w", pady=(0, 8))
 
-        calib_preview = ((cur.calibration_path if editing and cur.calibration_path else "")
-                         or f"config/calib/{cur.name if editing else '<名称>'}")
-        ttk.Label(body, text=f"标定路径：{calib_preview}（标定时自动写入）",
-                  foreground=MUTED, wraplength=430).pack(anchor="w", pady=(0, 8))
+        # --- 标定路径（可编辑 + 浏览 + 默认） ---
+        ttk.Label(body, text=i18n.t("标定路径（留空则按默认生成或回落顶层）")).pack(anchor="w")
+        calib_row = ttk.Frame(body)
+        calib_row.pack(fill="x", pady=(2, 8))
+        ttk.Entry(calib_row, textvariable=calib_var, width=34).pack(
+            side="left", fill="x", expand=True)
+
+        def browse_calib() -> None:
+            chosen = filedialog.askopenfilename(
+                parent=dlg,
+                title=i18n.t("选择标定文件"),
+                initialdir=_default_calib_dir(),
+                filetypes=[
+                    (i18n.t("标定文件"), "*.npz *.json"),
+                    (i18n.t("所有文件"), "*.*"),
+                ],
+            )
+            if not chosen:
+                return
+            p = Path(chosen)
+            if p.suffix.lower() in (".npz", ".json"):
+                p = p.with_suffix("")
+            calib_var.set(_to_repo_rel_posix(p))
+
+        def reset_calib_default() -> None:
+            nm_now = name_var.get().strip()
+            if not nm_now:
+                err.configure(text=i18n.t("请先填写装置名称"))
+                return
+            calib_var.set(f"config/calib/{nm_now}")
+
+        ttk.Button(calib_row, text=i18n.t("浏览…"), command=browse_calib).pack(
+            side="left", padx=(6, 0))
+        ttk.Button(calib_row, text=i18n.t("默认"), command=reset_calib_default).pack(
+            side="left", padx=(4, 0))
+
+        # --- 相机绑定（左 / 右，可选） ---
+        cam_roles = _available_camera_roles()
+        ttk.Label(body, text=i18n.t("相机绑定（可选，填角色名或留空沿用默认）")).pack(anchor="w")
+        cam_row = ttk.Frame(body)
+        cam_row.pack(fill="x", pady=(2, 8))
+        ttk.Label(cam_row, text=i18n.t("左相机")).pack(side="left")
+        ttk.Combobox(cam_row, textvariable=left_cam_var, values=cam_roles,
+                     width=14).pack(side="left", padx=(4, 12))
+        ttk.Label(cam_row, text=i18n.t("右相机")).pack(side="left")
+        ttk.Combobox(cam_row, textvariable=right_cam_var, values=cam_roles,
+                     width=14).pack(side="left", padx=(4, 0))
+
+        # --- 左 / 右单目内参（可选） ---
+        def _browse_intrinsics(target_var: tk.StringVar, title_text: str) -> None:
+            chosen = filedialog.askopenfilename(
+                parent=dlg,
+                title=title_text,
+                initialdir=_default_calib_dir(),
+                filetypes=[
+                    (i18n.t("内参文件"), "*.json *.npz"),
+                    (i18n.t("所有文件"), "*.*"),
+                ],
+            )
+            if not chosen:
+                return
+            target_var.set(_to_repo_rel_posix(Path(chosen)))
+
+        ttk.Label(body, text=i18n.t("左相机内参（可选）")).pack(anchor="w")
+        l_intr_row = ttk.Frame(body)
+        l_intr_row.pack(fill="x", pady=(2, 6))
+        ttk.Entry(l_intr_row, textvariable=left_intr_var, width=34).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(
+            l_intr_row, text=i18n.t("浏览…"),
+            command=lambda: _browse_intrinsics(
+                left_intr_var, i18n.t("选择左相机内参文件")),
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            l_intr_row, text=i18n.t("清空"),
+            command=lambda: left_intr_var.set(""),
+        ).pack(side="left", padx=(4, 0))
+
+        ttk.Label(body, text=i18n.t("右相机内参（可选）")).pack(anchor="w")
+        r_intr_row = ttk.Frame(body)
+        r_intr_row.pack(fill="x", pady=(2, 8))
+        ttk.Entry(r_intr_row, textvariable=right_intr_var, width=34).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(
+            r_intr_row, text=i18n.t("浏览…"),
+            command=lambda: _browse_intrinsics(
+                right_intr_var, i18n.t("选择右相机内参文件")),
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            r_intr_row, text=i18n.t("清空"),
+            command=lambda: right_intr_var.set(""),
+        ).pack(side="left", padx=(4, 0))
+
+        # --- 备注 ---
+        ttk.Label(body, text=i18n.t("备注")).pack(anchor="w")
+        ttk.Entry(body, textvariable=notes_var, width=38).pack(fill="x", pady=(2, 8))
 
         err = ttk.Label(body, text="", foreground="#b45309", wraplength=430)
         err.pack(anchor="w", pady=(0, 8))
@@ -339,19 +505,29 @@ class ProfileDialog(tk.Toplevel):
                     err.configure(text="fps 要是正数")
                     return
 
-            kwargs = {}
-            if editing and cur.created:
-                kwargs["created"] = cur.created       # 保留创建时间，别把编辑记成新建
+            calib_txt = calib_var.get().strip()
+            calib_path = calib_txt if calib_txt else (None if editing else f"config/calib/{nm}")
+            left_intr = left_intr_var.get().strip() or None
+            right_intr = right_intr_var.get().strip() or None
+
+            kwargs: dict = {}
+            if editing and cur is not None:
+                if cur.created:
+                    kwargs["created"] = cur.created   # 保留创建时间，别把编辑记成新建
+                kwargs["fov"] = cur.fov               # 保留视场差记录
+                kwargs["fov_apply"] = cur.fov_apply   # 保留视场裁剪开关
             try:
                 prof = profiles.RigProfile(
                     name=nm, stereo_mode=mode,
                     width=width, height=height, fps=fps,
-                    calibration_path=(
-                        cur.calibration_path if editing and cur.calibration_path
-                        else f"config/calib/{nm}"),
-                    notes=(cur.notes if editing else ""),
+                    calibration_path=calib_path,
+                    notes=notes_var.get(),
+                    left_camera=left_cam_var.get().strip(),
+                    right_camera=right_cam_var.get().strip(),
+                    left_intrinsics_path=left_intr,
+                    right_intrinsics_path=right_intr,
                     **kwargs)
-                profiles.upsert(prof)
+                profiles.upsert(prof, replace_existing=editing)
             except profiles.ProfileError as exc:
                 err.configure(text=str(exc))
                 return

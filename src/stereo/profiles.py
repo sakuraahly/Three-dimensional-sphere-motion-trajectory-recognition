@@ -80,6 +80,7 @@ __all__ = [
     "get_active",
     "active_name",
     "resolve_calibration_base",
+    "resolve_intrinsics_paths",
     "validate_profile",
     "mode_label",
     "calibration_files_exist",
@@ -184,6 +185,49 @@ def _check_calibration_path(value: Any) -> str | None:
     if not parts:
         return None
     return str(PurePosixPath(*parts))
+
+
+def _check_camera_name(value: Any, field_name: str) -> str:
+    """相机角色/名称绑定：字符串，去首尾空白，长度 <= 64，无换行/制表符。"""
+    if not isinstance(value, str):
+        raise ProfileError(f"{field_name} 必须是字符串，收到 {type(value).__name__}")
+    text = value.strip()
+    if len(text) > _MAX_NAME:
+        raise ProfileError(f"{field_name} 太长（{len(text)} > {_MAX_NAME}）")
+    if any(ch in text for ch in "\r\n\t"):
+        raise ProfileError(f"{field_name} 不能含换行/制表符")
+    return text
+
+
+def _check_intrinsics_path(value: Any, field_name: str) -> str | None:
+    """单目内参路径：``None``、仓库相对 POSIX 路径或归一化绝对路径；拒绝 ``..`` 段。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ProfileError(f"{field_name} 必须是字符串或 None")
+    raw = value.strip().replace("\\", "/")
+    if not raw:
+        return None
+    if any(ch in raw for ch in "\r\n\t"):
+        raise ProfileError(f"{field_name} 不能含换行/制表符")
+    segs = [s for s in raw.split("/") if s]
+    if ".." in segs:
+        raise ProfileError(f"{field_name} 不能含 '..' 路径穿越：{value!r}")
+    if _DRIVE_RE.match(raw):
+        drive = raw[:2]
+        rest = raw[2:].lstrip("/")
+        if not rest:
+            raise ProfileError(f"{field_name} 路径不完整：{value!r}")
+        norm_rest = str(PurePosixPath(rest))
+        if norm_rest == ".":
+            raise ProfileError(f"{field_name} 路径不完整：{value!r}")
+        return f"{drive}/{norm_rest}"
+    p = PurePosixPath(raw)
+    if ".." in p.parts:
+        raise ProfileError(f"{field_name} 不能含 '..' 路径穿越：{value!r}")
+    if not p.parts:
+        return None
+    return str(p)
 
 
 def _now() -> str:
@@ -291,6 +335,12 @@ class RigProfile:
     #: 即使启用也不裁剪（由 :func:`stereo.fov_policy.resolve_fov_apply` 统一判定）。
     #: 旧档案缺这个字段一律回落 False（见 ``from_dict`` 的白名单清洗）。
     fov_apply: bool = False
+    #: 绑定的左/右相机角色或名称（可选，空串 = 沿用全局相机角色 left/right）。
+    left_camera: str = ""
+    right_camera: str = ""
+    #: 预标定单目内参文件路径（可选，相对仓库根或绝对路径，None = 不指定）。
+    left_intrinsics_path: str | None = None
+    right_intrinsics_path: str | None = None
 
     # -- 序列化 ------------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
@@ -306,6 +356,10 @@ class RigProfile:
             "created": self.created,
             "fov": self.fov,
             "fov_apply": self.fov_apply,
+            "left_camera": self.left_camera,
+            "right_camera": self.right_camera,
+            "left_intrinsics_path": self.left_intrinsics_path,
+            "right_intrinsics_path": self.right_intrinsics_path,
         }
 
     @classmethod
@@ -317,6 +371,8 @@ class RigProfile:
             "name", "stereo_mode",
             "width", "height", "fps", "calibration_path", "notes", "created",
             "fov", "fov_apply",
+            "left_camera", "right_camera",
+            "left_intrinsics_path", "right_intrinsics_path",
         }
         # 旧档案里可能还留着 expected_baseline_mm / working_distance_m：
         # 不在 known 里就会被忽略（向前兼容，不因旧字段报错）。
@@ -327,6 +383,10 @@ class RigProfile:
         # 「没有记录，无法应用」由 resolve_fov_apply() 给出。
         raw_apply = kwargs.get("fov_apply", False)
         kwargs["fov_apply"] = raw_apply if isinstance(raw_apply, bool) else False
+        # 旧文件若显式写了 null，归一化为安全默认 ""
+        for cam_key in ("left_camera", "right_camera"):
+            if cam_key in kwargs and kwargs[cam_key] is None:
+                kwargs[cam_key] = ""
         return cls(**kwargs)
 
 
@@ -382,6 +442,12 @@ def validate_profile(
         # 直接 new 一个 RigProfile(fov_apply="false") 再 upsert 也不写脏值。
         fov_apply=(profile.fov_apply
                    if isinstance(profile.fov_apply, bool) else False),
+        left_camera=_check_camera_name(profile.left_camera, "left_camera"),
+        right_camera=_check_camera_name(profile.right_camera, "right_camera"),
+        left_intrinsics_path=_check_intrinsics_path(
+            profile.left_intrinsics_path, "left_intrinsics_path"),
+        right_intrinsics_path=_check_intrinsics_path(
+            profile.right_intrinsics_path, "right_intrinsics_path"),
     )
 
 
@@ -917,6 +983,24 @@ def resolve_calibration_base(
                 "请先给这套装置做标定，或在装置档案里清空标定路径。")
         return cand
     return fb
+
+
+def resolve_intrinsics_paths(profile: RigProfile) -> tuple[Path | None, Path | None]:
+    """解析装置档案的左/右单目内参路径。
+
+    相对路径相对仓库根 :data:`ROOT` 解析，绝对路径原样返回，未设置返回 ``None``。
+    """
+    def _one(raw: str | None, field_name: str) -> Path | None:
+        clean = _check_intrinsics_path(raw, field_name)
+        if clean is None:
+            return None
+        p = Path(clean)
+        return p if p.is_absolute() else (ROOT / p)
+
+    return (
+        _one(profile.left_intrinsics_path, "left_intrinsics_path"),
+        _one(profile.right_intrinsics_path, "right_intrinsics_path"),
+    )
 
 
 def active_name(path: str | os.PathLike[str] | None = None) -> str | None:

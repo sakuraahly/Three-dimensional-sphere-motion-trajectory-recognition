@@ -863,6 +863,10 @@ class StereoWindow(tk.Toplevel):
             value=prefs.get_str("calib.axial.root", ""))
         self.var_axial_parallel = tk.BooleanVar(
             value=prefs.get_bool("calib.axial.assume_parallel", False))
+        self.var_d90_left_intr = tk.StringVar(
+            value=prefs.get_str("calib.device90.left_intrinsics", ""))
+        self.var_d90_right_intr = tk.StringVar(
+            value=prefs.get_str("calib.device90.right_intrinsics", ""))
         self.var_d90_intrinsics = tk.StringVar(
             value=prefs.get_str("calib.device90.intrinsics", ""))
         self.var_d90_axis = tk.StringVar(
@@ -1318,6 +1322,16 @@ class StereoWindow(tk.Toplevel):
         self.var_use_fov.set(
             bool(getattr(getattr(st, "profile", None), "fov_apply", False)))
         self._sync_fov_hint()
+        # 中轴 90° 双相机单目内参：两侧输入框都为空时，自动从当前装置档案回填。
+        if (not self.var_d90_left_intr.get().strip()
+                and not self.var_d90_right_intr.get().strip()):
+            _prof_obj = getattr(st, "profile", None)
+            _lp = str(getattr(_prof_obj, "left_intrinsics_path", None) or "").strip()
+            _rp = str(getattr(_prof_obj, "right_intrinsics_path", None) or "").strip()
+            if _lp:
+                self.var_d90_left_intr.set(_lp)
+            if _rp:
+                self.var_d90_right_intr.set(_rp)
         prof = getattr(st.profile, "name", None)
         mode = st.stereo_mode() or "未记录"
         base = st.baseline_mm()
@@ -1868,7 +1882,27 @@ class StereoWindow(tk.Toplevel):
                 row, text="机械保证两光轴平行（强制 R=I）",
                 variable=self.var_axial_parallel).pack(side="left", padx=(12, 0))
         else:
-            ttk.Label(row, text="内参文件/目录").pack(side="left")
+            dual_box = ttk.Frame(inner)
+            row_l = ttk.Frame(dual_box)
+            row_l.pack(anchor="w")
+            ttk.Label(row_l, text=i18n.t("左相机内参")).pack(side="left")
+            ttk.Entry(row_l, textvariable=self.var_d90_left_intr, width=26).pack(
+                side="left", padx=(6, 0))
+            ttk.Button(row_l, text=i18n.t("浏览…"), command=lambda: self._pick_mono_intrinsics_file(
+                self.var_d90_left_intr)).pack(side="left", padx=(4, 0))
+            ttk.Button(row_l, text=i18n.t("从装置档案载入"),
+                       command=self._load_d90_intrinsics_from_profile).pack(
+                side="left", padx=(6, 0))
+            row_r = ttk.Frame(dual_box)
+            row_r.pack(anchor="w", pady=(4, 0))
+            ttk.Label(row_r, text=i18n.t("右相机内参")).pack(side="left")
+            ttk.Entry(row_r, textvariable=self.var_d90_right_intr, width=26).pack(
+                side="left", padx=(6, 0))
+            ttk.Button(row_r, text=i18n.t("浏览…"), command=lambda: self._pick_mono_intrinsics_file(
+                self.var_d90_right_intr)).pack(side="left", padx=(4, 0))
+            self._method_rows["device90_dual"] = dual_box
+
+            ttk.Label(row, text=i18n.t("合并内参/目录")).pack(side="left")
             ttk.Entry(row, textvariable=self.var_d90_intrinsics, width=22).pack(
                 side="left", padx=(6, 0))
             ttk.Button(row, text="浏览…", command=lambda: self._pick_file(
@@ -1902,11 +1936,11 @@ class StereoWindow(tk.Toplevel):
         geometry manager；混用 `grid` 会被 Tk 直接拒绝（TclError）。
         """
         rows = getattr(self, "_method_rows", {})
-        for k in ("axial", "device90", "device90_extra"):
+        for k in ("axial", "device90_dual", "device90", "device90_extra"):
             w = rows.get(k)
             if w is None:
                 continue
-            if k == key or (key == "device90" and k == "device90_extra"):
+            if k == key or (key == "device90" and k in ("device90_dual", "device90_extra")):
                 w.pack(anchor="w", pady=(6, 0))
             else:
                 w.pack_forget()
@@ -1950,6 +1984,40 @@ class StereoWindow(tk.Toplevel):
             filetypes=[("标定文件", "*.npz *.json"), ("全部", "*.*")])
         if got:
             var.set(got)
+
+    def _pick_mono_intrinsics_file(self, var: tk.StringVar) -> None:
+        from tkinter import filedialog
+        start = PROJECT_ROOT / "config" / "calib"
+        if not start.is_dir():
+            start = PROJECT_ROOT / "config"
+        if not start.is_dir():
+            start = PROJECT_ROOT
+        got = filedialog.askopenfilename(
+            parent=self,
+            initialdir=self._browse_start(var.get(), start),
+            filetypes=[(i18n.t("内参文件"), "*.json *.npz"),
+                       (i18n.t("全部"), "*.*")])
+        if got:
+            var.set(got)
+
+    def _load_d90_intrinsics_from_profile(self) -> None:
+        prof = getattr(self.app.state, "profile", None)
+        left_p = str(getattr(prof, "left_intrinsics_path", None) or "").strip()
+        right_p = str(getattr(prof, "right_intrinsics_path", None) or "").strip()
+        if not left_p and not right_p:
+            self.status.set_status(
+                i18n.t("当前装置档案未配置左右相机内参路径"), "warn")
+            return
+        if left_p:
+            self.var_d90_left_intr.set(left_p)
+        if right_p:
+            self.var_d90_right_intr.set(right_p)
+        if left_p and right_p:
+            self.status.set_status(
+                i18n.t("已从当前装置档案载入左右相机内参路径"), "ok")
+        else:
+            self.status.set_status(
+                i18n.t("已从装置档案载入单侧内参路径，请补全另一侧"), "warn")
 
     def _method_key(self) -> str:
         label = self.var_method.get()
@@ -2147,20 +2215,72 @@ class StereoWindow(tk.Toplevel):
                     "还差 " + "、".join(missing) + " 没拍；中轴90°模式不需要 ③④",
                     "warn")
                 return
-            intr = self.var_d90_intrinsics.get().strip()
-            if not intr or not Path(intr).exists():
+            left_i = self.var_d90_left_intr.get().strip()
+            right_i = self.var_d90_right_intr.get().strip()
+            if bool(left_i) != bool(right_i):
+                from tkinter import messagebox
+                messagebox.showwarning(
+                    i18n.t("双目内参不完整"),
+                    i18n.t("请同时填写左相机内参和右相机内参（或同时留空以使用下方的合并内参/目录）。"),
+                    parent=self)
                 self.status.set_status(
-                    "先在「高级」里选内参文件（轴向标定产物或既有 .npz）", "warn")
+                    i18n.t("请同时填写左右相机内参，或同时留空改用合并内参/目录"),
+                    "warn")
                 return
-            cmd = calibrate_device90_args(
-                left_dir=str(d90["left"]), right_dir=str(d90["board_b"]),
-                intrinsics=intr, board=board_now, out=(prof or ""),
-                rot_axis=self.var_d90_axis.get().strip() or "y",
-                rot_angle=self.var_d90_angle.get().strip() or "90",
-                z_a_mm=self.var_d90_za.get().strip(),
-                z_b_mm=self.var_d90_zb.get().strip(),
-                expected_baseline_mm=self.var_baseline.get(),
-                force_save=force_save)
+
+            def _resolve_d90(raw: str) -> Path:
+                p = Path(raw)
+                if p.is_absolute() or p.exists():
+                    return p
+                cand = PROJECT_ROOT / p
+                return cand if cand.exists() else p
+
+            if left_i and right_i:
+                lp = _resolve_d90(left_i)
+                rp = _resolve_d90(right_i)
+                if not lp.is_file():
+                    self.status.set_status(
+                        i18n.tf("找不到左相机内参文件：{path}", path=left_i), "warn")
+                    return
+                if not rp.is_file():
+                    self.status.set_status(
+                        i18n.tf("找不到右相机内参文件：{path}", path=right_i), "warn")
+                    return
+                cmd = calibrate_device90_args(
+                    left_dir=str(d90["left"]), right_dir=str(d90["board_b"]),
+                    left_intrinsics=str(lp), right_intrinsics=str(rp),
+                    board=board_now, out=(prof or ""),
+                    rot_axis=self.var_d90_axis.get().strip() or "y",
+                    rot_angle=self.var_d90_angle.get().strip() or "90",
+                    z_a_mm=self.var_d90_za.get().strip(),
+                    z_b_mm=self.var_d90_zb.get().strip(),
+                    expected_baseline_mm=self.var_baseline.get(),
+                    force_save=force_save)
+            else:
+                intr = self.var_d90_intrinsics.get().strip()
+                intr_ok = False
+                intr_use = intr
+                if intr:
+                    if Path(intr).exists() or Path(intr + ".npz").exists():
+                        intr_ok = True
+                    elif ((PROJECT_ROOT / intr).exists()
+                          or (PROJECT_ROOT / (intr + ".npz")).exists()):
+                        intr_ok = True
+                        intr_use = str(PROJECT_ROOT / intr)
+                if not intr_ok:
+                    self.status.set_status(
+                        i18n.t("先在「高级」里填左右相机内参，或选合并内参文件/目录"),
+                        "warn")
+                    return
+                cmd = calibrate_device90_args(
+                    left_dir=str(d90["left"]), right_dir=str(d90["board_b"]),
+                    intrinsics=intr_use, board=board_now, out=(prof or ""),
+                    rot_axis=self.var_d90_axis.get().strip() or "y",
+                    rot_angle=self.var_d90_angle.get().strip() or "90",
+                    z_a_mm=self.var_d90_za.get().strip(),
+                    z_b_mm=self.var_d90_zb.get().strip(),
+                    expected_baseline_mm=self.var_baseline.get(),
+                    force_save=force_save)
             self.status.set_status("正在按中轴 90° 装置做标定…", "info")
             self.app.tasks.start(cmd, "双目标定", on_done=self._on_calibrated,
                                  owner=self.task_owner)
@@ -3201,6 +3321,8 @@ class StereoWindow(tk.Toplevel):
         # 两种新标定方式的输入一起记住（关窗写回，下次开窗直接带出）。
         p.set("calib.axial.root", self.var_axial_root.get().strip())
         p.set("calib.axial.assume_parallel", bool(self.var_axial_parallel.get()))
+        p.set("calib.device90.left_intrinsics", self.var_d90_left_intr.get().strip())
+        p.set("calib.device90.right_intrinsics", self.var_d90_right_intr.get().strip())
         p.set("calib.device90.intrinsics", self.var_d90_intrinsics.get().strip())
         p.set("calib.device90.rot_axis", self.var_d90_axis.get().strip() or "y")
         p.set("calib.device90.rot_angle", self.var_d90_angle.get().strip() or "90")

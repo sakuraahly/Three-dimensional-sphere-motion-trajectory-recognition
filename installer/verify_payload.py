@@ -31,6 +31,10 @@ REQUIRED = (
     "run.bat", "install.bat", "uninstall.bat", "launcher.exe",
     "installer/stop_app.ps1",
     "runtime/python/SphereMotion.exe",
+    "pyproject.toml",
+    "src/sphere_tracker/__init__.py",
+    "src/calib/__init__.py",
+    "src/stereo/__init__.py",
     "apps/gui_main.py", "apps/cli_main.py", "README.md", "LICENSE",
     "requirements.txt", "assets/boards/chessboard_8x5_20mm_a4-portrait.png",
     # 2026-11-29：`[Icons]` 三处 + `UninstallDisplayIcon` 都引用这两个文件。

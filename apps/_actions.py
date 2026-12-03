@@ -530,7 +530,9 @@ def calibrate_device90_args(
     *,
     left_dir: str,
     right_dir: str,
-    intrinsics: str,
+    intrinsics: str = "",
+    left_intrinsics: str = "",
+    right_intrinsics: str = "",
     board: dict | None = None,
     out: str = "",
     rot_axis: str = "y",
@@ -543,7 +545,8 @@ def calibrate_device90_args(
 ) -> list[str]:
     """中轴 90° 装置标定（`apps/calibrate_device90.py`）的 argv。
 
-    只吃 A/B 两段正对图 + 外部内参；**不带** `--ref-pair-*` / `--pair-frame`
+    只吃 A/B 两段正对图 + 外部内参（支持成对 `--left-intrinsics`/`--right-intrinsics`
+    或合并 `--intrinsics`）；**不带** `--ref-pair-*` / `--pair-frame`
     （这正是该模式省掉的 ③④）。
     """
     cmd = _argv(
@@ -552,9 +555,14 @@ def calibrate_device90_args(
         str(left_dir),
         "--right-dir",
         str(right_dir),
-        "--intrinsics",
-        str(intrinsics),
     )
+    _li = str(left_intrinsics or "").strip()
+    _ri = str(right_intrinsics or "").strip()
+    _ci = str(intrinsics or "").strip()
+    if _li and _ri:
+        cmd += ["--left-intrinsics", _li, "--right-intrinsics", _ri]
+    elif _ci:
+        cmd += ["--intrinsics", _ci]
     cmd += _board_args_no_target(board)
     try:
         ang = float(str(rot_angle).strip()) if str(rot_angle or "").strip() else 90.0

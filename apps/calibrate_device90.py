@@ -112,6 +112,103 @@ def _calibrate_dir_intrinsics(root: Path, spec: BoardSpec):
     ), ""
 
 
+def _load_single_intrinsics(path: Path, side: str):
+    """读取单路内参（支持单目标定 ``.json`` 或 ``.npz``）。
+
+    返回 ``((K, D, image_size), "")`` 或 ``(None, 原因)``。
+    ``image_size`` 为 ``(w, h)`` 或 ``None``（文件未记录时）。
+    """
+    side_cn = "左相机" if side == "left" else "右相机"
+    p = Path(path)
+    if not p.is_file():
+        return None, f"找不到{side_cn}内参文件：{p}"
+
+    suf = p.suffix.lower()
+    if suf == ".json":
+        from calib.mono_calib import load_mono
+
+        try:
+            m = load_mono(p, strict=True)
+        except ValueError as exc:
+            return None, f"读取{side_cn}单目内参失败：{exc}"
+        if not bool(m.get("usable", True)):
+            grade = str(m.get("grade") or "不可用")
+            return None, (
+                f"{side_cn}单目内参不可用（usable=False, grade={grade}）：{p}"
+            )
+        K = np.array(
+            [
+                [float(m["fx"]), 0.0, float(m["cx"])],
+                [0.0, float(m["fy"]), float(m["cy"])],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        D = np.asarray(m["dist"], dtype=np.float64)
+        if D.size < 4:
+            return None, f"{side_cn}单目内参缺畸变系数（长度不足 4）：{p}"
+        raw_sz = m.get("image_size") or []
+        img_size = (
+            (int(raw_sz[0]), int(raw_sz[1]))
+            if len(raw_sz) >= 2 and int(raw_sz[0]) > 0 and int(raw_sz[1]) > 0
+            else None
+        )
+        return (K, D, img_size), ""
+
+    if suf == ".npz":
+        k_keys = ("K", "K1") if side == "left" else ("K", "K2")
+        d_keys = ("D", "dist", "D1") if side == "left" else ("D", "dist", "D2")
+        try:
+            with np.load(p, allow_pickle=False) as z:
+                K = next(
+                    (np.asarray(z[k], dtype=np.float64) for k in k_keys if k in z),
+                    None,
+                )
+                D = next(
+                    (np.asarray(z[k], dtype=np.float64) for k in d_keys if k in z),
+                    None,
+                )
+                img_size = None
+                if "image_size" in z:
+                    sz = np.asarray(z["image_size"]).ravel()
+                    if sz.size >= 2 and int(sz[0]) > 0 and int(sz[1]) > 0:
+                        img_size = (int(sz[0]), int(sz[1]))
+        except Exception as exc:                           # noqa: BLE001
+            return None, f"读取{side_cn}内参 .npz 失败（{type(exc).__name__}: {exc}）：{p}"
+        if K is None:
+            return None, f"{side_cn}内参文件缺 {'/'.join(k_keys)}：{p}"
+        if D is None or np.size(D) < 4:
+            return None, (
+                f"{side_cn}内参文件缺 {'/'.join(d_keys)}（或长度不足 4）：{p}；"
+                f"本入口不做 D=0 兜底"
+            )
+        return (K, D, img_size), ""
+
+    return None, f"不支持的{side_cn}内参文件格式（仅支持 .json 或 .npz）：{p}"
+
+
+def _load_dual_intrinsics(left_path: str | Path, right_path: str | Path):
+    """成对读取左右相机单路内参（.json 或 .npz），并校验两者 image_size 一致。"""
+    lp_s = str(left_path or "").strip()
+    rp_s = str(right_path or "").strip()
+    if not lp_s or not rp_s:
+        return None, "--left-intrinsics 与 --right-intrinsics 必须成对同时提供"
+    res_l, err_l = _load_single_intrinsics(Path(lp_s), "left")
+    if res_l is None:
+        return None, err_l
+    res_r, err_r = _load_single_intrinsics(Path(rp_s), "right")
+    if res_r is None:
+        return None, err_r
+    K1, D1, size_l = res_l
+    K2, D2, size_r = res_r
+    if size_l is not None and size_r is not None and size_l != size_r:
+        return None, (
+            f"左右相机内参图像尺寸不一致：{size_l[0]}x{size_l[1]} vs "
+            f"{size_r[0]}x{size_r[1]}"
+        )
+    return (K1, D1, K2, D2), ""
+
+
 def _load_intrinsics(path: str, spec: BoardSpec | None = None):
     """读 StereoRig 内参（或从双路多姿态图目录标定）；缺 K1/K2 或 D1/D2 时返回 (None, 原因)，**不做 D=0 兜底**。"""
     p = Path(path)
@@ -194,8 +291,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="A 板图目录（相机 1 拍，板正对相机 1）")
     ap.add_argument("--right-dir", required=True,
                     help="B 板图目录（相机 2 拍，板正对相机 2）")
-    ap.add_argument("--intrinsics", required=True,
-                    help="内参来源（StereoRig 基名，含 K1/D1/K2/D2；模式 A 的产物或现有标定）")
+    ap.add_argument("--intrinsics", default="",
+                    help="合并内参来源（StereoRig 基名，含 K1/D1/K2/D2，或含 left/+board_b/ 的多姿态目录）")
+    ap.add_argument("--left-intrinsics", default="",
+                    help="左相机单目内参文件（.json 或 .npz，须与 --right-intrinsics 成对提供）")
+    ap.add_argument("--right-intrinsics", default="",
+                    help="右相机单目内参文件（.json 或 .npz，须与 --left-intrinsics 成对提供）")
     ap.add_argument("--rot-axis", default="y", choices=("x", "y"),
                     help="板中轴方向（默认 y）")
     ap.add_argument("--rot-angle", type=float, default=90.0,
@@ -229,9 +330,32 @@ def main(argv=None) -> int:
         return 2
 
     # ---- 1. 读内参 ----
-    loaded, reason = _load_intrinsics(args.intrinsics, spec)
-    if loaded is None:
-        print(f"\n[错误] {reason}")
+    left_intr = str(args.left_intrinsics or "").strip()
+    right_intr = str(args.right_intrinsics or "").strip()
+    comb_intr = str(args.intrinsics or "").strip()
+    if left_intr or right_intr:
+        if not (left_intr and right_intr):
+            print("\n[错误] --left-intrinsics 与 --right-intrinsics 必须成对同时提供")
+            return 2
+        loaded, reason = _load_dual_intrinsics(left_intr, right_intr)
+        if loaded is None:
+            print(f"\n[错误] {reason}")
+            return 2
+        intrinsics_source: str | dict[str, str] = {
+            "left": str(Path(left_intr)),
+            "right": str(Path(right_intr)),
+        }
+    elif comb_intr:
+        loaded, reason = _load_intrinsics(comb_intr, spec)
+        if loaded is None:
+            print(f"\n[错误] {reason}")
+            return 2
+        intrinsics_source = str(comb_intr)
+    else:
+        print(
+            "\n[错误] 缺少内参输入：请成对提供 --left-intrinsics 与 --right-intrinsics，"
+            "或提供合并内参 --intrinsics"
+        )
         return 2
     K1, D1, K2, D2 = loaded
     hard = _check_intrinsics_hard(K1, D1, K2, D2)
@@ -310,7 +434,7 @@ def main(argv=None) -> int:
                                  else float(args.expected_baseline_mm)),
         "baseline_tolerance": float(args.baseline_tolerance),
         "baseline_mm": float(res.baseline_mm),
-        "intrinsics_source": str(args.intrinsics),
+        "intrinsics_source": intrinsics_source,
         "intrinsics_suspect": bool(intr_reasons),
         "intrinsics_suspect_reason": "；".join(intr_reasons),
         "chosen_frames": {"A": path_a.name, "B": path_b.name},

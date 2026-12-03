@@ -111,6 +111,8 @@ Filename: "notepad.exe"; Parameters: """{app}\README.md"""; Description: "查看
 ; 明确不在这里列 config / data / logs / outputs / models —— 那是用户资产，
 ; 升级必须原样保留（0.3.2 起写死这条边界，见 docs/安装包制作与交接.md）。
 Type: filesandordirs; Name: "{app}\apps"
+Type: filesandordirs; Name: "{app}\src"
+; 清理 Phase 4 之前位于根目录的旧包目录（覆盖升级时避免与 src/ 下新包冲突）
 Type: filesandordirs; Name: "{app}\sphere_tracker"
 Type: filesandordirs; Name: "{app}\calib"
 Type: filesandordirs; Name: "{app}\stereo"
@@ -125,8 +127,10 @@ Type: files; Name: "{app}\uninstall.bat"
 Type: files; Name: "{app}\launcher.exe"
 Type: files; Name: "{app}\README.md"
 Type: files; Name: "{app}\LICENSE"
+Type: files; Name: "{app}\pyproject.toml"
 Type: files; Name: "{app}\requirements.txt"
 Type: files; Name: "{app}\requirements-ai.txt"
+Type: files; Name: "{app}\requirements-mvs.txt"
 Type: files; Name: "{app}\environment.yml"
 ; 旧版本把 runtime 放在 {app}；升级时清掉，避免 D: 上的旧 Python 被误用。
 Type: filesandordirs; Name: "{app}\runtime"
@@ -134,6 +138,14 @@ Type: filesandordirs; Name: "{app}\runtime"
 [UninstallDelete]
 ; 运行时不是无条件删：卸载勾选页的「删除内嵌 Python 运行时」控制
 ; [Code] 里的 DelTree；不勾选就保留。
+; 清理运行期在 {app} 内生成的残留（__pycache__、可编辑安装 .egg-info、本地 .venv 等）；
+; 用户数据目录（config / data / logs / outputs / models）仍由 CurUninstallStepChanged 按勾选控制。
+Type: filesandordirs; Name: "{app}\src\*.egg-info"
+Type: filesandordirs; Name: "{app}\src"
+Type: filesandordirs; Name: "{app}\apps"
+Type: filesandordirs; Name: "{app}\tests"
+Type: filesandordirs; Name: "{app}\installer"
+Type: filesandordirs; Name: "{app}\.venv"
 
 [Code]
 // ---------------------------------------------------------------------------

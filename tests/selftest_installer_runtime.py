@@ -151,19 +151,35 @@ def main() -> int:
                    and 'README.md' in iss
                    and "postinstall" in iss))
     install_delete = iss.split("[InstallDelete]", 1)[-1].split("[UninstallDelete]", 1)[0]
+    uninstall_delete = re.split(
+        r"(?m)^\[Code\]", iss.split("[UninstallDelete]", 1)[-1], maxsplit=1
+    )[0]
 
     def upgrade_keeps_user_data(text: str) -> bool:
-        code_dirs = ("apps", "sphere_tracker", "calib", "stereo", "docs",
+        code_dirs = ("apps", "src", "sphere_tracker", "calib", "stereo", "docs",
                      "installer", "tests", "native", "assets")
+        code_files = ("pyproject.toml", "requirements-mvs.txt")
         user_dirs = ("config", "data", "logs", "outputs", "models")
         return (all(f"{{app}}\\{d}" in text for d in code_dirs)
+                and all(f"{{app}}\\{f}" in text for f in code_files)
                 and not any(f"{{app}}\\{d}" in text for d in user_dirs))
 
-    checks.append((".iss 升级只删代码目录，不删用户数据",
+    checks.append((".iss 升级只删代码目录（含 src 与 pyproject.toml），不删用户数据",
                    upgrade_keeps_user_data(install_delete)))
     checks.append(("反向：把 config 加进升级删除清单 → 判据会红",
                    not upgrade_keeps_user_data(
                        install_delete + 'Type: filesandordirs; Name: "{app}\\config"\n')))
+    checks.append((".iss [UninstallDelete] 清理运行期残留（src / .egg-info / .venv）且不删用户数据",
+                   all(k in uninstall_delete for k in (
+                       "{app}\\src\\*.egg-info",
+                       "{app}\\src",
+                       "{app}\\apps",
+                       "{app}\\tests",
+                       "{app}\\installer",
+                       "{app}\\.venv",
+                   ))
+                   and not any(f"{{app}}\\{d}" in uninstall_delete
+                               for d in ("config", "data", "logs", "outputs", "models"))))
 
     # 1b. 中文向导：语言文件随仓库提供，不能依赖构建机预装语言包。
     zh = _read(ZH_ISL)
@@ -235,14 +251,23 @@ def main() -> int:
                    "filepath.IsAbs(v)" in go and "filepath.Join(root, filepath.FromSlash(v))" in go))
 
     # 4. runtime 是产物，不进源码白名单；MIT LICENSE 必须随源码包分发
-    checks.append(("内嵌 runtime 不进源码包白名单",
-                   "runtime" not in bundle and "release_stage" not in bundle))
+    checks.append(("内嵌 runtime 不进源码包白名单（允许重建脚本 build_runtime.py）",
+                   "runtime" not in bundle.replace("build_runtime.py", "")
+                   and "release_stage" not in bundle))
     checks.append(("MIT LICENSE 存在且进入纯净包白名单",
                    LICENSE.is_file()
                    and "MIT License" in _read(LICENSE)
                    and '"LICENSE"' in bundle))
+    verify_py = _read(ROOT / "installer" / "verify_payload.py")
     checks.append(("安装包 payload 要求 LICENSE",
-                   '"LICENSE"' in _read(ROOT / "installer" / "verify_payload.py")))
+                   '"LICENSE"' in verify_py))
+    checks.append(("安装包 payload 要求 pyproject.toml 与 src/ 核心包",
+                   all(f'"{rel}"' in verify_py for rel in (
+                       "pyproject.toml",
+                       "src/sphere_tracker/__init__.py",
+                       "src/calib/__init__.py",
+                       "src/stereo/__init__.py",
+                   ))))
     # 2026-11-29：`[Icons]`×3 + `UninstallDisplayIcon` 都引用
     # `{app}\assets\icons\app.ico`，但它曾经**没被打进 payload** → 装完
     # 快捷方式还是白纸/羽毛（2026-11-28「图标还是没改」的复发形态），

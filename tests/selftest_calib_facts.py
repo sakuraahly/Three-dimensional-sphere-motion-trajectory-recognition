@@ -1770,6 +1770,116 @@ def test_chain_cross_path_real_frames_readonly() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_device90_dual_intrinsics_cli_and_args() -> bool:
+    """中轴 90° 双相机单目内参：`_actions.calibrate_device90_args` + `_load_dual_intrinsics` + CLI 单侧拒收。"""
+    import io
+    from contextlib import redirect_stdout
+
+    from apps._actions import calibrate_device90_args
+    import apps.calibrate_device90 as d90
+
+    print("----- 中轴 90° 双相机独立内参（CLI + Action） -----")
+    checks: list[tuple[str, bool]] = []
+
+    cmd_dual = calibrate_device90_args(
+        left_dir="a_dir",
+        right_dir="b_dir",
+        left_intrinsics="left_mono.json",
+        right_intrinsics="right_mono.json",
+    )
+    checks.append((
+        "calibrate_device90_args 传双路内参时发出 --left-intrinsics 与 --right-intrinsics，不发 --intrinsics",
+        "--left-intrinsics" in cmd_dual
+        and "left_mono.json" in cmd_dual
+        and "--right-intrinsics" in cmd_dual
+        and "right_mono.json" in cmd_dual
+        and "--intrinsics" not in cmd_dual,
+    ))
+
+    cmd_comb = calibrate_device90_args(
+        left_dir="a_dir",
+        right_dir="b_dir",
+        intrinsics="config/calib/rig",
+    )
+    checks.append((
+        "calibrate_device90_args 传合并内参时发出 --intrinsics，不发 --left/right-intrinsics",
+        "--intrinsics" in cmd_comb
+        and "config/calib/rig" in cmd_comb
+        and "--left-intrinsics" not in cmd_comb
+        and "--right-intrinsics" not in cmd_comb,
+    ))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        base_mono = {
+            "schema": "sphere-mono-calibration",
+            "version": 1,
+            "fx": 1400.0,
+            "fy": 1405.0,
+            "cx": 640.0,
+            "cy": 360.0,
+            "dist": [-0.08, 0.02, 0.001, -0.001, 0.0],
+            "image_size": [1280, 720],
+            "usable": True,
+            "grade": "可用",
+            "rms_px": 0.32,
+        }
+        p_left = root / "left_mono.json"
+        p_right = root / "right_mono.json"
+        p_bad_sz = root / "right_other_size.json"
+        p_left.write_text(json.dumps(base_mono, ensure_ascii=False), encoding="utf-8")
+        right_mono = dict(base_mono, fx=1410.0, fy=1412.0)
+        p_right.write_text(json.dumps(right_mono, ensure_ascii=False), encoding="utf-8")
+        p_bad_sz.write_text(
+            json.dumps(dict(right_mono, image_size=[1920, 1080]), ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        loaded, err = d90._load_dual_intrinsics(p_left, p_right)
+        ok_load = (
+            loaded is not None
+            and err == ""
+            and abs(float(loaded[0][0, 0]) - 1400.0) < 1e-9
+            and abs(float(loaded[2][0, 0]) - 1410.0) < 1e-9
+            and loaded[1].size == 5
+            and loaded[3].size == 5
+        )
+        checks.append(("_load_dual_intrinsics 正常加载两份合成单目 .json", ok_load))
+
+        loaded_mm, err_mm = d90._load_dual_intrinsics(p_left, p_bad_sz)
+        checks.append((
+            "_load_dual_intrinsics 拒绝左右 image_size 不一致",
+            loaded_mm is None and "不一致" in err_mm,
+        ))
+
+        buf_one = io.StringIO()
+        with redirect_stdout(buf_one):
+            rc_one = d90.main([
+                "--left-dir", str(root),
+                "--right-dir", str(root),
+                "--left-intrinsics", str(p_left),
+            ])
+        checks.append((
+            "CLI 只传 --left-intrinsics 不传 --right-intrinsics 返回退出码 2",
+            rc_one == 2 and "成对" in buf_one.getvalue(),
+        ))
+
+        buf_none = io.StringIO()
+        with redirect_stdout(buf_none):
+            rc_none = d90.main([
+                "--left-dir", str(root),
+                "--right-dir", str(root),
+            ])
+        checks.append((
+            "CLI 既不传 --intrinsics 也不传双路内参返回退出码 2",
+            rc_none == 2 and "缺少内参" in buf_none.getvalue(),
+        ))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
 def main() -> int:
     print("=" * 70)
     print("标定事实自测（真机日志口径 + 质量差旁路保存/不覆盖正式档案 + 基线锚 + 分级判定"
@@ -1793,7 +1903,8 @@ def main() -> int:
                test_chain_board_area_caps_verdict,
                test_chain_cross_path_least_squares,
                test_chain_cross_path_guardrail_rejects_180,
-               test_chain_cross_path_real_frames_readonly):
+               test_chain_cross_path_real_frames_readonly,
+               test_device90_dual_intrinsics_cli_and_args):
         results.append(fn())
         print()
     ok = all(results)
