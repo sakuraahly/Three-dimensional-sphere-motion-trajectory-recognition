@@ -69,6 +69,67 @@ SKIP_MARKER = "[跳过]"
 # 第一版放 30 s，结果 pair_source 一慢就被排除 —— 而它守的是"同步偏移符号搞反"
 # 这类**静默错误**，恰恰最不该被跳过。
 DEFAULT_SLOW_THRESHOLD = 60.0
+
+#: 四层测试归类（2026-12-03 架构阶段 2，AGENTS.md §7.5）：
+#:   - unit     ：秒级纯函数 / 算法 / 图标与数据核单测（`run.bat test unit`）
+#:   - pipeline ：合成真值、标定求解、双目/单目端到端管线
+#:   - gui      ：Tk / Electron 界面预算、布局、多语言交互、任务管理器、单实例
+#:   - contract ：入口、权限、配置接线、打包、文档事实与变异门禁
+TIER_NAMES = ("unit", "pipeline", "gui", "contract")
+TEST_TIERS: dict[str, str] = {
+    # ---- unit (17) ----
+    "selftest_api_kernel.py": "unit",
+    "selftest_app_icon.py": "unit",
+    "selftest_board_corner_order.py": "unit",
+    "selftest_board_limits.py": "unit",
+    "selftest_calib_provenance.py": "unit",
+    "selftest_camera_motion.py": "unit",
+    "selftest_camera_presence.py": "unit",
+    "selftest_camera_quality.py": "unit",
+    "selftest_capture_health.py": "unit",
+    "selftest_gentl_modes.py": "unit",
+    "selftest_health_stats.py": "unit",
+    "selftest_highspeed.py": "unit",
+    "selftest_localization.py": "unit",
+    "selftest_preview_lib.py": "unit",
+    "selftest_session_index.py": "unit",
+    "selftest_taskbar_icon.py": "unit",
+    "selftest_viz_scale.py": "unit",
+    # ---- pipeline (8) ----
+    "selftest_calib_facts.py": "pipeline",
+    "selftest_mono_calib.py": "pipeline",
+    "selftest_pair_source.py": "pipeline",
+    "selftest_plugins.py": "pipeline",
+    "selftest_stereo_branch.py": "pipeline",
+    "selftest_stereo_calib.py": "pipeline",
+    "selftest_stereo_pipeline.py": "pipeline",
+    "selftest_synthetic.py": "pipeline",
+    # ---- gui (9) ----
+    "selftest_electron_gentl_render.js": "gui",
+    "selftest_gui_budget.py": "gui",
+    "selftest_gui_highspeed.py": "gui",
+    "selftest_i18n_interactive.py": "gui",
+    "selftest_i18n_render.py": "gui",
+    "selftest_i18n_windows.py": "gui",
+    "selftest_single_instance.py": "gui",
+    "selftest_task_manager.py": "gui",
+    "selftest_window_mode.py": "gui",
+    # ---- contract (14) ----
+    "selftest_bridge_contract.py": "contract",
+    "selftest_camera_registry.py": "contract",
+    "selftest_ci_gate.py": "contract",
+    "selftest_config_wiring.py": "contract",
+    "selftest_doc_claims.py": "contract",
+    "selftest_doc_facts.py": "contract",
+    "selftest_elevation.py": "contract",
+    "selftest_entrypoints.py": "contract",
+    "selftest_installer_runtime.py": "contract",
+    "selftest_launcher_env.py": "contract",
+    "selftest_launcher_params.py": "contract",
+    "selftest_multi_entry.py": "contract",
+    "selftest_mutation_guards.py": "contract",
+    "selftest_package.py": "contract",
+}
 # **保底名单**：无论计时怎么说，fast 档都必须跑这些。
 #
 # 为什么需要它（这是"自动分层"与"必须跑"之间的取舍）：
@@ -476,8 +537,9 @@ def _resolve_jobs(raw: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="回归测试运行器（项目里唯一跑全套测试的地方）")
-    ap.add_argument("tier", nargs="?", default="fast", choices=["fast", "full"],
-                    help="fast=跳过已知的慢测试（默认）；full=全跑")
+    ap.add_argument("tier", nargs="?", default="fast",
+                    choices=["fast", "full", *TIER_NAMES],
+                    help="fast=跳过已知慢测试（默认）；full=全跑；unit/pipeline/gui/contract=按四层架构分层跑")
     ap.add_argument("--slow-threshold", type=float, default=DEFAULT_SLOW_THRESHOLD,
                     help=f"超过多少秒算『慢』（默认 {DEFAULT_SLOW_THRESHOLD:.0f}s）")
     ap.add_argument("--timeout", type=float, default=900.0,
@@ -523,6 +585,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.tier == "full":
         selected = list(all_names)
         tier_label = "full"
+    elif args.tier in TIER_NAMES:
+        selected = [n for n in all_names if TEST_TIERS.get(n) == args.tier]
+        tier_label = args.tier
     else:
         selected = [n for n in all_names if n not in set(slow)]
         tier_label = "fast"

@@ -899,7 +899,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 
 1. **业务目录零测试代码**：`sphere_tracker/`、`calib/`、`stereo/`、`apps/` 内**禁止**定义内联 `def _self_test()` / `def self_test()`；大角度三模块原有的 600 行内联单测已迁出至 `tests/_angled_unit.py`。
 2. **禁止反向依赖测试层**：核心业务库（`sphere_tracker/`、`calib/`、`stereo/`）内**禁止** `import tests`。
-3. **测试运行器归属 `tests/`**：唯一实现在 `tests/runner.py`（支持递归发现 `tests/**/selftest_*.py`）；`apps/run_tests.py` 仅保留兼容转发垫片直至后续阶段退役。
+3. **测试运行器归属 `tests/` + 四层分级**：唯一实现在 `tests/runner.py`（支持 `run.bat test unit|pipeline|gui|contract` 与 `fast`/`full`，全部 48 个测试均须归入 `TEST_TIERS` 四层架构）；`apps/run_tests.py` 仅保留兼容转发垫片直至后续阶段退役。
 4. **可执行守卫**：上述三条由 `tests/selftest_ci_gate.py` 用 AST 自动检查，违者直接红灯。
 
 ---

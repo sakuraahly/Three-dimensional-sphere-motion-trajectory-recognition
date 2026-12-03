@@ -651,6 +651,12 @@ def _code_architecture_checks() -> list[tuple[str, bool]]:
                    and ("from tests.runner import" in runner_src
                         or "from tests import runner" in runner_src)
                    and len(runner_src.splitlines()) <= 30))
+    from tests import runner as _tr
+    disk_tests = set(_tr.discover())
+    missing_tiers = sorted(disk_tests - set(_tr.TEST_TIERS))
+    invalid_tiers = sorted(k for k, v in _tr.TEST_TIERS.items() if v not in _tr.TIER_NAMES)
+    checks.append((f"全部 {len(disk_tests)} 个测试均归入四层架构 TEST_TIERS（未归类 {missing_tiers[:3]}）",
+                   not missing_tiers and not invalid_tiers))
     return checks
 
 

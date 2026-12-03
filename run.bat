@@ -509,6 +509,18 @@ if "%TIER%"=="" set "TIER=fast"
 if /i "%TIER%"=="full" (
     set "DIRECT=apps\run_tests.py full"
     set "DTITLE=回归测试 · full（全部测试都跑，最慢的一档）"
+) else if /i "%TIER%"=="unit" (
+    set "DIRECT=tests\runner.py unit"
+    set "DTITLE=回归测试 · unit（秒级纯单元测试层）"
+) else if /i "%TIER%"=="pipeline" (
+    set "DIRECT=tests\runner.py pipeline"
+    set "DTITLE=回归测试 · pipeline（合成真值与标定重建管线层）"
+) else if /i "%TIER%"=="gui" (
+    set "DIRECT=tests\runner.py gui"
+    set "DTITLE=回归测试 · gui（界面预算、布局与多语言交互层）"
+) else if /i "%TIER%"=="contract" (
+    set "DIRECT=tests\runner.py contract"
+    set "DTITLE=回归测试 · contract（入口、权限、打包与门禁契约层）"
 ) else (
     set "DIRECT=apps\run_tests.py fast"
     set "DTITLE=回归测试 · fast（跳过已知慢的）"
