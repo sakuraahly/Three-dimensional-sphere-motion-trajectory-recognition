@@ -44,14 +44,15 @@ PRESETS = ColorConfig.preset_names()
 MAX_PRESET_KEYS = 9        # 只有 "1".."9" 是能按的键；超出部分按键不可达（不静默错位）
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="HSV 标定")
-    p.add_argument("--camera", type=int, default=None)
+    p.add_argument("--camera", default=None,
+                   help="摄像头：索引(0) / 角色名(left/main，含 GenTL 工业相机) / auto")
     p.add_argument("--image", default=None)
     p.add_argument("--video", default=None)
     p.add_argument("--config", default=None, help="初始配置")
     p.add_argument("--save", default="config/sphere_config.json")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def main() -> int:

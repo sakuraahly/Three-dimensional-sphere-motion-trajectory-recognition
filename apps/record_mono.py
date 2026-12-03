@@ -105,18 +105,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[编码] {codec_desc}")
 
     # ---- 打开相机 ----
-    index = _resolve_camera(args.camera)
-    if args.camera and index is None:
-        print(f"[错误] 没能把 {args.camera!r} 解析成相机索引。"
-              f"先跑 python apps/tools/cameras.py list")
-        return 1
+    from sphere_tracker.sources import open_camera_arg
     try:
-        src = open_source(camera=index, width=args.width, height=args.height,
-                          fps=args.fps, backend=_backend_const(args.backend))
+        src = open_camera_arg(
+            args.camera, width=args.width, height=args.height,
+            fps=args.fps, backend=_backend_const(args.backend),
+        )
     except Exception as exc:                                # noqa: BLE001
         print(f"[错误] 打不开相机：{exc}")
         print("       先跑 python apps/tools/cameras.py probe 看哪台能出图")
         return 1
+    index = getattr(src, "index", None)
 
     # 实际分辨率/帧率可能与请求不同（相机只支持特定档位），writer 必须按**实际**建
     w, h = int(src.info.width), int(src.info.height)

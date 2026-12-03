@@ -55,12 +55,14 @@ def default_detector() -> str:
     return default("detector")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="单点焦距标定")
-    p.add_argument("--camera", type=int, default=None)
+    p.add_argument("--camera", default=None,
+                   help="摄像头：索引(0) / 角色名(left/main，含 GenTL 工业相机) / auto")
     p.add_argument("--image", default=None)
     p.add_argument("--video", default=None)
-    p.add_argument("--distance", type=float, required=True, help="球心到相机的实际距离（米）")
+    p.add_argument("--distance", type=float, default=0.6,
+                   help="球心到相机的实际距离（米，默认 0.6；单点估计建议实测后传入）")
     # 默认 0.0216 = 有效直径（名义 25 mm × 0.864），与单目窗默认值同一个来源。
     # help 里的 %% 是 argparse 的转义：它在渲染前会做一次 % 格式化，
     # 写成 "13.6%）" 会让 --help 直接抛 ValueError（实测踩过）。
@@ -76,7 +78,7 @@ def parse_args() -> argparse.Namespace:
                         % (" / ".join(ColorConfig.preset_choices())))
     p.add_argument("--config", default=None)
     p.add_argument("--save", default="config/sphere_config.json")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def _write_focal_provenance(path, *, fx: float, radius_px: float,

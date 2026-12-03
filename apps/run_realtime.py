@@ -174,41 +174,20 @@ def main() -> int:
     log_environment(_log)
     print(f"日志：{log_path}")
 
-    arg = args.camera
-    if arg is not None and str(arg).strip().lower() == cr.AUTO_TOKEN:
-        arg = None                      # --camera auto 等同"不指定"，走下面的自动选择
-    try:
-        index = cr.resolve_camera_arg(arg)
-    except RuntimeError as exc:
-        print(f"[错误] {exc}")
-        return 1
-    if index is None:
-        # **只有一个判定者**：`select_cameras_detailed()`。
-        # 改之前这里先问 `camera_availability()` 再问 `select_cameras()`，
-        # 两套判据对同一台机器结论相反（前者说 ok、后者说"只能动用无关相机"），
-        # 于是报出"可用性判定通过，但挑选失败"这种自相矛盾的话。
-        sel = cr.select_cameras_detailed(need=1)
-        for note in sel.notes:
-            print(note)
-        if not sel.ok:
-            av = cr.camera_availability(need=1)
-            print(f"[错误] {av.reason}")
-            print(f"[怎么办] {av.remedy}")
-            return 1
-        index = sel.picks[0].index
-        print(f"[自动选择] 使用摄像头 #{index}")
+    from sphere_tracker.sources import open_camera_arg
 
+    arg = args.camera
     try:
-        # 固定 MSMF：上面的 index 可能来自 select_cameras()（PnP 位次）或角色解析，
-        # 两者都按 PnP 枚举编号；用 auto 后端会让编号指向另一台相机。
-        # 见 sphere_tracker/sources.py 的 INDEX_BACKEND 注释。
-        src = CameraSource(
-            index=index, width=args.width, height=args.height, fps=args.fps,
+        # 统一走 open_camera_arg：同时支持索引 / OpenCV 角色 / GenTL 工业相机角色 / auto。
+        # OpenCV 路径仍固定 INDEX_BACKEND（MSMF），防止编号漂移。
+        src = open_camera_arg(
+            arg, width=args.width, height=args.height, fps=args.fps,
             backend=INDEX_BACKEND,
         )
     except RuntimeError as exc:
         print(f"[错误] {exc}")
         return 1
+    index = getattr(src, "index", arg or "auto")
 
     info = src.info
     # 窗口管理器**要在打印提示之前就建好** —— 提示语里要用它的按键说明。

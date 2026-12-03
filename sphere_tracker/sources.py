@@ -1214,7 +1214,71 @@ register("source", "images", _build_images,
          summary="图片文件夹或单张图片（按文件名排序当序列，逐帧核对/标定）")
 
 
-def open_source(path: str | None = None, camera: int | None = None,
+def open_camera_arg(
+    camera: int | str | None = None,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    fps: float | None = None,
+    backend: int | None = None,
+    exposure_us: float | None = None,
+) -> VideoSource:
+    """统一的单路相机打开入口：同时支持数字索引 / OpenCV 角色 / GenTL 角色 / auto。
+
+    为什么单列这一函数（2026-12-03）：
+    ``run_realtime`` / ``record_mono`` / ``calibrate_focal`` / ``calibrate_color``
+    各自做参数解析时，有的写死 ``type=int``（传角色名直接报 invalid int），
+    有的只调 ``resolve_camera_arg``（传 GenTL 工业相机角色直接报错）。
+    收归一处后，所有单路入口自动支持普通 USB 相机与工业 GenTL 相机。
+    """
+    from . import camera_registry as cr
+
+    use_backend = INDEX_BACKEND if backend is None else backend
+    cam_kwargs: dict = {"backend": use_backend}
+    if width is not None:
+        cam_kwargs["width"] = int(width)
+    if height is not None:
+        cam_kwargs["height"] = int(height)
+    if fps is not None:
+        cam_kwargs["fps"] = float(fps)
+
+    if isinstance(camera, int):
+        return CameraSource(index=camera, **cam_kwargs)
+
+    raw = "" if camera is None else str(camera).strip()
+    if not raw or raw.lower() == cr.AUTO_TOKEN:
+        sel = cr.select_cameras_detailed(need=1)
+        if not sel.ok:
+            av = cr.camera_availability(need=1)
+            raise RuntimeError(f"{av.reason}\n{av.remedy}")
+        return CameraSource(index=sel.picks[0].index, **cam_kwargs)
+
+    if raw.isdigit():
+        return CameraSource(index=int(raw), **cam_kwargs)
+
+    # 角色名：先看是不是 GenTL 工业相机（它没有 OpenCV 采集索引，必须按 serial 打开）
+    reg = cr.load_registry()
+    role = reg.roles.get(raw)
+    if role is not None and getattr(role, "backend", "opencv") == "gentl":
+        from .harvester_camera import HarvesterSource
+
+        return HarvesterSource(
+            serial=role.serial,
+            model=getattr(role, "name", "") or "",
+            width=int(width or 0),
+            height=int(height or 0),
+            fps=float(fps or 0.0),
+            exposure_us=float(exposure_us or 0.0),
+            cti_path=getattr(role, "cti_path", "") or "",
+        )
+
+    idx = cr.resolve_camera_arg(raw, interactive=False)
+    if idx is None:
+        raise RuntimeError(f"无法将相机参数 {raw!r} 解析为相机索引；请先运行 apps/tools/cameras.py list 检查。")
+    return CameraSource(index=idx, **cam_kwargs)
+
+
+def open_source(path: str | None = None, camera: int | str | None = None,
                 kind: str | None = None, **kwargs) -> VideoSource:
     """按 `kind=`（camera / file / images）或路径/摄像头编号打开帧源。
 
@@ -1222,7 +1286,7 @@ def open_source(path: str | None = None, camera: int | None = None,
 
     1. 给了 `kind=` -> 直接查注册表；名字拼错抛 `UnknownPlugin` 并列候选（R3，不猜）；
     2. 没给 `kind` 但给了 `path` -> 按**旧行为**推断（目录/图片后缀 = images，其余 = file）；
-    3. 都没给 -> 默认项 `camera`（`camera=None` 即 0 号）。
+    3. 都没给 -> 默认项 `camera`（`camera=None` 即 0 号；字符串支持角色名 / GenTL / auto）。
 
     兼容性：`open_source(p)` / `open_source(camera=0)` 与重构前逐字同行为 ——
     推断只是"没给 kind 时的兼容路径"，不是主导航。
@@ -1231,4 +1295,6 @@ def open_source(path: str | None = None, camera: int | None = None,
         return resolve("source", kind)(path=path, camera=camera, **kwargs)
     if path:
         return resolve("source", infer_source_kind(path))(path=path, **kwargs)
+    if isinstance(camera, str):
+        return open_camera_arg(camera, **kwargs)
     return resolve("source", "camera")(camera=camera, **kwargs)

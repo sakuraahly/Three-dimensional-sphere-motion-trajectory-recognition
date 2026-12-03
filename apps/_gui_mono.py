@@ -1101,8 +1101,15 @@ class MonoWindow(tk.Toplevel):
             self.status.set_status(
                 f"建不了会话目录（{self._short(self._session_root)}）：{exc}", "warn")
             return
+        cam_arg = self._camera_arg(cam_label)
+        if not cam_arg:
+            try:
+                self._common_camera_args()
+            except ValueError as exc:
+                self.status.set_status(str(exc), "warn")
+                return
         out = sess_dir / "clip.mkv"
-        cmd = _actions.record_mono(self._camera_arg(cam_label) or "0", secs, out)
+        cmd = _actions.record_mono(cam_arg, secs, out)
         self._start(cmd, f"单目录制 {secs}s",
                     on_done=lambda task: self._on_recorded(sess_dir, task))
         self._select_session(sess_dir)
@@ -2084,8 +2091,13 @@ class MonoWindow(tk.Toplevel):
         直接错一个比例（换球后 30 / 21.6 = 1.39 倍）—— 那不是误差项叠加，
         是拿错了输入。
         """
+        try:
+            cam_args = self._common_camera_args()
+        except ValueError as exc:
+            self.status.set_status(str(exc), "warn")
+            return
         cmd = _actions.calibrate_focal(diameter_m=self._diameter_arg(),
-                                       extra=self._common_camera_args())
+                                       extra=cam_args)
         self._start(cmd, "单点焦距估计")
         note = diameter_problem(self.var_diameter.get())
         self.status.set_status(
@@ -2182,23 +2194,29 @@ class MonoWindow(tk.Toplevel):
         if problem:
             self.status.set_status(problem + " —— 已取消启动", "error")
             return
+        try:
+            cam_args = self._common_camera_args()
+        except ValueError as exc:
+            self.status.set_status(str(exc), "warn")
+            return
         # 检测器必须显式传：界面选了却不传，等于"显示 hough、实际跑 color"，
         # 与"显示 21.6 却传 40"是同一类静默失效。
         cmd = _actions.run_realtime(diameter_m=self._diameter_arg(),
                                     method=self._method_arg(),
                                     preset=self.ball.preset())
-        cmd += self._common_camera_args()
+        cmd += cam_args
         fx, fx_note = self._focal_arg()
         if fx is not None:
             cmd += ["--focal", str(fx)]                 # 只有手动覆盖才传
-        if MONO_CALIB_JSON.exists():
+        calib_path = Path(getattr(self.app.state, "mono_calib_path", MONO_CALIB_JSON))
+        if calib_path.exists():
             # ⚠ 必须是 `--mono-calib`，不是 `--config`：
             # `--config` 的语义是 **AppConfig 配置文件**（检测器/跟踪/预测参数），
             # 把单目标定文件传进去，`load_config` 会按字段名把 `camera` 这个
             # 字符串盖到 `cfg.camera`（本该是 CameraConfig 对象）上，于是
             # `cfg.camera.ball_diameter_m` 直接 AttributeError 崩掉
             # （2026-11-04 实测）。今天新增的 `--mono-calib` 才是内参入口。
-            cmd += ["--mono-calib", str(MONO_CALIB_JSON)]
+            cmd += ["--mono-calib", str(calib_path)]
         self._start(cmd, "实时单目识别")
         auto_note = ("。auto 在实时里退化成 color（实时没有录像可以重跑）"
                      if self.var_detector.get() == SMART else "")
@@ -2264,12 +2282,15 @@ class MonoWindow(tk.Toplevel):
         auto = (self.var_detector.get() == SMART) and not seed_value and not retry_method
         fx, fx_note = self._focal_arg()
         preset = self.ball.preset()
+        calib_path = Path(getattr(self.app.state, "mono_calib_path", MONO_CALIB_JSON))
+        mono_calib_arg = calib_path if calib_path.exists() else None
         if clip is not None:
             derived = clip.parent / "derived"
             cmd = _actions.run_video(
                 clip, diameter_m=self._diameter_arg(), method=method,
                 out=derived / "annotated.mp4", csv=derived / "traj.csv",
-                vis_json=derived / "visualization.json", preset=preset)
+                vis_json=derived / "visualization.json", preset=preset,
+                mono_calib=mono_calib_arg)
             if seed_value:
                 cmd += ["--seed", seed_value]
             if fx is not None:
@@ -2322,7 +2343,8 @@ class MonoWindow(tk.Toplevel):
             self.status.set_status("没有选视频，已取消", "info")
             return
         cmd = _actions.run_video(path, diameter_m=self._diameter_arg(),
-                                 method=method, preset=preset)
+                                 method=method, preset=preset,
+                                 mono_calib=mono_calib_arg)
         if fx is not None:
             cmd += ["--focal", str(fx)]
         # 不在会话里的文件也给 --vis-json，落在它旁边（用户明确选了文件，

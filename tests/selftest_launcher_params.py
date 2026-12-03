@@ -2676,6 +2676,11 @@ def _main_impl() -> int:
         print(f"  [{'通过' if _passed else '不达标'}] {_name}")
         results.append((_name, _passed))
 
+    print("----- 8m. 单目与单路相机参数链打通（P2） -----")
+    for _name, _passed in _check_mono_linkups():
+        print(f"  [{'通过' if _passed else '不达标'}] {_name}")
+        results.append((_name, _passed))
+
     ok = all(v for _n, v in results)
     bad = [n for n, v in results if not v]
     if bad:
@@ -4537,6 +4542,77 @@ def _check_viewer_raw_and_explorer() -> list[tuple[str, bool]]:
         _run()
     except Exception as exc:                                # noqa: BLE001
         checks.append((f"8l 判据组整体异常（{exc}）", False))
+    return checks
+
+
+def _check_mono_linkups() -> list[tuple[str, bool]]:
+    """8m. 单目与单路相机参数链打通（2026-12-03 P2）。"""
+    import unittest.mock as _mock
+    from types import SimpleNamespace
+
+    from apps import _actions
+    from apps.tools import calibrate_color, calibrate_focal
+    from sphere_tracker import sources as _sources
+
+    checks: list[tuple[str, bool]] = []
+
+    # 1. calibrate_focal 不再因缺 --distance 或 --camera 传角色名而崩
+    try:
+        ns_f = calibrate_focal.parse_args(["--ball-diameter", "0.04", "--camera", "left"])
+        checks.append(("calibrate_focal 接受角色名 --camera left 且 --distance 有默认 0.6",
+                       ns_f.camera == "left" and abs(float(ns_f.distance) - 0.6) < 1e-6))
+    except SystemExit as exc:
+        checks.append((f"calibrate_focal 接受角色名 --camera left（SystemExit {exc.code}）", False))
+
+    # 2. calibrate_color 不再因 --camera 传角色名而崩
+    try:
+        ns_c = calibrate_color.parse_args(["--camera", "left"])
+        checks.append(("calibrate_color 接受角色名 --camera left", ns_c.camera == "left"))
+    except SystemExit as exc:
+        checks.append((f"calibrate_color 接受角色名 --camera left（SystemExit {exc.code}）", False))
+
+    # 3. _actions.calibrate_focal 带 --distance，且能被 calibrate_focal.parse_args 解析
+    cf_argv = _actions.calibrate_focal(diameter_m="0.04", extra=["--camera", "left"])
+    checks.append(("_actions.calibrate_focal 必带 --distance", "--distance" in cf_argv))
+    try:
+        cf_rest = cf_argv[cf_argv.index(next(x for x in cf_argv if str(x).endswith(".py"))) + 1:]
+        ns_cf = calibrate_focal.parse_args(cf_rest)
+        checks.append(("_actions.calibrate_focal 产物能被 calibrate_focal.parse_args 直接解析",
+                       ns_cf.camera == "left" and abs(float(ns_cf.ball_diameter) - 0.04) < 1e-6))
+    except SystemExit:
+        checks.append(("_actions.calibrate_focal 产物能被 calibrate_focal.parse_args 直接解析", False))
+
+    # 4. _actions.run_video 透传 --mono-calib
+    rv_argv = _actions.run_video(
+        "clip.mp4", diameter_m="0.04", method="color",
+        mono_calib="config/calib/custom_mono.json")
+    checks.append(("_actions.run_video 透传 --mono-calib",
+                   "--mono-calib" in rv_argv and "config/calib/custom_mono.json" in rv_argv))
+
+    # 5. open_camera_arg 对 GenTL 角色自动走 HarvesterSource（打桩验证，不碰真机）
+    seen_gentl: dict = {}
+
+    class _FakeHarvester:
+        def __init__(self, serial, **kw):
+            seen_gentl["serial"] = serial
+            seen_gentl.update(kw)
+
+    fake_reg = SimpleNamespace(
+        roles={"left": SimpleNamespace(backend="gentl", serial="SN999", name="MV-CS004", cti_path="")}
+    )
+    import sphere_tracker.camera_registry as _cr
+    import sphere_tracker.harvester_camera as _hc
+
+    with _mock.patch.object(_cr, "load_registry", return_value=fake_reg), \
+         _mock.patch.object(_hc, "HarvesterSource", _FakeHarvester):
+        _sources.open_camera_arg("left", width=720, height=540, fps=60.0)
+    checks.append(("open_camera_arg('left') 对 GenTL 角色自动分派 HarvesterSource",
+                   seen_gentl.get("serial") == "SN999" and seen_gentl.get("width") == 720))
+
+    # 6. _gui_mono.py 源码中 _start_realtime/_start_video 均读 mono_calib_path 且捕获 _common_camera_args 异常
+    mono_src = (ROOT / "apps" / "_gui_mono.py").read_text(encoding="utf-8")
+    checks.append(("_gui_mono.py 透传 app.state.mono_calib_path 给实时与离线单目",
+                   mono_src.count("mono_calib_path") >= 2 and "mono_calib=mono_calib_arg" in mono_src))
     return checks
 
 

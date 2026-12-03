@@ -980,13 +980,23 @@ def calibrate_mono(
     )
 
 
-def calibrate_focal(*, diameter_m: str, extra: list[str] | None = None) -> list[str]:
+def calibrate_focal(
+    *, diameter_m: str, distance_m: str = "0.6", extra: list[str] | None = None
+) -> list[str]:
     """单点焦距估计（把球放在已知距离点一下）。
 
     ``diameter_m`` 是**米**，与 ``run_video`` 同一个口径：这个数直接决定解出来的
     fx（``f = 2·r_px·Z/D``），按 mm 传会差 1000 倍。
+    ``distance_m`` 也是**米**（默认 0.6 m），保证命令不缺必填项。
     """
-    return _argv(CALIBRATE_FOCAL, "--ball-diameter", str(diameter_m), *(extra or []))
+    return _argv(
+        CALIBRATE_FOCAL,
+        "--ball-diameter",
+        str(diameter_m),
+        "--distance",
+        str(distance_m),
+        *(extra or []),
+    )
 
 
 def record_mono(camera: str, duration: str, out: str | Path) -> list[str]:
@@ -1010,6 +1020,7 @@ def run_video(
     csv: str | Path | None = None,
     vis_json: str | Path | None = None,
     preset: str = "",
+    mono_calib: str | Path | None = None,
 ) -> list[str]:
     """离线单目。
 
@@ -1023,6 +1034,7 @@ def run_video(
     """
     args = [str(clip), "--ball-diameter", str(diameter_m), "--method", str(method)]
     args += _flag("--preset", preset)
+    args += _flag("--mono-calib", mono_calib)
     args += _flag("--out", out)
     args += _flag("--csv", csv)
     args += _flag("--vis-json", vis_json)
