@@ -51,7 +51,7 @@ except ImportError:                                   # 首次生成前也能 im
     i18n_data = None                                  # type: ignore[assignment]
 
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 LANG_FILE = ROOT / "config" / "language.txt"
 LANGS = ("zh-CN", "en-US")
 LANG_LABELS = {"zh-CN": "中文", "en-US": "English"}

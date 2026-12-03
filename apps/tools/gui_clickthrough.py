@@ -35,10 +35,13 @@ from pathlib import Path
 # 按标记上溯到含 `sphere_tracker/` 的仓库根，不写死 parents[N]：
 # 本文件现在也 import 项目包（stereo.profiles），必须能独立引导。
 ROOT = Path(__file__).resolve()
-while not (ROOT / "sphere_tracker").is_dir():
+while not (ROOT / "src" / "sphere_tracker").is_dir():
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 #: 三个点击点在各自窗口**客户区**里的相对位置（x 比例, y 比例）。
 #:

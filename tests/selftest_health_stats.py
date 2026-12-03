@@ -50,14 +50,17 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker.stats import FramePump, Health, StageTimes  # noqa: E402
 
-STATS_PY = ROOT / "sphere_tracker" / "stats.py"
+STATS_PY = ROOT / "src" / "sphere_tracker" / "stats.py"
 
 
 def test_three_frame_rates_are_distinct() -> bool:
@@ -379,7 +382,7 @@ def test_frame_pump_bookkeeping() -> bool:
 def _imports_project_modules() -> bool:
     """`stats.py` 有没有 import 本项目其他模块（它必须是叶子）。"""
     import re
-    src = (ROOT / "sphere_tracker" / "stats.py").read_text(encoding="utf-8")
+    src = (ROOT / "src" / "sphere_tracker" / "stats.py").read_text(encoding="utf-8")
     mods = set(re.findall(r"^\s*(?:from|import)\s+([\w.]+)", src, flags=re.MULTILINE))
     return any(m.split(".")[0] in {"sphere_tracker", "calib", "stereo"} for m in mods)
 

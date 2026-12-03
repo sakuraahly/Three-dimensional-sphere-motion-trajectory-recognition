@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 ICON_ICO = ROOT / "assets" / "icons" / "app.ico"
 ICON_PNG = ROOT / "assets" / "icons" / "app.png"
 

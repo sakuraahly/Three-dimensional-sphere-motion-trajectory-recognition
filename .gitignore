@@ -28,6 +28,7 @@
 !/.gitattributes
 !/LICENSE
 !/README.md
+!/pyproject.toml
 !/requirements.txt
 !/requirements-ai.txt
 !/requirements-mvs.txt
@@ -48,10 +49,11 @@
 !/apps/**/
 !/apps/**/*.py
 
-!/sphere_tracker/
-/sphere_tracker/**
-!/sphere_tracker/**/
-!/sphere_tracker/**/*.py
+!/src/
+/src/**
+!/src/**/
+!/src/**/*.py
+/src/**/*.egg-info/
 
 # 研发门禁与发布工程脚本（不随用户安装包分发，见 scripts/README.md）
 !/scripts/
@@ -73,16 +75,6 @@
 # 用 node 跑的判据（2026-11-29）。Electron 渲染层是 JS，判据只能写成 .js；
 # 若不入库，换台机器就"判据没了、也没人发现" —— 与 tests/*.py 同等对待。
 !/tests/selftest_*.js
-
-!/stereo/
-/stereo/**
-!/stereo/**/
-!/stereo/**/*.py
-
-!/calib/
-/calib/**
-!/calib/**/
-!/calib/**/*.py
 
 !/tests/
 /tests/**

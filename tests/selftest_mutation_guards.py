@@ -68,10 +68,13 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 
 # --------------------------------------------------------------------------- #
@@ -104,7 +107,7 @@ MUTATIONS: list[dict[str, str]] = [
     },
     {
         "key": "hud-font",
-        "target": "sphere_tracker/pipeline.py",
+        "target": "src/sphere_tracker/pipeline.py",
         "test": "tests/selftest_viz_scale.py",
         "why": "字号退回乘 display_width —— 实时显示（960/1920）把字缩成 10 像素高，"
                "用户原话「字还是如此模糊」",
@@ -153,7 +156,7 @@ MUTATIONS: list[dict[str, str]] = [
         # 新变异守住的是同一个真实危害的**反面**：
         # 一旦放手允许"角色名 + DSHOW"，就会**静默开到另一台相机**。
         "key": "backend-guard",
-        "target": "stereo/pair_source.py",
+        "target": "src/stereo/pair_source.py",
         "test": "tests/selftest_pair_source.py",
         "why": "关掉「PnP 位次 + 非 MSMF 后端」守卫 —— "
                "DSHOW 的 #1 是笔记本内置、#2 才是 aoni，于是角色 right 开到内置相机，"
@@ -163,7 +166,7 @@ MUTATIONS: list[dict[str, str]] = [
     },
     {
         "key": "probe-fallback",
-        "target": "sphere_tracker/camera_registry.py",
+        "target": "src/sphere_tracker/camera_registry.py",
         "test": "tests/selftest_camera_registry.py",
         "why": "探测不回退（只试主后端）—— 主后端坏就整体判「不可用」，"
                "而换个后端往往就能救回来",
@@ -172,7 +175,7 @@ MUTATIONS: list[dict[str, str]] = [
     },
     {
         "key": "cache-drop",
-        "target": "sphere_tracker/sources.py",
+        "target": "src/sphere_tracker/sources.py",
         "test": "tests/selftest_camera_registry.py",
         "why": "_drop_mode_cache 永远不删 —— 坏缓存被永久钉住，"
                "每次启动白等 34 s（坑 35「缓存没有过期概念」）",
@@ -181,7 +184,7 @@ MUTATIONS: list[dict[str, str]] = [
     },
     {
         "key": "cache-resolution",
-        "target": "sphere_tracker/sources.py",
+        "target": "src/sphere_tracker/sources.py",
         "test": "tests/selftest_camera_registry.py",
         "why": "缓存分辨率守卫失效 —— 显式请求 1920x1080 会被缓存里的 640x480 盖过，"
                "两路分辨率不一致、标定直接失败",
@@ -211,7 +214,7 @@ MUTATIONS: list[dict[str, str]] = [
     },
     {
         "key": "port-change-hint",
-        "target": "sphere_tracker/camera_registry.py",
+        "target": "src/sphere_tracker/camera_registry.py",
         "test": "tests/selftest_camera_registry.py",
         "why": "explain_role_miss 返回空 —— 换 USB 口后只说「不在线」，"
                "不说「换口就会这样」，用户以为相机丢了",
@@ -221,7 +224,7 @@ MUTATIONS: list[dict[str, str]] = [
     },
     {
         "key": "port-change-in-error",
-        "target": "sphere_tracker/camera_registry.py",
+        "target": "src/sphere_tracker/camera_registry.py",
         "test": "tests/selftest_camera_registry.py",
         "why": "resolve_role 的**非交互报错**里去掉线索行 —— 脚本/子进程里"
                "只有那一句可见，去掉后用户看不到任何下一步",

@@ -48,7 +48,7 @@ import cv2
 # 按**标记**上溯到含 `sphere_tracker/` 的祖先，不数层数（`selftest_entrypoints`
 # 对这条是硬的：数层数在被移动/加包装目录时会静默指错）。
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 sys.path.insert(0, str(ROOT))
 
 from stereo.fov_align import (                            # noqa: E402

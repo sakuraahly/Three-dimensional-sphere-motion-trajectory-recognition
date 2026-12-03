@@ -83,7 +83,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-_CFG = Path(__file__).resolve().parents[1] / "config" / "cameras.json"
+from sphere_tracker.paths import ROOT as _REPO_ROOT
+
+_CFG = _REPO_ROOT / "config" / "cameras.json"
 
 # DirectShow 的"视频捕获设备"类 —— DSHOW 后端就是按这个键的顺序枚举设备的
 DEVICE_CLASS_KEY = (

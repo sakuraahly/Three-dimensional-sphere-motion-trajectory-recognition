@@ -44,10 +44,13 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import cv2
 import numpy as np
@@ -425,7 +428,7 @@ def test_from_args(base: Path) -> bool:
     checks.append(("resolve_backend('msmf') == CAP_MSMF",
                    resolve_backend("msmf") == _cv2.CAP_MSMF))
 
-    pair_src = (ROOT / "stereo" / "pair_source.py").read_text(encoding="utf-8")
+    pair_src = (ROOT / "src" / "stereo" / "pair_source.py").read_text(encoding="utf-8")
     body = pair_src.split("def from_args(")[1].split("\ndef ")[0]
 
     # ⚠️ **2026-10-18 改了口径**（旧判据现在恰好反了）：

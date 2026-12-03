@@ -53,9 +53,12 @@ from pathlib import Path
 
 # 与其余 apps 一致：从本文件往上找到含 sphere_tracker 的目录当项目根，
 # 这样在任何工作目录下跑都能 import 到库，也能按项目根解析相对路径。
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "src" / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 #: 训练集至少要有几个会话（同一录像只能落在一侧，见模块 docstring）。
 MIN_SESSIONS = 2

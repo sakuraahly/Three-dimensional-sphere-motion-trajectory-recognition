@@ -65,10 +65,13 @@ import tokenize
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker import video_profiles as vp        # noqa: E402
 
@@ -225,7 +228,7 @@ def test_default_is_object_reference() -> bool:
     # 源码扫描：加档只改 PROFILES 那张表，别碰对象引用（否则下一次加档又漂）。
     pattern = re.compile(r"PROFILES\s*\[\s*\d")
     hits: list[str] = []
-    files = sorted((ROOT / "sphere_tracker").rglob("*.py")) + \
+    files = sorted((ROOT / "src" / "sphere_tracker").rglob("*.py")) + \
         sorted((ROOT / "apps").rglob("*.py"))
     for path in files:
         code = _code_only(path.read_text(encoding="utf-8"))
@@ -474,7 +477,7 @@ def test_timestamp_tolerance_fixed() -> bool:
     _ck(checks, "模块里不存在 _resolve_timestamp_tolerance 这类派生实现",
         "_resolve_timestamp_tolerance" not in whole)
 
-    src = _src("stereo/pair_source.py")
+    src = _src("src/stereo/pair_source.py")
     _ck(checks, 'from_args 视频分支的兜底是 0.033（与类默认一致）',
         'getattr(args, "timestamp_tolerance", 0.033)' in src)
 
@@ -496,7 +499,7 @@ def test_fps_annotations() -> bool:
     checks: list[tuple[str, bool]] = []
 
     pattern = re.compile(r"fps\s*:\s*int\b")
-    for rel in ("stereo/pair_source.py", "sphere_tracker/sources.py",
+    for rel in ("src/stereo/pair_source.py", "src/sphere_tracker/sources.py",
                 "apps/_common.py"):
         code = _code_only(_src(rel))
         hits = [f"第 {i} 行：{line.strip()}"
@@ -505,7 +508,7 @@ def test_fps_annotations() -> bool:
         _ck(checks, f"{rel} 里没有 fps: int 注解", not hits,
             "; ".join(hits) if hits else "0 命中")
 
-    pair_code = _code_only(_src("stereo/pair_source.py"))
+    pair_code = _code_only(_src("src/stereo/pair_source.py"))
     _ck(checks, "pair_source 的帧率是 float(fps)（不是 int(fps) 截断）",
         "self._fps = float(fps)" in pair_code)
 

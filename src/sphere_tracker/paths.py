@@ -35,7 +35,7 @@ __all__ = [
 ]
 
 #: 仓库根。按标记上溯，不数层数（文件被移动时会静默指错别处）。
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "src" / "sphere_tracker").is_dir())
 
 DATA_ROOT = ROOT / "data"
 STEREO_ROOT = DATA_ROOT / "stereo"

@@ -54,10 +54,13 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 BAT = ROOT / "run.bat"
 GUI = ROOT / "apps/gui_main.py"
@@ -1086,8 +1089,8 @@ def test_path_bootstrap_is_marker_based() -> bool:
 
     ## 判据为什么定在"语义"而不是"逐字相同"
 
-    两种上溯写法 —— `while not (ROOT / "sphere_tracker").is_dir(): ROOT = ROOT.parent`
-    与 `next(p for p in parents if (p / "sphere_tracker").is_dir())` —— **都合规**，
+    两种上溯写法 —— `while not (ROOT / "src" / "sphere_tracker").is_dir(): ROOT = ROOT.parent`
+    与 `next(p for p in parents if (p / "src" / "sphere_tracker").is_dir())` —— **都合规**，
     它们做的是同一件事。要求逐字相同只会制造 57 个文件的无意义 diff，
     而真实风险来自"按位置数"，不是来自"两种等价写法并存"。
 
@@ -1101,7 +1104,7 @@ def test_path_bootstrap_is_marker_based() -> bool:
 
     targets: list[Path] = []
     for pattern in ("*.py", "apps/*.py", "apps/tools/*.py", "tests/*.py",
-                    "stereo/*.py", "calib/*.py"):
+                    "src/stereo/*.py", "src/calib/*.py"):
         targets += sorted(ROOT.glob(pattern))
 
     violations: list[str] = []
@@ -1224,7 +1227,7 @@ def test_data_layout_single_source() -> bool:
 
     # ---- 1. 不许有裸拼接 ----
     targets = sorted((ROOT / "apps").rglob("*.py")) + \
-        sorted((ROOT / "stereo").rglob("*.py"))
+        sorted((ROOT / "src" / "stereo").rglob("*.py"))
     offenders: list[str] = []
     for path in targets:
         try:

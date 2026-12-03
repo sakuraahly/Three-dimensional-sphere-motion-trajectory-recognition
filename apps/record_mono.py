@@ -36,7 +36,7 @@ from pathlib import Path
 import cv2
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent                      # 按标记上溯（不写死 parents[N]）
 sys.path.insert(0, str(ROOT))
 

@@ -30,7 +30,7 @@ from pathlib import Path
 
 # --- 让脚本在任意目录深度都能找到项目根 ---
 for _parent in Path(__file__).resolve().parents:
-    if (_parent / "sphere_tracker").is_dir():
+    if (_parent / "src" / "sphere_tracker").is_dir():
         sys.path.insert(0, str(_parent))
         break
 

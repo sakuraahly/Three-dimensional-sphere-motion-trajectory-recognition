@@ -54,11 +54,11 @@ WATCHED = (
     "apps/cameras_dialog.py",
     "apps/tools/capture_board.py",
     "apps/tools/app_command.py",
-    "sphere_tracker/sources.py",
-    "sphere_tracker/harvester_camera.py",
-    "stereo/pair_source.py",
-    "calib/board.py",
-    "calib/capture.py",
+    "src/sphere_tracker/sources.py",
+    "src/sphere_tracker/harvester_camera.py",
+    "src/stereo/pair_source.py",
+    "src/calib/board.py",
+    "src/calib/capture.py",
 )
 
 

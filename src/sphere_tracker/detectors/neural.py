@@ -14,7 +14,7 @@ from ..geometry import contour_circularity, fit_circle_robust
 from ..types import Detection
 
 #: 项目根（neural.py → detectors → sphere_tracker → 根）。
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from sphere_tracker.paths import ROOT as _PROJECT_ROOT
 
 #: COCO 的类别数。只有这个规模的模型才需要按类别号过滤 —— 理由见
 #: ``resolve_classes_filter`` 的 docstring。

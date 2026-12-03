@@ -48,6 +48,9 @@ while not (ROOT / "apps").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 PY = sys.executable          # 用"当前解释器"，避免裸 python 解析到 msys64
 
 ACCENT = "#2563eb"

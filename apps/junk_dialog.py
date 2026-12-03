@@ -37,11 +37,15 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from apps import i18n  # noqa: E402
+from apps._bg import Background  # noqa: E402
 from apps._gui_widgets import BG, MUTED, WARN  # noqa: E402
 from apps._junk import (  # noqa: E402
     DANGER_GONE,
@@ -88,6 +92,9 @@ class JunkDialog(tk.Toplevel):
         # 记住"标为不动"的选择。prefs 可以是 None（测试/独立运行时就不记）。
         self.prefs = prefs
         self.plan: JunkPlan = JunkPlan()
+        # 删文件是 IO（几十个会话缓存要十几秒），必须在后台跑：
+        # 主线程被按住时 Windows 会把窗口标成"未响应"（2026-11-28 用户报卡死）。
+        self._job = Background(self)
         self._picked: set[str] = set()
         self._muted: set[str] = self._load_muted()
 
@@ -463,7 +470,28 @@ class JunkDialog(tk.Toplevel):
         if not messagebox.askyesno(title, "\n".join(lines), parent=self):
             return
 
-        deleted, freed, failures = clean_junk(JunkPlan(items=items), self.root)
+        # 删文件是 IO：几十个会话缓存实测十几秒。留在主线程会让窗口整片变白、
+        # 标题栏出现"未响应"（2026-11-28 用户报"点按钮卡死"）。
+        # 这里只把删除挪走，重扫仍留在回调里（1.5 秒，且必须按删除后的真实
+        # 磁盘重算，不然列表里会留着刚删掉的项）。
+        started = self._job.start(
+            lambda: clean_junk(JunkPlan(items=items), self.root),
+            on_done=lambda res: self._after_clean(title, res),
+            on_error=lambda exc: self.lbl_note.configure(
+                text=f"{title}失败：{type(exc).__name__}: {exc}",
+                foreground=WARN),
+            name="junk-clean")
+        if not started:
+            self.lbl_note.configure(text="上一次清理还没结束，请等它跑完",
+                                    foreground=WARN)
+            return
+        self.lbl_note.configure(
+            text=f"正在删除 {files} 个文件（{human_size(total)}）…",
+            foreground=MUTED)
+
+    def _after_clean(self, title: str, res) -> None:
+        """删除完成（主线程）：先重扫，再写结果 —— 顺序不能反。"""
+        deleted, freed, failures = res
         note = f"{title}：已删除 {deleted} 个文件，释放 {human_size(freed)}"
         if failures:
             note += f"；{len(failures)} 个没删掉（多为正被占用）：{failures[0]}"

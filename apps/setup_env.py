@@ -58,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 DEFAULT_VENV = ROOT / ".venv"
 POINTER = ROOT / "config" / "python_env.txt"
 REQUIREMENTS = ROOT / "requirements.txt"

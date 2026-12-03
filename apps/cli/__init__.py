@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "src" / "sphere_tracker").is_dir())
 
 #: 命令简称 -> (相对路径, 一句话职责)
 CLI_ENTRYPOINTS: dict[str, tuple[str, str]] = {

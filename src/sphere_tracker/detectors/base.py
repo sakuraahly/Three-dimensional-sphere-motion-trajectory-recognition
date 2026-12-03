@@ -51,7 +51,7 @@ def resolve_weights(weights: str) -> str:
     # 静默退回裸文件名 `yolo11n.pt` —— ultralytics 会去自己的缓存目录找/下载，
     # 表面一切正常，实际用的**不是仓库里那份权重**。自训权重更直接：报
     # FileNotFoundError，而错误信息里显示的仍是配置里的旧名字，指不到真因。
-    root = Path(__file__).resolve().parents[2]
+    from sphere_tracker.paths import ROOT as root
     candidate = root / p
     if candidate.exists():
         return str(candidate)

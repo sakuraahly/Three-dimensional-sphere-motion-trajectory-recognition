@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 sys.path.insert(0, str(ROOT / "apps"))
 import run_tests  # noqa: E402
@@ -620,7 +620,7 @@ def _code_architecture_checks() -> list[tuple[str, bool]]:
     core_imports_tests: list[str] = []
     core_imports_apps_or_tk: list[str] = []
 
-    for pkg in ("sphere_tracker", "calib", "stereo", "apps"):
+    for pkg in ("src/sphere_tracker", "src/calib", "src/stereo", "apps"):
         for pyf in sorted((ROOT / pkg).rglob("*.py")):
             rel = pyf.relative_to(ROOT).as_posix()
             try:
@@ -643,6 +643,15 @@ def _code_architecture_checks() -> list[tuple[str, bool]]:
                             core_imports_tests.append(f"{rel}:{node.lineno}")
                         if mod in ("apps", "scripts", "tkinter") or mod.startswith(("apps.", "scripts.", "tkinter.")):
                             core_imports_apps_or_tk.append(f"{rel}:{node.lineno}:{mod}")
+
+    checks.append(("src/ 布局与 pyproject.toml 就位（顶层无残留核心库目录）",
+                   (ROOT / "pyproject.toml").is_file()
+                   and (ROOT / "src" / "sphere_tracker").is_dir()
+                   and (ROOT / "src" / "calib").is_dir()
+                   and (ROOT / "src" / "stereo").is_dir()
+                   and not (ROOT / "sphere_tracker").exists()
+                   and not (ROOT / "calib").exists()
+                   and not (ROOT / "stereo").exists()))
 
     checks.append((f"业务目录无内联 _self_test/self_test（违例 {inline_self_tests[:3]}）",
                    not inline_self_tests))

@@ -83,10 +83,13 @@ import tempfile
 import tomllib
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import numpy as np
 
@@ -158,7 +161,7 @@ def _log_warning_lines(text: str) -> list[str]:
 
 def _params_gate_present() -> bool:
     """`calib/params.py` 里是否有"ok 为假就拒绝生成装置参数"的闸门（源码级断言）。"""
-    src = (ROOT / "calib" / "params.py").read_text(encoding="utf-8")
+    src = (ROOT / "src" / "calib" / "params.py").read_text(encoding="utf-8")
     return bool(re.search(r"if\s+not\s+res\.ok\s*:\s*\n\s*raise\s+ValueError", src))
 
 

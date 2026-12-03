@@ -25,10 +25,13 @@ from pathlib import Path
 # 按标记上溯到含 sphere_tracker/ 的仓库根（不能用 parents[1]：深度会变，
 # selftest_entrypoints 的第 10 节专门守这条，2026-11-24 实测）。
 ROOT = Path(__file__).resolve()
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 # 构造即隐身（tests/_tksafe.py）：本判据只读控件文本，不需要窗口可见；
 # 而 `CamerasDialog` / `App` 会在自己的 `__init__` 里 update 并映射，

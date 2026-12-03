@@ -43,9 +43,12 @@ from tkinter import filedialog, ttk
 # 按**标记**上溯到含 `sphere_tracker/` 的祖先，不数层数（`selftest_entrypoints`
 # 对这条是硬的：数层数在被移动/加包装目录时会静默指错）。
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from apps import _fov_store, i18n                           # noqa: E402
 from apps._gui_widgets import BG, MUTED, WARN               # noqa: E402

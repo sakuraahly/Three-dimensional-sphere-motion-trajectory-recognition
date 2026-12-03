@@ -59,9 +59,12 @@ def _no_console() -> dict:
         return {"creationflags": subprocess.CREATE_NO_WINDOW}
     return {}
 
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "src" / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 # 放置规则里的顶层目录：只有落在这些下面的反引号路径才算"仓库路径引用"
 #
@@ -400,6 +403,10 @@ def collect_refs() -> tuple[dict[str, str], dict[str, str], dict[str, str], dict
             runtime_repro[key] = cand
             continue
         if (ROOT / cand).exists() or cand in literals:
+            continue
+        # 2026-12-03 架构阶段 4：核心库迁至 src/ 后，既有文档里的 `sphere_tracker/...` /
+        # `calib/...` / `stereo/...` 简写按 `src/<cand>` 解析，不误报失效。
+        if parts and parts[0] in ("sphere_tracker", "calib", "stereo") and (ROOT / "src" / cand).exists():
             continue
         # 文件不在磁盘上（干净 checkout / CI）：先问 git 它是不是被 .gitignore
         # 明确排除的本机资产（planbooks / outputs 报告 / 散落产物）—— 这类文件
@@ -958,8 +965,8 @@ def check_root(verbose: bool) -> list[str]:
         ".gitignore", ".gitattributes", "LICENSE", "README.md",
         # 规范（唯一权威）
         "AGENTS.md",
-        # 环境声明
-        "environment.yml", "requirements.txt",
+        # 环境声明与包配置
+        "pyproject.toml", "environment.yml", "requirements.txt",
         "requirements-ai.txt", "requirements-mvs.txt",
     }
     junk: list[tuple[str, int]] = []

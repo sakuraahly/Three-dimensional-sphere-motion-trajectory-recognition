@@ -21,10 +21,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker import gentl_modes as gm
 
@@ -110,7 +113,7 @@ if notes:
 # ----------------------------------------------------------------------
 print("\n----- 3. pair_source 的 gentl 分支真的把档位传下去了 -----")
 
-src = (ROOT / "stereo" / "pair_source.py").read_text(encoding="utf-8")
+src = (ROOT / "src" / "stereo" / "pair_source.py").read_text(encoding="utf-8")
 ck("pair_source 用 gentl_modes 决策（不再自己写 if high_speed）",
    "gentl_modes.resolve_request" in src)
 ck("gentl_roi 由 is_native 决定（不再只看 high_speed）",
@@ -249,7 +252,7 @@ print("\n----- 6. rejected 的消费：三处调用点 + 口径一致 -----")
 # 现在录制 / 拍标定图 / 双目实时三处都要读，且口径一致。
 from apps import _gentl_report as rep  # noqa: E402
 
-ps_src = (ROOT / "stereo" / "pair_source.py").read_text(encoding="utf-8")
+ps_src = (ROOT / "src" / "stereo" / "pair_source.py").read_text(encoding="utf-8")
 rb_src = (ROOT / "apps" / "record_stereo.py").read_text(encoding="utf-8")
 cb_src = (ROOT / "apps" / "tools" / "capture_board.py").read_text(encoding="utf-8")
 
@@ -297,7 +300,7 @@ with redirect_stdout(buf):
 ck("没有失效项时什么都不打（不刷屏）", buf.getvalue() == "" and empty == [])
 
 print("\n----- 7. 结构纪律 -----")
-gm_src = (ROOT / "sphere_tracker" / "gentl_modes.py").read_text(encoding="utf-8")
+gm_src = (ROOT / "src" / "sphere_tracker" / "gentl_modes.py").read_text(encoding="utf-8")
 tree = ast.parse(gm_src)
 has_print = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                 and n.func.id == "print" for n in ast.walk(tree))

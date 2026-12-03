@@ -101,7 +101,7 @@ STORE_SCHEMA = "sphere-rig-profiles"
 STORE_VERSION = 1
 
 #: 仓库根（``stereo/`` 的上一级），用于定位运行期配置与校验相对路径。
-ROOT = Path(__file__).resolve().parents[1]
+from sphere_tracker.paths import ROOT
 #: 默认存储路径。测试通过 ``path=`` 参数改用临时目录，不污染真 ``config/``。
 DEFAULT_PATH = ROOT / "config" / "profiles.json"
 

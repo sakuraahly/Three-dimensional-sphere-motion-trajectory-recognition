@@ -59,10 +59,13 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 AGENTS_MD = ROOT / "AGENTS.md"
 CHECKER = ROOT / "apps" / "tools" / "check_standards.py"
@@ -463,23 +466,23 @@ def test_handover_section_13_claims() -> bool:
         ("GUI 把 --display-width 传下去", "apps/gui_main.py", ["--display-width"]),
         ("GUI 用 resolve_roles（两个角色不撞车）", "apps/gui_main.py", ["resolve_roles"]),
         ("GUI 有任务管理器且杀进程树", "apps/gui_main.py", ["def stop_task", "taskkill"]),
-        ("同名相机歧义会被拦下", "sphere_tracker/camera_registry.py",
+        ("同名相机歧义会被拦下", "src/sphere_tracker/camera_registry.py",
          ["class AmbiguousMatch", "def resolve_roles"]),
-        ("「打开了但没帧」报错且不自动换后端", "sphere_tracker/sources.py",
+        ("「打开了但没帧」报错且不自动换后端", "src/sphere_tracker/sources.py",
          ["不会自动换后端", "拔掉相机再插回", "两路必须同后端"]),
-        ("搜索有时间预算", "sphere_tracker/sources.py", ["search_budget_s"]),
-        ("hough 有自己的半径上限", "sphere_tracker/detectors/hough.py",
+        ("搜索有时间预算", "src/sphere_tracker/sources.py", ["search_budget_s"]),
+        ("hough 有自己的半径上限", "src/sphere_tracker/detectors/hough.py",
          ["hough_max_radius"]),
-        ("配置里有 hough_max_radius 项", "sphere_tracker/config.py",
+        ("配置里有 hough_max_radius 项", "src/sphere_tracker/config.py",
          ["hough_max_radius"]),
-        ("显示与检测两级缩放分开", "sphere_tracker/pipeline.py",
+        ("显示与检测两级缩放分开", "src/sphere_tracker/pipeline.py",
          ["display_width", "render_scale", "set_detect_width"]),
-        ("Detection.scaled 存在（坐标换算）", "sphere_tracker/types.py",
+        ("Detection.scaled 存在（坐标换算）", "src/sphere_tracker/types.py",
          ["def scaled"]),
         ("实时检测装了日志", "apps/run_realtime.py", ['setup_logging("realtime")']),
         ("实时检测有 --detect-width", "apps/run_realtime.py", ["--detect-width"]),
-        ("采集时实时提示板占比例", "calib/capture.py", ["def area_hint"]),
-        ("标定四级判定", "calib/stereo_calib.py", ["勉强可用", "board_area"]),
+        ("采集时实时提示板占比例", "src/calib/capture.py", ["def area_hint"]),
+        ("标定四级判定", "src/calib/stereo_calib.py", ["勉强可用", "board_area"]),
         ("窗口助手用 setWindowProperty 开全屏", "apps/_window.py",
          ["setWindowProperty", "WND_PROP_FULLSCREEN"]),
     ]
@@ -508,7 +511,7 @@ def test_handover_section_13_claims() -> bool:
                    got == (40, 20, "24")))
 
     # 默认检测方法必须是 color（§13.5 的核心结论之一）
-    cfg = (ROOT / "sphere_tracker" / "config.py").read_text(encoding="utf-8")
+    cfg = (ROOT / "src" / "sphere_tracker" / "config.py").read_text(encoding="utf-8")
     checks.append(("默认检测方法是 color（不是 fusion）", 'method: str = "color"' in cfg))
 
     for name, ok in checks:

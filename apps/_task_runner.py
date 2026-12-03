@@ -39,15 +39,19 @@ __all__ = ["ROOT", "Task", "TaskRunner", "alive_pids", "child_pids", "POLL_MS",
 #: 按标记上溯（`sphere_tracker/` 在哪，根就在哪），不数层数 —— 文件被移动时
 #: `parent.parent` 会静默指到别处；理由同 `sphere_tracker.paths.ROOT`。
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 #: 根进 sys.path 才能 import `sphere_tracker.paths` —— 日志路径的唯一来源。
 #: 没有这一段，`python apps/_task_runner.py --selftest` 会因为 sys.path[0]
 #: 是 apps/ 而找不到包。
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker.paths import log_dir as _log_dir  # noqa: E402
 from apps._task_registry import (  # noqa: E402
+    external_history as _external_history,
     external_running as _external_running,
     register_end,
     register_start,
@@ -259,6 +263,15 @@ class TaskRunner:
         """
         return _external_running()
 
+    def external_history(self) -> list[dict]:
+        """外部任务的**历史**（含已结束），供控制台主表留一行。
+
+        与 ``external_running()`` 的分工：那个只回答"现在谁在跑"，
+        这个回答"跑过的都有哪些、结果如何"。没有它，数据管理导出、Electron
+        的录制/标定/重建跑完就从面板上消失，用户会认为"根本没注册"。
+        """
+        return _external_history()
+
     @property
     def selected_tid(self) -> int | None:
         return self._sel_tid
@@ -390,6 +403,15 @@ class TaskRunner:
         detail = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
         return (f"{cmd[0]} 返回码 {r.returncode}"
                 + (f"：{detail[0]}" if detail else "（没有输出）"))
+
+    def kill_pid_tree(self, pid: int) -> bool:
+        """按 PID 杀掉整棵进程树（外部任务用），返回是否确认停掉。
+
+        外部任务不能走 ``stop(task)``：那是给本进程的 ``Task`` 用的，要
+        ``proc`` 句柄、读线程和日志尾巴；账本里只有一个 PID。能做的只有
+        "整树杀掉" —— 与 ``stop()`` 最后的强杀分支同一口径。
+        """
+        return not self._force_kill_tree(pid)
 
     def stop(self, task: Task, graceful: bool = True) -> bool:
         """停掉一个任务（含子进程树）。返回**是否确认已经停掉**。

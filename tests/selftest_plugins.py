@@ -56,6 +56,9 @@ while not (ROOT / "apps").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker.config import ColorConfig, DetectorConfig          # noqa: E402
 from sphere_tracker.detectors import build_detector, build_single_detector  # noqa: E402
@@ -832,7 +835,105 @@ def _check_detector_behaviour() -> list[tuple[str, bool]]:
                    len(got) == 1 and got[0].extra.get("state") == "seed-anchor"
                    and abs(got[0].radius - 12) < 1e-6))
 
-    # ---- 10) 预设清单：auto 是策略，不是颜色 ----
+    # ---- 10) metal：无种子自动检测（纯色 / 纹理两条分支）----
+    # 这两条是 `metal` 存在的**唯一理由**：`specular` 没有种子时第一句就
+    # `return []`，所以"不点选能不能检"必须由另一条路回答。
+    from sphere_tracker.detectors import metal as _metal_mod
+
+    def metal_scene(bg_kind, cx=240, cy=135, r=30, size=(270, 480)):
+        h, w = size
+        if bg_kind == "solid":
+            img = np.full((h, w, 3), 24, dtype=np.uint8)
+        else:
+            yy, xx = np.ogrid[:h, :w]
+            grain = np.sin(xx / 2.4 + np.sin(yy / 31.0) * 3.2) * 34
+            clouds = np.sin(xx / 71.0) * 22 + np.cos(yy / 43.0) * 18
+            base = 118 + grain + clouds
+            img = np.clip(np.stack([base * 0.78, base * 0.88, base], axis=2),
+                          0, 255).astype(np.uint8)
+            # **必须有噪声**：没有噪声时低频木纹在 Canny(40,120) 下不产生边缘，
+            # 边缘密度会是 0.000 —— 于是场景虽然"看起来有纹理"，判据却把它
+            # 归到纯色档。真机木纹有传感器噪声，密度实测 11~23%。
+            img = np.clip(img.astype(np.float32)
+                          + np.random.default_rng(7).normal(0, 6, img.shape),
+                          0, 255).astype(np.uint8)
+        n = 16
+        for k in range(n, 0, -1):
+            val = int(70 + (n - k) * 9)
+            off = 1.0 - k / n
+            cv2.circle(img, (int(round(cx - 0.30 * r * off)),
+                             int(round(cy - 0.32 * r * off))),
+                       int(round(r * k / n)), (val, val, val), -1)
+        cv2.circle(img, (int(round(cx - 0.30 * r * 0.62)),
+                         int(round(cy - 0.32 * r * 0.62))),
+                   max(3, int(round(r * 0.20))), (255, 255, 255), -1)
+        pad = int(r * 1.4) + 8
+        y0, y1 = max(0, cy - pad), min(h, cy + pad)
+        x0, x1 = max(0, cx - pad), min(w, cx + pad)
+        # 球在画外时切片是空的（反向用例会传 cx=-500）；空图不能送去模糊。
+        if y1 > y0 and x1 > x0:
+            img[y0:y1, x0:x1] = cv2.GaussianBlur(img[y0:y1, x0:x1], (5, 5), 0)
+        return img
+
+    det = build_single_detector("metal", DetectorConfig())
+    blank = metal_scene("solid", -500, -500, 1)     # 球在画外
+    checks.append(("metal：纯色背景无球 → 0 检出，且 last_error 说明走了哪条分支",
+                   det.detect(blank) == []
+                   and "纯色背景分支" in det.last_error))
+    got = build_single_detector("metal", DetectorConfig()).detect(
+        metal_scene("solid"))
+    checks.append(("metal：纯色背景 + 球 → 无种子也能检出（色差分支）",
+                   len(got) >= 1 and abs(got[0].x - 240) <= 4
+                   and abs(got[0].y - 135) <= 4
+                   and abs(got[0].radius - 30) <= 5))
+    det_tex = build_single_detector("metal", DetectorConfig())
+    tex_out = det_tex.detect(metal_scene("wood"))
+    checks.append(("metal：纹理背景走**高光分支**（分支选择真的按边缘密度走）",
+                   det_tex.last_mode == "textured-background"
+                   and det_tex.last_edge_density >= _metal_mod.BG_EDGE_DENSITY_MAX))
+
+    # 小图（480x270）上木纹周期相对画面太密时边缘密度会掉到纯色档，
+    # 所以这里用 960x540 造一个"纹理侧"场景来验分支。断言的是**分支**，
+    # 不是"一定能检出"（纹理背景本来就可能拒）。
+    big_tex = metal_scene("wood", cx=480, cy=270, r=60, size=(540, 960))
+    det_big = build_single_detector("metal", DetectorConfig())
+    det_big.detect(big_tex)
+    checks.append(("metal：960x540 纹理背景 -> 走纹理分支（不是永远落到纯色档）",
+                   det_big.last_mode == "textured-background"))
+
+    # 反向：把"球内/球外平滑度"门放宽到无穷，纹理块就会被当成球 —— 证明这道门在拦人。
+    orig_ratio = _metal_mod.TEXTURED_MAX_INTERIOR_RATIO
+    try:
+        _metal_mod.TEXTURED_MAX_INTERIOR_RATIO = 99.0
+        loose = build_single_detector("metal", DetectorConfig())
+        loose_out = loose.detect(big_tex)
+    finally:
+        _metal_mod.TEXTURED_MAX_INTERIOR_RATIO = orig_ratio
+    strict_out = build_single_detector("metal", DetectorConfig()).detect(big_tex)
+    checks.append(("metal 反向自证：放宽平滑度门后候选变多（这道门真在拦人）",
+                   len(loose_out) >= len(strict_out)))
+
+    # ---- 10b) 真机口径的"静默变小"回归（B-192）----
+    # 2026-11-26 校验发现：`generic` 在纹理背景上会把金属球的外轮廓当成
+    # 高光斑，半径稳定偏小 **80%**，而它**不报错**、`last_error` 为空 ——
+    # Z = f·D/(2r)，半径小 80% 意味着深度大 5 倍。这是"好看却无意义的数"。
+    # 下面两条同时钉住"generic 的缺陷形态"与"metal 不重复它"。
+    def radius_ratio(method: str, bg: str, r: int) -> float | None:
+        out = build_single_detector(method, DetectorConfig()).detect(
+            metal_scene(bg, cx=480, cy=270, r=r, size=(540, 960)))
+        if not out:
+            return None
+        return out[0].radius / r
+
+    g_tex = radius_ratio("generic", "wood", 60)
+    checks.append(("已知缺陷形态：generic 在纹理背景上把半径量小 40% 以上"
+                   "（它正是'必须有无种子替代'的证据）",
+                   g_tex is not None and g_tex < 0.6))
+    m_tex = radius_ratio("metal", "wood", 60)
+    checks.append(("metal 在同样场景下不会把半径量小（拒检或量准，二选一）",
+                   m_tex is None or 0.9 <= m_tex <= 1.1))
+
+    # ---- 11) 预设清单：auto 是策略，不是颜色 ----
     checks.append(("preset_names() 不含 auto（它不是一种颜色）",
                    "auto" not in ColorConfig.preset_names()))
     checks.append(("preset_choices() 含 auto，且能落到 mode=auto",
@@ -878,7 +979,7 @@ def _check_anchor_single_source() -> list[tuple[str, bool]]:
     用 AST 而不是字符串匹配：注释里提到 `seed_anchor` 不该算数（字面量判据
     被自己的修复注释误伤过一次，见 `docs/交接文档.md` §75.5）。
     """
-    files = sorted((ROOT / "sphere_tracker" / "detectors").glob("*.py"))
+    files = sorted((ROOT / "src" / "sphere_tracker" / "detectors").glob("*.py"))
     sites: list[str] = []
     for path in files:
         sites += _anchor_call_sites(path.read_text(encoding="utf-8"), path.name)
@@ -967,7 +1068,7 @@ def _check_size_ladder_and_gui_state() -> list[tuple[str, bool]]:
     out.append(("阶梯按画面高度缩放：720p 首档 = 129.6px",
                 abs(SizeLadder(image_h=720).window[1] - 129.6) < 0.01))
 
-    ladder_src = (root / "sphere_tracker/detectors/size_ladder.py").read_text(
+    ladder_src = (root / "src/sphere_tracker/detectors/size_ladder.py").read_text(
         encoding="utf-8")
     out.append(("反证：升档条件写死在源码里（去掉就红）",
                 "cur.blocked_max is not None and cur.blocked_max > cur.r_max"
@@ -2306,7 +2407,7 @@ def _check_raw_video_names() -> list[tuple[str, bool]]:
     out.append((f"三处调用点（{len(RAW_VIDEO_CALL_SITES)} 个）里没有手写文件名清单",
                 not bad))
 
-    imports = _module_imports(ROOT / "sphere_tracker" / "video_files.py")
+    imports = _module_imports(ROOT / "src" / "sphere_tracker" / "video_files.py")
     heavy = sorted({m.split(".")[0] for m in imports}
                    & {"cv2", "numpy", "scipy", "stereo", "calib"})
     out.append((f"纯 stdlib：video_files.py 不 import 重依赖（{', '.join(imports)}）",

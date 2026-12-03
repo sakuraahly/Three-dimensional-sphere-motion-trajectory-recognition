@@ -231,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         ico = Path(ap_args[ap_args.index("--icon") + 1])
 
     root = next(p for p in Path(__file__).resolve().parents
-                if (p / "sphere_tracker").is_dir())
+                if (p / "src" / "sphere_tracker").is_dir())
     if not ico.is_absolute():
         ico = root / ico
     if not src.is_file():

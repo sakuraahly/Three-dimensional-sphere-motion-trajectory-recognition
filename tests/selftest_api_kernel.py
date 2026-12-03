@@ -46,10 +46,13 @@ from io import StringIO
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -515,14 +518,14 @@ def test_contract_shape() -> bool:
                       .Envelope(code="bad")))
 
     # 新内核里一个 print 都不许有
-    offenders = _print_sites(ROOT / "sphere_tracker" / "api")
+    offenders = _print_sites(ROOT / "src" / "sphere_tracker" / "api")
     ok &= ck("sphere_tracker/api/ 里没有 print（一个都不许有）", not offenders,
              "; ".join(offenders[:3]))
-    ns = _namespace_sites(ROOT / "sphere_tracker" / "api")
+    ns = _namespace_sites(ROOT / "src" / "sphere_tracker" / "api")
     ok &= ck("sphere_tracker/api/ 里没有 argparse.Namespace / from_args(args)",
              not ns, "; ".join(ns[:3]))
     ok &= ck("sphere_tracker/api/ 不 import apps.（依赖方向 §5）",
-             not _imports_apps(ROOT / "sphere_tracker" / "api"))
+             not _imports_apps(ROOT / "src" / "sphere_tracker" / "api"))
 
     # 事件码与规则表自洽
     rules_codes = {r.code for r in api.DEFAULT_RULES}

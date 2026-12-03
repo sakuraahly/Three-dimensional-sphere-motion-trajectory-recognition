@@ -44,10 +44,13 @@ from pathlib import Path
 from tkinter import ttk
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker import camera_registry as cr  # noqa: E402
 from apps import _actions, i18n  # noqa: E402
@@ -687,7 +690,7 @@ class CamerasDialog(tk.Toplevel):
         newer: list[str] = []
         for rel in ("apps/cameras_dialog.py", "apps/_gui_app.py",
                     "apps/_gui_stereo.py", "apps/_gui_mono.py",
-                    "sphere_tracker/sources.py"):
+                    "src/sphere_tracker/sources.py"):
             path = ROOT / rel
             try:
                 if path.stat().st_mtime > _MODULE_LOADED_AT:

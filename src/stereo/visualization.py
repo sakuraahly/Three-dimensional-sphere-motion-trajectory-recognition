@@ -44,7 +44,9 @@ VISUALIZATION_SCHEMA = "sphere-stereo-visualization"
 VERSION = 1
 
 #: 世界系配置的默认位置（与 `apps/tools/set_world_frame.py --out` 的默认值一致）。
-DEFAULT_WORLD_FRAME_PATH = Path(__file__).resolve().parents[1] / "config" / "world_frame.json"
+from sphere_tracker.paths import ROOT as _REPO_ROOT
+
+DEFAULT_WORLD_FRAME_PATH = _REPO_ROOT / "config" / "world_frame.json"
 
 #: 可以称为"左相机系"的取值：parallel 的是**校正后**左相机系。
 LEFT_CAMERA_SYSTEMS = ("left_camera", "rectified_left_camera")

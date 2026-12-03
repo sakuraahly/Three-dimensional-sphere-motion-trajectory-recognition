@@ -22,7 +22,7 @@ from tkinter import ttk
 from apps import i18n
 
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 MODE_FILE = ROOT / "config" / "run_mode.txt"
 ENV_VAR = "SM_RUN_MODE"
 

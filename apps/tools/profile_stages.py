@@ -65,9 +65,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "src" / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from calib import StereoRig                                    # noqa: E402
 from sphere_tracker.config import AppConfig, ColorConfig       # noqa: E402

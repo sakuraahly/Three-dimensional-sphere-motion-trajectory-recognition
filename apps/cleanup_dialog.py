@@ -11,12 +11,16 @@ from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from apps import i18n  # noqa: E402
+from apps._bg import Background  # noqa: E402
 from apps._cleanup import (  # noqa: E402
     MODES,
     CleanupPlan,
@@ -47,6 +51,8 @@ class CleanupDialog(tk.Toplevel):
         self.targets = [Path(t) for t in targets]
         self.on_done = on_done
         self.plan: CleanupPlan | None = None
+        # 搬几 GB 目录是 IO：留在主线程会整窗"未响应"（2026-11-28）。
+        self._job = Background(self)
         self._build()
         self._preview()
 
@@ -139,11 +145,22 @@ class CleanupDialog(tk.Toplevel):
                 f"{self.plan.summary()}\n\n只移到回收站，可在『回收站』恢复。继续？",
                 parent=self):
             return
-        try:
-            batch = move_to_trash(self.root_dir, self.plan, label="manual")
-        except Exception as exc:                            # noqa: BLE001
-            messagebox.showerror("清理失败", str(exc), parent=self)
+        plan = self.plan                 # 固定住：后台跑的时候用户可能又点预览
+        started = self._job.start(
+            lambda: move_to_trash(self.root_dir, plan, label="manual"),
+            on_done=self._moved,
+            on_error=lambda exc: messagebox.showerror(
+                "清理失败", f"{type(exc).__name__}: {exc}", parent=self),
+            name="cleanup-move")
+        if not started:
+            messagebox.showinfo("清理", "上一次清理还在进行，请稍候。", parent=self)
             return
+        try:
+            self.summary.configure(text="正在移到回收站…")
+        except tk.TclError:
+            pass
+
+    def _moved(self, batch) -> None:
         messagebox.showinfo(
             "已移到回收站",
             f"批次：{batch}\n\n可在数据管理的『回收站』恢复或彻底删除。",
@@ -164,6 +181,7 @@ class TrashDialog(tk.Toplevel):
         self.root_dir = Path(sessions_root).resolve()
         self.on_done = on_done
         self.batches = []
+        self._job = Background(self)
         self._build()
         self.refresh()
 
@@ -210,11 +228,16 @@ class TrashDialog(tk.Toplevel):
             return
         if not messagebox.askyesno("恢复", f"恢复批次？\n{b.path.name}", parent=self):
             return
-        try:
-            n = restore_batch(self.root_dir, b.path)
-        except Exception as exc:                            # noqa: BLE001
-            messagebox.showerror("恢复失败", str(exc), parent=self)
-            return
+        started = self._job.start(
+            lambda: restore_batch(self.root_dir, b.path),
+            on_done=self._restored,
+            on_error=lambda exc: messagebox.showerror(
+                "恢复失败", f"{type(exc).__name__}: {exc}", parent=self),
+            name="trash-restore")
+        if not started:
+            messagebox.showinfo("恢复", "上一次操作还在进行，请稍候。", parent=self)
+
+    def _restored(self, n: int) -> None:
         messagebox.showinfo("恢复", f"已恢复 {n} 个目录。", parent=self)
         if self.on_done:
             self.on_done()
@@ -233,11 +256,16 @@ class TrashDialog(tk.Toplevel):
         if word != "DELETE":
             messagebox.showinfo("已取消", "没有删除。", parent=self)
             return
-        try:
-            purge_batch(self.root_dir, b.path)
-        except Exception as exc:                            # noqa: BLE001
-            messagebox.showerror("删除失败", str(exc), parent=self)
-            return
+        started = self._job.start(
+            lambda: purge_batch(self.root_dir, b.path),
+            on_done=self._purged,
+            on_error=lambda exc: messagebox.showerror(
+                "删除失败", f"{type(exc).__name__}: {exc}", parent=self),
+            name="trash-purge")
+        if not started:
+            messagebox.showinfo("彻底删除", "上一次操作还在进行，请稍候。", parent=self)
+
+    def _purged(self, _value=None) -> None:
         messagebox.showinfo("已删除", "批次已永久删除。", parent=self)
         if self.on_done:
             self.on_done()

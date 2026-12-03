@@ -41,9 +41,12 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import quote
 
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "src" / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 SCHEMA_FILE = "sbom.cdx.json"
 MD_FILE = "SBOM.md"

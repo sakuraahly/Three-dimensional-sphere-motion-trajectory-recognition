@@ -79,6 +79,9 @@ while not (ROOT / "apps").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 try:
     import tkinter as tk
@@ -3190,9 +3193,9 @@ def _check_clean_bundle() -> list[tuple[str, bool]]:
         ).returncode == 0
 
     must_pass = ("apps/view_3d.py", "apps/tools/make_clean_bundle.py",
-                 "sphere_tracker/paths.py", "stereo/profiles.py",
-                 "calib/methods.py", "tests/selftest_entrypoints.py",
-                 "apps/gui_main.py", "requirements.txt", "README.md",
+                 "src/sphere_tracker/paths.py", "src/stereo/profiles.py",
+                 "src/calib/methods.py", "tests/selftest_entrypoints.py",
+                 "apps/gui_main.py", "pyproject.toml", "requirements.txt", "README.md",
                  "assets/boards/chessboard_8x5_25mm_a4-landscape.png",
                  "config/.gitkeep",
                  # 2026-11-05：公开说明文档是要带上 GitHub 的，不是"资产"
@@ -3242,8 +3245,9 @@ def _check_clean_bundle() -> list[tuple[str, bool]]:
     need = ("apps/gui_main.py", "run.bat", "apps/cli_main.py",
             "install.bat", "uninstall.bat",
             "requirements.txt", "requirements-ai.txt", "environment.yml",
-            ".gitignore", "apps/view_3d.py", "sphere_tracker/paths.py",
-            "stereo/profiles.py", "calib/methods.py",
+            ".gitignore", "pyproject.toml", "apps/view_3d.py",
+            "src/sphere_tracker/paths.py",
+            "src/stereo/profiles.py", "src/calib/methods.py",
             "assets/boards/chessboard_8x5_25mm_a4-landscape.png",
             "docs/GitHub-README.md", "docs/算法解析.md",
             "docs/用户手册.md", "docs/API.md",
@@ -3435,7 +3439,7 @@ def _check_cleanup_windows() -> list[tuple[str, bool]]:
     ]
     source = [
         "apps/new_tool.py", "tests/selftest_new.py",
-        "sphere_tracker/new_mod.py", "assets/boards/board.png",
+        "src/sphere_tracker/new_mod.py", "assets/boards/board.png",
         "data/README.md", "config/.gitkeep", "README.md",
     ]
     try:

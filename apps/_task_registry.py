@@ -49,14 +49,17 @@ from pathlib import Path
 from typing import Any
 
 __all__ = ["REGISTRY_PATH", "register_start", "register_end",
-           "external_running", "pid_alive"]
+           "external_running", "external_history", "pid_alive"]
 
 #: 按标记上溯（``sphere_tracker/`` 在哪，根就在哪），不数层数 —— 理由同
 #: ``apps/_task_runner.py`` 的 ROOT。
 ROOT = next(p for p in Path(__file__).resolve().parents
-            if (p / "sphere_tracker").is_dir())
+            if (p / "src" / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker.paths import log_dir as _log_dir  # noqa: E402
 
@@ -150,15 +153,25 @@ def register_end(task: Any, *, source: str = "") -> None:
                                        errors="replace").splitlines()
     except (OSError, ValueError):
         rows = []
+    started_at: float | None = None
     for row in rows:
         try:
             old = json.loads(row)
         except (ValueError, TypeError):
             continue
-        if (isinstance(old, dict) and old.get("key") == key
-                and old.get("op") == "end"):
+        if not (isinstance(old, dict) and old.get("key") == key):
+            continue
+        if old.get("op") == "end":
             return
-    ended = getattr(task, "ended", None)
+        if old.get("op") == "start" and started_at is None:
+            # 必须**继承 start 行的时间**：以前这里写 time.time()，于是
+            # 账本里 end 行的 started 等于结束时间，任何按
+            # `ended - started` 算耗时的读侧都得到 0（2026-11-28 任务管理器
+            # 加历史行时发现）。
+            try:
+                started_at = float(old.get("started"))
+            except (TypeError, ValueError):
+                started_at = None
     reason = str(getattr(task, "stop_reason", "") or "")
     _append({
         "key": key,
@@ -167,14 +180,58 @@ def register_end(task: Any, *, source: str = "") -> None:
         "tid": tid,
         "title": title,
         "owner": str(getattr(task, "owner", "") or ""),
-        # 必须与 start 行同语义：wall clock。Task.started 是 monotonic，
-        # 两种时钟混在同一个字段里，日后按 started 排序/算耗时的代码会静默错。
-        "started": time.time(),
-        "ended": float(ended) if ended is not None else time.time(),
+        "started": started_at if started_at is not None else time.time(),
+        # 必须用 wall clock：``Task.ended`` 是 ``time.monotonic()``（进程内算
+        # 耗时用的），和上面的 ``started`` 不是同一个时钟。混着写，
+        # `ended - started` 会算出巨大负数（2026-11-28 加历史行时抓到）。
+        "ended": time.time(),
         "exit_code": getattr(task, "exit_code", None),
         "stop_reason": reason or None,
         "source": str(source or ""),
     })
+
+
+def external_history(limit: int = 80) -> list[dict]:
+    """所有外部任务的**最后一条**记录（含已结束），按开始时间倒序。
+
+    为什么需要它（2026-11-28 用户报"很多新任务没有注册到管理器"）：
+    ``external_running`` 只返回"PID 还活着"的，任务一结束就从面板消失 ——
+    数据管理导出、Electron 的录制/标定/重建跑完就再也查不到，看起来就像
+    "根本没注册"。本函数把账本里每个 key 的最终状态原样交出去。
+
+    ``source == "runner"`` 的记录不返回：那些任务在本进程里有 ``Task`` 对象，
+    主表已经有一行，重复显示等于同一个任务出现两次。
+    """
+    try:
+        lines = REGISTRY_PATH.read_text(encoding="utf-8",
+                                        errors="replace").splitlines()
+    except (OSError, ValueError):
+        return []
+    latest: dict[str, dict] = {}
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        key = rec.get("key")
+        if isinstance(key, str) and key:
+            latest[key] = rec
+    out = [rec for rec in latest.values()
+           if rec.get("source") != "runner"]
+
+    def _started(rec: dict) -> float:
+        try:
+            return float(rec.get("started") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    out.sort(key=_started, reverse=True)
+    return out[:limit]
 
 
 def pid_alive(pid: int) -> bool:

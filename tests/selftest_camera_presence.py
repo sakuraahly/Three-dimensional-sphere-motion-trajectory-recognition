@@ -45,10 +45,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker.camera_registry import (  # noqa: E402
     Availability,
@@ -303,7 +306,7 @@ def test_no_automatic_backend_switch() -> bool:
     用户可以接受一次重新指定；而「自动换完偷偷降分辨率」他完全看不见。
     """
     print("----- 「打开了但没帧」：必须报错，不许自动换后端 -----")
-    src = (ROOT / "sphere_tracker" / "sources.py").read_text(encoding="utf-8")
+    src = (ROOT / "src" / "sphere_tracker" / "sources.py").read_text(encoding="utf-8")
     checks = [
         ("`_try_other_backend` 已删除（留着就是给别人再踩一次的陷阱）",
          "def _try_other_backend" not in src),

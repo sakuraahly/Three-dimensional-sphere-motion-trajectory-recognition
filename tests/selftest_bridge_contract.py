@@ -34,10 +34,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from apps.bridge import (BRIDGE_SCHEMA, BRIDGE_VERSION, Envelope, ErrorCode,  # noqa: E402
                           actions, commands, spec, to_json, tool_commands)
@@ -248,9 +251,9 @@ def test_describe_is_derived() -> bool:
 UNTOUCHED_FILES = (
     "apps/tools/query_app_state.py",
     "apps/tools/app_command.py",
-    "stereo/pair_source.py",
-    "calib/stereo_calib.py",
-    "calib/capture.py",
+    "src/stereo/pair_source.py",
+    "src/calib/stereo_calib.py",
+    "src/calib/capture.py",
     "electron/src/main.js",
 )
 

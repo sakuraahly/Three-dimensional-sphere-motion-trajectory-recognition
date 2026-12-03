@@ -60,7 +60,7 @@ from pathlib import Path
 
 # --- 让脚本在任意目录深度都能找到项目根 ---
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 for p in (str(ROOT), str(ROOT / "tests")):
     if p not in sys.path:
@@ -2400,7 +2400,7 @@ def test_fov_apply() -> bool:
                    r8.get("legacy_follow") is True and r8["error"] is None))
 
     # ⑨ 反向自证：删掉第 2 条整段 -> ②⑧ 变红；字节级还原 sha256 一致
-    _src = ROOT / "stereo" / "fov_policy.py"
+    _src = ROOT / "src" / "stereo" / "fov_policy.py"
     _orig = _src.read_bytes()
     _sha_before = _hashlib.sha256(_orig).hexdigest()
     _nl = b"\r\n" if b"\r\n" in _orig else b"\n"
@@ -3760,7 +3760,7 @@ def test_reverse_selfcert() -> bool:
     import subprocess as _subprocess
 
     root = Path(__file__).resolve().parent
-    while not (root / "sphere_tracker").is_dir() and root.parent != root:
+    while not (root / "src" / "sphere_tracker").is_dir() and root.parent != root:
         root = root.parent
     target = root / "apps" / "run_stereo_video.py"
     original = target.read_bytes()

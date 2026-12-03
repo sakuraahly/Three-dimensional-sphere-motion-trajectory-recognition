@@ -51,7 +51,7 @@ from .stereo_mode import optical_axes_angle_deg
 
 SCHEMA = "sphere-stereo-session"
 VERSION = 1
-ROOT = Path(__file__).resolve().parents[1]
+from sphere_tracker.paths import ROOT
 
 
 class SessionError(RuntimeError):

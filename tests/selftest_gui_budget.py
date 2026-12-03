@@ -40,10 +40,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent                      # 按标记上溯（不写死 parents[N]）
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 CLICKABLE = {"TButton", "TEntry", "TCombobox", "TCheckbutton", "TRadiobutton"}
 INPUTS = {"TEntry", "TCombobox", "TCheckbutton", "TRadiobutton"}
@@ -902,7 +905,7 @@ def _mono_session_checks() -> list[tuple[str, bool]]:
     # 按标记上溯取仓库根：`ROOT` 这个变量在本文件里指 `tests/` 的**上上层**
     # （它同时被别的路径用），拿它 `.parent` 拼会少一层。
     repo = next(p for p in Path(__file__).resolve().parents
-                if (p / "sphere_tracker").is_dir())
+                if (p / "src" / "sphere_tracker").is_dir())
     src = (repo / "apps" / "_gui_mono.py").read_text(encoding="utf-8")
     ck("单目窗仍提供「本次录制存到」与「历史会话」",
        "本次录制存到" in src and "历史会话" in src)

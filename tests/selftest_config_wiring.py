@@ -47,16 +47,19 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker.config import DetectorConfig, TrackerConfig          # noqa: E402
 from sphere_tracker.detectors.fusion import FusionDetector               # noqa: E402
 from sphere_tracker.track import KalmanFilter                            # noqa: E402
 
-CONFIG_PY = ROOT / "sphere_tracker" / "config.py"
+CONFIG_PY = ROOT / "src" / "sphere_tracker" / "config.py"
 
 # 允许"未被读取"的字段 —— 必须写明理由。
 # 留空是常态：**新增一条就得解释一次**，这正是这条规矩的价值。
@@ -790,7 +793,7 @@ def test_resolution_ladder_comes_from_video_profiles() -> bool:
     print(f"  probe_order(1024x768)  = {custom}")
     print(f"  probe_order(7680x4320) = {explicit_8k}")
 
-    vp_src = (ROOT / "sphere_tracker" / "video_profiles.py").read_text(encoding="utf-8")
+    vp_src = (ROOT / "src" / "sphere_tracker" / "video_profiles.py").read_text(encoding="utf-8")
     # 只看真正的 import 语句（模块 docstring 里"不 import cv2"那句话不算）
     vp_imports_cv2 = any(
         ln.strip().startswith(("import cv2", "from cv2"))
@@ -1056,7 +1059,7 @@ def test_session_calibration_file_is_dynamic() -> bool:
         #    反向自证过：把 helper 里的绝对路径分支删掉，三个测试**全都不红**，
         #    因为 pathlib 的 ``/`` 运算符本来就丢左侧，删了结果不变。所以
         #    "绝对路径原样"这条约定没有可红的行为判据，只能钉"只有一处写它"。
-        src = (ROOT / "stereo/sessions.py").read_text(encoding="utf-8")
+        src = (ROOT / "src/stereo/sessions.py").read_text(encoding="utf-8")
         pins = (
             'cal_path = _session_relative(p.parent, str(cal["path"]))',
             "cal_path = _session_relative(session_dir, cal.path)",

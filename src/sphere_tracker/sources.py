@@ -220,7 +220,9 @@ CANDIDATE_MODES: tuple[tuple[int, int], ...] = tuple(
 #: 一律当成"设备层面不给帧"、跳过所有分辨率，于是**把本来能用的相机判死**。
 #: 640x480 是候选里带宽需求最低的一档，用它能区分"带宽/协商不足"与"设备真不给帧"。
 LOWRES_RETRY_MODE: tuple[int, int] = (640, 480)
-_MODE_CACHE = Path(__file__).resolve().parents[1] / "config" / "camera_modes.json"
+from sphere_tracker.paths import ROOT as _REPO_ROOT
+
+_MODE_CACHE = _REPO_ROOT / "config" / "camera_modes.json"
 
 
 def _load_mode_cache() -> dict:

@@ -46,11 +46,11 @@ ROOT = _repo_root()
 
 # ── 白名单：和 .gitignore 的 `!` 规则一一对应，改一处必须改两处 ──────────
 #: 源码目录，只收 .py（含子目录）
-PY_DIRS = ("apps", "sphere_tracker", "stereo", "calib", "tests")
+PY_DIRS = ("apps", "src", "tests")
 #: 根目录必需文件：依赖清单 + 运行/安装/卸载入口 + 最小说明
 #: 两个启动脚本已搬进 apps/（英文名），由 PY_DIRS 的 rglob 收集，不用在这里重复列。
 ROOT_FILES = (
-    ".gitignore", ".gitattributes", "LICENSE", "README.md",
+    ".gitignore", ".gitattributes", "LICENSE", "README.md", "pyproject.toml",
     "requirements.txt", "requirements-ai.txt", "requirements-mvs.txt", "environment.yml",
     "run.bat", "install.bat", "uninstall.bat",
 )
@@ -93,11 +93,11 @@ INSTALLER_FILES = (
 #: 打包时用它替换根目录 README.md（名字不变，所以白名单与 zip 清单仍对得上）。
 GITHUB_README = ROOT / "docs" / "GitHub-README.md"
 
-ALLOWED_SUFFIX = {".py", ".md", ".txt", ".yml", ".bat", ".png", ".pdf",
+ALLOWED_SUFFIX = {".py", ".md", ".txt", ".yml", ".toml", ".bat", ".png", ".pdf",
                   ".go", ".mod", ".rc", ".ico", ".iss", ".isl", ".manifest",
                   ".ps1"}
 ALLOWED_NAMES = {".gitignore", ".gitattributes", ".gitkeep", "LICENSE"}
-TEXT_SUFFIX = {".py", ".md", ".txt", ".yml", ".bat", ".go", ".mod", ".rc",
+TEXT_SUFFIX = {".py", ".md", ".txt", ".yml", ".toml", ".bat", ".go", ".mod", ".rc",
                ".iss", ".isl", ".manifest", ".ps1"}
 FORBIDDEN_PARTS = {
     "outputs", "logs", "legacy", ".workbuddy", "__pycache__",

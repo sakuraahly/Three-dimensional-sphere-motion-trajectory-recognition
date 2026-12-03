@@ -30,9 +30,12 @@ import cv2
 
 # 按标记上溯（`selftest_entrypoints` 的硬判据）：不写死 `parents[N]`，
 # 否则文件一挪层级就静默指错包（本项目已经踩过一次）。
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "src" / "sphere_tracker").is_dir())
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from sphere_tracker.geometry import estimate_radius_px  # noqa: E402
 

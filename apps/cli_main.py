@@ -23,6 +23,9 @@ while not (ROOT / "apps").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 # 参数默认值**全部**从这里来（2026-10-26）：第二入口曾把检测方法写成 "fusion"、
 # 分辨率写成 1920x1080 / 60fps，与真实默认（color / 2560x1440 / 24）长期不一致 ——

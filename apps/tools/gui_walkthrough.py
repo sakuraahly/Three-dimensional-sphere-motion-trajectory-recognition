@@ -58,10 +58,13 @@ import tkinter as tk
 #: 仓库根：**按标记上溯**，不数层数。写死 `parents[2]` 在文件被移走后会静默指错
 #: 别处，而这里指错的后果是"扫不到会话"被当成"没有会话"（假缺陷）。
 ROOT = Path(__file__).resolve().parent
-while not (ROOT / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
+while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 #: 走查窗口的短名 → 人读标题。``stereo`` 会展开成 parallel + angled 两个窗。
 WINDOWS = {
@@ -2776,7 +2779,7 @@ def _drop_empty_calib_sessions() -> int:
     import json
 
     repo = Path(__file__).resolve()
-    while not (repo / "sphere_tracker").is_dir():
+    while not (repo / "src" / "sphere_tracker").is_dir():
         repo = repo.parent
     removed = 0
     for name in ("chain_frames", "mono_calib_frames"):

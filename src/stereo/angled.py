@@ -78,7 +78,7 @@ if __package__:
     )
 else:  # `python stereo/angled.py`: no package context, run the self-test.
     _ROOT = next(p for p in Path(__file__).resolve().parents
-                 if (p / "sphere_tracker").is_dir())
+                 if (p / "src" / "sphere_tracker").is_dir())
     if str(_ROOT) not in sys.path:
         sys.path.insert(0, str(_ROOT))
     from angled_geometry import (  # noqa: E402  (path bootstrapped just above)
