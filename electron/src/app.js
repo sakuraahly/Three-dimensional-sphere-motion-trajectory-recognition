@@ -413,10 +413,10 @@ function navigate(page) {
     else requestAnimationFrame(drawCloud);
   }
   // 预览会占着相机：离开对应页面就收掉，别让用户去录制时撞"设备被占用"。
-  if (page !== 'cameras' && previewRunning('cameras')) void stopPreview('cameras');
-  if (page !== 'realtime') {
+  if (page === 'realtime' && previewActive('cameras')) void stopPreview('cameras');
+  if (page === 'cameras') {
     ['left', 'right', 'main'].forEach((slot) => {
-      if (previewRunning(slot)) void stopPreview(slot);
+      if (previewActive(slot)) void stopPreview(slot);
     });
   }
   // 首次进入就给出前置检查结论，而不是让用户先点一次「重试」。
@@ -808,6 +808,10 @@ function previewRunning(slot) {
   return !!(state.preview.active[slot] && state.preview.active[slot].running);
 }
 
+function previewActive(slot) {
+  return !!state.preview.active[slot];
+}
+
 function previewTag(slot) {
   if (state.preview.status[slot] === 'error') return t('prevErrTitle');
   if (previewRunning(slot)) return t('prevLive');
@@ -930,12 +934,16 @@ async function startPreview(slot, device, role = '') {
     toast(t('toastNoShell'));
     return;
   }
+  const identity = device?.identity || '';
+  const active = state.preview.active[slot];
+  if (active && active.identity === identity && active.role === role) return;
   // 换设备/重试就清掉旧错误：错误条只描述**这一次**尝试。
   clearPreviewError(slot);
-  state.preview.active[slot] = {
+  const request = {
     running: false, index: device ? device.order : 0, role,
-    identity: device ? device.identity : '', name: device ? device.name : '',
+    identity, name: device ? device.name : '',
   };
+  state.preview.active[slot] = request;
   setPreviewFrame(slot);
   state.preview.info[slot] = '';
   state.preview.status[slot] = 'opening';
@@ -944,10 +952,11 @@ async function startPreview(slot, device, role = '') {
     slot,
     // 只传身份 / 角色：主进程与 Python 侧都不许拿 PnP 位次当采集索引。
     role,
-    identity: device ? device.identity : '',
+    identity,
     pnpIndex: device ? device.order : undefined,
     outWidth: 800, fps: 12, quality: 70,
   });
+  if (state.preview.active[slot] !== request) return;
   if (!result || !result.ok) {
     state.preview.active[slot] = null;
     state.preview.status[slot] = 'error';
@@ -962,9 +971,11 @@ async function startPreview(slot, device, role = '') {
 }
 
 async function stopPreview(slot) {
+  const request = state.preview.active[slot];
   if (window.shell && window.shell.previewStop) {
     await window.shell.previewStop({ slot });
   }
+  if (state.preview.active[slot] !== request) return;
   state.preview.active[slot] = null;
   setPreviewFrame(slot);
   state.preview.info[slot] = '';
@@ -1281,7 +1292,7 @@ function renderCameras() {
       <div class="viewer-bar cam-bar">
         <label>${esc(t('prevDevice'))}<select id="prev-device">${deviceOptions}</select></label>
         <button class="btn primary" id="preview-start" ${(devices.length + gentlDevices.length) ? '' : 'disabled'}><svg><use href="#i-play"/></svg><span>${esc(t('prevStart'))}</span></button>
-        <button class="btn danger" id="preview-stop" ${previewRunning('cameras') ? '' : 'disabled'}><svg><use href="#i-stop"/></svg><span>${esc(t('prevStop'))}</span></button>
+        <button class="btn danger" id="preview-stop" ${previewActive('cameras') ? '' : 'disabled'}><svg><use href="#i-stop"/></svg><span>${esc(t('prevStop'))}</span></button>
         <button class="btn" id="preview-snap" ${(devices.length + gentlDevices.length) ? '' : 'disabled'}><svg><use href="#i-camera"/></svg><span>${esc(t('prevSnap'))}</span></button>
         <span class="task-state">${esc(state.preview.info['cameras'] || '')}</span>
       </div>
@@ -1481,7 +1492,7 @@ function renderRealtime() {
   const cell = (role) => {
     const info = bound[role];
     const frame = previewFrame(role);
-    const running = previewRunning(role);
+    const active = previewActive(role);
     return `<div class="live-cell">
       <div class="cam-frame small">
         <img data-preview-slot="${role}" class="${frame ? 'on' : ''}" ${frame ? `src="${frame}"` : ''} alt="">
@@ -1493,7 +1504,7 @@ function renderRealtime() {
       <div class="live-bar">
         <span class="role-pill ${info ? 'on' : ''}">${esc(role.toUpperCase())}</span>
         <span class="mono live-name">${info ? esc(info.name || '') : '—'}</span>
-        <button class="btn small ${running ? 'danger' : ''}" data-preview-role="${role}" ${info ? '' : 'disabled'}>${esc(running ? t('prevStop') : t('prevStart'))}</button>
+        <button class="btn small ${active ? 'danger' : ''}" data-preview-role="${role}" ${info ? '' : 'disabled'}>${esc(active ? t('prevStop') : t('prevStart'))}</button>
       </div>
     </div>`;
   };
@@ -2155,7 +2166,7 @@ function bind() {
       const role = previewRole.dataset.previewRole;
       const info = state.cameras && state.cameras.bound ? state.cameras.bound[role] : null;
       if (!info) return;
-      if (previewRunning(role)) {
+      if (previewActive(role)) {
         void stopPreview(role);
       } else {
         // 传**角色名**而不是绑定时记下的 index（那是 PnP 位次）；

@@ -1086,6 +1086,67 @@ def test_preview_host_binary_preview() -> bool:
 # --------------------------------------------------------------------------
 # ⑨ daemon_v1 有界 JPEG 发布
 # --------------------------------------------------------------------------
+def test_preview_stdin_watch() -> bool:
+    """Exercise the real watchdog before loading the native NumPy module."""
+    import queue
+    import subprocess
+    import threading
+    import time
+
+    program = """
+import threading
+import time
+from apps.tools import preview_host
+threading.Thread(target=preview_host._watch_stdin, daemon=True).start()
+time.sleep(0.2)
+import numpy
+print('numpy-ready', file=preview_host.PROTO, flush=True)
+threading.Event().wait(25)
+"""
+    ok = True
+    for action in ("quit", "exit", "eof"):
+        output: queue.Queue[bytes] = queue.Queue()
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", program], cwd=ROOT,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        reader = threading.Thread(target=lambda stream=proc.stdout: output.put(stream.readline()),
+                                  daemon=True)
+        reader.start()
+        try:
+            result = output.get(timeout=8)
+            if not ck(f"stdin 保持打开且无数据时 NumPy 仍可导入（{action}）",
+                      result.strip() == b"numpy-ready"):
+                ok = False
+                continue
+            if action == "quit":
+                proc.stdin.write(b"ignored quit\r\n  QU")
+                proc.stdin.flush()
+                time.sleep(0.15)
+                ok &= ck("忽略未知命令且等待未完成的一行", proc.poll() is None)
+                proc.stdin.write(b"IT \r\n")
+                proc.stdin.flush()
+            elif action == "exit":
+                proc.stdin.write(b"exit\n")
+                proc.stdin.flush()
+            else:
+                proc.stdin.close()
+            ok &= ck(f"预览宿主收到 {action} 后退出", proc.wait(timeout=5) == 0)
+        except (queue.Empty, subprocess.TimeoutExpired, OSError) as exc:
+            ok &= ck(f"预览守护管道验证（{action}）", False, type(exc).__name__)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            reader.join(timeout=2)
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+    return ok
+
+
 def test_daemon_v1_media_stream() -> bool:
     import asyncio
     import socket
@@ -1253,6 +1314,8 @@ def main() -> int:
     test_daemon_v1_contract()
     print()
     test_preview_host_binary_preview()
+    print()
+    test_preview_stdin_watch()
     print()
     test_daemon_v1_media_stream()
     print()

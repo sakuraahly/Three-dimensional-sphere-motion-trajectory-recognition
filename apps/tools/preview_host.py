@@ -85,6 +85,8 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from apps._stdin_pipe import watch_windows_stdin_pipe  # noqa: E402
+
 #: 协议通道。任何库的 print 都必须去 stderr，否则一行日志就能把 JSON 流打断。
 PROTO = sys.stdout
 sys.stdout = sys.stderr
@@ -389,10 +391,26 @@ def _encode(frame, out_width: int, quality: int):
 
 def _watch_stdin() -> None:
     """父进程一关管道就退出，避免 Electron 崩了还占着相机。"""
+    pending: bytes | None = b""
+
+    def should_stop(chunk: bytes) -> bool:
+        nonlocal pending
+        lines = chunk.split(b"\n")
+        for part in lines[:-1]:
+            if pending is not None and (pending + part).strip().lower() in (b"quit", b"exit"):
+                return True
+            pending = b""
+        if pending is not None:
+            pending += lines[-1]
+            if len(pending) > 1024:
+                pending = None  # Ignore an oversized command until the next newline.
+        return False
+
     try:
-        for line in sys.stdin:
-            if line.strip().lower() in ("quit", "exit"):
-                break
+        if not watch_windows_stdin_pipe(should_stop):
+            for line in sys.stdin:
+                if line.strip().lower() in ("quit", "exit"):
+                    break
     except Exception:                                     # noqa: BLE001
         pass
     os._exit(0)

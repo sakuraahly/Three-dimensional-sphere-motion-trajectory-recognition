@@ -71,7 +71,7 @@ global.clearInterval = () => {};
 let probe = null;
 try {
   // 普通脚本：用 new Function 给它隔离作用域，只导出要验的符号。
-  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t, findCameraForPreview, previewError, applyPreviewEvent };')();
+  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t, findCameraForPreview, previewError, applyPreviewEvent, navigate };')();
   probe = globalThis.__probe;
 } catch (err) {
   console.log(`  [不达标] 加载 electron/src/app.js 失败：` +
@@ -266,6 +266,22 @@ ck('实时预览显式开启二进制模式，抓拍保留原入口',
 ck('预览槽位由主进程覆盖，旧进程事件通过实例守卫',
    previewMain.includes("const isCurrent = () => previews.get(slot)?.child === child") &&
    previewMain.includes("webContents.send('preview:event', { ...message, slot })"));
+
+const findExisting = document.querySelector;
+const navigationNodes = new Map(['.page[data-page="cameras"]', '.page[data-page="realtime"]',
+  '#crumb-current', '#content'].map((selector) => [selector, makeEl('div')]));
+document.querySelector = (selector) => navigationNodes.get(selector) || findExisting(selector);
+const stoppedSlots = [];
+const restoreStop = window.shell.previewStop;
+window.shell.previewStop = async ({ slot }) => { stoppedSlots.push(slot); };
+probe.state.nav = 'realtime';
+probe.state.preview.active.main = { running: false };
+probe.navigate('cameras');
+probe.state.preview.active.cameras = { running: false };
+probe.navigate('realtime');
+ck('相机页与实时页互切时取消仍在打开的预览', stoppedSlots.join() === 'main,cameras');
+document.querySelector = findExisting;
+window.shell.previewStop = restoreStop;
 
 console.log(`\n共 ${results.length} 项，不达标 ${results.filter(r => !r[1]).length} 项`);
 console.log(`判定结果：${okAll ? '全部通过' : '有不达标项'}`);

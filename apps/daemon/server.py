@@ -18,7 +18,7 @@ one JSON line to stdout and flushes immediately::
 Orphan prevention
 -----------------
 Pass ``--watch-stdin`` when spawned by a parent process (e.g. Electron): a
-daemon thread blocks on ``sys.stdin.buffer.read(1)`` and triggers clean
+daemon thread watches stdin and triggers clean
 ``asyncio`` shutdown as soon as the parent closes stdin or exits.
 """
 
@@ -49,6 +49,7 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from apps._stdin_pipe import watch_windows_stdin_pipe  # noqa: E402
 from apps.bridge.daemon_v1 import (  # noqa: E402
     CODEC_JPEG,
     MEDIA_HEADER_SIZE,
@@ -1633,70 +1634,12 @@ def _start_stdin_watchdog(
     loop: asyncio.AbstractEventLoop,
     on_eof: Callable[[], None],
 ) -> threading.Thread:
-    """Watch ``sys.stdin`` for EOF in a daemon thread so parent exit stops the daemon.
-
-    Windows note:
-    A blocking ``sys.stdin.buffer.read(1)`` / ``os.read(0, 1)`` on a Windows pipe
-    holds the UCRT per-fd lock on fd 0 for the entire wait, which deadlocks any
-    other thread that inspects fd 0 (e.g. ``cv2``/``numpy`` import or subprocess
-    handle setup). On Windows pipes we therefore poll ``kernel32.PeekNamedPipe``
-    every 50 ms (bypassing UCRT completely): when the parent closes stdin or
-    exits, ``PeekNamedPipe`` returns 0 (``ERROR_BROKEN_PIPE``) immediately.
-    """
-
-    def _watch_windows_pipe() -> bool:
-        import ctypes
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.GetStdHandle.argtypes = [ctypes.c_ulong]
-        k32.GetStdHandle.restype = ctypes.c_void_p
-        k32.GetFileType.argtypes = [ctypes.c_void_p]
-        k32.GetFileType.restype = ctypes.c_ulong
-        k32.PeekNamedPipe.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_ulong),
-        ]
-        k32.PeekNamedPipe.restype = ctypes.c_int
-        k32.ReadFile.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.POINTER(ctypes.c_ulong),
-            ctypes.c_void_p,
-        ]
-        k32.ReadFile.restype = ctypes.c_int
-
-        handle = k32.GetStdHandle(0xFFFFFFF6)  # STD_INPUT_HANDLE (-10)
-        if not handle or handle == ctypes.c_void_p(-1).value:
-            return False
-        file_type = k32.GetFileType(handle)
-        if file_type != 3:  # FILE_TYPE_PIPE
-            return False
-
-        avail = ctypes.c_ulong(0)
-        read_n = ctypes.c_ulong(0)
-        buf = ctypes.create_string_buffer(256)
-        while True:
-            ok = k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
-            if not ok:
-                # Pipe closed / parent exited (ERROR_BROKEN_PIPE = 109, etc.)
-                return True
-            if avail.value > 0:
-                to_read = min(avail.value, 256)
-                if not k32.ReadFile(handle, buf, to_read, ctypes.byref(read_n), None) or read_n.value == 0:
-                    return True
-            else:
-                time.sleep(0.05)
+    """Stop the daemon when its parent closes stdin."""
 
     def _watch() -> None:
         try:
-            if os.name == "nt":
-                if _watch_windows_pipe():
-                    return
+            if watch_windows_stdin_pipe():
+                return
             stream = getattr(sys.stdin, "buffer", sys.stdin)
             while True:
                 chunk = stream.read(1)
