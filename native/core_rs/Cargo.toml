@@ -11,6 +11,10 @@ crate-type = ["cdylib", "rlib"]
 name = "native_frame_ring"
 path = "../../tests/native_frame_ring.rs"
 
+[[test]]
+name = "native_capture_queue"
+path = "../../tests/native_capture_queue.rs"
+
 [dependencies]
 
 [profile.release]

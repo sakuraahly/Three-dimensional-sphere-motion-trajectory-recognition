@@ -82,6 +82,7 @@
 !/tests/**/
 !/tests/**/*.py
 !/tests/native_frame_ring.rs
+!/tests/native_capture_queue.rs
 
 # ---------- 原生 exe 启动器的重建源码 ----------
 # 2026-11-05：根目录新增 launcher.exe（Go 编译的原生 GUI 壳，双击无黑框）。
