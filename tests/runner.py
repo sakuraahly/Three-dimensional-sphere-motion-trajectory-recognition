@@ -91,7 +91,6 @@ TEST_TIERS: dict[str, str] = {
     "selftest_health_stats.py": "unit",
     "selftest_highspeed.py": "unit",
     "selftest_localization.py": "unit",
-    "selftest_preview_lib.py": "unit",
     "selftest_session_index.py": "unit",
     "selftest_taskbar_icon.py": "unit",
     "selftest_viz_scale.py": "unit",

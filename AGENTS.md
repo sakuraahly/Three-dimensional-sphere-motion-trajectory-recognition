@@ -342,7 +342,7 @@ calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（48 个，改动后必跑）
+tests/            回归测试（47 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -352,7 +352,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 48 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 47 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -465,7 +465,6 @@ outputs/chain_frames/
 | 组 | 文件 | 用途 |
 | -- | ---- | ---- |
 | **相机 / 标定**（12） | `cameras.py` `list_cameras.py` `camera_quality.py` `capture_board.py` `check_stereo_setup.py` `check_chain_inputs.py` `measure_fov.py` `make_calibration_board.py` `calibrate_color.py` `calibrate_focal.py` `export_calibration.py` `set_world_frame.py` | 课题主线（含"按空格存棋盘图"的采集工具，供链式/单板标定用；"**chain 输入自检**：拍完先跑，5 秒查出姿态覆盖不足、参考段板动了、双板同框图检不出两块板"；"**量两路固有视场差**：从一段双目录像取一帧存进装置档案，之后平行标定直接复用，不必每次重估"；以及"拍一张地面棋盘图定世界系"） |
-| **开题报告 PPT**（8） | `build_opening_report.py` `check_opening_report.py` `preview_pptx.py` `_preview_lib.py` `check_overflow.py` `build_opening_ppt.py` `check_opening_ppt.py` `preview_opening_ppt.py` | 与运行链路**无关** |
 | **文档与事实**（6） | `sync_facts.py` `check_standards.py` `check_doc_claims.py` `check_silent_failure.py` `check_test_count.py` `build_sbom.py` | 校验派生事实（计数 / 清单）、规范落差（引用 / 来源 / 计数 / 待办 / **文档事实**）、静默失效（没出口的字段 / 吞异常 / 阈值散落）、生成 / 更新 SBOM。`check_doc_claims` = **B-25 的落地**：把 `docs/API.md` 里**本来就要维护的表格**（插件成员/默认、配置默认值）与 `AGENTS.md §7` 的判据清单当成可执行事实，真跑 `plugins.names/default` 与 `dataclass()` 逐项比对 —— 散文没法验，表格可以 |
 | **内参合并**（1） | `merge_mono_intrinsics.py` | **左右两次单目标定 → 一份中轴 90° 模式能吃的双目内参**（2026-12-02 用户报"中轴模式跑通很困难/不知道怎么指定内参"）。缺口很具体：单目产物只有 `K/D` 一份，而 `calibrate_device90` 的 `--intrinsics` 要 `StereoRig` 基线名、**必须同时含 K1/D1/K2/D2**，两者之间原本没有任何工具连接。产物写 `.npz`（矩阵，`StereoRig.load` 只从这读）+ `.json`（元数据），并标 `intrinsics_only: true` / `extrinsics_source: placeholder` —— R/T 是占位，**不许**当普通标定结果喂给三维重建 |
 | **数据 / 会话**（4） | `check_dataset.py` `migrate_data_layout.py` `estimate_radius.py` `export_motion.py` | 校验录制会话（视频 / 标定 / 同步）；把旧布局 `data/sessions/*` 搬到 `data/stereo/*`（可 `--dry-run`，同名绝不覆盖，幂等可重跑）；**从图上复核 seed 半径**：把 `estimate_radius_px()` 的估计与 `seeds.json` 原值并排打印（`--overlay` 出圈图），两者不一致时不替人改，只标出来；**轨迹 → 运动量导出**：位置 / 速度 / 加速度逐点落盘（缺值写空串、按段切开、窗口按秒给），口径与已知局限写进 `motion_meta.json`，供下游做卡尔曼 / S-G 滤波（`docs/运动数据交付说明.md`） |
@@ -702,11 +701,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：48 个回归测试
+## 7. 质量底线：47 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 48 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 47 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -739,7 +738,6 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_stereo_calib.py` | 双目标定 |
 | `selftest_stereo_pipeline.py` | 同步 + 配对 + 三角测量；S-G 平滑 / 3D Kalman / 深度融合 |
 | `selftest_stereo_branch.py` | 双目整条链路 |
-| `selftest_preview_lib.py` | PPT 预览渲染 |
 | `selftest_config_wiring.py` | 配置接线（每个配置项都必须真的被读） |
 | `selftest_board_corner_order.py` | SB/经典检测器的角点顺序（= `rot180`）+ 标定守卫该盯物理量而非 RMS |
 | `selftest_calib_facts.py` | 真机标定日志口径（拒收分布 / 基线 199.67 mm）+ 不可用不得保存 |

@@ -118,6 +118,33 @@ KNOWN_MENTIONS: dict[str, str] = {
         "同上，指认规划中的路径从未落地",
     "docs/开发指南.md:apps/calibrate_camera.py":
         "在「原来写的 / 实际」表格里（表内提及）",
+    # ---- 2026-12-03 用户裁决删除非核心 PPT 与早期 legacy/ 脚本后的历史史料提及 ----
+    "README.md:legacy/01_canny_single_image.py":
+        "2026-12-03 已按用户要求删除早期 legacy/ 实验脚本，历史对照表留存",
+    "README.md:legacy/02_canny_realtime_edges.py":
+        "2026-12-03 已按用户要求删除早期 legacy/ 实验脚本，历史对照表留存",
+    "docs/交接文档.md:apps/tools/_preview_lib.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，交接史料提及",
+    "docs/交接文档.md:apps/tools/build_opening_report.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，交接史料提及",
+    "docs/交接文档.md:apps/tools/preview_pptx.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，交接史料提及",
+    "docs/交接文档.md:tests/selftest_preview_lib.py":
+        "2026-12-03 已按用户要求删除开题 PPT 专属测试，交接史料提及",
+    "docs/开题报告_研究思路四页文稿.md:apps/tools/build_opening_ppt.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，开题文稿史料提及",
+    "docs/开题报告_研究思路四页文稿.md:apps/tools/build_opening_report.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，开题文稿史料提及",
+    "docs/开题报告_研究思路四页文稿.md:apps/tools/check_opening_ppt.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，开题文稿史料提及",
+    "docs/开题报告_研究思路四页文稿.md:apps/tools/preview_opening_ppt.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，开题文稿史料提及",
+    "docs/文件结构.md:apps/tools/build_opening_report.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，旧结构说明提及",
+    "docs/文件结构.md:apps/tools/preview_pptx.py":
+        "2026-12-03 已按用户要求删除开题 PPT 脚本，旧结构说明提及",
+    "docs/用户手册.md:tests\\selftest_preview_lib.py":
+        "2026-12-03 已按用户要求删除开题 PPT 专属测试，旧手册表格提及",
     # ---- 计划书：**按具体引用豁免，不整份放过** ----
     # 第一版把计划书整个放进 `SELF_DOCS`，结果它自己 10 处失效引用
     # （含指向"已被删掉的临时探针"的）**一声不响地过去了**。
