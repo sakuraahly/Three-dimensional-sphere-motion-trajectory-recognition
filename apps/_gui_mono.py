@@ -1909,6 +1909,23 @@ class MonoWindow(tk.Toplevel):
                 f"没有可用的相机：下拉当前是「{raw or '空'}」。"
                 f"先在上面的相机下拉里选一台（工业相机选它的角色名，"
                 f"不要选「自动」）")
+        # OpenCV 角色若 capture_index 尚未实测，直接起子进程会在 1 秒后撞墙报错并要求敲命令行；
+        # 这里提前用 GUI 可执行指引拦住（GenTL 角色按 serial 寻址，不看 capture_index）。
+        if not cam.isdigit():
+            try:
+                from sphere_tracker import camera_registry as cr
+
+                spec = cr.load_registry().roles.get(cam)
+                if (spec is not None
+                        and getattr(spec, "backend", "opencv") != "gentl"
+                        and spec.capture_index is None):
+                    raise ValueError(i18n.tf(
+                        "角色「{role}」的采集索引尚未实测：请点「换相机…」预览出画面后点「画面是主」，或直接选择「#编号」相机",
+                        role=cam))
+            except ValueError:
+                raise
+            except Exception:                              # noqa: BLE001
+                pass
         return ["--camera", cam]
 
     def _load_mono_calib_file(self) -> None:

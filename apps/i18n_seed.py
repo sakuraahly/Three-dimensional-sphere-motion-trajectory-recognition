@@ -1551,6 +1551,9 @@ SEED: dict[str, str] = {
     "管理员重启未执行：{reason}":
         "Administrator restart was not executed: {reason}",
     "管理员重启": "Restart as Admin",
+    "画面是主": "Feed is Main",
+    "角色「{role}」的采集索引尚未实测：请点「换相机…」预览出画面后点「画面是主」，或直接选择「#编号」相机":
+        "Role '{role}' has no verified capture_index yet: open 'Cameras…', preview the feed and click 'Feed is Main', or pick a '#N' device directly",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

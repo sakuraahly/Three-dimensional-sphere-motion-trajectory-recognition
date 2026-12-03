@@ -4613,6 +4613,15 @@ def _check_mono_linkups() -> list[tuple[str, bool]]:
     mono_src = (ROOT / "apps" / "_gui_mono.py").read_text(encoding="utf-8")
     checks.append(("_gui_mono.py 透传 app.state.mono_calib_path 给实时与离线单目",
                    mono_src.count("mono_calib_path") >= 2 and "mono_calib=mono_calib_arg" in mono_src))
+
+    # 7. cameras_dialog 预览卡片提供「画面是主」并支持 main 实测 capture_index，且 _gui_mono 提前拦未实测角色
+    cam_dlg_src = (ROOT / "apps" / "cameras_dialog.py").read_text(encoding="utf-8")
+    checks.append(("cameras_dialog 预览卡片提供「画面是主」且 _set_role 复用已出图预览的 capture_index",
+                   'on_assign_capture("main")' in cam_dlg_src
+                   and "capture_index=live_cap" in cam_dlg_src
+                   and 'if role in ("left", "right"):' in cam_dlg_src))
+    checks.append(("_gui_mono._common_camera_args 提前拦截未实测 capture_index 的 OpenCV 角色",
+                   "spec.capture_index is None" in mono_src and "画面是主" in mono_src))
     return checks
 
 

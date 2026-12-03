@@ -409,9 +409,12 @@ class _PreviewPane:
             cap_btns.pack(fill="x", padx=4, pady=(0, 2))
             ttk.Button(cap_btns, text=i18n.t("画面是左"),
                        command=lambda: on_assign_capture("left")).pack(
-                side="left", padx=(0, 6))
+                side="left", padx=(0, 4))
             ttk.Button(cap_btns, text=i18n.t("画面是右"),
                        command=lambda: on_assign_capture("right")).pack(
+                side="left", padx=(0, 4))
+            ttk.Button(cap_btns, text=i18n.t("画面是主"),
+                       command=lambda: on_assign_capture("main")).pack(
                 side="left")
         btns = ttk.Frame(self.frame)
         btns.pack(fill="x", padx=4, pady=(0, 4))
@@ -1913,11 +1916,18 @@ class CamerasDialog(tk.Toplevel):
         except Exception:                                     # noqa: BLE001
             others = []
 
+        pane = self._previews.get(entry.order)
+        live_cap = (int(entry.order)
+                    if pane is not None and getattr(pane, "got", False)
+                    and not str(pane.identity or "").lower().startswith("gentl:")
+                    else None)
+
         def do(reg, entry):
             cr.unmark_ignored(reg, entry=entry)
             # `set_role` 会把同一台的其它角色摘掉（数据层不变量），
             # 所以连点两次「设为左」「设为右」不会留下"两个角色同一台"。
-            # gentl 用 serial；OpenCV 仍不传 capture_index（没有实测证据）。
+            # gentl 用 serial；OpenCV 若当前已有实测出图的预览卡片则直接带入 capture_index，
+            # 否则保持 None（不拿 PnP 位次冒充）。
             if str(entry.identity or "").lower().startswith("gentl:"):
                 serial = str(entry.identity).split(":", 1)[1]
                 model = str(entry.name or "").split(" · ", 1)[0].strip()
@@ -1925,14 +1935,17 @@ class CamerasDialog(tk.Toplevel):
                             name=model, verified=True)
             else:
                 cr.set_role(reg, role, entry=entry,
-                            verified=bool(entry.identity))
+                            verified=bool(entry.identity),
+                            capture_index=live_cap)
 
         note = (f"{entry.name} 现在是 {role}"
                 if str(entry.identity or "").lower().startswith("gentl:")
                 else f"#{entry.order} 现在是 {role}")
-        if (role in ("left", "right")
+        if live_cap is not None:
+            note += f"（已复用实测采集索引 #{live_cap}）"
+        elif (role in ("left", "right", "main")
                 and not str(entry.identity or "").lower().startswith("gentl:")):
-            note += "（采集索引未实测时，请点「自动绑定左右」或在预览卡片点「画面是左/右」）"
+            note += "（采集索引未实测：请预览出画面后在卡片点「画面是左/右/主」）"
         if others:
             note += (f"；它原来是 {'、'.join(sorted(others))}，已一并摘掉"
                      f"（一台相机不能同时当两个角色）")
@@ -2106,10 +2119,12 @@ class CamerasDialog(tk.Toplevel):
                         verified=bool(entry.identity), capture_index=pane_index)
         else:
             # 保留既有 PnP/serial 绑定，仅把实测可出图的 OpenCV 索引写入 capture_index。
-            other = "right" if role == "left" else "left"
-            other_spec = reg.roles.get(other)
-            if other_spec is not None and other_spec.capture_index == pane_index:
-                other_spec.capture_index = None
+            # 左右双目互排（同一物理索引不能同时当 left 和 right）；main 是单目主相机，不清空 left/right。
+            if role in ("left", "right"):
+                other = "right" if role == "left" else "left"
+                other_spec = reg.roles.get(other)
+                if other_spec is not None and other_spec.capture_index == pane_index:
+                    other_spec.capture_index = None
             spec.capture_index = int(pane_index)
             spec.verified = True
         try:

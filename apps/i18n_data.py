@@ -3,11 +3,11 @@
 改文案请改界面源码，然后跑：python apps/tools/i18n_extract.py --write
 人工润色译文请改 apps/i18n_seed.py（重新生成会保留本文件里已填的非空值）。
 值为空 = 待译：运行时回退中文；--check 会阻止缺译文/含中文的条目。
-扫描到 1248 条界面文案。
+扫描到 1250 条界面文案。
 """
 from __future__ import annotations
 
-# EN_US: 1248/1248 条已有译文
+# EN_US: 1250/1250 条已有译文
 EN_US: dict[str, str] = {
     '\n\n现在开着的、可能占着相机的程序：{hogs}': '\n\nPrograms currently running that may be using the camera: {hogs}',
     '   会话：{path}': '   Session: {path}',
@@ -932,6 +932,7 @@ EN_US: dict[str, str] = {
     '用这个会话': 'use this session',
     '用这台相机': 'use this camera',
     '画质诊断（两路同开，区分带宽 / 光学）': 'Image quality diagnosis (two cameras open at the same time, distinguish bandwidth/optical)',
+    '画面是主': 'Feed is Main',
     '画面是右': 'This feed is right',
     '画面是左': 'This feed is left',
     '画面显示不出来：{exc}': 'Cannot display the image: {exc}',
@@ -1051,6 +1052,7 @@ EN_US: dict[str, str] = {
     '视频不是左右并排（{w}x{h}），按 2:1 切分会错': 'Video is not side-by-side ({w}x{h}); slicing at 2:1 would be wrong',
     '视频按当前三维点的 frame 号取同一帧，左右切开分别显示。\n\n如果提示「视频只有 N 帧，当前要点第 M 帧」，那是 **annotated.mp4 不完整**（生成中断或被覆盖），不是解码器的问题。原始录像还在的话重跑一次离线流程就能补上。': 'The video takes the same frame according to the frame number of the current three-dimensional point, and displays it separately on the left and right sides.\n\nIf it prompts "The video only has N frames, the current focus is the Mth frame", it means that **annotated.mp4 is incomplete** (generated interrupted or overwritten), and it is not a problem with the decoder. If the original video is still there, you can make it up by running the offline process again.',
     '视频面板：两格时间和帧号': 'Video panel: two frames of time and frame number',
+    '角色「{role}」的采集索引尚未实测：请点「换相机…」预览出画面后点「画面是主」，或直接选择「#编号」相机': "Role '{role}' has no verified capture_index yet: open 'Cameras…', preview the feed and click 'Feed is Main', or pick a '#N' device directly",
     '计算并保存': 'Calculate and save',
     '训练参数': 'Training parameters',
     '记录已存，但未应用：标定按原始画面（--skip-fov）、录制不裁剪。要应用请勾上面的开关。': 'The record has been saved but not applied: the calibration is based on the original image (--skip-fov) and the recording is not cropped. To apply please check the switch above.',
