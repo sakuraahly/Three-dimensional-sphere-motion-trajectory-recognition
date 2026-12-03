@@ -49,8 +49,7 @@ def cn_number(n: int) -> str:
 
 
 DOCS = ["AGENTS.md", "docs/交接文档.md", "docs/项目总纲.md",
-        "docs/开发指南.md", "docs/文件结构.md",
-        "docs/开题报告_研究思路四页文稿.md"]
+        "docs/开发指南.md", "docs/文件结构.md"]
 
 # 「当前事实」的形态：数字紧贴"回归测试/测试"这类词，且没有历史标记。
 CURRENT_RE = re.compile(

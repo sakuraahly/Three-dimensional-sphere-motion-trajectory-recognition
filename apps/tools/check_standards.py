@@ -115,8 +115,6 @@ KNOWN_MENTIONS: dict[str, str] = {
         "引述 cmd 行同步错乱时的实际报错碎词，不是路径",
     "docs/交接文档.md:_overflow_lib.py":
         "记录改名前后（`_overflow_lib.py` -> `check_overflow.py`）",
-    "docs/开题报告_PPT逐页文稿.md:stereo/match.py":
-        "代码表里明写「**没有** `stereo/match.py`」，是在澄清旧文稿",
     "docs/项目总纲.md:stereo/match.py":
         "同上，指认规划中的路径从未落地",
     "docs/开发指南.md:apps/calibrate_camera.py":
@@ -134,14 +132,6 @@ KNOWN_MENTIONS: dict[str, str] = {
         "2026-12-03 已按用户要求删除开题 PPT 脚本，交接史料提及",
     "docs/交接文档.md:tests/selftest_preview_lib.py":
         "2026-12-03 已按用户要求删除开题 PPT 专属测试，交接史料提及",
-    "docs/开题报告_研究思路四页文稿.md:apps/tools/build_opening_ppt.py":
-        "2026-12-03 已按用户要求删除开题 PPT 脚本，开题文稿史料提及",
-    "docs/开题报告_研究思路四页文稿.md:apps/tools/build_opening_report.py":
-        "2026-12-03 已按用户要求删除开题 PPT 脚本，开题文稿史料提及",
-    "docs/开题报告_研究思路四页文稿.md:apps/tools/check_opening_ppt.py":
-        "2026-12-03 已按用户要求删除开题 PPT 脚本，开题文稿史料提及",
-    "docs/开题报告_研究思路四页文稿.md:apps/tools/preview_opening_ppt.py":
-        "2026-12-03 已按用户要求删除开题 PPT 脚本，开题文稿史料提及",
     "docs/文件结构.md:apps/tools/build_opening_report.py":
         "2026-12-03 已按用户要求删除开题 PPT 脚本，旧结构说明提及",
     "docs/文件结构.md:apps/tools/preview_pptx.py":
@@ -199,10 +189,6 @@ KNOWN_MENTIONS: dict[str, str] = {
     # 记一笔原因，免得以后有人以为是漏配。
     "README.md:video_edge_detect.py": "在「历史遗留脚本」说明表格里",
     "README.md:test.py": "同上",
-    "docs/开题报告_研究思路四页文稿.md:calib/calibrate_stereo.py":
-        "在路径对照表里（旧路径 vs 实际路径）",
-    "docs/开题报告_研究思路四页文稿.md:stereo/match.py":
-        "同表的旧路径列（模块路径 -> 实际为 apps/...）",
 }
 
 # --------------------------------------------------------------------------
