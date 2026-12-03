@@ -15,6 +15,19 @@
     {"type":"error","error":"...","stage":"resolve|open|read"}
     {"type":"end","reason":"..."}
 
+``--binary-preview``（可由 Electron 选择的二进制直传；默认仍是上面的 JSON）
+--------------------------------------------------------------------------
+每条记录是 ``4 字节小端正文长度 + 1 字节类型 + 正文``（长度**只算正文**）：
+
+* 类型 1 = 紧凑 UTF-8 JSON 控制，字段与上面的 ready / error / end / saved
+  相同，正文上限 65536 字节；
+* 类型 2 = ``apps.bridge.daemon_v1.pack_media_frame`` 产出的 JPEG MediaFrame
+  （24 字节头 + JPEG 负载；``stream_id=0``、``codec=1``、时间戳为微秒），
+  正文上限 8388608 字节。该模式**不再 base64**：同一份 JPEG 只编码一次。
+
+``--snapshot`` 只回报 JSON 控制行，因此与 ``--binary-preview`` 互斥
+（同时给会以退出码 2 拒绝，不写文件、不开相机）。
+
 GenTL（Hikrobot / USB3 Vision）那一路把 ``index`` 换成
 ``serial`` + ``backend="gentl"`` —— 它**没有** cv2 编号，所以不编造一个。
 
@@ -56,6 +69,7 @@ import argparse
 import base64
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -76,12 +90,85 @@ PROTO = sys.stdout
 sys.stdout = sys.stderr
 
 
-def emit(**payload) -> None:
+#: `--binary-preview` 的记录：``4 字节小端正文长度 + 1 字节类型 + 正文``。
+#: 长度**只算正文**（不含类型字节与长度前缀）；类型 1 = JSON 控制，
+#: 类型 2 = daemon_v1 JPEG MediaFrame。
+BINARY_RECORD_LENGTH = struct.Struct("<I")
+BINARY_TYPE_CONTROL = 1
+BINARY_TYPE_MEDIA_FRAME = 2
+MAX_CONTROL_BODY = 65536
+MAX_MEDIA_FRAME_BODY = 8388608
+
+
+def _timestamp_us(timestamp: object) -> int:
+    """``src.read()`` 的第三项（秒）→ MediaFrame 的 uint64 微秒。"""
     try:
-        PROTO.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        value = float(timestamp)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    return max(0, int(round(value * 1_000_000)))
+
+
+def _write_record(kind: int, body: bytes) -> None:
+    """写一条二进制记录并 flush；父进程关管道时与旧 `emit` 一样干净退出。"""
+    try:
         PROTO.flush()
+        stream = PROTO.buffer
+        stream.write(BINARY_RECORD_LENGTH.pack(len(body)))
+        stream.write(bytes((kind,)))
+        stream.write(body)
+        stream.flush()
     except (BrokenPipeError, ValueError):
         raise SystemExit(0) from None
+
+
+class _JsonLineWriter:
+    """旧协议（默认 / ``--snapshot``）：一行一个 JSON。"""
+
+    def control(self, **payload: object) -> None:
+        try:
+            PROTO.write(json.dumps(payload, ensure_ascii=True) + "\n")
+            PROTO.flush()
+        except (BrokenPipeError, ValueError):
+            raise SystemExit(0) from None
+
+    def frame(self, jpeg: bytes, width: int, height: int, seq: int,
+              timestamp_us: int) -> None:
+        # base64 只属于旧协议；二进制模式直接发 JPEG 字节，不再编码一次。
+        self.control(type="frame", w=width, h=height,
+                     jpeg=base64.b64encode(jpeg).decode("ascii"), seq=seq)
+
+
+class _BinaryWriter:
+    """``--binary-preview``：控制走紧凑 JSON，帧走 pack_media_frame。"""
+
+    @staticmethod
+    def _control_body(payload: dict[str, object]) -> bytes:
+        body = json.dumps(payload, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+        if len(body) <= MAX_CONTROL_BODY:
+            return body
+        # 正文超限时不能让协议断掉：换一条固定短错误（ASCII，必然装得下）。
+        fallback = {"type": "error", "stage": "protocol",
+                    "error": "control message exceeds the 65536-byte cap"}
+        return json.dumps(fallback, ensure_ascii=True,
+                          separators=(",", ":")).encode("ascii")
+
+    def control(self, **payload: object) -> None:
+        _write_record(BINARY_TYPE_CONTROL, self._control_body(dict(payload)))
+
+    def frame(self, jpeg: bytes, width: int, height: int, seq: int,
+              timestamp_us: int) -> None:
+        from apps.bridge.daemon_v1 import CODEC_JPEG, pack_media_frame
+
+        body = pack_media_frame(0, CODEC_JPEG, width, height, seq,
+                                timestamp_us, jpeg)
+        if len(body) > MAX_MEDIA_FRAME_BODY:
+            raise RuntimeError(
+                f"编码后的帧 {len(body)} 字节超过二进制预览上限 "
+                f"{MAX_MEDIA_FRAME_BODY} 字节；"
+                f"请降低 --out-width 或 --quality 后重试。")
+        _write_record(BINARY_TYPE_MEDIA_FRAME, body)
 
 
 class PreviewHostError(RuntimeError):
@@ -297,7 +384,7 @@ def _encode(frame, out_width: int, quality: int):
     if not ok:
         raise RuntimeError("jpeg encode failed")
     fh, fw = frame.shape[:2]
-    return fw, fh, base64.b64encode(buf.tobytes()).decode("ascii")
+    return fw, fh, buf.tobytes()
 
 
 def _watch_stdin() -> None:
@@ -323,10 +410,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-width", type=int, default=960)
     ap.add_argument("--fps", type=float, default=12.0)
     ap.add_argument("--quality", type=int, default=70)
+    ap.add_argument("--binary-preview", action="store_true",
+                    help="stdout 改发二进制记录（类型 1=JSON 控制，类型 2=JPEG 帧）")
     ap.add_argument("--snapshot", default="", help="只抓一帧写到该路径后退出")
     ap.add_argument("--seconds", type=float, default=0.0, help="最多运行多少秒")
     ap.add_argument("--watch-stdin", action="store_true")
     args = ap.parse_args(argv)
+    out: _JsonLineWriter | _BinaryWriter = (
+        _BinaryWriter() if args.binary_preview else _JsonLineWriter())
+    if args.binary_preview and args.snapshot:
+        out.control(
+            type="error", stage="args",
+            error="--binary-preview 与 --snapshot 互斥：快照只在旧 JSON 控制行"
+                  "（saved/error）回报；请去掉 --binary-preview 后重试。")
+        return 2
 
     if args.watch_stdin:
         threading.Thread(target=_watch_stdin, name="stdin-watch",
@@ -339,11 +436,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         target = _resolve_target(args.role, args.identity, args.index)
     except PreviewHostError as exc:
-        emit(type="error", error=str(exc), stage="resolve",
-             role=args.role, identity=args.identity, pnp_index=args.index)
+        out.control(type="error", error=str(exc), stage="resolve",
+                    role=args.role, identity=args.identity, pnp_index=args.index)
         return 7
     except BaseException as exc:                          # noqa: BLE001
-        emit(type="error", error=f"{type(exc).__name__}: {exc}", stage="resolve")
+        out.control(type="error", error=f"{type(exc).__name__}: {exc}",
+                    stage="resolve")
         return 7
 
     #: 协议里带的"这是哪一路"。OpenCV 照旧报 `index`；GenTL **不编造编号**，
@@ -366,11 +464,11 @@ def main(argv: list[str] | None = None) -> int:
             src = _open(int(target.index), args.width, args.height)
     except BaseException as exc:                          # noqa: BLE001
         if target.backend == "gentl":
-            emit(type="error", stage="open", **ident,
-                 error=_gentl_open_error(target.serial, exc))
+            out.control(type="error", stage="open", **ident,
+                        error=_gentl_open_error(target.serial, exc))
         else:
-            emit(type="error", stage="open", **ident,
-                 error=(f"按采集索引 {target.index} 打不开相机："
+            out.control(type="error", stage="open", **ident,
+                        error=(f"按采集索引 {target.index} 打不开相机："
                         f"{type(exc).__name__}: {exc}\n"
                         "  （这个号是配置里**实测过的** capture_index，所以"
                         "更可能是设备被占用 / 被别的程序（Tk 预览、录制任务）"
@@ -401,33 +499,33 @@ def main(argv: list[str] | None = None) -> int:
         if args.snapshot:
             ok, frame, _ = src.read()
             if not ok or frame is None:
-                emit(type="error", stage="read", **ident, error="no frame")
+                out.control(type="error", stage="read", **ident, error="no frame")
                 return 4
-            w, h, b64 = _encode(frame, args.out_width, args.quality)
+            w, h, jpeg = _encode(frame, args.out_width, args.quality)
             target_path = Path(args.snapshot)
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_bytes(base64.b64decode(b64))
-            emit(type="saved", path=str(target_path), w=w, h=h, **ident)
+            target_path.write_bytes(jpeg)
+            out.control(type="saved", path=str(target_path), w=w, h=h, **ident)
             return 0
 
-        ok, frame, _ = src.read()
+        ok, frame, ts = src.read()
         if not ok or frame is None:
-            emit(type="error", stage="read", **ident,
-                 error=_no_frame_error("已打开"))
+            out.control(type="error", stage="read", **ident,
+                        error=_no_frame_error("已打开"))
             return 4
-        w, h, b64 = _encode(frame, args.out_width, args.quality)
-        emit(type="ready", width=w, height=h, **ident)
-        emit(type="frame", w=w, h=h, jpeg=b64, seq=0)
+        w, h, jpeg = _encode(frame, args.out_width, args.quality)
+        out.control(type="ready", width=w, height=h, **ident)
+        out.frame(jpeg, w, h, 0, _timestamp_us(ts))
 
         period = 1.0 / max(float(args.fps), 1.0)
         seq = 0
         deadline = started + args.seconds if args.seconds > 0 else None
         while True:
             if deadline is not None and time.monotonic() > deadline:
-                emit(type="end", reason="seconds")
+                out.control(type="end", reason="seconds")
                 return 0
             t0 = time.monotonic()
-            ok, frame, _ = src.read()
+            ok, frame, ts = src.read()
             if not ok or frame is None:
                 if target.backend == "gentl":
                     extra = (f"相机（serial={target.serial}）中途读不到画面："
@@ -440,19 +538,22 @@ def main(argv: list[str] | None = None) -> int:
                              "设备被占用 / USB 被拔 / 供电掉了。\n"
                              "下一步：检查线缆与端口，再点「开始预览」重试；"
                              "经常发生就跑 python apps/tools/cameras.py check。")
-                emit(type="error", stage="read", **ident, error=extra)
+                out.control(type="error", stage="read", **ident, error=extra)
                 return 5
-            w, h, b64 = _encode(frame, args.out_width, args.quality)
+            w, h, jpeg = _encode(frame, args.out_width, args.quality)
             seq += 1
-            emit(type="frame", w=w, h=h, jpeg=b64, seq=seq)
+            out.frame(jpeg, w, h, seq, _timestamp_us(ts))
             rest = period - (time.monotonic() - t0)
             if rest > 0:
                 time.sleep(min(rest, 0.05))
+    except SystemExit:
+        # 管道已断时 writer 以 SystemExit(0) 退出；别把它改写成 6。
+        raise
     except (BrokenPipeError, KeyboardInterrupt):
         return 0
     except BaseException as exc:                          # noqa: BLE001
-        emit(type="error", stage="read", **ident,
-             error=f"{type(exc).__name__}: {exc}")
+        out.control(type="error", stage="read", **ident,
+                    error=f"{type(exc).__name__}: {exc}")
         return 6
     finally:
         try:

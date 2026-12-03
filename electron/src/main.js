@@ -8,6 +8,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DaemonClient } = require('./daemon_client');
+const { PreviewWireDecoder } = require('./preview_wire');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const CONFIG_DIR = path.join(ROOT, 'config');
@@ -526,7 +527,7 @@ ipcMain.handle('preview:start', async (_event, raw) => {
   if (!exe) return { ok: false, error: 'Python not registered (config/python_env.txt)' };
   const slot = slotName(raw && raw.slot);
   stopPreview(slot);                       // 同一 slot 重开：先收旧的，避免抢相机
-  const child = spawn(exe, previewArgv(raw, ['--watch-stdin']), {
+  const child = spawn(exe, previewArgv(raw, ['--watch-stdin', '--binary-preview']), {
     cwd: ROOT,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -535,48 +536,53 @@ ipcMain.handle('preview:start', async (_event, raw) => {
   previews.set(slot, { child });
   trace(`preview start slot=${slot} pid=${child.pid}`);
 
-  let buffer = '';
-  child.stdout.setEncoding('utf8');
+  const decoder = new PreviewWireDecoder();
+  const isCurrent = () => previews.get(slot)?.child === child;
+  const send = (message) => {
+    if (isCurrent() && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('preview:event', { ...message, slot });
+    }
+  };
+  let invalid = false;
+  const protocolError = (error) => {
+    if (!isCurrent() || invalid) return;
+    invalid = true;
+    const detail = `Preview protocol: ${error.message}`;
+    trace(`preview error slot=${slot}: ${detail}`);
+    send({ type: 'error', stage: 'protocol', error: detail });
+    try { child.kill(); } catch { /* already exiting */ }
+  };
+  child.stdin.on('error', () => { /* child may exit while stdin is closing */ });
   child.stdout.on('data', (chunk) => {
-    buffer += chunk;
-    let cut = buffer.indexOf('\n');
-    while (cut >= 0) {
-      const line = buffer.slice(0, cut).trim();
-      buffer = buffer.slice(cut + 1);
-      cut = buffer.indexOf('\n');
-      if (!line) continue;
-      let message;
-      try {
-        message = JSON.parse(line);
-      } catch {
-        continue;                          // 半行 / 非协议输出：跳过
-      }
-      if (message.type === 'error') trace(`preview error slot=${slot}: ${message.error}`);
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('preview:event', { slot, ...message });
-      }
+    if (!isCurrent() || invalid) return;
+    try {
+      decoder.push(chunk, (message) => {
+        if (message.type === 'error') trace(`preview error slot=${slot}: ${message.error}`);
+        send(message);
+      });
+    } catch (error) {
+      protocolError(error);
     }
   });
 
   let errTail = '';
   child.stderr.on('data', (chunk) => {
-    errTail += chunk.toString('utf8');
-    if (errTail.length > 6000) errTail = errTail.slice(-6000);
+    errTail = (errTail + chunk.toString('utf8')).slice(-6000);
   });
   child.on('error', (error) => {
-    if (previews.get(slot) && previews.get(slot).child === child) previews.delete(slot);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('preview:event',
-        { slot, type: 'exit', code: -1, tail: [error.message] });
-    }
+    if (!isCurrent()) return;
+    send({ type: 'exit', code: -1, tail: [error.message] });
+    previews.delete(slot);
   });
-  child.on('exit', (code) => {
-    if (previews.get(slot) && previews.get(slot).child === child) previews.delete(slot);
+  child.on('close', (code) => {
+    if (!isCurrent()) return;
+    if (!invalid) {
+      try { decoder.finish(); } catch (error) { protocolError(error); }
+    }
     const tail = errTail.split('\n').map((s) => s.trim()).filter(Boolean).slice(-6);
     if (tail.length) trace(`preview stderr slot=${slot}: ${tail.join(' | ').slice(0, 1500)}`);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('preview:event', { slot, type: 'exit', code, tail });
-    }
+    send({ type: 'exit', code, tail });
+    previews.delete(slot);
     trace(`preview exit slot=${slot} code=${code}`);
   });
   return { ok: true, pid: child.pid };

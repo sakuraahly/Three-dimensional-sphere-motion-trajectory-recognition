@@ -192,6 +192,69 @@ ck('启动时用 maybeLoadDiagnostics 而不是无条件 loadDiagnostics',
 ck('切到开发者模式会补拉诊断（否则面板空白像坏了）',
    /if \(developer && state\.booted\) maybeLoadDiagnostics\(\);/.test(appSrcText));
 
+// ---------------- 场景 7：预览包的分界和生命周期 ----------------
+const { PreviewWireDecoder } = require(path.join(ROOT, 'electron/src/preview_wire.js'));
+const rejects = (tryDecode, match) => {
+  try { tryDecode(); } catch (error) { return match.test(error.message); }
+  return false;
+};
+function record(kind, body) {
+  const header = Buffer.alloc(5);
+  header.writeUInt32LE(body.length);
+  header[4] = kind;
+  return Buffer.concat([header, body]);
+}
+const control = (type) => record(1, Buffer.from(JSON.stringify({ type }), 'utf8'));
+const payload = Buffer.from([0xff, 0xd8, 0xaa, 0x00, 0xff, 0xd9]);
+const media = Buffer.alloc(24);
+media.write('SM');
+media[2] = 1;
+media[4] = 1;
+media.writeUInt16LE(64, 6);
+media.writeUInt16LE(48, 8);
+media.writeUInt32LE(7, 10);
+media.writeBigUInt64LE(1234n, 14);
+const packet = record(2, Buffer.concat([media, payload]));
+const mixed = Buffer.concat([control('ready'), packet, control('end')]);
+for (const chunkSize of [1, 11, mixed.length]) {
+  const decoder = new PreviewWireDecoder();
+  const received = [];
+  for (let offset = 0; offset < mixed.length; offset += chunkSize) {
+    decoder.push(mixed.subarray(offset, offset + chunkSize), (event) => received.push(event));
+  }
+  decoder.finish();
+  const frame = received[1];
+  ck(`分片 ${chunkSize} 字节时保持控制、JPEG、结束顺序`,
+     received.map((event) => event.type).join() === 'ready,frame,end' &&
+     frame.w === 64 && frame.h === 48 && frame.seq === 7 && frame.timestampUs === 1234 &&
+     Buffer.from(frame.jpegBytes).equals(payload));
+}
+for (const [kind, cap] of [[1, 64 * 1024], [2, 8 * 1024 * 1024], [9, 0]]) {
+  const header = Buffer.alloc(5);
+  header.writeUInt32LE(cap + 1);
+  header[4] = kind;
+  ck(`类型 ${kind} 的非法长度仅靠头部就能拒绝`,
+     rejects(() => new PreviewWireDecoder().push(header, () => {}), /length or kind/));
+}
+const badVersion = Buffer.from(packet);
+badVersion[7] = 2;
+ck('预览拒绝不兼容的媒体版本',
+   rejects(() => new PreviewWireDecoder().push(badVersion, () => {}), /Invalid preview JPEG/));
+ck('预览拒绝非法 JSON 控制记录',
+   rejects(() => new PreviewWireDecoder().push(record(1, Buffer.from('{oops')), () => {}), /JSON|Unexpected|property/));
+for (const n of [3, packet.length - 2]) {
+  const decoder = new PreviewWireDecoder();
+  decoder.push(packet.subarray(0, n), () => {});
+  ck(`截断在 ${n} 字节时 EOF 报错`, rejects(() => decoder.finish(), /Truncated/));
+}
+const previewMain = fs.readFileSync(path.join(ROOT, 'electron/src/main.js'), 'utf8');
+ck('实时预览显式开启二进制模式，抓拍保留原入口',
+   previewMain.includes("previewArgv(raw, ['--watch-stdin', '--binary-preview'])") &&
+   previewMain.includes("previewArgv(raw, ['--snapshot', target])"));
+ck('预览槽位由主进程覆盖，旧进程事件通过实例守卫',
+   previewMain.includes("const isCurrent = () => previews.get(slot)?.child === child") &&
+   previewMain.includes("webContents.send('preview:event', { ...message, slot })"));
+
 console.log(`\n共 ${results.length} 项，不达标 ${results.filter(r => !r[1]).length} 项`);
 console.log(`判定结果：${okAll ? '全部通过' : '有不达标项'}`);
 process.exit(okAll ? 0 : 1);

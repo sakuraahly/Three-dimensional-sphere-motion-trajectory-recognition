@@ -422,7 +422,7 @@ async function stopAllPreviews() {
   }
   ['cameras', 'left', 'right', 'main'].forEach((slot) => {
     state.preview.active[slot] = null;
-    state.preview.frames[slot] = '';
+    setPreviewFrame(slot);
     state.preview.info[slot] = '';
     if (state.preview.status[slot] !== 'error') state.preview.status[slot] = '';
     paintPreview(slot);
@@ -769,11 +769,17 @@ async function loadCameras(quiet = true) {
 }
 
 // ---------------- 相机预览（真画面） ----------------
-// 数据流：preview_host.py --(stdout JSON)--> 主进程 --> preview:event --> 这里。
-// 渲染层只保存"最近一帧"的 dataURL：页面重渲染时用它把 <img> 立刻铺回来，
+// 二进制 JPEG 通过主进程的 preview:event 到达渲染层。
+// 渲染层只保留每一路的最新帧 URL，页面重绘时可复用 <img> 的图像，
 // 不会因为一次刷新就黑屏。
 function previewFrame(slot) {
   return state.preview.frames[slot] || '';
+}
+
+function setPreviewFrame(slot, next = '') {
+  const previous = previewFrame(slot);
+  state.preview.frames[slot] = next;
+  if (previous && previous !== next) URL.revokeObjectURL(previous);
 }
 
 function previewRunning(slot) {
@@ -851,7 +857,9 @@ function applyPreviewEvent(message) {
     paintPreview(slot);
     renderStages();
   } else if (message.type === 'frame') {
-    state.preview.frames[slot] = `data:image/jpeg;base64,${message.jpeg}`;
+    const jpeg = message.jpegBytes;
+    if (!ArrayBuffer.isView(jpeg) || !jpeg.byteLength) return;
+    setPreviewFrame(slot, URL.createObjectURL(new Blob([jpeg], { type: 'image/jpeg' })));
     paintPreview(slot);
   } else if (message.type === 'error') {
     state.preview.status[slot] = 'error';
@@ -866,7 +874,7 @@ function applyPreviewEvent(message) {
     const hadError = state.preview.status[slot] === 'error';
     state.preview.status[slot] = hadError ? 'error' : '';
     state.preview.active[slot] = null;
-    state.preview.frames[slot] = '';
+    setPreviewFrame(slot);
     if (!wasRunning && !hadError) {
       // 从没 ready 过就退出 = 打不开。上一版这里**静默**（只在 wasRunning 时 toast），
       // 于是"相机打不开"在界面上完全看不出原因。现在落成常驻错误条。
@@ -899,7 +907,7 @@ async function startPreview(slot, device, role = '') {
     running: false, index: device ? device.order : 0, role,
     identity: device ? device.identity : '', name: device ? device.name : '',
   };
-  state.preview.frames[slot] = '';
+  setPreviewFrame(slot);
   state.preview.info[slot] = '';
   state.preview.status[slot] = 'opening';
   renderStages();
@@ -929,7 +937,7 @@ async function stopPreview(slot) {
     await window.shell.previewStop({ slot });
   }
   state.preview.active[slot] = null;
-  state.preview.frames[slot] = '';
+  setPreviewFrame(slot);
   state.preview.info[slot] = '';
   state.preview.status[slot] = '';
   clearPreviewError(slot);

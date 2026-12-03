@@ -20,6 +20,8 @@ vs `main.js:112-121`），后果是：Python 侧改一个键名，JS 得到 ``un
 | ④ | `describe.actions()` 的键集合 **==** `app_command.ACTIONS`（另查 commands/参数名） |
 | ⑤ | 反向自证：加/删一个假命令，describe 跟着变（证明是导出的） |
 | ⑥ | 契约自查：版本号、非法 code 被拒、schema 校验、旧实现一个字节未改 |
+| ⑦ | daemon_v1 协议 / WebSocket / 媒体帧契约 |
+| ⑧ | preview_host 二进制预览：真实 main() + 真实 OpenCV JPEG（无硬件） |
 
 用法::
 
@@ -879,6 +881,208 @@ def test_daemon_v1_contract() -> bool:
 
 
 # --------------------------------------------------------------------------
+# ⑧ preview_host --binary-preview：真实 main() + 真实 OpenCV JPEG，无硬件
+# --------------------------------------------------------------------------
+_RUNNER_SOURCE = r'''
+import sys
+from pathlib import Path
+
+ROOT = Path(sys.argv[1])
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
+
+import numpy as np
+from apps.tools import preview_host as ph
+
+
+class FakeSource:
+    def __init__(self, frames):
+        self.frames = list(frames)
+        self.i = 0
+
+    def read(self):
+        ts = 1000.0 + self.i * 0.25
+        if self.i >= len(self.frames):
+            return False, None, ts
+        frame = self.frames[self.i]
+        self.i += 1
+        return True, frame, ts
+
+    def release(self):
+        pass
+
+
+class FakeTime:
+    # 首次 0（启动时刻），之后 100 —— 循环第一轮就到期，输出完全确定。
+
+    def __init__(self):
+        self.calls = 0
+
+    def monotonic(self):
+        self.calls += 1
+        return 0.0 if self.calls == 1 else 100.0
+
+    def sleep(self, _seconds):
+        pass
+
+def install(frames):
+    ph._resolve_target = lambda role, identity, pnp: ph.PreviewTarget(
+        backend="opencv", index=0, label="fake capture 0")
+    ph._open = lambda index, width, height: FakeSource(frames)
+
+
+def make_frames():
+    return [np.full((60, 80, 3), value, dtype=np.uint8)
+            for value in (16, 64, 128, 192)]
+
+
+mode = sys.argv[2]
+if mode in ("binary-frames", "json-frames"):
+    install(make_frames())
+    ph.time = FakeTime()
+    flags = ["--binary-preview"] if mode == "binary-frames" else []
+    rc = ph.main(flags + ["--seconds", "10", "--role", "left"])
+elif mode == "resolve-error":
+    def boom(role, identity, pnp):
+        raise ph.PreviewHostError("fake: no usable capture binding")
+    ph._resolve_target = boom
+    rc = ph.main(["--binary-preview", "--role", "left"])
+elif mode == "snapshot":
+    install(make_frames())
+    rc = ph.main(["--snapshot", sys.argv[3], "--role", "left"])
+elif mode == "binary-snapshot":
+    install(make_frames())
+    rc = ph.main(["--binary-preview", "--snapshot", sys.argv[3], "--role", "left"])
+else:
+    raise SystemExit(99)
+raise SystemExit(rc)
+'''
+
+
+def _read_binary_records(raw: bytes) -> list[tuple[int, bytes]]:
+    import struct
+    records: list[tuple[int, bytes]] = []
+    off = 0
+    while off < len(raw):
+        if len(raw) - off < 5:
+            raise AssertionError(f"truncated record header at {off}")
+        (body_len,) = struct.unpack_from("<I", raw, off)
+        kind = raw[off + 4]
+        body = raw[off + 5:off + 5 + body_len]
+        if len(body) != body_len:
+            raise AssertionError(f"truncated record body at {off}")
+        records.append((kind, body))
+        off += 5 + body_len
+    return records
+
+
+def test_preview_host_binary_preview() -> bool:
+    print("----- ⑧ preview_host --binary-preview（真实 main + 真实 JPEG，无硬件）-----")
+    import base64
+    import subprocess
+    import tempfile
+
+    from apps.bridge.daemon_v1 import CODEC_JPEG, unpack_media_frame
+
+    ok = True
+
+    def records(raw: bytes) -> list[tuple[int, bytes]]:
+        try:
+            return _read_binary_records(raw)
+        except AssertionError as exc:
+            ck("二进制记录可完整解析", False, str(exc))
+            return []
+
+    def run(runner: Path, mode: str, *extra: str):
+        return subprocess.run(
+            [sys.executable, "-B", str(runner), str(ROOT), mode, *extra],
+            cwd=str(ROOT), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+
+    with tempfile.TemporaryDirectory(prefix="sm_preview_binary_") as tmp:
+        tmp_path = Path(tmp)
+        runner = tmp_path / "runner.py"
+        runner.write_text(_RUNNER_SOURCE, encoding="utf-8")
+
+        proc = run(runner, "binary-frames")
+        stderr_tail = proc.stderr.decode("utf-8", errors="replace")[-300:]
+        ok &= ck("二进制预览 main() 退出码 0", proc.returncode == 0,
+                 f"rc={proc.returncode} {stderr_tail}")
+        recs = records(proc.stdout)
+        ok &= ck("记录顺序 = 控制 · 帧 · 控制", [k for k, _ in recs] == [1, 2, 1],
+                 str([k for k, _ in recs]))
+        ok &= ck("正文长度不超过协议上限（65536 / 8388608）",
+                 all(len(body) <= (65536 if kind == 1 else 8388608)
+                     for kind, body in recs))
+        if len(recs) == 3:
+            ready = json.loads(recs[0][1].decode("utf-8"))
+            end = json.loads(recs[2][1].decode("utf-8"))
+            media = unpack_media_frame(recs[1][1])
+            jpeg = media["payload"]
+            import cv2
+            import numpy as np
+            decoded = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+            ok &= ck("类型 1 是紧凑 UTF-8 JSON 的 ready（w/h 来自真实编码）",
+                     ready.get("type") == "ready"
+                     and ready.get("width") == 80 and ready.get("height") == 60
+                     and ready.get("index") == 0, str(ready))
+            ok &= ck("类型 2 是合法 daemon_v1 JPEG MediaFrame（stream 0 / codec 1 / seq 0）",
+                     media["stream_id"] == 0 and media["codec"] == CODEC_JPEG
+                     and media["width"] == 80 and media["height"] == 60
+                     and media["seq"] == 0, str({k: media[k] for k in
+                                                ("stream_id", "codec", "width", "height", "seq")}))
+            ok &= ck("时间戳来自 src.read() 第三项（1000 s → 1e9 µs）",
+                     media["timestamp_us"] == 1_000_000_000, str(media["timestamp_us"]))
+            ok &= ck("负载是真 OpenCV JPEG（SOI/EOI + imdecode 80×60）",
+                     jpeg[:2] == b"\xff\xd8" and jpeg[-2:] == b"\xff\xd9"
+                     and decoded is not None and decoded.shape[:2] == (60, 80))
+            ok &= ck("end 控制保留旧语义（reason=seconds）",
+                     end.get("type") == "end" and end.get("reason") == "seconds",
+                     str(end))
+        proc = run(runner, "resolve-error")
+        recs = records(proc.stdout)
+        err = json.loads(recs[0][1].decode("utf-8")) if len(recs) == 1 else {}
+        ok &= ck("无效目标：退出码 7 + 单条控制错误（stage=resolve）",
+                 proc.returncode == 7 and [k for k, _ in recs] == [1]
+                 and err.get("type") == "error" and err.get("stage") == "resolve"
+                 and "no usable capture binding" in str(err.get("error")),
+                 f"rc={proc.returncode} recs={len(recs)} {err}")
+
+        proc = run(runner, "json-frames")
+        docs = [json.loads(ln) for ln in
+                proc.stdout.decode("utf-8").splitlines() if ln.strip()]
+        frame_doc = docs[1] if len(docs) > 1 else {}
+        raw_jpeg = base64.b64decode(frame_doc.get("jpeg") or "")
+        ok &= ck("默认模式仍是 JSON 行：ready → frame → end",
+                 proc.returncode == 0
+                 and [d.get("type") for d in docs] == ["ready", "frame", "end"],
+                 str([d.get("type") for d in docs]))
+        ok &= ck("默认 frame 带 base64 JPEG / seq=0 / w=80,h=60",
+                 frame_doc.get("seq") == 0 and frame_doc.get("w") == 80
+                 and frame_doc.get("h") == 60
+                 and raw_jpeg[:2] == b"\xff\xd8" and raw_jpeg[-2:] == b"\xff\xd9")
+        snap = tmp_path / "snap.jpg"
+        proc = run(runner, "snapshot", str(snap))
+        docs = [json.loads(ln) for ln in
+                proc.stdout.decode("utf-8").splitlines() if ln.strip()]
+        saved = docs[-1] if docs else {}
+        data = snap.read_bytes() if snap.is_file() else b""
+        ok &= ck("--snapshot 不受影响：saved JSON + 直接写原始 JPEG",
+                 proc.returncode == 0 and saved.get("type") == "saved"
+                 and saved.get("w") == 80 and saved.get("h") == 60
+                 and data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9",
+                 f"rc={proc.returncode} saved={saved} bytes={len(data)}")
+
+        nope = tmp_path / "nope.jpg"
+        proc = run(runner, "binary-snapshot", str(nope))
+        recs = records(proc.stdout)
+        err = json.loads(recs[0][1].decode("utf-8")) if len(recs) == 1 else {}
+        ok &= ck("--binary-preview 与 --snapshot 互斥：退出码 2、控制错误、不写文件",
+                 proc.returncode == 2 and [k for k, _ in recs] == [1]
+                 and err.get("type") == "error" and err.get("stage") == "args"
+                 and not nope.exists(), f"rc={proc.returncode} {err}")
+    return ok
+# --------------------------------------------------------------------------
 def main() -> int:
     print("=" * 74)
     print("新桥标准契约判据（信封 / 错误码 / 自描述清单 / daemon_v1）")
@@ -894,6 +1098,8 @@ def main() -> int:
     test_contract_shape()
     print()
     test_daemon_v1_contract()
+    print()
+    test_preview_host_binary_preview()
     print()
 
     for label, good in CHECKS:
