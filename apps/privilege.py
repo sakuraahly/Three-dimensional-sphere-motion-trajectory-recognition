@@ -235,7 +235,96 @@ def is_admin(pid: int | None = None) -> bool:
     return current_status(pid).is_admin
 
 
-def electron_status(pid: int) -> dict:
+def file_integrity(path: Path) -> dict:
+    """Read a Windows file mandatory label. A successful empty label is null."""
+    unknown = {"known": False, "integrity_rid": None, "inherited": False}
+    if sys.platform != "win32":
+        return unknown
+    import ctypes
+    from ctypes import wintypes
+
+    class AclSize(ctypes.Structure):
+        _fields_ = [("ace_count", wintypes.DWORD),
+                    ("bytes_in_use", wintypes.DWORD),
+                    ("bytes_free", wintypes.DWORD)]
+
+    class MandatoryAce(ctypes.Structure):
+        _fields_ = [("ace_type", ctypes.c_ubyte), ("flags", ctypes.c_ubyte),
+                    ("size", wintypes.WORD), ("mask", wintypes.DWORD),
+                    ("sid_start", wintypes.DWORD)]
+
+    adv = ctypes.WinDLL("advapi32")
+    kernel = ctypes.WinDLL("kernel32")
+    pointer = ctypes.c_void_p
+    out_pointer = ctypes.POINTER(pointer)
+    adv.GetNamedSecurityInfoW.argtypes = (
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, out_pointer,
+        out_pointer, out_pointer, out_pointer, out_pointer)
+    adv.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    adv.GetAclInformation.argtypes = (pointer, pointer, wintypes.DWORD, ctypes.c_int)
+    adv.GetAclInformation.restype = wintypes.BOOL
+    adv.GetAce.argtypes = (pointer, wintypes.DWORD, out_pointer)
+    adv.GetAce.restype = wintypes.BOOL
+    adv.IsValidSid.argtypes = (pointer,)
+    adv.IsValidSid.restype = wintypes.BOOL
+    adv.GetSidSubAuthorityCount.argtypes = (pointer,)
+    adv.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    adv.GetSidSubAuthority.argtypes = (pointer, wintypes.DWORD)
+    adv.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+    kernel.LocalFree.argtypes = (wintypes.HLOCAL,)
+    kernel.LocalFree.restype = wintypes.HLOCAL
+
+    acl, descriptor = pointer(), pointer()
+    # SE_FILE_OBJECT + LABEL_SECURITY_INFORMATION, with no full-SACL access.
+    rc = adv.GetNamedSecurityInfoW(str(path), 1, 0x10, None, None, None,
+                                  ctypes.byref(acl), ctypes.byref(descriptor))
+    if rc:
+        return unknown
+    try:
+        if acl:
+            size = AclSize()
+            # AclSizeInformation provides the ACE count.
+            if not adv.GetAclInformation(acl, ctypes.byref(size), ctypes.sizeof(size), 2):
+                return unknown
+            for index in range(size.ace_count):
+                ace = pointer()
+                if not adv.GetAce(acl, index, ctypes.byref(ace)):
+                    return unknown
+                entry = ctypes.cast(ace, ctypes.POINTER(MandatoryAce)).contents
+                if entry.ace_type != 0x11:  # SYSTEM_MANDATORY_LABEL_ACE_TYPE
+                    continue
+                sid = ace.value + MandatoryAce.sid_start.offset
+                if not adv.IsValidSid(sid):
+                    return unknown
+                count = adv.GetSidSubAuthorityCount(sid).contents.value
+                if not count:
+                    return unknown
+                rid = adv.GetSidSubAuthority(sid, count - 1).contents.value
+                return {"known": True, "integrity_rid": rid,
+                        "inherited": bool(entry.flags & 0x10)}
+        return {"known": True, "integrity_rid": None, "inherited": False}
+    finally:
+        if descriptor:
+            kernel.LocalFree(descriptor)
+
+
+def _restart_target_is_low() -> bool:
+    dist = PROJECT_ROOT / "electron" / "node_modules" / "electron" / "dist"
+    # run.bat prefers an existing SphereMotion.exe once the runtime is installed.
+    # When it still needs to create the alias, the destination label is unverified.
+    preferred = dist / "SphereMotion.exe"
+    try:
+        installed = (dist / "electron.exe").is_file() and preferred.is_file()
+    except OSError:
+        return False
+    if not installed:
+        return False
+    image = file_integrity(preferred)
+    rid = image["integrity_rid"]
+    return image["known"] and isinstance(rid, int) and 0 <= rid < RID_MEDIUM
+
+
+def electron_status(pid: int, image_path: Path | None = None) -> dict:
     """Electron 主进程 + 诊断 worker 的权限快照（纯读取，不弹 UAC）。
 
     返回 ``{"ok": True, "main": ..., "worker": ...}``：
@@ -252,6 +341,8 @@ def electron_status(pid: int) -> dict:
         "ok": True,
         "main": current_status(target).to_dict(),
         "worker": current_status().to_dict(),
+        "image": file_integrity(image_path) if image_path is not None else None,
+        "restart_blocked": _restart_target_is_low(),
     }
 
 
@@ -387,6 +478,8 @@ def relaunch_electron(pid: int, *, dry_run: bool = False) -> tuple[bool, str]:
     if not bat.is_file():
         return False, f"找不到启动脚本：{bat}"
     try:
+        if _restart_target_is_low():
+            return False, "Electron 重启目标带有低完整性标签，管理员启动仍会受限。"
         rc, ready = _start_elevated_electron(arg_list)
         if ready:
             return True, "管理员启动器已通过启动前检查"
@@ -417,7 +510,7 @@ def _main(argv: list[str] | None = None) -> int:
     """``python apps/privilege.py`` 的三种查询（都不弹 UAC，除显式重启）。
 
     ``--json`` / 不带参数：当前进程的权限快照（保持旧输出兼容）；
-    ``--electron-status PID``：Electron 主进程 + 本 worker 两份快照；
+    ``--electron-status PID [--image-path PATH]``：进程令牌与程序文件标签；
     ``--restart-electron PID [--dry-run]``：提交管理员重启请求。
     """
     args = sys.argv[1:] if argv is None else argv
@@ -428,7 +521,12 @@ def _main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "error": err},
                              ensure_ascii=False))
             return 2
-        print(json.dumps(electron_status(pid), ensure_ascii=False))
+        image = None
+        if "--image-path" in args:
+            image_index = args.index("--image-path") + 1
+            if image_index < len(args):
+                image = Path(args[image_index])
+        print(json.dumps(electron_status(pid, image), ensure_ascii=False))
         return 0
 
     if "--restart-electron" in args:

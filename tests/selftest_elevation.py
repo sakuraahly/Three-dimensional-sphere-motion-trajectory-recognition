@@ -418,6 +418,7 @@ ck("没有判据直接跑会提权的 run.bat 模式（否则必然弹 UAC）",
 print("\n----- 6. 统一权限模块 apps/privilege.py 与 GUI 接线 -----")
 import json as _json
 import os as _os
+from unittest.mock import patch
 from apps import privilege as _priv
 from apps import _gui_app as _gui_app
 
@@ -497,6 +498,13 @@ for _bad_pid in ("0", "abc", "-1", "4294967296"):
        _rc != 0 and isinstance(_bad, dict) and _bad.get("ok") is False,
        f"rc={_rc} {_bad}")
 
+_rc, _image = _priv_cli("--electron-status", str(_os.getpid()),
+                        "--image-path", str(ROOT / "missing-electron-probe.exe"))
+ck("无法查询程序文件时保留令牌结果，文件标签明确未知",
+   _rc == 0 and _image.get("main", {}).get("known") is True
+   and _image.get("image", {}).get("known") is False
+   and _image.get("image", {}).get("integrity_rid") is None)
+
 print("\n----- 6b. --restart-electron：dry / 模拟 UAC 同意与取消（不弹 UAC）-----")
 _ok, _shown = _priv.relaunch_electron(_os.getpid(), dry_run=True)
 ck("dry_run 用固定 run.bat + canonical 参数，且不弹 UAC",
@@ -529,6 +537,30 @@ try:
        not _ok_wait and "保留" in _msg_wait, _msg_wait)
 finally:
     _priv._start_elevated_electron = _orig_start
+
+with tempfile.TemporaryDirectory() as _runtime_fixture:
+    _base = Path(_runtime_fixture)
+    _dist = _base / "electron" / "node_modules" / "electron" / "dist"
+    _dist.mkdir(parents=True)
+    (_base / "run.bat").touch()
+    (_dist / "electron.exe").touch()
+    with patch.object(_priv, "PROJECT_ROOT", _base), \
+            patch.object(_priv, "file_integrity") as _probe, \
+            patch.object(_priv, "_start_elevated_electron", return_value=(42, True)) as _submit:
+        _low_label = {"known": True, "integrity_rid": _priv.RID_LOW, "inherited": True}
+        _probe.return_value = _low_label
+        ck("别名还未创建时，不能用源文件猜重启目标的标签",
+           not _priv._restart_target_is_low() and not _probe.called)
+        _target = _dist / "SphereMotion.exe"
+        _target.touch()
+        _blocked, _why = _priv.relaunch_electron(4321)
+        ck("已确定的低完整性重启目标在提交 UAC 前被拒绝",
+           not _blocked and "低完整性" in _why and not _submit.called
+           and _probe.call_args.args == (_target,), _why)
+        _probe.return_value = {"known": False, "integrity_rid": None, "inherited": False}
+        ck("标签查询失败仍走原 UAC 流程", _priv.relaunch_electron(4321)[0] and _submit.call_count == 1)
+        _probe.return_value = {"known": True, "integrity_rid": None, "inherited": False}
+        ck("没有文件标签仍走原 UAC 流程", _priv.relaunch_electron(4321)[0] and _submit.call_count == 2)
 
 _rc, _rd = _priv_cli("--restart-electron", "4321", "--dry-run")
 ck("--restart-electron --dry-run 输出 ok=true + canonical 命令（不弹 UAC）",

@@ -150,7 +150,12 @@
               <div><h2 id="readiness-heading" data-i18n="systemHealth">运行条件</h2><p data-i18n="systemHealthSub">权限、相机绑定与标定文件分别检查</p></div>
             </div>
             <div class="readiness-grid" aria-live="polite">
-              <div><span data-i18n="privHost">Electron 主进程</span><strong id="readiness-host">—</strong></div>
+              <div>
+                <span data-i18n="privHost">Electron 主进程</span>
+                <strong id="readiness-host">—</strong>
+                <span id="readiness-image" hidden></span>
+                <span id="readiness-restart" hidden></span>
+              </div>
               <div><span data-i18n="privWorker">Python 诊断进程</span><strong id="readiness-python">—</strong></div>
               <div><span data-i18n="healthCapture">相机绑定</span><strong id="readiness-camera">—</strong></div>
               <div><span data-i18n="readinessCalib">双目标定文件</span><strong id="readiness-calib">—</strong></div>

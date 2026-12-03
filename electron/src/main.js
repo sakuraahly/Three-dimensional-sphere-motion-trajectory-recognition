@@ -726,14 +726,14 @@ ipcMain.handle('dialog:openFile', async (_event, rawOpts) => {
   }
 });
 
-function callPrivilegeTool(flag, timeout) {
+function callPrivilegeTool(flag, timeout, extraArgs = []) {
   const exe = registeredPython();
   if (!exe) {
     return Promise.resolve({ ok: false, error: 'Python not registered (config/python_env.txt)' });
   }
   const script = path.join(ROOT, 'apps', 'privilege.py');
   return new Promise((resolve) => {
-    execFile(exe, ['-B', script, flag, String(process.pid)], {
+    execFile(exe, ['-B', script, flag, String(process.pid), ...extraArgs], {
       cwd: ROOT,
       windowsHide: true,
       encoding: 'utf8',
@@ -760,7 +760,8 @@ function callPrivilegeTool(flag, timeout) {
   });
 }
 
-ipcMain.handle('shell:getPrivilegeInfo', () => callPrivilegeTool('--electron-status', 5000));
+ipcMain.handle('shell:getPrivilegeInfo', () =>
+  callPrivilegeTool('--electron-status', 5000, ['--image-path', process.execPath]));
 
 let restartPending = false;
 ipcMain.handle('shell:relaunchAsAdmin', async (event) => {

@@ -30,6 +30,11 @@ const DICT = {
     privUnknown: '权限未知', privAdmin: '管理员', privStandard: '普通权限', privLow: '低完整性',
     privRestart: '管理员重启', privRequesting: '等待 Windows 确认',
     privRestartFailed: '管理员重启失败',
+    privImageLow: '当前程序文件带有低完整性标签。',
+    privImageLowInherited: '当前程序文件继承了低完整性标签。',
+    privImageUnknown: '无法读取当前程序文件的完整性标签。',
+    privRestartLimited: '重启受限',
+    privRestartImageLow: '重启目标带有低完整性标签，管理员启动仍会受限。',
     readinessCalib: '双目标定文件',
     readinessHint: '相机权限和出帧需要在相机页验证。绑定与标定文件状态只反映已读取的配置。',
     healthCapture: '相机绑定', healthStereo: '双目标定',
@@ -175,6 +180,11 @@ const DICT = {
     privUnknown: 'Permissions unknown', privAdmin: 'Administrator', privStandard: 'Standard access', privLow: 'Low integrity',
     privRestart: 'Restart as admin', privRequesting: 'Waiting for Windows',
     privRestartFailed: 'Administrator restart failed',
+    privImageLow: 'This executable has a low integrity label.',
+    privImageLowInherited: 'This executable inherited a low integrity label.',
+    privImageUnknown: 'The executable integrity label could not be read.',
+    privRestartLimited: 'Restart limited',
+    privRestartImageLow: 'The restart target has a low integrity label, which would still apply after elevation.',
     readinessCalib: 'Stereo calibration file',
     readinessHint: 'Test frame access on the Cameras page. The binding and calibration rows show the configuration read from disk.',
     healthCapture: 'Camera binding', healthStereo: 'Stereo calibration',
@@ -1632,25 +1642,41 @@ async function refreshPrivilege() {
 function renderPrivilege() {
   const main = privilegeEvidence?.main;
   const worker = privilegeEvidence?.worker;
+  const image = privilegeEvidence?.image;
+  const restartBlocked = !main?.is_admin && privilegeEvidence?.restart_blocked === true;
+  const imageLow = image?.known && Number.isInteger(image.integrity_rid) &&
+    image.integrity_rid >= 0 && image.integrity_rid < 0x2000;
   const mainLabel = privilegeLabel(main);
   const workerLabel = privilegeLabel(worker);
   const mainCell = $('#readiness-host');
   const workerCell = $('#readiness-python');
+  const imageCell = $('#readiness-image');
+  const restartCell = $('#readiness-restart');
   const center = $('#status-center');
   if (mainCell) mainCell.textContent = mainLabel;
   if (workerCell) workerCell.textContent = workerLabel;
+  if (imageCell) {
+    imageCell.textContent = imageLow ? t(image.inherited ? 'privImageLowInherited' : 'privImageLow')
+      : image && !image.known ? t('privImageUnknown') : '';
+    imageCell.hidden = !imageCell.textContent;
+  }
+  if (restartCell) {
+    restartCell.textContent = restartBlocked ? t('privRestartImageLow') : '';
+    restartCell.hidden = !restartBlocked;
+  }
   if (center) center.textContent = `${t('privHost')} ${mainLabel} / ${t('privWorker')} ${workerLabel}`;
 
   const chip = $('#priv-chip');
   const label = $('#priv-label');
   if (!chip || !label) return;
-  const canRestart = main?.integrity_rid >= 0 && !main.is_admin && main.can_elevate;
+  const canRestart = !restartBlocked && main?.integrity_rid >= 0 && !main.is_admin && main.can_elevate;
   chip.hidden = false;
   chip.disabled = !canRestart || privilegeRestartPending;
   label.textContent = privilegeRestartPending ? t('privRequesting')
-    : canRestart ? t('privRestart') : main?.is_admin ? t('privAdmin') : mainLabel;
-  chip.title = mainLabel;
-  chip.classList.toggle('unknown', !(main?.integrity_rid >= 0));
+    : restartBlocked ? t('privRestartLimited')
+      : canRestart ? t('privRestart') : main?.is_admin ? t('privAdmin') : mainLabel;
+  chip.title = restartBlocked ? t('privRestartImageLow') : mainLabel;
+  chip.classList.toggle('unknown', restartBlocked || !(main?.integrity_rid >= 0));
 }
 
 function renderAll() {
