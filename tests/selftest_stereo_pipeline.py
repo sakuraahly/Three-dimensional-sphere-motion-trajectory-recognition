@@ -540,6 +540,71 @@ def test_visualization() -> bool:
     return ok
 
 
+def test_guardrails() -> bool:
+    """P1 护栏：--max-epipolar 非法值（B-142）+ --out 非破坏导出（B-161/172）。"""
+    print("----- P1 护栏：门限参数 / 非破坏导出 -----")
+    checks = []
+
+    # ---- B-142：<=0 / 非有限值的 --max-epipolar 必须回退默认值并警告 ----
+    # 门限的语义是"|dv| ≤ 门限"，非正值等于把**所有**候选都拒掉：整段录像
+    # 0 配对、CSV 只剩表头，却不会报错 —— 静默空结果是最糟的失效形态。
+    from apps.run_stereo_video import _resolve_max_epipolar
+    default_parallel = 2.5      # parallel 模式默认（见 _resolve_max_epipolar）
+    bad_inputs = (0, -3, "0", "-1.5", "nan", "inf")
+    for bad in bad_inputs:
+        val, msg = _resolve_max_epipolar(bad, None, "parallel")
+        checks.append((f"--max-epipolar {bad!r} -> 回退 {default_parallel:g}px 且带 [警告]",
+                       val == default_parallel and "[警告]" in msg))
+    val_ok, msg_ok = _resolve_max_epipolar("4.2", None, "parallel")
+    checks.append(("--max-epipolar '4.2' -> 原样 4.2、无警告（正常值不被拦）",
+                   val_ok == 4.2 and msg_ok == ""))
+    val_ang, msg_ang = _resolve_max_epipolar("-2", None, "angled")
+    checks.append(("angled 下非法值回退 8px（回退的是本模式默认值）",
+                   val_ang == 8.0 and "[警告]" in msg_ang))
+
+    # ---- B-161/172：out_dir 导出不许碰会话 derived 里的既有文件 ----
+    # 旧实现"先写 session_dir/derived，再复制+unlink"，等于每次带 --out 重跑
+    # 都删一次会话里的同名 JSON。这里预置两个哨兵文件，导出后必须逐字还在。
+    with tempfile.TemporaryDirectory(prefix="dsh_out_guard_") as tmp:
+        root = Path(tmp)
+        sess = root / "session"
+        (sess / "derived").mkdir(parents=True)
+        (sess / "session.json").write_text(json.dumps({
+            "schema": "sphere-stereo-session", "version": 1, "id": "guard",
+            "left": {"width": 1920, "height": 1080},
+            "sync": {"method": "flash", "offset": 0, "confidence": 0.9},
+            "stereo_mode": "angled",
+        }), encoding="utf-8")
+        (sess / "derived" / "traj3d.csv").write_text(
+            "frame,t,matched,X,Y,Z,u_left,v_left,u_right,v_right,epipolar_px,residual_px,confident,method_left,method_right\n"
+            "0,0.0,1,0.1,0.05,0.3,100,200,90,200,1.0,0.5,1,track,track\n",
+            encoding="utf-8")
+        sentinels = {
+            "traj3d.json": '{"sentinel": "do-not-touch-trajectory"}',
+            "visualization.json": '{"sentinel": "do-not-touch-visualization"}',
+        }
+        for name, text in sentinels.items():
+            (sess / "derived" / name).write_text(text, encoding="utf-8")
+        custom = root / "custom_out"
+        paths = export_session_visualization(sess, out_dir=custom)
+        fresh = json.loads((custom / "traj3d.json").read_text(encoding="utf-8"))
+        checks.append(("out_dir 导出：自定义目录真的拿到两个 JSON",
+                       paths["trajectory"] == custom / "traj3d.json"
+                       and paths["visualization"] == custom / "visualization.json"
+                       and fresh["schema"] == "sphere-stereo-trajectory"
+                       and (custom / "visualization.json").is_file()))
+        untouched = all((sess / "derived" / name).read_text(encoding="utf-8") == text
+                        for name, text in sentinels.items())
+        checks.append(("out_dir 导出不删除/不改动会话 derived 的既有文件（非破坏）",
+                       untouched))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
 def _fov_texture(seed: int = 42):
     """合成随机纹理：低频色块 + 几何/文字标记，保证 SIFT 有足够稳定特征。"""
     rng = np.random.default_rng(seed)
@@ -1158,6 +1223,8 @@ def main() -> int:
     print()
     d = test_visualization()
     print()
+    dg = test_guardrails()
+    print()
     e = test_angled()
     print()
     f = test_fov_alignment()
@@ -1172,7 +1239,7 @@ def main() -> int:
     print()
     j = test_joint_refine()
     print()
-    results = [a, b, c, d, e, f, p3, g, h, w, j]
+    results = [a, b, c, d, dg, e, f, p3, g, h, w, j]
     allok = all(results)
     print(f"合计 {len(results)} 项：通过 {sum(1 for r in results if r)}，"
           f"不达标 {sum(1 for r in results if not r)}")

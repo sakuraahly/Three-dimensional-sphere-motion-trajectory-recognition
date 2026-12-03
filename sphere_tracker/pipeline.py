@@ -223,7 +223,24 @@ class SpherePipeline:
         if detect_scale < 1.0 and detections:
             detections = [d.scaled(1.0 / detect_scale) for d in detections]
 
+        # ---- 跟踪（**先于** best 选择）--------------------------------
+        # 多候选裁决要用到"本帧跟踪器真正关联了哪一个检测"，所以跟踪必须先跑。
+        track = self.tracker.update(detections, t)
+        state = track.state() if track is not None else None
+
         best = detections[0] if detections else None
+        # B-184：检测器在"同色近圆多候选"时会如实返回全部候选并标
+        # `geometry_ambiguous`，但 `detections[0]` 只是分数最高的那个 ——
+        # 分数高 ≠ 就是那颗球（干扰物常常更"标准"）。这时用跟踪器本帧真正
+        # 关联上的检测替换 best：纯几何不可区分，能裁决的只有时序连续性。
+        # 新建轨迹的 `last_detection` 是 None（构造函数不调 update），所以
+        # 首帧没有可用时序证据时仍取 detections[0]。
+        if len(detections) > 1 and track is not None and not track.coasting:
+            matched = getattr(track, "last_detection", None)
+            if matched is not None and any(d is matched for d in detections):
+                best = matched
+                if (best.extra or {}).get("geometry_ambiguous"):
+                    best.extra["geometry_disambiguated"] = "temporal"
         # 0 检出 + 检测器给了原因 → 说一次。以前的静默失败（预设不匹配、同色背景）
         # 只能靠人从"一条空 CSV"倒推，这里把原因带到调用方面前。
         #
@@ -264,8 +281,18 @@ class SpherePipeline:
         if warning and wkey not in self._warnings_seen and len(self._warnings_seen) < 5:
             self._warnings_seen.add(wkey)
             print(f"[检测器][注意] {warning}")
-        track = self.tracker.update(detections, t)
-        state = track.state() if track is not None else None
+        # 多候选且这一帧**没有**被时序裁决（首帧 / 跟踪器没关联上）：把检测器
+        # 写的判据带到终端一次，别让"取第一个"变成静默行为。与上面的注意
+        # 提示共用去重集合（数字替换成 #、最多 5 条）。
+        if (best is not None
+                and (best.extra or {}).get("geometry_ambiguous")
+                and not (best.extra or {}).get("geometry_disambiguated")):
+            geo_note = str((best.extra or {}).get("geometry_note")
+                           or "画面里存在多个几何不可区分的近圆候选")
+            gkey = re.sub(r"\d+", "#", geo_note)[:40]
+            if gkey not in self._warnings_seen and len(self._warnings_seen) < 5:
+                self._warnings_seen.add(gkey)
+                print(f"[检测器][多候选] {geo_note}")
 
         result = FrameResult(
             t=t, frame_index=self._frame_index, detection=best, track=state,

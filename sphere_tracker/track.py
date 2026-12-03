@@ -202,6 +202,13 @@ class Track:
         self.maneuvers = 0
         self.last_maneuver_t: float | None = None
         self.trail: deque[TrailPoint] = deque(maxlen=cfg.trail_length)
+        # 本帧**真正关联到这条轨迹**的那一个检测对象（B-184）。
+        # `pipeline` 据此在多候选（`geometry_ambiguous`）时把 `best` 从
+        # "分数最高的候选"换成"跟踪器时序上认定了的那个"——同色近圆在纯
+        # 几何下不可区分，只有跨帧连续性还能裁决。新建轨迹这里是 None：
+        # 构造函数只做滤波器初始化，`BallTracker.update` 不会对新建轨迹再调
+        # `update()`。
+        self.last_detection: Detection | None = None
         self._init_points: list[tuple[float, float, float]] = [(t, det.x, det.y)]
         self._last_obs: tuple[float, float, float] | None = None
         self.trail.append(
@@ -249,6 +256,7 @@ class Track:
 
         d2 = self.kf.update(z)
         self.kf.adapt_noise(d2, self.cfg.gate_chi2)
+        self.last_detection = det
         self._last_obs = (t, float(det.x), float(det.y))
         if len(self._init_points) < 8:
             self._init_points.append((t, det.x, det.y))

@@ -282,7 +282,8 @@ def _resolve_max_epipolar(text, rig, mode: str) -> tuple[float, str]:
       epipolar_gate_px` 会回退 2.5 —— 这里把"到底是算出来的还是回退的"讲清楚，
       否则用户以为门限随标定走了，实际是常量。
     - 数字或数字字符串：原样用（显式值必须被尊重）；读不懂就回退默认值并警告，
-      **不抛** —— 一个笔误不该让整段录像跑不起来。
+      **不抛** —— 一个笔误不该让整段录像跑不起来。``<=0`` / 非有限值同样回退
+      并警告（B-142：那等于"所有候选都会被拒"，静默出空结果最糟）。
     """
     default = 8.0 if mode == "angled" else 2.5
     if text is None:
@@ -301,9 +302,16 @@ def _resolve_max_epipolar(text, rig, mode: str) -> tuple[float, str]:
             src = "标定没给出可用的 epipolar_rms → 回退 2.5px"
         return gate, f"[门限] --max-epipolar auto → {gate:g}px（{src}）"
     try:
-        return float(text), ""
+        val = float(text)
     except (TypeError, ValueError):
         return default, f"[警告] --max-epipolar 读不懂：{text!r} → 用默认 {default:g}px"
+    # B-142：非正数/非有限值会让**所有**候选都过不了门（门限是"像素差 ≤ 门限"），
+    # 整段录像 0 配对、结果只剩表头，却不报错 —— 必须换回默认值并说明。
+    if not math.isfinite(val) or val <= 0:
+        return default, (
+            f"[警告] --max-epipolar 必须 > 0（收到 {text!r}，否则所有候选都会被拒）"
+            f" → 用默认 {default:g}px")
+    return val, ""
 
 
 def _radius_anchor_from_session(args, seeds_path, rig):
@@ -1791,24 +1799,24 @@ def main() -> int:
         vis_world_path = (world_path if world is not None
                           else world_path.with_name(world_path.name + ".disabled"))
         try:
-            # B-161/172：export 内部硬编码读写 `<第一参数>/derived`，为了让它与
-            # 其它产物落在**同一个 out_dir**：csv_name 传绝对路径（pathlib 的 `/`
-            # 遇绝对路径会覆盖前缀 → export 读到 out_dir 的新 csv，不会误读会话
-            # 里残留的旧 csv）；再把 export 写的两个 JSON 搬到 out_dir，会话目录
-            # 保持干净。不给 --out 时 out_dir == session_dir/derived，paths 已
-            # 指向 out_dir，下面整段等价于原地不动（向后兼容）。
+            # B-161/172：export 现在**直接**把两个 JSON 写进 out_dir（`out_dir=`
+            # 参数），不再"先写 session_dir/derived 再复制+删除"—— 旧写法会把
+            # 会话 derived 里**本来就有**的同名文件删掉，等于重跑一次毁一次用户
+            # 数据。csv_name 仍传绝对路径：export 内部按它读本次新算的 CSV，
+            # 不会误读会话里残留的旧 csv。
             paths = export_session_visualization(
                 session_dir, csv_name=str(csv_path.resolve()), stereo_mode=mode,
-                world_frame_path=vis_world_path)
+                world_frame_path=vis_world_path, out_dir=out_dir)
             traj_path = out_dir / "traj3d.json"
             vis_json_path = out_dir / "visualization.json"
-            if paths["trajectory"] != traj_path:
-                traj_path.write_text(paths["trajectory"].read_text(encoding="utf-8"),
+            # 真实 export_session_visualization 已直写 out_dir（paths == traj_path），
+            # 不会触碰 session_dir/derived/；这里仅兜底被桩函数替换且忽略 out_dir 的情况，
+            # 只复制、绝不 unlink 原路径，避免误删原会话 derived 里的既有文件。
+            if Path(paths["trajectory"]).resolve() != traj_path.resolve():
+                traj_path.write_text(Path(paths["trajectory"]).read_text(encoding="utf-8"),
                                      encoding="utf-8")
-                vis_json_path.write_text(paths["visualization"].read_text(encoding="utf-8"),
+                vis_json_path.write_text(Path(paths["visualization"]).read_text(encoding="utf-8"),
                                          encoding="utf-8")
-                paths["trajectory"].unlink(missing_ok=True)
-                paths["visualization"].unlink(missing_ok=True)
             print(f"[输出] 标准轨迹 JSON：{traj_path}")
             print(f"[输出] 可视化 JSON：{vis_json_path}")
             # 坐标系与预测块写进 traj3d.json：export 刚重建过它，必须在之后补

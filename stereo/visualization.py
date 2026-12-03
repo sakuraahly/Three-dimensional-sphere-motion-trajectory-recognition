@@ -493,8 +493,15 @@ def export_session_visualization(
     csv_name: str = "traj3d.csv",
     stereo_mode: str | None = None,
     world_frame_path: str | Path | None = None,
+    out_dir: str | Path | None = None,
 ) -> dict[str, Path]:
     """写 `traj3d.json` + `visualization.json`，返回路径。
+
+    ``out_dir`` 给定时两个 JSON 直接写进该目录（**不碰**会话里的
+    `derived/`）；缺省（``None``）沿用旧行为写 `session_dir / "derived"`。
+    加这个参数的起因是 B-161/172：调用方为了把产物放进 `--out`，以前只能
+    先让本函数写 `derived/`、再复制+删除 —— 那会把会话里**本来就有**的同名
+    文件删掉（升级/重跑一次就毁一次用户数据）。
 
     ⚠️ 这里是**重建**：`quality` / `predictions` / `smoothing` / `world_frame`
     重建不出来。只要这次导出没有重算轨迹，调用方就该接着调
@@ -504,10 +511,10 @@ def export_session_visualization(
     trajectory = build_trajectory_payload(
         session_dir, csv_name=csv_name, stereo_mode=stereo_mode)
     vis = build_visualization_payload(trajectory, world_frame_path=world_frame_path)
-    derived = session_dir / "derived"
-    derived.mkdir(parents=True, exist_ok=True)
-    traj_path = derived / "traj3d.json"
-    vis_path = derived / "visualization.json"
+    target = Path(out_dir) if out_dir is not None else session_dir / "derived"
+    target.mkdir(parents=True, exist_ok=True)
+    traj_path = target / "traj3d.json"
+    vis_path = target / "visualization.json"
     traj_path.write_text(json.dumps(trajectory, ensure_ascii=False, indent=2), encoding="utf-8")
     vis_path.write_text(json.dumps(vis, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"trajectory": traj_path, "visualization": vis_path}

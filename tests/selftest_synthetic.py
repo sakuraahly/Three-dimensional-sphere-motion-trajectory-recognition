@@ -24,6 +24,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import math
 import sys
 import time
@@ -43,6 +45,7 @@ from sphere_tracker.config import AppConfig, ColorConfig
 from sphere_tracker.geometry import CameraModel
 from sphere_tracker.pipeline import SpherePipeline
 from sphere_tracker.plugins import names as method_names  # 预测器清单的唯一来源（R7）
+from sphere_tracker.types import Detection
 from stereo.motion import kinematics, smooth_positions, split_segments
 
 GRAVITY = 9.80665
@@ -961,6 +964,106 @@ def run_fruit_checks() -> bool:
                 and reset_ok and note_ok)
 
 
+class _MultiCandidateStub:
+    """按帧返回固定候选的假检测器（B-184 用；不开相机、不跑推理）。
+
+    每次 `detect()` 都**新建** `Detection`：`extra` 是可变 dict，复用同一批
+    对象会让上一帧写进去的 `geometry_disambiguated` 污染下一帧的判据。
+    """
+
+    def __init__(self, frames: list[list[tuple[float, float, float, float]]]) -> None:
+        self._frames = frames
+        self._i = -1
+        self.last_error = ""
+        self.last_warning = ""
+
+    def reset(self) -> None:
+        self._i = -1
+
+    def detect(self, frame, ctx=None) -> list[Detection]:
+        self._i = min(self._i + 1, len(self._frames) - 1)
+        specs = self._frames[self._i]
+        # 与 generic 检测器同口径：**只有多候选**才标 geometry_ambiguous
+        # （单候选时纯几何可判定，标了反而会让"首帧警告"判据失去区分度）。
+        extra = {}
+        if len(specs) > 1:
+            extra = {
+                "geometry_ambiguous": True,
+                "geometry_n_candidates": len(specs),
+                "geometry_note": "同色近圆多目标：圆度/径向一致性/梯度符号一致性均合格，"
+                                 "纯几何不可区分；需下游按半径带或时序连续性裁决",
+            }
+        return [Detection(
+            x=x, y=y, radius=r, score=score, method="stub",
+            extra=dict(extra),
+        ) for x, y, r, score in specs]
+
+
+def run_b184_checks() -> bool:
+    """B-184：多候选（`geometry_ambiguous`）必须由**时序连续性**裁决。
+
+    检测器在同色近圆场景下会如实返回多个候选，且分数最高的常常是干扰物。
+    旧 pipeline 盲取 `detections[0]`：第 0 帧定错目标，之后一路错下去，而
+    检测器已经把"纯几何不可区分"写在 extra 里 —— 消费端却没读。
+    """
+    print("===== B-184：多候选时序裁决（geometry_ambiguous 消费）=====")
+    frame = np.full((240, 480, 3), 32, np.uint8)
+    # 干扰物分数更高（0.96 > 0.95）且**排在第 0 位** —— 盲取 detections[0] 必错
+    distractor = (100.0, 100.0, 20.0, 0.96)
+    ball_f0 = (300.0, 300.0, 20.0, 0.95)
+    ball_f1 = (305.0, 300.0, 20.0, 0.95)
+    ball_f2 = (310.0, 300.0, 20.0, 0.95)
+
+    # ---- ① 第 0 帧只有球（种下轨迹）-> 第 1/2 帧跟踪器认球、标注时序裁决 ----
+    stub = _MultiCandidateStub([[ball_f0],
+                               [distractor, ball_f1],
+                               [distractor, ball_f2]])
+    pipe = SpherePipeline(AppConfig(), detector=stub)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        pipe.process(frame, 0.0)
+        r1 = pipe.process(frame, 1.0 / 60.0)
+        r2 = pipe.process(frame, 2.0 / 60.0)
+    resolved_out = buf.getvalue()
+
+    def _center(res) -> tuple[float, float] | None:
+        d = res.detection
+        return None if d is None else (round(d.x, 3), round(d.y, 3))
+
+    def _disambiguated(res) -> bool:
+        d = res.detection
+        return bool(d is not None
+                    and (d.extra or {}).get("geometry_disambiguated") == "temporal")
+
+    checks = [
+        ("帧 1：best 是跟踪器认的球 (305,300)，不是分数更高的干扰物 (100,100)",
+         _center(r1) == (305.0, 300.0) and _disambiguated(r1)),
+        ("帧 2：best 继续跟球 (310,300) 并标 geometry_disambiguated=temporal",
+         _center(r2) == (310.0, 300.0) and _disambiguated(r2)),
+        ("已裁决的帧不再打 [检测器][多候选]（判据已消费，不刷屏）",
+         "[检测器][多候选]" not in resolved_out),
+    ]
+
+    # ---- ② 首帧两个候选、没有时序证据 -> 必须把判据打到终端一次 ----
+    stub0 = _MultiCandidateStub([[distractor, ball_f1]])
+    pipe0 = SpherePipeline(AppConfig(), detector=stub0)
+    buf0 = io.StringIO()
+    with contextlib.redirect_stdout(buf0):
+        r_first = pipe0.process(frame, 0.0)
+    first_out = buf0.getvalue()
+    checks.append(("[检测器][多候选] 在无时序证据的首帧打印一次",
+                   "[检测器][多候选]" in first_out
+                   and r_first.detection is not None
+                   and not (r_first.detection.extra or {}).get("geometry_disambiguated")))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    print(f"  首帧终端输出：{first_out.strip()[:96]}…")
+    return ok
+
+
 def check_ai() -> None:
     print("\n=== AI 依赖检查 ===")
     for mod in ("torch", "ultralytics", "onnxruntime"):
@@ -1001,9 +1104,11 @@ def main() -> int:
         return 0
 
     motion_ok = run_motion_checks()
+    b184_ok = run_b184_checks()
     if args.motion:
-        print("判定结果：" + ("全部通过" if motion_ok else "有不达标项"))
-        return 0 if motion_ok else 1
+        ok = motion_ok and b184_ok
+        print("判定结果：" + ("全部通过" if ok else "有不达标项"))
+        return 0 if ok else 1
 
     scenarios = (["clean", "realistic", "panning", "fruit"]
                  if args.scenario == "all" else [args.scenario])
@@ -1047,7 +1152,7 @@ def main() -> int:
         "pred_0.1s_px": "稳定段0.1s", "pred_0.2s_px": "稳定段0.2s", "pred_0.3s_px": "稳定段0.3s",
     }
 
-    ok = motion_ok
+    ok = motion_ok and b184_ok
     for scenario in scenarios:
         if scenario == "fruit":
             ok = bool(ok and run_fruit_checks())
