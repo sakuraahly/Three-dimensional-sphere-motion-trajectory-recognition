@@ -618,6 +618,7 @@ def _code_architecture_checks() -> list[tuple[str, bool]]:
     checks: list[tuple[str, bool]] = []
     inline_self_tests: list[str] = []
     core_imports_tests: list[str] = []
+    core_imports_apps_or_tk: list[str] = []
 
     for pkg in ("sphere_tracker", "calib", "stereo", "apps"):
         for pyf in sorted((ROOT / pkg).rglob("*.py")):
@@ -634,15 +635,21 @@ def _code_architecture_checks() -> list[tuple[str, bool]]:
                         for alias in node.names:
                             if alias.name == "tests" or alias.name.startswith("tests."):
                                 core_imports_tests.append(f"{rel}:{node.lineno}")
+                            if alias.name in ("apps", "scripts", "tkinter") or alias.name.startswith(("apps.", "scripts.", "tkinter.")):
+                                core_imports_apps_or_tk.append(f"{rel}:{node.lineno}:{alias.name}")
                     elif isinstance(node, _ast.ImportFrom):
                         mod = node.module or ""
                         if mod == "tests" or mod.startswith("tests."):
                             core_imports_tests.append(f"{rel}:{node.lineno}")
+                        if mod in ("apps", "scripts", "tkinter") or mod.startswith(("apps.", "scripts.", "tkinter.")):
+                            core_imports_apps_or_tk.append(f"{rel}:{node.lineno}:{mod}")
 
     checks.append((f"业务目录无内联 _self_test/self_test（违例 {inline_self_tests[:3]}）",
                    not inline_self_tests))
     checks.append((f"核心业务库（sphere_tracker/calib/stereo）零反向 import tests（违例 {core_imports_tests[:3]}）",
                    not core_imports_tests))
+    checks.append((f"核心业务库零反向 import apps/scripts/tkinter（违例 {core_imports_apps_or_tk[:3]}）",
+                   not core_imports_apps_or_tk))
     checks.append(("大角度几何单测已独立存放于 tests/_angled_unit.py",
                    (ROOT / "tests" / "_angled_unit.py").is_file()))
     runner_src = (ROOT / "apps" / "run_tests.py").read_text(encoding="utf-8")
@@ -657,6 +664,12 @@ def _code_architecture_checks() -> list[tuple[str, bool]]:
     invalid_tiers = sorted(k for k, v in _tr.TEST_TIERS.items() if v not in _tr.TIER_NAMES)
     checks.append((f"全部 {len(disk_tests)} 个测试均归入四层架构 TEST_TIERS（未归类 {missing_tiers[:3]}）",
                    not missing_tiers and not invalid_tiers))
+    from apps import cli as _cli_pkg
+    missing_cli = [k for k in _cli_pkg.CLI_ENTRYPOINTS if not _cli_pkg.resolve_entrypoint(k).is_file()]
+    checks.append((f"apps/gui 与 apps/cli 分层包完整且全部 {len(_cli_pkg.CLI_ENTRYPOINTS)} 个 CLI 入口存在（缺失 {missing_cli[:3]}）",
+                   (ROOT / "apps" / "gui" / "__init__.py").is_file()
+                   and (ROOT / "scripts" / "dev" / "gate.py").is_file()
+                   and not missing_cli))
     return checks
 
 
