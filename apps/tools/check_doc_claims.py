@@ -35,7 +35,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "sphere_tracker").is_dir())
 
 # 本脚本在 `apps/tools/` 下，而 `sphere_tracker/` 在仓库根 —— 不加这条
 # `import sphere_tracker` 会 ModuleNotFoundError（第一版就是这样）。

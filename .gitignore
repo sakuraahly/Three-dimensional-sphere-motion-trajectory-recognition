@@ -53,6 +53,13 @@
 !/sphere_tracker/**/
 !/sphere_tracker/**/*.py
 
+# 研发门禁与发布工程脚本（不随用户安装包分发，见 scripts/README.md）
+!/scripts/
+/scripts/**
+!/scripts/**/
+!/scripts/**/*.py
+!/scripts/**/*.md
+
 # Electron 实验界面原型：只收源码与锁文件；node_modules / dist 不入库。
 !/electron/
 /electron/**
