@@ -420,6 +420,38 @@ ck("App 与 HubWindow 均提供 restart_as_admin 入口",
    callable(getattr(_gui_app.App, "restart_as_admin", None))
    and callable(getattr(_gui_app.HubWindow, "restart_as_admin", None)))
 
+# ----------------------------------------------------------------------
+print("\n----- 7. 全链路权限状态（query_app_state / doctor / Electron 桥）-----")
+_q = _sp.run([sys.executable, "-B", str(ROOT / "apps" / "tools" / "query_app_state.py"), "status"],
+             cwd=str(ROOT), capture_output=True, text=True,
+             encoding="utf-8", errors="replace", timeout=30)
+_q_doc = _json.loads(_q.stdout) if _q.returncode == 0 and _q.stdout.strip() else {}
+_q_data = _q_doc.get("data") if isinstance(_q_doc, dict) else {}
+ck("query_app_state status 返回 ok=true 且含与 apps/privilege.py 一致的 privilege 快照",
+   _q.returncode == 0 and _q_doc.get("ok") is True
+   and isinstance(_q_data, dict) and _q_data.get("privilege") == _st.to_dict(),
+   f"rc={_q.returncode} priv={_q_data.get('privilege') if isinstance(_q_data, dict) else None}")
+ck("query_app_state status 含 profile_mode 与 calibration.stereo.intrinsics_only",
+   isinstance(_q_data, dict) and "profile_mode" in _q_data
+   and isinstance(_q_data.get("calibration", {}).get("stereo", {}).get("intrinsics_only"), bool))
+
+_cam_src = (ROOT / "apps" / "tools" / "cameras.py").read_text(encoding="utf-8", errors="replace")
+_doc_pos = _cam_src.find("def cmd_doctor(")
+_doc_body = _cam_src[_doc_pos:_doc_pos + 3500] if _doc_pos >= 0 else ""
+ck("cameras.py cmd_doctor() 接入 privilege.current_status() 报告权限状态",
+   "privilege" in _doc_body and "current_status()" in _doc_body)
+
+_e_main = (ROOT / "electron" / "src" / "main.js").read_text(encoding="utf-8", errors="replace")
+_e_pre = (ROOT / "electron" / "src" / "preload.js").read_text(encoding="utf-8", errors="replace")
+_e_html = (ROOT / "electron" / "src" / "index.html").read_text(encoding="utf-8", errors="replace")
+_e_app = (ROOT / "electron" / "src" / "app.js").read_text(encoding="utf-8", errors="replace")
+ck("Electron 主进程 / preload / 顶栏均已接好 relaunchAsAdmin 与 priv-chip",
+   "shell:relaunchAsAdmin" in _e_main
+   and "relaunchAsAdmin" in _e_pre
+   and 'id="priv-chip"' in _e_html
+   and "renderPrivilege" in _e_app
+   and "relaunchAsAdmin" in _e_app)
+
 print(f"\n共 {len(checks)} 项，不达标 {len(checks) - sum(1 for _, o in checks if o)} 项")
 print(f"判定结果：{'全部通过' if ok_all else '有不达标项'}")
 raise SystemExit(0 if ok_all else 1)

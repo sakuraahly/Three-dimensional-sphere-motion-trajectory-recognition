@@ -1458,7 +1458,39 @@ function renderSettings() {
     </div>`;
 }
 
+function renderPrivilege() {
+  const chip = $('#priv-chip');
+  const label = $('#priv-label');
+  if (!chip || !label) return;
+  const priv = (state.status && state.status.privilege) || null;
+  if (!priv) {
+    chip.hidden = true;
+    return;
+  }
+  const zh = state.lang === 'zh-CN';
+  if (priv.is_admin) {
+    chip.hidden = false;
+    label.textContent = 'ADMIN';
+    chip.disabled = true;
+    chip.classList.remove('developer');
+    chip.title = zh
+      ? `当前已是管理员权限（${priv.integrity_label || 'High'}）`
+      : `Running with administrator privileges (${priv.integrity_label || 'High'})`;
+  } else if (priv.can_elevate) {
+    chip.hidden = false;
+    label.textContent = zh ? '管理员重启' : 'Admin Restart';
+    chip.disabled = false;
+    chip.classList.add('developer');
+    chip.title = zh
+      ? '当前为普通权限，点击以管理员身份重新启动工作台'
+      : 'Standard privileges — click to restart as administrator';
+  } else {
+    chip.hidden = true;
+  }
+}
+
 function renderAll() {
+  renderPrivilege();
   renderOverview();
   renderStages();
 }
@@ -1786,6 +1818,17 @@ function bind() {
   $('#mode-chip').addEventListener('click', () => {
     setMode(state.mode === 'developer' ? 'user' : 'developer');
   });
+  const privChip = $('#priv-chip');
+  if (privChip) {
+    privChip.addEventListener('click', async () => {
+      if (privChip.disabled || !window.shell || !window.shell.relaunchAsAdmin) return;
+      const res = await window.shell.relaunchAsAdmin();
+      if (!res || !res.ok) {
+        const zh = state.lang === 'zh-CN';
+        toast((zh ? '管理员重启失败：' : 'Admin restart failed: ') + (res?.error || 'unknown'));
+      }
+    });
+  }
   ['#top-theme', '#rail-theme'].forEach((selector) => {
     $(selector).addEventListener('click', () => {
       setTheme($('#app').dataset.theme === 'dark' ? 'light' : 'dark');

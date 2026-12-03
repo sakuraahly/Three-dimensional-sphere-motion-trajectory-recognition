@@ -124,6 +124,46 @@ def _status() -> dict:
         return {"present": p.is_file(),
                 "mtime": int(p.stat().st_mtime) if p.is_file() else 0}
 
+    # 装置档案 / 当前标定的元数据（2026-12-03）。三段各自 try：配置损坏只让
+    # 对应字段留空，不许把整个 status 查询打成 ok=false —— Electron 首屏
+    # 全靠它，一份坏 JSON 就白屏。
+    profile_name = ""
+    profile_mode = ""
+    stereo_mode = ""
+    intrinsics_only = False
+    try:
+        from stereo.profiles import get_active  # noqa: PLC0415
+
+        active = get_active()
+        if active is not None:
+            profile_name = str(active.name or "")
+            profile_mode = str(active.stereo_mode or "")
+    except Exception:                                   # noqa: BLE001
+        pass
+    try:
+        from apps._common import current_calibration  # noqa: PLC0415
+
+        base = Path(current_calibration(need_existing=False)[0])
+    except Exception:                                   # noqa: BLE001
+        base = config / "stereo_calibration"
+    try:
+        meta_path = base.with_suffix(".json")
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                intrinsics_only = bool(meta.get("intrinsics_only", False))
+                nested = meta.get("meta")
+                stereo_mode = str(
+                    meta.get("stereo_mode")
+                    or (nested.get("stereo_mode") if isinstance(nested, dict) else "")
+                    or "")
+    except Exception:                                   # noqa: BLE001
+        pass
+
+    # 权限快照：唯一产地 apps/privilege.py。Electron 顶栏据此显示
+    # ADMIN / 「管理员重启」，doctor 与 GUI 也读同一份判定。
+    from apps import privilege  # noqa: PLC0415
+
     versions: dict = {}
     for name in ("cv2", "numpy"):
         try:
@@ -139,9 +179,16 @@ def _status() -> dict:
         "camera_roles": bound,
         "camera_bound": len(bound) >= 2,
         "calibration": {
-            "stereo": calib("stereo_calibration.json"),
+            "stereo": {**calib("stereo_calibration.json"),
+                       # 内参合并产物只有 K/D，R/T 是占位 —— 三维重建必须拦住它。
+                       # 界面上要能看见"为什么不能用"，所以放进 status 而不是只在报错里。
+                       "intrinsics_only": intrinsics_only},
             "mono": calib("mono_calibration.json"),
         },
+        "profile_name": profile_name,
+        "profile_mode": profile_mode,
+        "stereo_mode": stereo_mode,
+        "privilege": privilege.current_status().to_dict(),
     }
 
 

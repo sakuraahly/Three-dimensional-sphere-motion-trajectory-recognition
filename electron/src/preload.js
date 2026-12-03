@@ -29,6 +29,9 @@ contextBridge.exposeInMainWorld('shell', Object.freeze({
   // 主进程再校验一遍并存成 config/language.txt、config/run_mode.txt（原子写）。
   saveSetting: (key, value) => ipcRenderer.invoke('ui:saveSetting', key, value),
   openPath: (relative) => ipcRenderer.invoke('shell:openPath', relative),
+  // 提权重启：唯一入口是 run.bat electron（统一关口），渲染层只能"请求"，
+  // 拿不到任意进程启动能力。非 Windows 会返回 unsupported platform。
+  relaunchAsAdmin: () => ipcRenderer.invoke('shell:relaunchAsAdmin'),
   minimize: () => ipcRenderer.send('window:minimize'),
   maximize: () => ipcRenderer.send('window:maximize'),
   close: () => ipcRenderer.send('window:close'),

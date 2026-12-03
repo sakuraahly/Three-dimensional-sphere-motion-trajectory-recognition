@@ -646,6 +646,32 @@ ipcMain.handle('shell:openPath', async (_event, relative) => {
   return { ok: !error, error };
 });
 
+// 提权重启：走 run.bat 的统一入口（与 launcher.exe / Tk 门厅同一条路），
+// 不自己拼 pythonw 命令 —— 否则又变成"权限取决于入口"。run.bat 的 electron
+// 分支自带完整性检查与防循环标记，这里只负责把进程拉起来再退自己。
+// 注意：这会弹 UAC，**只由用户点顶栏的「管理员重启」触发**，自动化不会调它。
+ipcMain.handle('shell:relaunchAsAdmin', async () => {
+  if (process.platform !== 'win32') {
+    return { ok: false, error: 'unsupported platform' };
+  }
+  try {
+    const bat = path.join(ROOT, 'run.bat');
+    const child = spawn('cmd.exe', ['/c', bat, 'electron'], {
+      cwd: ROOT,
+      detached: true,                  // 父进程退出后新窗口继续活着
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+    // 给新进程一点时间完成 UAC 判定再退自己：立即 quit 会让提权副本
+    // 与旧实例抢单实例锁。
+    setTimeout(() => app.quit(), 250);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
 ipcMain.on('window:minimize', () => mainWindow && mainWindow.minimize());
 ipcMain.on('window:maximize', () => {
   if (!mainWindow) return;

@@ -2750,6 +2750,16 @@ def cmd_doctor(args) -> int:
     if privacy == "denied":
         print("    ⚠ 这是系统级拦截，任何相机（含内置）都可能打不开；先修这一项再拔插。")
 
+    # 权限状态：判定唯一产地是 apps/privilege.py（完整性级别，不是 whoami 文本）。
+    # 工业相机在普通权限下偶发打不开，用户需要一眼看到"是不是这个原因"。
+    from apps import privilege
+
+    priv = privilege.current_status()
+    print(f"\n权限状态：{priv.summary()}")
+    if not priv.is_admin:
+        print("    提示：当前为普通权限；如遇工业相机/高权限设备打开异常，"
+              "建议用 `run.bat doctor` 或在界面点「管理员重启」。")
+
     # ---- ① 枚举 ----
     print(f"\n① 枚举到 {len(devices)} 台：")
     for d in devices:
