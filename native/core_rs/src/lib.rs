@@ -3,6 +3,8 @@
 //! Zero external crates: builds completely offline in ~2 seconds and exposes a
 //! flat C ABI (`sphere_core.dll`) consumed by `src/sphere_tracker/_native_core.py`.
 
+pub mod frame_ring;
+
 use std::f64::consts::PI;
 
 const DEFAULT_MIN_MAGNITUDE: f64 = 40.0;

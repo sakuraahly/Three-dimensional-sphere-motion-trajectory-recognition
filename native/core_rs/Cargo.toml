@@ -5,7 +5,11 @@ edition = "2021"
 
 [lib]
 name = "sphere_core"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[[test]]
+name = "native_frame_ring"
+path = "../../tests/native_frame_ring.rs"
 
 [dependencies]
 
