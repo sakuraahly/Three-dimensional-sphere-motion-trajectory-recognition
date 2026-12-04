@@ -752,37 +752,67 @@ async function loadDiagnostics() {
   renderOverview();
 }
 
+let refreshGeneration = 0;
+const refreshedAt = {};
+function refreshAge(name) {
+  if (!refreshedAt[name]) return '';
+  const time = new Date(refreshedAt[name]).toLocaleTimeString(state.lang);
+  return state.lang === 'zh-CN' ? `上次成功 ${time}` : `Last success ${time}`;
+}
+
 async function loadAll(quiet = false, withDiagnostics = true) {
-  state.loading = true;
-  setConnection(false, t('connecting'));
+  const generation = ++refreshGeneration;
   const names = withDiagnostics
     ? ['sessions', 'status', 'tasks', 'diagnostics']
     : ['sessions', 'status', 'tasks'];
-  const guard = new Promise((resolve) => setTimeout(
-    () => resolve(names.map(() => ({ status: 'rejected', reason: 'bridge timeout' }))), 10000));
-  const replies = await Promise.race([
-    Promise.allSettled(names.map(queryDaemonFirst)), guard,
-  ]);
-  let okCount = 0;
-  replies.forEach((reply, index) => {
-    const value = reply.status === 'fulfilled' ? reply.value : null;
-    if (value && value.ok) {
-      state.data[names[index]] = value.data;
-      okCount += 1;
+  const pending = new Set(names);
+  const failures = new Set();
+  let successes = 0;
+  state.loading = true;
+  setConnection(state.connected, t('connecting'));
+
+  const update = (name, result) => {
+    if (generation !== refreshGeneration || !pending.delete(name)) return;
+    if (result?.ok) {
+      state.data[name] = result.data;
+      refreshedAt[name] = Date.now();
+      successes += 1;
+      renderOverview();
+      // A full stage repaint replaces form controls while the user is typing.
+      if (name === 'sessions' && state.nav === 'data'
+          && !document.activeElement?.matches('input, select, textarea')) renderData();
     } else {
-      state.data[names[index]] = null;
+      failures.add(name);
+    }
+    const ready = Object.values(state.data).some((value) => value != null);
+    setConnection(ready, pending.size ? t('connecting')
+      : successes === names.length ? t('connected')
+        : `${t(ready ? 'connected' : 'notConnected')} · ${successes}/${names.length}`);
+  };
+  let deadline;
+  const timedOut = new Promise((resolve) => {
+    deadline = setTimeout(() => resolve('timeout'), 10000);
+  });
+  const queries = names.map(async (name) => {
+    try {
+      const result = await queryDaemonFirst(name);
+      update(name, result);
+    } catch {
+      update(name, { ok: false });
     }
   });
+  await Promise.race([Promise.all(queries), timedOut]);
+  clearTimeout(deadline);
+  if (generation !== refreshGeneration) return;
+  for (const name of [...pending]) update(name, { ok: false });
+  const age = [...failures].map(refreshAge).filter(Boolean)[0];
   state.loading = false;
-  setConnection(okCount > 0,
-    okCount === names.length ? t('connected')
-      : okCount > 0 ? `${t('connected')} · ${okCount}/${names.length}`
-        : t('notConnected'));
+  setConnection(Object.values(state.data).some((value) => value != null),
+    successes === names.length ? t('connected')
+      : `${t(state.connected ? 'connected' : 'notConnected')} · ${successes}/${names.length}${age ? ` · ${age}` : ''}`);
   void refreshDaemonPill();
-  renderAll();
-  if (!quiet) toast(okCount > 0 ? t('toastRefreshed') : t('toastBridgeFail'));
+  if (!quiet) toast(successes > 0 ? t('toastRefreshed') : t('toastBridgeFail'));
 }
-
 async function loadCameras(quiet = true) {
   const result = await call('cameras');
   state.cameras = result.ok ? result.data : null;

@@ -412,25 +412,23 @@ def _check_two_views_same_set(ck) -> None:
 def _check_legacy_unchanged(ck) -> None:
     print("----- 9. candidate / discover / list_sessions 是同一份枚举 -----")
     real = ROOT / "data" / "stereo"
-    if not real.is_dir():
-        print("  [跳过] 跳过（无真实数据）")
-        return
     from stereo.sessions import list_sessions
 
-    deep = {rel_key(real, d)
-            for d in discover_session_dirs(real, recursive=True, strict=True)}
-    cand = {rel_key(real, d) for d in candidate_session_dirs([real])}
-    lib = {rel_key(real, d) for d in list_sessions(real)}
-    print(f"    实测：discover(strict) {len(deep)} 段，candidate {len(cand)} 段，"
-          f"list_sessions {len(lib)} 段")
-    # 为什么不再是「recursive=False 与 candidate 相等」：candidate 自己已经递归了，
-    # 那条断言就变成同义反复（等于没验）。现在验的是三个**入口**给出同一个集合。
-    ck("candidate_session_dirs 与 discover_session_dirs(strict=True) 集合完全相等"
-       "（它只是多根包装，不是第二份实现）",
-       cand == deep)
-    ck(f"stereo.sessions.list_sessions 与上面同一集合（{len(lib)} 段）"
-       "—— 三套扫描器合并成一套",
-       lib == deep)
+    if real.is_dir():
+        deep = {rel_key(real, d)
+                for d in discover_session_dirs(real, recursive=True, strict=True)}
+        cand = {rel_key(real, d) for d in candidate_session_dirs([real])}
+        lib = {rel_key(real, d) for d in list_sessions(real)}
+        print(f"    实测：discover(strict) {len(deep)} 段，candidate {len(cand)} 段，"
+              f"list_sessions {len(lib)} 段")
+        # 为什么不再是「recursive=False 与 candidate 相等」：candidate 自己已经递归了，
+        # 那条断言就变成同义反复（等于没验）。现在验的是三个**入口**给出同一个集合。
+        ck("candidate_session_dirs 与 discover_session_dirs(strict=True) 集合完全相等"
+           "（它只是多根包装，不是第二份实现）",
+           cand == deep)
+        ck(f"stereo.sessions.list_sessions 与上面同一集合（{len(lib)} 段）"
+           "—— 三套扫描器合并成一套",
+           lib == deep)
 
     # 造一棵带第 3 层的临时树：旧口径看不到，递归口径与候选枚举都必须看到。
     # 真实数据里恰好没有第 3 层，所以这条只能用临时树验（否则"递归"这个性质
@@ -450,6 +448,9 @@ def _check_legacy_unchanged(ck) -> None:
                   for d in discover_session_dirs(root, recursive=True, strict=True)}
         cand2 = {rel_key(root, d) for d in candidate_session_dirs([root])}
 
+        lib_fixture = {rel_key(root, d) for d in list_sessions(root)}
+        ck("临时树的三个严格入口仅枚举两段正式会话",
+           lib_fixture == strict == cand2 == {"parallel/20260101-120000", "实验1/梨子/20260102-120000"})
         ck("recursive=False 是 recursive=True 的**真**子集（第 3 层看不到）",
            shallow < wide
            and "实验1/梨子/20260102-120000" in wide
@@ -795,36 +796,24 @@ def _check_mode_conflict_hint(ck) -> None:
                frames_left=0, frames_right=0, n_matched=0, status="ok",
                size_bytes=0, stereo_mode="")))
 
-    # 真实数据：口径不变、索引里不许有幽灵会话
-    #
-    # 2026-11-11：原断言是「唯一 1 处冲突仍在 parallel/20261104-140552、未搬目录」。
-    # 用户当天 08:35 在 GUI 里用「改装置模式…」把这段会话从 `parallel/` 归位到
-    # `angled/`（该目录里留着 session.json.bak-20261111-083535），冲突已解决 ——
-    # 旧断言等于"要求用户永远别修数据"，它红是对的、但红错了对象。
-    # 改成断言**归位生效 + 索引没有幽灵会话**：不再钉"冲突必须存在"
-    # （用户下次录错分区还会产生新冲突，那时不该红），但仍在钉"索引不许记录
-    # 磁盘上不存在的会话"——`data/index.json` 是派生缓存，最容易和磁盘脱节。
+    # 用户可以保留空目录或存在模式冲突的会话。核对索引对磁盘的描述。
     stereo = ROOT / "data" / "stereo"
     if not stereo.is_dir():
-        print("  [跳过] 无真实 data/stereo")
         return
-    index, _ = build_index(stereo, collections=_collections_with([]))
-    ghosts = [s["rel_path"] for s in index["sessions"]
-              if not (stereo / s["rel_path"] / "session.json").is_file()]
-    if ghosts:
-        print(f"    幽灵会话：{ghosts[:5]}")
-    # 注意别用 all([])：冲突清零后 hits 为空，all() 恒真、判据白给。
-    ck("真实数据：索引里没有幽灵会话（每段会话的 session.json 都在磁盘上）",
-       bool(index["sessions"]) and not ghosts)
-    # 原来这里钉死 `angled/20261104-140552/session.json` 必须存在 —— 那是
-    # 2026-11-11 用户手工归位的一次性快照。2026-11-18 用户自己清掉了那段目录，
-    # 判据就变成假红：索引里 mode_conflict 实际为 0，意图早已达成，红的只是
-    # "那段历史数据必须永远在那儿"。改成钉**不变量**：索引里不许有任何
-    # 记录模式与目录分区冲突的会话。仍保留 bool(index["sessions"]) 前置，
-    # 避免冲突清零后 any() 恒假的空断言（上面 ghosts 那条同理）。
-    ck("真实数据：索引里没有模式冲突（记录模式与磁盘分区一致）",
-       bool(index["sessions"])
-       and not any(s.get("mode_conflict") for s in index["sessions"]))
+    from apps._stereo_layout import layout_mode_of
+
+    index, items = build_index(stereo, collections=_collections_with([]))
+    expected = {rel_key(stereo, d) for d in discover_session_dirs(stereo, strict=True)}
+    rows = index["sessions"]
+    ck("真实数据：索引逐项对应磁盘上的正式会话（包括空库）",
+       {row["rel_path"] for row in rows} == expected and len(rows) == len(expected))
+    conflicts = set()
+    for item in items:
+        layout = layout_mode_of(item.path)
+        if item.rel_path in expected and item.stereo_mode and layout and item.stereo_mode != layout:
+            conflicts.add(item.rel_path)
+    ck("真实数据：索引准确标出目录与记录模式不一致的会话",
+       {row["rel_path"] for row in rows if row["mode_conflict"]} == conflicts)
 
 
 # ----------------------------------------------------------------------
