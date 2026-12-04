@@ -50,6 +50,8 @@ const DICT = {
     pageConsoleSub: '查看运行中与历史任务，跟踪实时日志尾部或中止任务',
     pageSettingsSub: '语言、模式与界面偏好', statusPrototype: 'Electron 工作台',
     connecting: '连接中…', connected: 'Python 已连接', notConnected: 'Python 未连接',
+    querySessions: '会话', queryStatus: '运行环境', queryTasks: '任务', queryDiagnostics: '诊断',
+    queryFresh: '最新', queryFailed: '失败', queryTimedOut: '超时', queryStale: '上次成功',
     toastLang: '语言已切换（已写入 config/language.txt）', toastModeDev: '开发者模式（已写入 config/run_mode.txt）',
     toastModeUser: '用户模式（已写入 config/run_mode.txt）', toastLogs: '打开日志目录',
     toastNoShell: '当前不是 Electron 宿主，桥不可用', toastRefreshed: '已从 Python 读取真实数据',
@@ -200,6 +202,8 @@ const DICT = {
     pageConsoleSub: 'Monitor running tasks and history, inspect live logs or stop tasks',
     pageSettingsSub: 'Language, mode and shell preferences', statusPrototype: 'Electron workspace',
     connecting: 'Connecting…', connected: 'Python connected', notConnected: 'Python not connected',
+    querySessions: 'sessions', queryStatus: 'runtime', queryTasks: 'tasks', queryDiagnostics: 'diagnostics',
+    queryFresh: 'fresh', queryFailed: 'failed', queryTimedOut: 'timed out', queryStale: 'last success',
     toastLang: 'Language switched (written to config/language.txt)', toastModeDev: 'Developer mode (written to config/run_mode.txt)',
     toastModeUser: 'User mode (written to config/run_mode.txt)', toastLogs: 'Open log directory',
     toastNoShell: 'Not running in Electron; shell bridge unavailable', toastRefreshed: 'Live data reloaded from Python',
@@ -753,63 +757,142 @@ async function loadDiagnostics() {
 }
 
 let refreshGeneration = 0;
-const refreshedAt = {};
-function refreshAge(name) {
-  if (!refreshedAt[name]) return '';
-  const time = new Date(refreshedAt[name]).toLocaleTimeString(state.lang);
-  return state.lang === 'zh-CN' ? `上次成功 ${time}` : `Last success ${time}`;
+let cancelRefreshWait = null;
+
+const QUERY_LABEL_KEYS = {
+  sessions: 'querySessions', status: 'queryStatus',
+  tasks: 'queryTasks', diagnostics: 'queryDiagnostics',
+};
+const queryFreshness = {};
+
+function queryTime(at) {
+  return new Date(at).toLocaleTimeString(state.lang);
+}
+
+// 状态栏只把**这一轮真的成功**的查询算作已连接；缓存数据单独标成
+// “上次成功 …”，免得旧数据让断开的桥看起来还活着。
+function queryStatusText(names) {
+  const total = names.length;
+  const fresh = names.filter((name) => queryFreshness[name]?.ok === true).length;
+  const parts = [`${fresh}/${total} ${t('queryFresh')}`];
+  names.forEach((name) => {
+    const entry = queryFreshness[name];
+    if (!entry || entry.ok !== false) return;
+    const label = t(QUERY_LABEL_KEYS[name]);
+    if (entry.timedOut) {
+      const stale = entry.lastSuccessAt
+        ? ` (${t('queryStale')} ${queryTime(entry.lastSuccessAt)})` : '';
+      parts.push(`${label} ${t('queryTimedOut')}${stale}`);
+    } else if (entry.lastSuccessAt) {
+      parts.push(`${label} ${t('queryStale')} ${queryTime(entry.lastSuccessAt)}`);
+    } else {
+      parts.push(`${label} ${t('queryFailed')}`);
+    }
+  });
+  return parts.join(' · ');
+}
+function beginQueryFreshness(names) {
+  names.forEach((name) => {
+    const previous = queryFreshness[name];
+    queryFreshness[name] = {
+      ok: null,
+      timedOut: false,
+      lastSuccessAt: previous ? previous.lastSuccessAt : null,
+    };
+  });
+}
+
+function paintRefreshStatus(names, loading) {
+  const fresh = names.filter((name) => queryFreshness[name]?.ok === true).length;
+  const summary = queryStatusText(names);
+  if (loading) {
+    setConnection(state.connected, `${t('connecting')} · ${summary}`);
+    return;
+  }
+  const ok = fresh > 0;
+  setConnection(ok, `${t(ok ? 'connected' : 'notConnected')} · ${summary}`);
+}
+
+// 只在焦点确实在这个分区里时跳过重绘；别的页面正在输入不影响这里。
+function formFocusWithin(selector) {
+  const active = document.activeElement;
+  if (!active || typeof active.matches !== 'function'
+      || !active.matches('input, select, textarea')) return false;
+  const root = $(selector);
+  if (!root) return false;
+  return root === active || (typeof root.contains === 'function' && root.contains(active));
 }
 
 async function loadAll(quiet = false, withDiagnostics = true) {
   const generation = ++refreshGeneration;
+  // 新一轮开始时先放掉上一轮：它立刻从 await 里醒来并按代次退出，
+  // 10 秒计时器也一起清掉，不会留在后台继续占着。
+  if (cancelRefreshWait) {
+    const cancel = cancelRefreshWait;
+    cancelRefreshWait = null;
+    cancel();
+  }
   const names = withDiagnostics
     ? ['sessions', 'status', 'tasks', 'diagnostics']
     : ['sessions', 'status', 'tasks'];
+  beginQueryFreshness(names);
   const pending = new Set(names);
-  const failures = new Set();
   let successes = 0;
   state.loading = true;
-  setConnection(state.connected, t('connecting'));
+  paintRefreshStatus(names, true);
 
   const update = (name, result) => {
     if (generation !== refreshGeneration || !pending.delete(name)) return;
-    if (result?.ok) {
+    const entry = queryFreshness[name];
+    if (result && result.ok) {
       state.data[name] = result.data;
-      refreshedAt[name] = Date.now();
+      entry.ok = true;
+      entry.lastSuccessAt = Date.now();
       successes += 1;
       renderOverview();
-      // A full stage repaint replaces form controls while the user is typing.
+      // 用户正在这个分区里输入时不要重绘：innerHTML 会把焦点和框里的文字一起换掉。
       if (name === 'sessions' && state.nav === 'data'
-          && !document.activeElement?.matches('input, select, textarea')) renderData();
+          && !formFocusWithin('.stage[data-stage="data"]')) renderData();
     } else {
-      failures.add(name);
+      entry.ok = false;
+      entry.timedOut = !!(result && result.timedOut);
     }
-    const ready = Object.values(state.data).some((value) => value != null);
-    setConnection(ready, pending.size ? t('connecting')
-      : successes === names.length ? t('connected')
-        : `${t(ready ? 'connected' : 'notConnected')} · ${successes}/${names.length}`);
+    paintRefreshStatus(names, pending.size > 0);
   };
-  let deadline;
+  let timer = null;
+  let cancelWait = null;
+  const cancelled = new Promise((resolve) => { cancelWait = resolve; });
+  const abort = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    cancelWait('cancelled');
+  };
+  cancelRefreshWait = abort;
   const timedOut = new Promise((resolve) => {
-    deadline = setTimeout(() => resolve('timeout'), 10000);
+    timer = setTimeout(() => {
+      timer = null;
+      resolve('timeout');
+    }, 10000);
   });
   const queries = names.map(async (name) => {
     try {
-      const result = await queryDaemonFirst(name);
-      update(name, result);
+      update(name, await queryDaemonFirst(name));
     } catch {
       update(name, { ok: false });
     }
   });
-  await Promise.race([Promise.all(queries), timedOut]);
-  clearTimeout(deadline);
+  await Promise.race([Promise.all(queries), timedOut, cancelled]);
+  if (timer !== null) {
+    clearTimeout(timer);
+    timer = null;
+  }
   if (generation !== refreshGeneration) return;
-  for (const name of [...pending]) update(name, { ok: false });
-  const age = [...failures].map(refreshAge).filter(Boolean)[0];
+  if (cancelRefreshWait === abort) cancelRefreshWait = null;
+  for (const name of [...pending]) update(name, { ok: false, timedOut: true });
   state.loading = false;
-  setConnection(Object.values(state.data).some((value) => value != null),
-    successes === names.length ? t('connected')
-      : `${t(state.connected ? 'connected' : 'notConnected')} · ${successes}/${names.length}${age ? ` · ${age}` : ''}`);
+  paintRefreshStatus(names, false);
   void refreshDaemonPill();
   if (!quiet) toast(successes > 0 ? t('toastRefreshed') : t('toastBridgeFail'));
 }

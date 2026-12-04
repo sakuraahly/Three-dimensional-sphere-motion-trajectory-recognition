@@ -29,6 +29,8 @@ function makeEl(tag) {
     tagName: tag, innerHTML: '', children: [], style: {}, dataset: {},
     classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
     appendChild(c) { this.children.push(c); return c; },
+    contains(node) { return this === node || this.children.includes(node); },
+    insertAdjacentHTML(_where, html) { this.innerHTML += html; },
     addEventListener() {}, removeEventListener() {}, setAttribute() {},
     getAttribute() { return null; }, focus() {}, blur() {},
     querySelector() { return null; }, querySelectorAll() { return []; },
@@ -37,9 +39,24 @@ function makeEl(tag) {
 const stage = makeEl('div');
 stage.dataset = { stage: 'cameras' };
 
+// 查询刷新判据要读状态栏 / 总览里的节点；用一张可查询的最小节点表，
+// 未知选择器仍返回 null（和真实 DOM 缺节点时一致，不会掩盖漏节点）。
+const domNodes = new Map();
+function domNode(selector) {
+  if (!domNodes.has(selector)) domNodes.set(selector, makeEl('div'));
+  return domNodes.get(selector);
+}
+domNodes.set('.stage[data-stage="cameras"]', stage);
+function defaultQuery(selector) { return domNodes.get(selector) || null; }
+['#conn-dot', '#conn-text', '#sessions-value', '#sessions-foot',
+  '#python-value', '#python-foot', '#readiness-camera', '#readiness-calib',
+  '#task-rows', '#task-count', '#session-items', '#dev-guard',
+  '#dev-standards', '#dev-bridge', '#toast'].forEach(domNode);
+
 global.document = {
   readyState: 'complete',
-  querySelector(sel) { return sel === '.stage[data-stage="cameras"]' ? stage : null; },
+  activeElement: null,
+  querySelector: defaultQuery,
   querySelectorAll() { return []; },
   createElement: makeEl,
   createElementNS: (_ns, tag) => makeEl(tag),
@@ -71,7 +88,7 @@ global.clearInterval = () => {};
 let probe = null;
 try {
   // 普通脚本：用 new Function 给它隔离作用域，只导出要验的符号。
-  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t, findCameraForPreview, previewError, applyPreviewEvent, navigate };')();
+  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t, findCameraForPreview, previewError, applyPreviewEvent, navigate, loadAll, queryStatusText, queryFreshness };')();
   probe = globalThis.__probe;
 } catch (err) {
   console.log(`  [不达标] 加载 electron/src/app.js 失败：` +
@@ -176,7 +193,7 @@ const miss = probe.findCameraForPreview();
 ck('选了个不存在的值 → 返回 null（调用方会 toast，不再静默）', miss === null);
 
 // 还原 querySelector
-global.document.querySelector = (sel) => (sel === '.stage[data-stage="cameras"]' ? stage : null);
+global.document.querySelector = defaultQuery;
 
 // ---------------- 场景 6：开发者模式要真的 gate 诊断 ----------------
 // 审计发现：`loadDiagnostics()` 在 enterWorkspace() 里**无条件**跑，而那条命令
@@ -283,6 +300,205 @@ ck('相机页与实时页互切时取消仍在打开的预览', stoppedSlots.joi
 document.querySelector = findExisting;
 window.shell.previewStop = restoreStop;
 
-console.log(`\n共 ${results.length} 项，不达标 ${results.filter(r => !r[1]).length} 项`);
-console.log(`判定结果：${okAll ? '全部通过' : '有不达标项'}`);
-process.exit(okAll ? 0 : 1);
+// ---------------- 场景 8：查询新鲜度 / 取消 / 迟到回复 ----------------
+// 这些判据把 10 秒超时、重叠刷新、迟到回复都变成**可控**的：
+// 定时器换成手摇时钟，桥换成 deferred，不靠真实等待。
+(async function runRefreshChecks() {
+  const realShellQuery = window.shell.query;
+  const flushTasks = () => new Promise((resolve) => setImmediate(resolve));
+  function deferred() {
+    let resolve;
+    const promise = new Promise((res) => { resolve = res; });
+    return { promise, resolve };
+  }
+  function fakeTimers() {
+    const realSet = global.setTimeout;
+    const realClear = global.clearTimeout;
+    const timers = new Map();
+    let next = 1;
+    global.setTimeout = (fn, ms = 0) => {
+      const id = next++;
+      timers.set(id, { fn, ms });
+      return id;
+    };
+    global.clearTimeout = (id) => { timers.delete(id); };
+    return {
+      count: () => timers.size,
+      delays: () => [...timers.values()].map((item) => item.ms),
+      fire(ms) {
+        let fired = 0;
+        for (const [id, item] of [...timers]) {
+          if (item.ms <= ms) {
+            timers.delete(id);
+            item.fn();
+            fired += 1;
+          }
+        }
+        return fired;
+      },
+      restore() {
+        global.setTimeout = realSet;
+        global.clearTimeout = realClear;
+      },
+    };
+  }
+  const sample = {
+    sessions: { total: 7, items: [] },
+    status: {
+      python: '3.14.7', platform: 'win32',
+      versions: { cv2: '4.10', numpy: '2.0' },
+      camera_roles: ['left'], calibration: { stereo: { present: true } },
+    },
+    tasks: { total: 2, items: [] },
+  };
+  const okResult = (name) => ({ ok: true, data: sample[name] });
+  const failResult = () => ({ ok: false, error: 'offline' });
+  function resetRefreshState() {
+    probe.state.data = { sessions: null, status: null, tasks: null, diagnostics: null };
+    probe.state.connected = false;
+    probe.state.loading = false;
+    probe.state.nav = 'overview';
+    probe.state.lang = 'zh-CN';
+    for (const name of Object.keys(probe.queryFreshness)) delete probe.queryFreshness[name];
+  }
+  const connText = () => document.querySelector('#conn-text').textContent;
+  const clock = fakeTimers();
+
+  // ---- 超时：逐项报超时，迟到的回复不许改结论 ----
+  resetRefreshState();
+  const waits = { sessions: deferred(), status: deferred(), tasks: deferred() };
+  window.shell.query = (command) => waits[command].promise;
+  const timedRun = probe.loadAll(true, false);
+  await flushTasks();
+  ck('每轮刷新只挂一个 10s 超时计时器',
+     clock.count() === 1 && clock.delays()[0] === 10000,
+     `timers=${clock.count()} delays=${clock.delays().join(',')}`);
+  clock.fire(10000);
+  await timedRun;
+  const timeoutText = connText();
+  ck('超时后计时器被清掉（不留在后台占着）', clock.count() === 0, `timers=${clock.count()}`);
+  ck('超时按查询逐项本地化，且不把等待说成已连接',
+     timeoutText.startsWith('Python 未连接') && timeoutText.includes('0/3 最新')
+     && timeoutText.includes('会话 超时') && timeoutText.includes('运行环境 超时')
+     && timeoutText.includes('任务 超时'), timeoutText);
+  ck('超时的查询不算这一轮成功（不伪造数据）',
+     probe.state.data.sessions === null && probe.state.connected === false);
+  waits.sessions.resolve(okResult('sessions'));
+  waits.status.resolve(okResult('status'));
+  waits.tasks.resolve(okResult('tasks'));
+  await flushTasks();
+  await flushTasks();
+  ck('超时后的迟到回复不覆盖超时结论',
+     probe.state.data.sessions === null && connText() === timeoutText);
+  // ---- 重叠：新一轮取消旧一轮，旧轮计时器与迟到结果都作废 ----
+  resetRefreshState();
+  const first = { sessions: deferred(), status: deferred(), tasks: deferred() };
+  let active = first;
+  window.shell.query = (command) => active[command].promise;
+  const firstRun = probe.loadAll(true, false);
+  await flushTasks();
+  ck('第一轮启动了计时器', clock.count() === 1, `timers=${clock.count()}`);
+  const second = { sessions: deferred(), status: deferred(), tasks: deferred() };
+  active = second;
+  const secondRun = probe.loadAll(true, false);
+  await flushTasks();
+  ck('新一轮取消旧轮的 10s 计时器（不是两个并排挂）',
+     clock.count() === 1 && clock.delays()[0] === 10000,
+     `timers=${clock.count()} delays=${clock.delays().join(',')}`);
+  first.sessions.resolve(okResult('sessions'));
+  first.status.resolve(okResult('status'));
+  first.tasks.resolve(okResult('tasks'));
+  await flushTasks();
+  ck('被取代那一轮的迟到回复不写 state',
+     probe.state.data.sessions === null && probe.state.connected === false,
+     `sessions=${JSON.stringify(probe.state.data.sessions)}`);
+  second.sessions.resolve(okResult('sessions'));
+  second.status.resolve(okResult('status'));
+  second.tasks.resolve(okResult('tasks'));
+  await secondRun;
+  await firstRun;
+  ck('新一轮结果胜出（迟到的一方不会后写覆盖）',
+     probe.state.data.sessions && probe.state.data.sessions.total === 7);
+  ck('重叠刷新结束后计时器全部释放', clock.count() === 0, `timers=${clock.count()}`);
+  ck('完成状态报告 3/3 最新且已连接',
+     connText().startsWith('Python 已连接') && connText().includes('3/3 最新'),
+     connText());
+  // ---- 连接状态不许拿缓存冒充：逐项“上次成功” ----
+  resetRefreshState();
+  window.shell.query = (command) => Promise.resolve(okResult(command));
+  await probe.loadAll(true, false);
+  ck('全部成功：3/3 最新 + 已连接',
+     connText().startsWith('Python 已连接') && connText().includes('3/3 最新'),
+     connText());
+  ck('成功结果真的进总览',
+     document.querySelector('#sessions-value').textContent === '7');
+  const successAts = ['sessions', 'status', 'tasks']
+    .map((name) => probe.queryFreshness[name].lastSuccessAt);
+  ck('每一项各自记录上次成功时间',
+     successAts.every((at) => Number.isFinite(at)));
+
+  window.shell.query = (command) => Promise.resolve(command === 'sessions'
+    ? { ok: true, data: { total: 8, items: [] } } : failResult());
+  await probe.loadAll(true, false);
+  const partialText = connText();
+  ck('部分成功仍算已连接，但失败项逐项标出“上次成功”',
+     partialText.startsWith('Python 已连接') && partialText.includes('1/3 最新')
+     && partialText.includes('运行环境 上次成功')
+     && partialText.includes('任务 上次成功'), partialText);
+  ck('失败项保留缓存，成功项更新',
+     probe.state.data.status && probe.state.data.status.python === '3.14.7'
+     && document.querySelector('#sessions-value').textContent === '8');
+
+  window.shell.query = () => Promise.resolve(failResult());
+  await probe.loadAll(true, false);
+  const allFailText = connText();
+  ck('全部失败：明确未连接，缓存标成“上次成功”而不是已连接',
+     allFailText.startsWith('Python 未连接') && allFailText.includes('0/3 最新')
+     && allFailText.includes('会话 上次成功')
+     && !allFailText.includes('Python 已连接'), allFailText);
+  ck('全部失败时缓存仍显示（不白屏，但状态说清是旧数据）',
+     probe.state.data.sessions
+     && document.querySelector('#sessions-value').textContent === '8');
+
+  probe.state.lang = 'en-US';
+  await probe.loadAll(true, false);
+  const englishText = connText();
+  ck('英文模式下逐项新鲜度也本地化',
+     englishText.startsWith('Python not connected') && englishText.includes('0/3 fresh')
+     && englishText.includes('sessions last success')
+     && englishText.includes('runtime last success')
+     && englishText.includes('tasks last success'), englishText);
+  probe.state.lang = 'zh-CN';
+  // ---- 焦点：用户正在数据页表单里输入时不重绘该分区 ----
+  resetRefreshState();
+  probe.state.nav = 'data';
+  const dataStage = domNode('.stage[data-stage="data"]');
+  dataStage.innerHTML = 'SENTINEL';
+  const focused = { matches: () => true };
+  dataStage.contains = (node) => node === focused;
+  document.activeElement = focused;
+  window.shell.query = (command) => Promise.resolve(okResult(command));
+  await probe.loadAll(true, false);
+  ck('焦点在数据页表单里时不重绘该分区',
+     dataStage.innerHTML === 'SENTINEL', dataStage.innerHTML);
+  ck('用户焦点对象保持不变', document.activeElement === focused);
+  document.activeElement = null;
+  dataStage.contains = () => false;
+  await probe.loadAll(true, false);
+  ck('焦点离开后恢复重绘（闸门不是永久的）',
+     dataStage.innerHTML !== 'SENTINEL'
+     && dataStage.innerHTML.includes('stage-filter-data'));
+
+  window.shell.query = realShellQuery;
+  clock.restore();
+  document.activeElement = null;
+  probe.state.nav = 'overview';
+
+  console.log(`\n共 ${results.length} 项，不达标 ${results.filter(r => !r[1]).length} 项`);
+  console.log(`判定结果：${okAll ? '全部通过' : '有不达标项'}`);
+  process.exit(okAll ? 0 : 1);
+})().catch((error) => {
+  console.log(`  [不达标] 查询刷新判据抛异常：${error.constructor.name}: ${error.message}`);
+  console.log('\n判定结果：有不达标项');
+  process.exit(1);
+});
