@@ -4,7 +4,8 @@
 // 查询是按需短命令（不常驻、不开端口）；不碰相机、不写回配置。
 
 const { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } = require('electron');
-const { execFile, spawn, spawnSync } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
+const execFileAsync = require('node:util').promisify(execFile);
 const fs = require('node:fs');
 const path = require('node:path');
 const { DaemonClient } = require('./daemon_client');
@@ -135,12 +136,15 @@ const APP_ACTIONS = new Set([
   'capture-board', 'check-setup', 'verify-calibration',
 ]);
 
+const contractAbort = new AbortController();
+let actionContractReady;
+
 /** 启动时从 `apps/bridge/describe.py` 拉一次动作清单，覆盖本地副本。
  *
  * 调用方式与 `python:invoke` 同源：`registeredPython()` 是解释器唯一产地，
  * 不在这里另猜。走 `-c` 直接 import 桥，避免再新增一个包装脚本。
  */
-function refreshActionContract() {
+async function refreshActionContract() {
   const exe = registeredPython();
   if (!exe) {
     trace('动作清单：Python 未登记，沿用内置副本');
@@ -153,10 +157,10 @@ function refreshActionContract() {
     'print(json.dumps({"actions": describe.actions()}, ensure_ascii=False))',
   ].join('\n');
   try {
-    const out = spawnSync(exe, ['-B', '-c', code], {
-      cwd: ROOT, windowsHide: true, encoding: 'utf8', timeout: 20000,
+    const out = await execFileAsync(exe, ['-B', '-c', code], {
+      cwd: ROOT, windowsHide: true, encoding: 'utf8', timeout: 20000, signal: contractAbort.signal,
     });
-    if (out.status !== 0 || !out.stdout) {
+    if (!out.stdout) {
       trace('动作清单拉取失败，沿用内置副本：' + String(out.stderr || '').slice(0, 200));
       return;
     }
@@ -383,6 +387,7 @@ function buildAppArgv(command, rawArgs) {
 ipcMain.handle('python:call', async (_event, command, rawArgs) => {
   let argv;
   try {
+    if (command === 'preflight' || command === 'start') await actionContractReady;
     argv = buildAppArgv(command, rawArgs);
   } catch (error) {
     return { ok: false, error: error.message };
@@ -967,8 +972,8 @@ if (!gotLock) {
     app.setAppUserModelId(APP_ID);
     trace('whenReady resolved');
     // 动作清单以 Python 契约为准（见 refreshActionContract）。
-    // 放在 createWindow 之前：渲染层第一次发 `start` 时清单已经是最新的。
-    refreshActionContract();
+    // 窗口可立即创建，只有需要动作名称的请求等待这次查询。
+    actionContractReady = refreshActionContract();
     createWindow();
   }).catch((error) => {
     trace(`whenReady failed: ${error && error.stack ? error.stack : error}`);
@@ -985,6 +990,7 @@ if (!gotLock) {
     if (process.platform !== 'darwin') app.quit();
   });
   app.on('before-quit', () => {
+    contractAbort.abort();
     stopAllPreviews();
     daemonClient.stop();
   });
