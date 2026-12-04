@@ -1363,14 +1363,16 @@ function renderCapture() {
   const devOptions = [`<option value="">${esc(t('monoDirect'))}</option>`]
     .concat(devices.map((device) => `<option value="id:${esc(device.identity)}" ${state.mono.device === `id:${device.identity}` ? 'selected' : ''}>#${device.order} ${esc(device.name || '')}</option>`))
     .join('');
+  const recordFields = `
+    <label>${esc(t('recDuration'))}<input id="rec-duration" value="${esc(state.record.duration)}"></label>
+    <label>${esc(t('recFps'))}<input id="rec-fps" value="${esc(state.record.fps)}" placeholder="${esc(t('recOptional'))}"></label>
+    <label>${esc(t('recWidth'))}<input id="rec-width" value="${esc(state.record.width)}"></label>
+    <label>${esc(t('recHeight'))}<input id="rec-height" value="${esc(state.record.height)}"></label>`;
   const stereoPanel = `<div class="panel">
       <div class="panel-head"><div><h2>${esc(t('recParams'))}</h2><p>${esc(t('recHeadless'))}</p></div><span class="panel-tag">STEREO</span></div>
       <div class="form-grid">
         <label>${esc(t('recLabel'))}<input id="rec-label" value="${esc(state.record.label)}" placeholder="ball-a"></label>
-        <label>${esc(t('recDuration'))}<input id="rec-duration" value="${esc(state.record.duration)}"></label>
-        <label>${esc(t('recFps'))}<input id="rec-fps" value="${esc(state.record.fps)}" placeholder="${esc(t('recOptional'))}"></label>
-        <label>${esc(t('recWidth'))}<input id="rec-width" value="${esc(state.record.width)}"></label>
-        <label>${esc(t('recHeight'))}<input id="rec-height" value="${esc(state.record.height)}"></label>
+        ${recordFields}
       </div>
       <div class="check-head"><h3>${esc(t('recPreflight'))}</h3><button class="btn small" id="record-check">${esc(t('retry'))}</button></div>
       <div class="checks" id="checks-record-stereo">${checkList('record-stereo')}</div>
@@ -1387,6 +1389,7 @@ function renderCapture() {
       <div class="form-grid tight">
         <label>${esc(t('monoCamera'))}<select id="mono-role">${roleOptions}</select></label>
         <label>${esc(t('monoDirect'))}<select id="mono-device">${devOptions}</select></label>
+        ${recordFields}
       </div>
       <div class="check-head"><h3>${esc(t('monoCheck'))}</h3><button class="btn small" id="mono-check">${esc(t('retry'))}</button></div>
       <div class="checks" id="checks-record-mono">${checkList('record-mono')}</div>
@@ -1842,8 +1845,13 @@ async function startTask(action, params, page, title) {
     return null;
   }
   const result = await call('start', { action, params });
-  if (!result.ok) {
-    toast(`${t('recFailed')}: ${result.error}`);
+  if (!result.ok || !result.data?.key) {
+    const report = result.data?.data;
+    if (Array.isArray(report?.checks)) {
+      state.preflight[action] = report;
+      renderStages();
+    }
+    toast(`${t('recFailed')} · ${result.error || result.data?.error || t('recBlocked')}`);
     return null;
   }
   state.task = {
@@ -2268,7 +2276,8 @@ function bind() {
     if (hit) {
       state[hit[0]][hit[1]] = event.target.value;
       if (hit[0] === 'record' && hit[1] !== 'label') {
-        schedulePreflight('record-stereo', recordParams);
+        if (state.captureMode === 'mono') schedulePreflight('record-mono', monoParams);
+        else schedulePreflight('record-stereo', recordParams);
       } else if (hit[0] === 'calib') {
         schedulePreflight('calibrate-stereo', calibParams);
       }
@@ -2470,6 +2479,7 @@ async function runSmoke() {
   // 单目录制必须有真实入口（此前 grep record-mono 在 app.js 里 = 0 命中，
   // UI 上完全录不了单目）。这里断言"入口存在 + 走的是真预检"，不假装能录。
   click('.nav-item[data-nav="capture"]');
+  click('[data-cap-mode="mono"]');
   check('录制页有单目录制入口（选相机 + 时长 + 开始/停止）',
     !!$('#mono-start') && !!$('#mono-stop') && !!$('#mono-role')
     && !!$('#rec-duration'));

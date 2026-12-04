@@ -1007,7 +1007,8 @@ def calibrate_focal(
     )
 
 
-def record_mono(camera: str, duration: str, out: str | Path) -> list[str]:
+def record_mono(camera: str, duration: str, out: str | Path, *,
+                width="", height="", fps="") -> list[str]:
     return _argv(
         _APPS / "record_mono.py",
         "--camera",
@@ -1016,6 +1017,9 @@ def record_mono(camera: str, duration: str, out: str | Path) -> list[str]:
         str(duration),
         "--out",
         str(out),
+        *_flag("--width", width),
+        *_flag("--height", height),
+        *_flag("--fps", fps),
     )
 
 

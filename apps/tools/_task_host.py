@@ -31,6 +31,9 @@ from pathlib import Path
 
 ROOT = next(p for p in Path(__file__).resolve().parents
             if (p / "src" / "sphere_tracker").is_dir())
+for _root in (ROOT, ROOT / "src"):
+    if str(_root) not in sys.path:
+        sys.path.insert(0, str(_root))
 
 
 def _registry_path() -> Path:
@@ -58,6 +61,14 @@ def _no_console() -> int:
         return 0
     return (getattr(subprocess, "CREATE_NO_WINDOW", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+
+
+def _finish_mono_session(session: Path) -> None:
+    from apps._mono_sessions import find_clip, sync_from_take
+
+    clip = find_clip(session)
+    if clip is None or not clip.stat().st_size or not sync_from_take(session):
+        raise OSError(f"recorded clip or capture metadata is missing in {session}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -112,6 +123,12 @@ def main(argv: list[str] | None = None) -> int:
                     log.write(raw.decode("utf-8", "replace"))
                     log.flush()
                 exit_code = child.wait()
+                if exit_code == 0 and spec.get("mono_session"):
+                    try:
+                        _finish_mono_session(Path(spec["mono_session"]))
+                    except OSError as exc:
+                        log.write(f"[SphereMotion] cannot finalize mono session: {exc}\n")
+                        exit_code = 1
             except FileNotFoundError as exc:
                 log.write(f"[SphereMotion] spawn failed: {exc}\n")
                 exit_code = -1

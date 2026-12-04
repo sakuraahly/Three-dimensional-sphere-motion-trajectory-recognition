@@ -386,6 +386,23 @@ def _write_session(session_dir: Path, data: dict) -> Path:
     return path
 
 
+def reserve_mono_session(root: str | Path | None = None, *, now: float | None = None) -> Path:
+    """Reserve a unique directory without publishing a session record."""
+    base = Path(root) if root is not None else DEFAULT_ROOT
+    base.mkdir(parents=True, exist_ok=True)
+    session_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    session_dir = base / session_id
+    suffix = 1
+    while True:
+        try:
+            session_dir.mkdir()
+            break
+        except FileExistsError:
+            session_dir = base / f"{session_id}-{suffix:02d}"
+            suffix += 1
+    return session_dir
+
+
 def create_mono_session(root: str | Path | None = None, *, camera: str = "",
                         label: str = "", notes: str = "",
                         ball_diameter_mm: float | None = None,
@@ -403,15 +420,7 @@ def create_mono_session(root: str | Path | None = None, *, camera: str = "",
     B-114：``ball_diameter_mm`` 是录这段时用的球径（mm）；不给就写 null，
     不写 0（0 会被当成有效测量）。
     """
-    base = Path(root) if root is not None else DEFAULT_ROOT
-    base.mkdir(parents=True, exist_ok=True)
-    session_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
-    session_dir = base / session_id
-    suffix = 1
-    while session_dir.exists():
-        session_dir = base / f"{session_id}-{suffix:02d}"
-        suffix += 1
-    session_dir.mkdir()
+    session_dir = reserve_mono_session(root, now=now)
     _write_session(session_dir, _template(
         session_dir.name,
         time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),

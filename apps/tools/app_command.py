@@ -27,6 +27,7 @@ Electron 按需 spawn 本脚本；``start`` 把 spec 交给 ``_task_host.py`` �
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
 import json
 import os
 import subprocess
@@ -369,7 +370,22 @@ def _chain_dirs_for(stage: str) -> dict:
     return dirs
 
 
-def _build(action: str, params: dict) -> tuple[list[str], str]:
+def _mono_camera(value) -> str:
+    return str(value or "").strip() or "main"
+
+
+def _mono_output_problem(folder: Path) -> str:
+    """Read-only check for a file in place of a directory."""
+    for part in (folder, *folder.parents):
+        try:
+            if part.exists() and not part.is_dir():
+                return f"recording path is not a directory: {part}"
+        except OSError as exc:
+            return f"cannot read recording path {part}: {exc}"
+    return ""
+
+
+def _build(action: str, params: dict, *, mono_out: Path | None = None) -> tuple[list[str], str]:
     """返回 (argv, 任务标题)。argv 的产生方式与 Tk 界面完全一致。"""
     from apps import _actions
 
@@ -385,9 +401,14 @@ def _build(action: str, params: dict) -> tuple[list[str], str]:
         return _without_preview(argv), f"record-stereo · {duration}s"
 
     if action == "record-mono":
+        if mono_out is None:
+            raise ValueError("mono recording session is required")
         duration = params.get("duration") or "10"
         argv = _actions.record_mono(
-            params.get("camera") or "main", duration, DATA / "mono")
+            _mono_camera(params.get("camera")), duration, mono_out,
+            width=params.get("width", ""), height=params.get("height", ""),
+            fps=params.get("fps", ""),
+        )
         if "--no-preview" not in argv:
             argv = [*argv, "--no-preview"]
         return argv, f"record-mono · {duration}s"
@@ -532,7 +553,9 @@ def _preflight(action: str, params: dict) -> dict:
         for key in ("fps", "width", "height"):
             value = str(params.get(key) or "").strip()
             if value:
-                add(key, _number(value, low=0, high=10000), value, "positiveNumber")
+                valid = (_int_in(value, 1, 10000) if action == "record-mono" and key != "fps"
+                         else _number(value, low=0, high=10000))
+                add(key, valid, value, "positiveNumber")
 
     if action == "check-setup":
         # 与 record-stereo 同一组相机前提：两路都要绑，且不能是同一台。
@@ -598,11 +621,26 @@ def _preflight(action: str, params: dict) -> dict:
             "newCalibSession")
 
     if action == "record-mono":
-        explicit = params.get("camera", "").strip()
-        add("camera-role", "main" in bound or bool(explicit),
-            "main bound" if "main" in bound else
-            (f"explicit camera {explicit}" if explicit else "main role not bound"),
-            "bindMain")
+        from sphere_tracker import camera_registry as cr
+
+        camera = _mono_camera(params.get("camera"))
+        role = roles.get(camera) or {}
+        if camera.lower() == cr.AUTO_TOKEN:
+            add("camera-role", True, "automatic camera selection at recording start")
+        elif isinstance(role, dict) and role.get("backend") == "gentl" and camera in bound_keys:
+            add("camera-role", True, f"GenTL role {camera} bound")
+        else:
+            try:
+                with redirect_stdout(sys.stderr):
+                    index = cr.resolve_camera_arg(camera, interactive=False)
+            except (RuntimeError, ValueError) as exc:
+                add("camera-role", False, str(exc), "bindMain")
+            else:
+                add("camera-role", index is not None,
+                    f"camera {camera}: capture index {index}", "bindMain")
+        folder = DATA / "mono"
+        problem = _mono_output_problem(folder)
+        add("record-output", not problem, problem or str(folder))
 
     if action == "record-stereo":
         add("not-recording", not any(t.startswith("record-") for t in running),
@@ -676,17 +714,27 @@ def _start(action: str, params: dict) -> dict:
     report = _preflight(action, params)
     if not report["ok"]:
         return {"ok": False, "error": "preflight failed", "data": report}
-    argv, title = _build(action, params)
     key = f"electron-{int(time.time() * 1000)}-{os.getpid()}"
     from sphere_tracker.paths import log_dir
     log_path = log_dir("tasks") / f"{key}.log"
     spec_path = ROOT / "logs" / "tasks" / "_specs" / f"{key}.json"
     spec_path.parent.mkdir(parents=True, exist_ok=True)
+    session = None
+    if action == "record-mono":
+        from apps._mono_sessions import reserve_mono_session
+
+        folder = DATA / "mono"
+        try:
+            session = reserve_mono_session(folder)
+        except OSError as exc:
+            raise OSError(f"cannot create recording session in {folder}: {exc}") from exc
+    argv, title = _build(action, params, mono_out=session / "clip.mkv" if session else None)
     started_at = time.time()
     spec_path.write_text(json.dumps({
         "key": key, "title": title, "argv": argv,
         "log": str(log_path), "cwd": str(ROOT),
         "started_at": started_at, "announced": True,
+        "mono_session": str(session) if session else "",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     flags = _no_console()
@@ -719,6 +767,7 @@ def _start(action: str, params: dict) -> dict:
         "log": log_path.relative_to(ROOT).as_posix(),
         "argv": argv,
         "report": report,
+        **({"session": session.relative_to(ROOT).as_posix()} if session else {}),
     }
 
 

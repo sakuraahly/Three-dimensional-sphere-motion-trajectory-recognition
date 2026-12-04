@@ -1086,6 +1086,102 @@ def test_preview_host_binary_preview() -> bool:
 # --------------------------------------------------------------------------
 # ⑨ daemon_v1 有界 JPEG 发布
 # --------------------------------------------------------------------------
+def test_mono_recording_bridge() -> bool:
+    """Exercise task setup and session finalization without opening a camera."""
+    import io
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from apps import _mono_sessions
+    from apps.tools import _task_host
+    from sphere_tracker import camera_registry, paths
+
+    ok = True
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        data = root / "data"
+        mono = data / "mono"
+        log_dir = root / "logs" / "tasks" / "test"
+        log_dir.mkdir(parents=True)
+        registry = log_dir.parent / "_registry.jsonl"
+        params = {"camera": "main", "duration": "2", "width": "640",
+                  "height": "480", "fps": "15"}
+
+        def resolve(camera, *, interactive):
+            if camera == "main" and not interactive:
+                return 2
+            raise RuntimeError("unavailable camera")
+
+        with (
+            patch.object(app_command, "ROOT", root),
+            patch.object(app_command, "DATA", data),
+            patch.object(app_command, "_running_titles", return_value=[]),
+            patch.object(app_command, "_roles", return_value={}),
+            patch.object(app_command, "_registry", return_value=registry),
+            patch.object(camera_registry, "resolve_camera_arg", side_effect=resolve),
+            patch.object(paths, "log_dir", return_value=log_dir),
+            patch.object(app_command.time, "time", return_value=1796353206.0) as clock,
+            patch.object(app_command.subprocess, "Popen", return_value=SimpleNamespace(pid=123)) as spawn,
+        ):
+            report = app_command._preflight("record-mono", params)
+            ok &= ck("单目录制预检可以解析已确认的角色且不创建输出目录",
+                     report["ok"] and not mono.exists())
+            bad = app_command._preflight("record-mono", {**params, "camera": "missing"})
+            ok &= ck("单目录制预检拒绝无法解析的显式相机", not bad["ok"])
+            bad = app_command._preflight("record-mono", {**params, "width": "640.5"})
+            ok &= ck("单目录制预检拒绝非整数分辨率", not bad["ok"])
+            data.mkdir()
+            mono.write_text("occupied", encoding="utf-8")
+            refusal = app_command._start("record-mono", params)
+            ok &= ck("输出根目录被文件占用时不启动录制",
+                     not refusal["ok"] and not spawn.called)
+            mono.unlink()
+
+            with patch.object(_mono_sessions, "reserve_mono_session", side_effect=PermissionError("denied")):
+                try:
+                    app_command._start("record-mono", params)
+                except OSError as exc:
+                    ok &= ck("建会话被拒时返回目标路径且不启动录制",
+                             str(mono) in str(exc) and not spawn.called)
+                else:
+                    ok &= ck("建会话被拒时返回目标路径且不启动录制", False)
+
+            first = app_command._start("record-mono", params)
+            clock.return_value += 1
+            second = app_command._start("record-mono", params)
+            argv = first["argv"]
+            clip = Path(argv[argv.index("--out") + 1])
+            ok &= ck("单目录制连续启动使用独立会话且传递全部录制参数",
+                     first["session"] != second["session"]
+                     and clip == root / first["session"] / "clip.mkv"
+                     and not (clip.parent / "session.json").exists()
+                     and all(argv[argv.index("--" + key) + 1] == params[key]
+                             for key in ("width", "height", "fps")))
+
+        clip.write_bytes(b"video placeholder")
+        clip.with_suffix(".mkv.json").write_text(json.dumps({
+            "schema": "mono-take/1", "video": clip.name, "frames": 7,
+            "actual": {"width": 640, "height": 480, "fps": 15},
+        }), encoding="utf-8")
+        for result, expected in ((first, 0), (second, 1)):
+            spec = root / "logs" / "tasks" / "_specs" / f"{result['key']}.json"
+            worker = SimpleNamespace(stdout=io.BytesIO(), wait=lambda: 0)
+            with patch.object(_task_host.subprocess, "Popen", return_value=worker), \
+                    patch.object(_task_host, "_registry_path", return_value=registry):
+                _task_host.main(["--spec", str(spec)])
+            row = json.loads(registry.read_text(encoding="utf-8").splitlines()[-1])
+            ok &= ck(f"录制产物验收落到账本（预期退出码 {expected}）",
+                     row["key"] == result["key"] and row["op"] == "end"
+                     and row["exit_code"] == expected)
+        session = json.loads((clip.parent / "session.json").read_text(encoding="utf-8"))
+        ok &= ck("实测帧数与尺寸写回单目会话档案",
+                 (session["frame_count"], session["width"], session["height"]) == (7, 640, 480))
+        ok &= ck("失败的空会话目录没有正式档案",
+                 not (root / second["session"] / "session.json").exists())
+    return ok
+
+
 def test_preview_stdin_watch() -> bool:
     """Exercise the real watchdog before loading the native NumPy module."""
     import queue
@@ -1312,6 +1408,8 @@ def main() -> int:
     test_contract_shape()
     print()
     test_daemon_v1_contract()
+    print()
+    test_mono_recording_bridge()
     print()
     test_preview_host_binary_preview()
     print()
