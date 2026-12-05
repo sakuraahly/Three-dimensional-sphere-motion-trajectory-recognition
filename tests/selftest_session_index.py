@@ -1185,6 +1185,158 @@ def _check_session_rename_notes(ck) -> None:
            escape_rejected and absolute_rejected)
 
 
+def _check_query_view(ck) -> None:
+    """§20 Electron 只读查询桥：``kind`` 稳定类别 + ``group`` 与数据管理同口径。
+
+    为什么并进本文件：``query_app_state._sessions`` 曾经自己按路径第二段拼
+    ``group``（得到 ``"stereo"`` 这种类别名），与数据管理 ``group_of`` 是两份口径；
+    Electron 又拿 ``group === 'stereo'`` 当"是不是三维候选"。三处各说各话，
+    于是一段会话在数据管理里叫「平行双目」、在三维页却被当与否全看目录名。
+    本节把"查询结果的 group == 数据管理的 group（data/stereo 子集）"和
+    "kind 只认可信 schema"钉成可执行事实。
+    """
+    print("----- 20. query_app_state：kind 稳定类别 + group 与数据管理一致 -----")
+    from apps.tools import query_app_state
+
+    with tempfile.TemporaryDirectory(prefix="si_query_") as td:
+        data = Path(td) / "data"
+        stereo = data / "stereo"
+        # 两段**同名不同组**的双目会话（目录名相同、所在分区不同、sid 不同）
+        _mk_session(stereo, "parallel/20260101-120000", "s-a")
+        _mk_session(stereo, "angled/20260101-120000", "s-b")
+        # 嵌套目录：没进虚拟集合时按磁盘层级兜底
+        _mk_session(stereo, "实验1/梨子/20260102-120000", "s-nested")
+        # 旧 data/sessions 位置的双目会话（只读兼容）
+        _mk_session(data, "sessions/20260103-120000", "s-legacy")
+        # 单目会话
+        mono_dir = data / "mono" / "20260104-120000"
+        mono_dir.mkdir(parents=True)
+        (mono_dir / "session.json").write_text(json.dumps({
+            "schema": "sphere-mono-session", "version": 1,
+            "id": "s-mono", "created": "2026-01-04 12:00:00",
+        }), encoding="utf-8")
+        # 损坏元数据（在双目目录里，但 schema 读不出）
+        bad = stereo / "parallel" / "20260105-120000"
+        bad.mkdir(parents=True)
+        (bad / "session.json").write_text("{oops", encoding="utf-8")
+        # 半成品（没有 session.json）
+        half = stereo / "parallel" / "20260106-120000"
+        half.mkdir(parents=True)
+        (half / "left.mkv").write_bytes(b"raw")
+
+        # 虚拟集合：s-a → 实验1/梨子，s-b → 实验2（终端目录名相同也不能合并）
+        coll = _collections_with([
+            {"id": "g1", "name": "实验1", "parent_id": ROOT_NODE, "session_ids": []},
+            {"id": "g2", "name": "梨子", "parent_id": "g1", "session_ids": ["s-a"]},
+            {"id": "g3", "name": "实验2", "parent_id": ROOT_NODE, "session_ids": ["s-b"]},
+        ])
+        save_collections(coll, data / "collections.json")
+
+        result = query_app_state._collect_sessions(data, with_traj_points=True)
+        by_id = {it["id"]: it for it in result["items"]}
+
+        ck("虚拟集合：分组来自配置，与磁盘位置无关",
+           by_id.get("s-a", {}).get("group") == "实验1/梨子"
+           and by_id.get("s-b", {}).get("group") == "实验2")
+        ck("同名不同组的会话各自保留分组（不按目录名合并）",
+           by_id["s-a"]["group"] != by_id["s-b"]["group"])
+        ck("嵌套目录按磁盘层级兜底分组", by_id.get("s-nested", {}).get("group")
+           == "实验1/梨子")
+
+        ck("双目 schema → kind=stereo（含旧 data/sessions 位置）",
+           by_id["s-a"]["kind"] == "stereo"
+           and by_id["s-legacy"]["kind"] == "stereo")
+        ck("单目 schema → kind=mono", by_id["s-mono"]["kind"] == "mono")
+        ck("损坏元数据 → kind=unknown（不凭目录猜成双目）",
+           next((it["kind"] for it in result["items"]
+                 if it["id"] == "20260105-120000"), None) == "unknown")
+        ck("半成品（无 session.json）→ kind=unknown",
+           next((it["kind"] for it in result["items"]
+                 if it["id"] == "20260106-120000"), None) == "unknown")
+        ck("unknown 不会被当成双目候选",
+           all(it["kind"] != "stereo" for it in result["items"]
+               if it["id"] in ("20260105-120000", "20260106-120000")))
+
+        # group 与数据管理逐项一致：data/stereo 是数据管理真正扫描的根
+        loaded, _w = load_collections(data / "collections.json")
+        index, _items = build_index(stereo, collections=loaded)
+        mismatch = []
+        for row in index["sessions"]:
+            q = next((it for it in result["items"]
+                      if it["rel"] == f"data/stereo/{row['rel_path']}"), None)
+            if q is None or q["group"] != row["group"]:
+                mismatch.append((row["rel_path"], row["group"],
+                                 q["group"] if q else None))
+        ck("query 与数据管理在 data/stereo 子集上的 group 逐项一致",
+           bool(index["sessions"]) and not mismatch)
+        if mismatch:
+            print(f"    不一致：{mismatch}")
+
+        # 损坏 collections.json：查询不崩、分组退回磁盘层级，且原文件不动
+        coll_path = data / "collections.json"
+        coll_path.write_bytes(b"{oops")
+        after_bad = query_app_state._collect_sessions(data, with_traj_points=True)
+        ck("损坏 collections.json：不崩且分组退回磁盘层级",
+           next((it["group"] for it in after_bad["items"]
+                 if it["id"] == "s-a"), None) == "平行双目")
+        ck("损坏 collections.json：原文件逐字节不被改写（查询只读）",
+           coll_path.read_bytes() == b"{oops")
+
+        ck("查询只读：临时数据根下没有生成 config/ 目录",
+           not (Path(td) / "config").exists())
+
+        # ---- 轻量（sessions-light）/ 完整（sessions）对拍 ----
+        # 除 traj_points 外两者必须逐项一致；正常轨迹（s-a，4 个有效点）与
+        # 损坏轨迹（s-b，坏 JSON）用于验证 full 的点数口径。
+        good_traj = stereo / "parallel" / "20260101-120000" / "derived"
+        good_traj.mkdir(parents=True, exist_ok=True)
+        good_json = good_traj / "traj3d.json"
+        good_json.write_text(json.dumps({
+            "schema": "sphere-stereo-trajectory", "version": 1,
+            "samples": [{"frame": i, "xyz": [0.1 * i, 0.0, 1.0]}
+                        for i in range(4)],
+        }, ensure_ascii=False), encoding="utf-8")
+        bad_traj = stereo / "angled" / "20260101-120000" / "derived"
+        bad_traj.mkdir(parents=True, exist_ok=True)
+        bad_json = bad_traj / "traj3d.json"
+        bad_json.write_text("{oops", encoding="utf-8")
+        good_bytes = good_json.read_bytes()
+        bad_bytes = bad_json.read_bytes()
+
+        full = query_app_state._collect_sessions(data, with_traj_points=True)
+        light = query_app_state._collect_sessions(data, with_traj_points=False)
+        fbyid = {it["id"]: it for it in full["items"]}
+        lbyid = {it["id"]: it for it in light["items"]}
+
+        ck("轻量/完整 total 一致", full["total"] == light["total"])
+        ck("轻量/完整 集合与顺序（id 序列）一致",
+           [it["id"] for it in full["items"]]
+           == [it["id"] for it in light["items"]])
+        mism = []
+        for sid, f in fbyid.items():
+            l = lbyid.get(sid, {})
+            for key in ("kind", "group", "has_traj3d"):
+                if f.get(key) != l.get(key):
+                    mism.append((sid, key, f.get(key), l.get(key)))
+        ck("轻量/完整 kind/group/has_traj3d 逐项一致", not mism)
+        if mism:
+            print(f"    不一致：{mism}")
+        ck("light 每项都不含 traj_points 键",
+           all("traj_points" not in it for it in light["items"]))
+        ck("full 每项都含 traj_points 键",
+           all("traj_points" in it for it in full["items"]))
+        ck("full 正常轨迹点数正确（s-a=4）",
+           fbyid.get("s-a", {}).get("traj_points") == 4)
+        ck("full 损坏轨迹点数=0（s-b）",
+           fbyid.get("s-b", {}).get("traj_points") == 0)
+        ck("light 对损坏轨迹只给 has_traj3d=True、不给点数",
+           lbyid.get("s-b", {}).get("has_traj3d") is True
+           and "traj_points" not in lbyid.get("s-b", {}))
+        ck("查询只读：traj3d.json 逐字节不被改写",
+           good_json.read_bytes() == good_bytes
+           and bad_json.read_bytes() == bad_bytes)
+
+
 def main() -> int:
     print("=" * 70)
     print("数据管理数据层自测（集合树 / 会话枚举 / 索引重建）")
@@ -1214,6 +1366,7 @@ def main() -> int:
     _check_workbench_summary(ck)
     _check_export_package(ck)
     _check_session_rename_notes(ck)
+    _check_query_view(ck)
 
     print()
     ok = all(v for _n, v in results)

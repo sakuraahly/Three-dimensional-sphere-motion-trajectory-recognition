@@ -1393,6 +1393,71 @@ def test_daemon_v1_media_stream() -> bool:
         return ck("有界推流回环与清理", False, f"{type(exc).__name__}: {exc}")
 
 
+def test_session_list_lite_dispatch() -> bool:
+    """session.list 的 lite 开关必须路由到对应 COMMANDS，且只调一次。
+
+    绑定只是字符串/分支判断就够了吗？不够 —— ``_rpc_session_list`` 里
+    ``lite=true`` 走 ``sessions-light``、缺参/false 走 ``sessions``。这条容易在
+    重构时被写成三目或参数透传，于是轻量请求悄悄跑完整解析。这里用临时替换
+    ``query_app_state.COMMANDS`` 的值（同一模块对象，函数内 ``from ... import``
+    拿到的是同一份），直接断言**哪个命令被调用、调用几次、返回是否原样透出**，
+    ``finally`` 恢复原件。
+    """
+    print("----- ⑩ session.list 的 lite 分发（lite=true→sessions-light，否则→sessions）-----")
+
+    from apps.daemon import server as daemon
+
+    ok = True
+    calls: list[str] = []
+    sentinel_light = {"items": [{"id": "light"}], "total": 1}
+    sentinel_full = {"items": [{"id": "full", "traj_points": 7}], "total": 1}
+
+    orig_light = query_app_state.COMMANDS["sessions-light"]
+    orig_full = query_app_state.COMMANDS["sessions"]
+
+    def fake_light() -> dict:
+        calls.append("sessions-light")
+        return sentinel_light
+
+    def fake_full() -> dict:
+        calls.append("sessions")
+        return sentinel_full
+
+    try:
+        query_app_state.COMMANDS["sessions-light"] = fake_light
+        query_app_state.COMMANDS["sessions"] = fake_full
+
+        for params, want_cmd, want_payload in (
+            ({"lite": True}, "sessions-light", sentinel_light),
+            ({}, "sessions", sentinel_full),
+            ({"lite": False}, "sessions", sentinel_full),
+        ):
+            calls.clear()
+            got = daemon._rpc_session_list(dict(params))
+            label = "lite=true" if params.get("lite") is True else (
+                "无参" if not params else "lite=false")
+            ok &= ck(f"{label} 调用 {want_cmd}", calls == [want_cmd], str(calls))
+            ok &= ck(f"{label} 只调用一次（无第二调用）", len(calls) == 1, str(calls))
+            ok &= ck(f"{label} 返回所选命令的结果原样透出", got is want_payload,
+                     repr(got)[:80])
+
+        # lite 只认字面量 True：字符串 "true" 不算（与实现 `is True` 一致），
+        # 否则界面传字符串就会误走轻量路径而丢 traj_points。
+        calls.clear()
+        got = daemon._rpc_session_list({"lite": "true"})
+        ok &= ck('lite="true"（字符串）走完整 sessions（不是 is True）',
+                 calls == ["sessions"], str(calls))
+        ok &= ck('lite="true" 返回完整结果', got is sentinel_full)
+    finally:
+        query_app_state.COMMANDS["sessions-light"] = orig_light
+        query_app_state.COMMANDS["sessions"] = orig_full
+
+    ok &= ck("恢复后 COMMANDS 与原件一致",
+             query_app_state.COMMANDS["sessions"] is orig_full
+             and query_app_state.COMMANDS["sessions-light"] is orig_light)
+    return ok
+
+
 def main() -> int:
     print("=" * 74)
     print("新桥标准契约判据（信封 / 错误码 / 自描述清单 / daemon_v1）")
@@ -1416,6 +1481,8 @@ def main() -> int:
     test_preview_stdin_watch()
     print()
     test_daemon_v1_media_stream()
+    print()
+    test_session_list_lite_dispatch()
     print()
 
     for label, good in CHECKS:

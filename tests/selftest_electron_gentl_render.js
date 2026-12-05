@@ -51,7 +51,8 @@ function defaultQuery(selector) { return domNodes.get(selector) || null; }
 ['#conn-dot', '#conn-text', '#sessions-value', '#sessions-foot',
   '#python-value', '#python-foot', '#readiness-camera', '#readiness-calib',
   '#task-rows', '#task-count', '#session-items', '#dev-guard',
-  '#dev-standards', '#dev-bridge', '#toast'].forEach(domNode);
+  '#dev-standards', '#dev-bridge', '#toast',
+  '.stage[data-stage="viewer3d"]'].forEach(domNode);
 
 global.document = {
   readyState: 'complete',
@@ -88,7 +89,7 @@ global.clearInterval = () => {};
 let probe = null;
 try {
   // 普通脚本：用 new Function 给它隔离作用域，只导出要验的符号。
-  new Function(src + '\n;globalThis.__probe = { renderCameras, state, t, findCameraForPreview, previewError, applyPreviewEvent, navigate, loadAll, queryStatusText, queryFreshness };')();
+  new Function(src + '\n;globalThis.__probe = { renderCameras, renderViewer, state, t, findCameraForPreview, previewError, applyPreviewEvent, navigate, loadAll, loadSessionPoints, mergeSessionPoints, queryDaemonFirst, queryStatusText, queryFreshness, resetTrajPoints: () => { trajPointsLoaded = false; } };')();
   probe = globalThis.__probe;
 } catch (err) {
   console.log(`  [不达标] 加载 electron/src/app.js 失败：` +
@@ -300,12 +301,56 @@ ck('相机页与实时页互切时取消仍在打开的预览', stoppedSlots.joi
 document.querySelector = findExisting;
 window.shell.previewStop = restoreStop;
 
+// ---------------- 场景 7.5：三维页按 kind 选候选（P2 group/kind） ----------------
+// 旧实现用 `group === 'stereo'` 判断三维候选，而 group 现在改成真实分组名
+// （平行双目 / 实验1/梨子…）之后就不再等于 'stereo'。新口径是稳定 kind；旧桥
+// payload 没有 kind 时回退 group，避免把老 renderer 打回"没有双目会话"。
+probe.state.trajSession = 'keep';   // 阻止 renderViewer 自动 loadTrajectory
+probe.state.traj = null;
+probe.state.data = {
+  sessions: {
+    total: 4,
+    items: [
+      { id: 'stereo-new', rel: 'data/stereo/parallel/a', group: '平行双目',
+        kind: 'stereo', has_traj3d: false, traj_points: 0 },
+      { id: 'legacy-no-kind', rel: 'data/stereo/parallel/c', group: 'stereo',
+        has_traj3d: false, traj_points: 0 },
+      { id: 'unknown-old', rel: 'data/stereo/parallel/b', group: 'stereo',
+        kind: 'unknown', has_traj3d: false, traj_points: 0 },
+      { id: 'mono-sess', rel: 'data/mono/d', group: '',
+        kind: 'mono', has_traj3d: false, traj_points: 0 },
+    ],
+  },
+  status: null, tasks: null, diagnostics: null,
+};
+const viewerStage = domNode('.stage[data-stage="viewer3d"]');
+viewerStage.innerHTML = '';
+probe.renderViewer();
+const selectMatch = /<select id="traj-session">([\s\S]*?)<\/select>/.exec(viewerStage.innerHTML);
+const trajOptions = selectMatch ? selectMatch[1] : '';
+ck('三维下拉收录 kind=stereo 的会话（不再看 group 名字）',
+   trajOptions.includes('stereo-new'));
+ck('三维下拉收录旧 payload（无 kind、group===stereo）的会话（向后兼容）',
+   trajOptions.includes('legacy-no-kind'));
+ck('kind=unknown 的会话不进三维下拉（即使 group 曾是 stereo）',
+   !trajOptions.includes('unknown-old'));
+ck('单目会话（kind=mono）不进三维下拉',
+   !trajOptions.includes('mono-sess'));
+
+const viewer3dSrc = fs.readFileSync(
+  path.join(ROOT, 'electron/src/views/viewer3d_view.js'), 'utf8');
+ck('viewer3d_view 用 kind 过滤双目，并保留旧 group 回退',
+   /s\.kind\s*\?\s*s\.kind\s*===\s*'stereo'\s*:\s*s\.group\s*===\s*'stereo'/
+     .test(viewer3dSrc));
+
 // ---------------- 场景 8：查询新鲜度 / 取消 / 迟到回复 ----------------
 // 这些判据把 10 秒超时、重叠刷新、迟到回复都变成**可控**的：
 // 定时器换成手摇时钟，桥换成 deferred，不靠真实等待。
 (async function runRefreshChecks() {
   const realShellQuery = window.shell.query;
   const flushTasks = () => new Promise((resolve) => setImmediate(resolve));
+  // 首屏 `sessions` 逻辑名实际发出的 wire 命令是 `sessions-light`；账本仍叫 sessions。
+  const wire = (command) => (command === 'sessions-light' ? 'sessions' : command);
   function deferred() {
     let resolve;
     const promise = new Promise((res) => { resolve = res; });
@@ -367,7 +412,7 @@ window.shell.previewStop = restoreStop;
   // ---- 超时：逐项报超时，迟到的回复不许改结论 ----
   resetRefreshState();
   const waits = { sessions: deferred(), status: deferred(), tasks: deferred() };
-  window.shell.query = (command) => waits[command].promise;
+  window.shell.query = (command) => waits[wire(command)].promise;
   const timedRun = probe.loadAll(true, false);
   await flushTasks();
   ck('每轮刷新只挂一个 10s 超时计时器',
@@ -394,7 +439,7 @@ window.shell.previewStop = restoreStop;
   resetRefreshState();
   const first = { sessions: deferred(), status: deferred(), tasks: deferred() };
   let active = first;
-  window.shell.query = (command) => active[command].promise;
+  window.shell.query = (command) => active[wire(command)].promise;
   const firstRun = probe.loadAll(true, false);
   await flushTasks();
   ck('第一轮启动了计时器', clock.count() === 1, `timers=${clock.count()}`);
@@ -425,7 +470,7 @@ window.shell.previewStop = restoreStop;
      connText());
   // ---- 连接状态不许拿缓存冒充：逐项“上次成功” ----
   resetRefreshState();
-  window.shell.query = (command) => Promise.resolve(okResult(command));
+  window.shell.query = (command) => Promise.resolve(okResult(wire(command)));
   await probe.loadAll(true, false);
   ck('全部成功：3/3 最新 + 已连接',
      connText().startsWith('Python 已连接') && connText().includes('3/3 最新'),
@@ -437,7 +482,7 @@ window.shell.previewStop = restoreStop;
   ck('每一项各自记录上次成功时间',
      successAts.every((at) => Number.isFinite(at)));
 
-  window.shell.query = (command) => Promise.resolve(command === 'sessions'
+  window.shell.query = (command) => Promise.resolve(wire(command) === 'sessions'
     ? { ok: true, data: { total: 8, items: [] } } : failResult());
   await probe.loadAll(true, false);
   const partialText = connText();
@@ -493,6 +538,296 @@ window.shell.previewStop = restoreStop;
   clock.restore();
   document.activeElement = null;
   probe.state.nav = 'overview';
+
+  // ---------------- 场景 9：轻量首屏 + 三维页按需点数（P3） ----------------
+  // 首屏 sessions 发轻量（daemon 用 session.list{lite:true}，回落 query('sessions-light')）；
+  // 进入三维页再异步取完整 sessions，按 rel 合并点数、默认选择最终正确。
+  const realDaemon = window.shell.daemonCall;
+  const realCall = window.shell.call;
+  window.shell.call = async () => ({ ok: false, error: 'no trajectory in test' });
+  const statusSample = {
+    python: '3.14.7', platform: 'win32',
+    versions: { cv2: '4.10', numpy: '2.0' },
+    camera_roles: [], calibration: { stereo: { present: false } },
+  };
+  const lightPayload = () => ({
+    total: 3,
+    items: [
+      { id: 'stereo-a', rel: 'data/stereo/p/a', kind: 'stereo', group: '平行双目', has_traj3d: true, frames: 120 },
+      { id: 'stereo-b', rel: 'data/stereo/p/b', kind: 'stereo', group: '平行双目', has_traj3d: true, frames: 300 },
+      { id: 'mono-c', rel: 'data/mono/c', kind: 'mono', group: '', has_traj3d: false, frames: 50 },
+    ],
+  });
+  const lightResponder = (command) => {
+    if (command === 'sessions-light') return Promise.resolve({ ok: true, data: lightPayload() });
+    if (command === 'status') return Promise.resolve({ ok: true, data: statusSample });
+    if (command === 'tasks') return Promise.resolve({ ok: true, data: { total: 0, items: [] } });
+    return Promise.resolve({ ok: false, error: `unexpected ${command}` });
+  };
+  function resetSessions() {
+    probe.state.data = { sessions: null, status: null, tasks: null, diagnostics: null };
+    probe.state.trajSession = '';
+    probe.state.traj = null;
+    probe.state.nav = 'overview';
+  }
+
+  // ---- 9.1 daemon 侧用 session.list({lite:true}) ----
+  resetSessions();
+  const daemonCalls = [];
+  window.shell.daemonCall = async (method, args) => {
+    daemonCalls.push({ method, args });
+    if (method === 'session.list') return { ok: true, data: lightPayload() };
+    if (method === 'system.status') return { ok: true, data: statusSample };
+    return { ok: true, data: { total: 0, items: [] } };
+  };
+  window.shell.query = (command) => Promise.reject(new Error(`daemon 可用时不该发 legacy: ${command}`));
+  await probe.loadAll(true, false);
+  const listCall = daemonCalls.find((item) => item.method === 'session.list');
+  ck('首屏 sessions 走 daemon session.list（账本仍叫 sessions）',
+     !!listCall && probe.state.data.sessions.total === 3,
+     listCall ? 'called' : 'no session.list');
+  ck('daemon session.list 带 {lite:true}（不解析 traj3d.json）',
+     !!listCall && listCall.args && listCall.args.lite === true,
+     listCall ? JSON.stringify(listCall.args) : '');
+  ck('daemon 轻量项不含 traj_points 键',
+     probe.state.data.sessions.items.every((item) => !('traj_points' in item)));
+
+  // ---- 9.2 daemon 失败回落 query('sessions-light') ----
+  resetSessions();
+  window.shell.daemonCall = async () => ({ ok: false, error: 'daemon down' });
+  let lightCount = 0;
+  window.shell.query = (command) => {
+    if (command === 'sessions-light') lightCount += 1;
+    return lightResponder(command);
+  };
+  await probe.loadAll(true, false);
+  ck('daemon 不可用时回落到 query(sessions-light)', lightCount === 1, `lightCount=${lightCount}`);
+  ck('轻量首屏仍拿到完整会话列表', probe.state.data.sessions.total === 3);
+
+  // ---- 9.3 轻量阶段：不自动选、标签不冒充 0 ----
+  probe.state.nav = 'viewer3d';
+  probe.state.trajSession = '';
+  viewerStage.innerHTML = '';
+  probe.renderViewer();
+  ck('轻量阶段不自动选默认（点数未知不替用户选）', probe.state.trajSession === '');
+  ck('点数未知时标签是「· 3D」而非「· 3D 0」',
+     viewerStage.innerHTML.includes('· 3D')
+     && !/· 3D 0/.test(viewerStage.innerHTML)
+     && !/· 3D (undefined|NaN)/.test(viewerStage.innerHTML),
+     (viewerStage.innerHTML.match(/· 3D[^<]*/g) || []).join('|'));
+
+  // ---- 9.4 navigate('viewer3d') 触发完整查询，点数到达后选默认 ----
+  domNode('.page[data-page="viewer3d"]');
+  domNode('#crumb-current');
+  domNode('#content');
+  domNode('#status-style');
+  resetSessions();
+  window.shell.daemonCall = async () => ({ ok: false });
+  window.shell.query = lightResponder;
+  await probe.loadAll(true, false);
+  const fullDef = deferred();
+  let fullCount = 0;
+  window.shell.query = (command) => {
+    if (command === 'sessions') { fullCount += 1; return fullDef.promise; }
+    return Promise.resolve({ ok: false });
+  };
+  probe.navigate('viewer3d');
+  await flushTasks();
+  ck('进入三维页触发一次完整 sessions 查询', fullCount === 1, `fullCount=${fullCount}`);
+  ck('完整点数到达前仍无默认选择', probe.state.trajSession === '');
+  fullDef.resolve({
+    ok: true,
+    data: {
+      total: 3,
+      items: [
+        { rel: 'data/stereo/p/a', kind: 'stereo', has_traj3d: true, traj_points: 120 },
+        { rel: 'data/stereo/p/b', kind: 'stereo', has_traj3d: true, traj_points: 340 },
+      ],
+    },
+  });
+  await flushTasks(); await flushTasks(); await flushTasks();
+  ck('完整点数合并后自动选「点最多」', probe.state.trajSession === 'data/stereo/p/b', probe.state.trajSession);
+  ck('合并按 rel 对齐、不重建不重排列表',
+     probe.state.data.sessions.items.map((item) => item.rel).join() === 'data/stereo/p/a,data/stereo/p/b,data/mono/c',
+     probe.state.data.sessions.items.map((item) => item.rel).join());
+  ck('合并后下拉标签显示真实点数',
+     viewerStage.innerHTML.includes('· 3D 340'),
+     (viewerStage.innerHTML.match(/· 3D[^<]*/g) || []).join('|'));
+
+  // ---- 9.5 用户已选会话永不被自动选择覆盖 ----
+  resetSessions();
+  window.shell.daemonCall = async () => ({ ok: false });
+  window.shell.query = lightResponder;
+  await probe.loadAll(true, false);
+  probe.state.trajSession = 'data/stereo/p/a';
+  window.shell.query = (command) => (command === 'sessions'
+    ? Promise.resolve({ ok: true, data: { items: [
+        { rel: 'data/stereo/p/a', has_traj3d: true, traj_points: 50 },
+        { rel: 'data/stereo/p/b', has_traj3d: true, traj_points: 999 },
+      ] } })
+    : Promise.resolve({ ok: false }));
+  await probe.loadSessionPoints();
+  ck('用户已选会话不被自动选择覆盖', probe.state.trajSession === 'data/stereo/p/a', probe.state.trajSession);
+  ck('用户已选时点数仍被合并进去',
+     probe.state.data.sessions.items.find((item) => item.rel === 'data/stereo/p/b').traj_points === 999);
+
+  // ---- 9.6 刷新后旧的完整响应作废（代次守卫）----
+  resetSessions();
+  window.shell.daemonCall = async () => ({ ok: false });
+  window.shell.query = lightResponder;
+  await probe.loadAll(true, false);
+  const staleDef = deferred();
+  window.shell.query = (command) => (command === 'sessions' ? staleDef.promise : Promise.resolve({ ok: false }));
+  const staleRun = probe.loadSessionPoints();   // 发起 gen=G
+  window.shell.query = lightResponder;
+  await probe.loadAll(true, false);             // 刷新成功 → 代次 G+1，旧响应作废
+  staleDef.resolve({ ok: true, data: { items: [
+    { rel: 'data/stereo/p/b', has_traj3d: true, traj_points: 999 },
+  ] } });
+  await staleRun;
+  await flushTasks();
+  ck('刷新后旧的完整响应作废（不覆盖新状态）',
+     probe.state.data.sessions.items.every((item) => typeof item.traj_points !== 'number'),
+     JSON.stringify(probe.state.data.sessions.items.map((item) => [item.rel, item.traj_points])));
+  ck('旧响应作废时也不改用户选择', probe.state.trajSession === '');
+
+  // ---- 9.7 失败保留列表与选择，且可重试 ----
+  resetSessions();
+  window.shell.daemonCall = async () => ({ ok: false });
+  window.shell.query = lightResponder;
+  await probe.loadAll(true, false);
+  probe.state.trajSession = 'data/stereo/p/a';
+  window.shell.query = (command) => (command === 'sessions'
+    ? Promise.resolve({ ok: false, error: 'boom' }) : Promise.resolve({ ok: false }));
+  await probe.loadSessionPoints();
+  ck('完整查询失败保留轻量列表（不合并点数）',
+     probe.state.data.sessions.items.length === 3
+     && probe.state.data.sessions.items.every((item) => typeof item.traj_points !== 'number'));
+  ck('完整查询失败保留用户选择', probe.state.trajSession === 'data/stereo/p/a');
+  window.shell.query = (command) => (command === 'sessions'
+    ? Promise.resolve({ ok: true, data: { items: [
+        { rel: 'data/stereo/p/b', has_traj3d: true, traj_points: 777 },
+      ] } })
+    : Promise.resolve({ ok: false }));
+  await probe.loadSessionPoints();
+  ck('失败后可重试并成功合并点数',
+     probe.state.data.sessions.items.find((item) => item.rel === 'data/stereo/p/b').traj_points === 777);
+  ck('重试成功也不改用户已选', probe.state.trajSession === 'data/stereo/p/a');
+
+  // ---- 9.9 停在三维页刷新：新轻量列表立即换掉旧点数，并重新取点数 ----
+  // 用户当前停在 viewer3d：此时点「刷新」走 loadAll。以前 loadAll 的 update 只重绘
+  // 总览/数据页，三维页停在旧下拉与旧点数，直到离开再进入才变。本场景证明：轻量
+  // 刷新成功后立即重绘三维下拉（点数回到「· 3D」），并异步再取一轮完整点数；
+  // 在途的旧完整响应按代次丢弃，不覆盖新状态。
+  resetSessions();
+  window.shell.daemonCall = async () => ({ ok: false });
+  window.shell.query = lightResponder;
+  await probe.loadAll(true, false);                 // 先拿到轻量列表（nav=overview，不触发三维）
+  probe.state.nav = 'viewer3d';
+  // 模拟"已显示旧点数"：旧列表已合并过点数并重绘。设 trajSession 避免自动
+  // loadTrajectory（那会走 canvas/绘制，不属本场景关注点）。
+  probe.state.trajSession = 'data/stereo/p/a';
+  probe.state.data.sessions.items[0].traj_points = 111;
+  probe.state.data.sessions.items[0].has_traj3d = true;
+  probe.state.data.sessions.items[1].traj_points = 222;
+  probe.state.data.sessions.items[1].has_traj3d = true;
+  viewerStage.innerHTML = '';
+  probe.renderViewer();
+  ck('前置：三维页已显示旧点数（· 3D 111）',
+     viewerStage.innerHTML.includes('· 3D 111'),
+     (viewerStage.innerHTML.match(/· 3D[^<]*/g) || []).join('|'));
+
+  // 先挂一条"旧的完整点数请求"在途（gen G，先不完成），用来证明它不得覆盖新状态。
+  probe.resetTrajPoints();
+  const staleFull = deferred();
+  const newFull = deferred();
+  let oldFullCount = 0;
+  let newFullCount = 0;
+  window.shell.query = (command) => {
+    if (command === 'sessions') { oldFullCount += 1; return staleFull.promise; }
+    return Promise.resolve({ ok: false });
+  };
+  const staleViewerRun = probe.loadSessionPoints();       // gen G
+  await flushTasks();
+  ck('前置：旧的完整点数请求已在途', oldFullCount === 1, `oldFullCount=${oldFullCount}`);
+
+  // 用户在三维页点刷新：sessions-light 返回一份新会话（点数未知）。
+  const refreshedLight = {
+    total: 3,
+    items: [
+      { id: 'stereo-new1', rel: 'data/stereo/p/a', kind: 'stereo', group: '平行双目', has_traj3d: true, frames: 120 },
+      { id: 'stereo-new2', rel: 'data/stereo/p/b', kind: 'stereo', group: '平行双目', has_traj3d: true, frames: 300 },
+      { id: 'mono-newc', rel: 'data/mono/c', kind: 'mono', group: '', has_traj3d: false, frames: 50 },
+    ],
+  };
+  window.shell.query = (command) => {
+    if (command === 'sessions-light') return Promise.resolve({ ok: true, data: refreshedLight });
+    if (command === 'status') return Promise.resolve({ ok: true, data: statusSample });
+    if (command === 'tasks') return Promise.resolve({ ok: true, data: { total: 0, items: [] } });
+    if (command === 'sessions') { newFullCount += 1; return newFull.promise; }
+    return Promise.resolve({ ok: false });
+  };
+  const refreshRun = probe.loadAll(true, false);
+  await flushTasks(); await flushTasks();
+  ck('刷新成功且停在三维页：DOM 立即换成新列表（旧会话换掉）',
+     viewerStage.innerHTML.includes('stereo-new1')
+     && !viewerStage.innerHTML.includes('stereo-a'),
+     (viewerStage.innerHTML.match(/option value="[^"]*"/g) || []).join('|'));
+  ck('新轻量列表点数未知：DOM 立即显示「· 3D」而非旧点数',
+     viewerStage.innerHTML.includes('· 3D')
+     && !/· 3D 111/.test(viewerStage.innerHTML)
+     && !/· 3D 222/.test(viewerStage.innerHTML),
+     (viewerStage.innerHTML.match(/· 3D[^<]*/g) || []).join('|'));
+  ck('刷新后立刻再发起一轮完整 sessions（不是等离开再进入）',
+     newFullCount === 1, `newFullCount=${newFullCount}`);
+  await refreshRun;
+
+  // 旧的完整响应此刻才迟到 → 代次不符，必须被丢弃。
+  staleFull.resolve({ ok: true, data: { items: [
+    { rel: 'data/stereo/p/a', has_traj3d: true, traj_points: 111 },
+    { rel: 'data/stereo/p/b', has_traj3d: true, traj_points: 222 },
+  ] } });
+  await staleViewerRun;
+  await flushTasks();
+  ck('旧的完整点数响应迟到不覆盖新状态（代次守卫）',
+     probe.state.data.sessions.items.every((item) => typeof item.traj_points !== 'number'),
+     JSON.stringify(probe.state.data.sessions.items.map((item) => [item.rel, item.traj_points])));
+
+  // 这一轮的新完整响应到达 → 合并新点数。
+  newFull.resolve({ ok: true, data: { items: [
+    { rel: 'data/stereo/p/a', has_traj3d: true, traj_points: 120 },
+    { rel: 'data/stereo/p/b', has_traj3d: true, traj_points: 360 },
+  ] } });
+  await flushTasks(); await flushTasks(); await flushTasks();
+  ck('刷新这一轮的新完整点数被合并',
+     probe.state.data.sessions.items.find((item) => item.rel === 'data/stereo/p/b').traj_points === 360,
+     JSON.stringify(probe.state.data.sessions.items.map((item) => [item.rel, item.traj_points])));
+  ck('合并后 DOM 显示新点数（· 3D 360）',
+     viewerStage.innerHTML.includes('· 3D 360'),
+     (viewerStage.innerHTML.match(/· 3D[^<]*/g) || []).join('|'));
+  ck('本轮只发一次新完整 sessions（无重复请求/死循环）',
+     newFullCount === 1, `newFullCount=${newFullCount}`);
+
+  // ---- 9.8 静态契约：两套 viewer 与接线 ----
+  ck('app.js 首屏 session 逻辑名映射到 sessions-light',
+     /const SESSIONS_LIGHT_COMMAND = 'sessions-light'/.test(src)
+     && /command === 'sessions' \? SESSIONS_LIGHT_COMMAND : command/.test(src));
+  ck('app.js daemon session.list 带 lite 参数',
+     /DAEMON_QUERY_ARGS = \{ sessions: \{ lite: true \} \}/.test(src));
+  ck('app.js navigate(viewer3d) 触发 loadSessionPoints',
+     /if \(page === 'viewer3d'\)[\s\S]{0,240}?loadSessionPoints\(\)/.test(src));
+  ck('app.js 回退 renderViewer 用 typeof traj_points === number 才自动选',
+     /const known = stereo\.filter\(\(s\) => typeof s\.traj_points === 'number'\)/.test(src));
+  ck('viewer3d_view 用 typeof traj_points === number 才自动选',
+     /const known = stereo\.filter\(\(s\) => typeof s\.traj_points === 'number'\)/.test(viewer3dSrc));
+  ck('viewer3d_view 点数未知标签写「· 3D」、已知写「· 3D N」',
+     /· 3D \$\{s\.traj_points\}/.test(viewer3dSrc) && /: ' · 3D'/.test(viewer3dSrc));
+
+  window.shell.query = realShellQuery;
+  window.shell.daemonCall = realDaemon;
+  window.shell.call = realCall;
+  probe.state.nav = 'overview';
+  probe.state.trajSession = '';
 
   console.log(`\n共 ${results.length} 项，不达标 ${results.filter(r => !r[1]).length} 项`);
   console.log(`判定结果：${okAll ? '全部通过' : '有不达标项'}`);

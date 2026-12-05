@@ -415,6 +415,9 @@ function navigate(page) {
   if (page === 'viewer3d') {
     if (window.Views && window.Views.viewer3d) window.Views.viewer3d.activate();
     else requestAnimationFrame(drawCloud);
+    // 首屏只有轻量会话（无点数）。进入三维页再异步取一次完整点数并按 rel 合并，
+    // 主线程不阻塞；并发/迟到/失败由 loadSessionPoints 内部把关。
+    void loadSessionPoints();
   }
   // 预览会占着相机：离开对应页面就收掉，别让用户去录制时撞"设备被占用"。
   if (page === 'realtime' && previewActive('cameras')) void stopPreview('cameras');
@@ -680,6 +683,11 @@ const DAEMON_QUERY_MAP = {
   sessions: 'session.list',
   tasks: 'task.list',
 };
+// 首屏只要轻量会话（不解析 traj3d.json）：**账本/状态栏仍叫 `sessions`**，
+// 真正发出的 legacy 命令是 `sessions-light`；daemon 侧用 `session.list {lite:true}`。
+// 完整点数由三维页按需再取（`loadSessionPoints`），首屏不再为它付 63% 的解析开销。
+const SESSIONS_LIGHT_COMMAND = 'sessions-light';
+const DAEMON_QUERY_ARGS = { sessions: { lite: true } };
 
 let rustPillChecked = false;
 async function refreshRustPill(force = false) {
@@ -734,9 +742,12 @@ async function refreshDaemonPill() {
 
 async function queryDaemonFirst(command) {
   const rpcMethod = DAEMON_QUERY_MAP[command];
+  // sessions 逻辑名对应的 legacy 命令是轻量查询，daemon 侧带上 lite 参数。
+  const wire = command === 'sessions' ? SESSIONS_LIGHT_COMMAND : command;
+  const rpcArgs = DAEMON_QUERY_ARGS[command] || {};
   if (rpcMethod && window.shell && window.shell.daemonCall) {
     try {
-      const res = await window.shell.daemonCall(rpcMethod, {});
+      const res = await window.shell.daemonCall(rpcMethod, rpcArgs);
       if (res && res.ok) {
         void refreshDaemonPill();
         return res;
@@ -745,7 +756,7 @@ async function queryDaemonFirst(command) {
       // daemon 不可用时优雅回落到 legacy query
     }
   }
-  return query(command);
+  return query(wire);
 }
 
 async function loadDiagnostics() {
@@ -758,6 +769,10 @@ async function loadDiagnostics() {
 
 let refreshGeneration = 0;
 let cancelRefreshWait = null;
+// 三维页按需取点数：每次发起递增代次，慢的旧响应按代次丢弃；`trajPointsLoaded`
+// 标记当前一轮轻量列表是否已经合并过点数（`loadAll` 刷新成功会复位它）。
+let trajPointsGeneration = 0;
+let trajPointsLoaded = false;
 
 const QUERY_LABEL_KEYS = {
   sessions: 'querySessions', status: 'queryStatus',
@@ -849,6 +864,19 @@ async function loadAll(quiet = false, withDiagnostics = true) {
       entry.ok = true;
       entry.lastSuccessAt = Date.now();
       successes += 1;
+      if (name === 'sessions') {
+        // 轻量刷新到位：之前发出的完整点数响应一律作废，进入三维页时重新取。
+        // 这一步也是「新刷新让旧完整响应作废」的开关。
+        trajPointsGeneration += 1;
+        trajPointsLoaded = false;
+        // 用户正停在三维页：新轻量列表已没有点数，立即重绘下拉（点数显示「· 3D」），
+        // 并异步再取一轮完整点数。代次守卫保证在途的旧完整响应不会覆盖这一轮，
+        // 也不会改用户已选的会话（合并只写点数）。
+        if (state.nav === 'viewer3d') {
+          renderViewer();
+          void loadSessionPoints();
+        }
+      }
       renderOverview();
       // 用户正在这个分区里输入时不要重绘：innerHTML 会把焦点和框里的文字一起换掉。
       if (name === 'sessions' && state.nav === 'data'
@@ -1142,6 +1170,40 @@ async function loadPairs() {
   // 一次预检，否则会停在「session is required」这种假红上。
   if (state.booted && state.calib.pair) {
     void refreshChecks('calibrate-stereo', calibParams());
+  }
+}
+
+// 轻量首屏只带 id / kind / group / has_traj3d，没有点数。进入三维页再异步取一次
+// 完整 `sessions`，把 `traj_points` / `has_traj3d` 按 rel 合并进**已有** items ——
+// 不重建、不重排，也绝不改用户已经选中的会话（`state.trajSession`）。
+async function loadSessionPoints() {
+  if (trajPointsLoaded) return;
+  const generation = ++trajPointsGeneration;
+  const result = await query('sessions');
+  // 代次不符（期间刷新过 / 又发起了新一轮）→ 丢弃这条慢响应，不覆盖新状态。
+  if (generation !== trajPointsGeneration) return;
+  if (!result || !result.ok || !result.data || !Array.isArray(result.data.items)) {
+    // 失败保留轻量列表与选择，仅不合并点数 —— 可重试（下次进入/刷新即可）。
+    return;
+  }
+  mergeSessionPoints(result.data.items);
+  trajPointsLoaded = true;
+  if (state.nav === 'viewer3d') renderViewer();
+}
+
+function mergeSessionPoints(fullItems) {
+  const light = state.data.sessions;
+  if (!light || !Array.isArray(light.items)) return;
+  const byRel = new Map();
+  for (const item of fullItems) {
+    if (item && item.rel != null) byRel.set(item.rel, item);
+  }
+  // 只写点数相关字段；列表顺序、group / kind、用户选择都不动。
+  for (const item of light.items) {
+    const full = byRel.get(item.rel);
+    if (!full) continue;
+    if (typeof full.traj_points === 'number') item.traj_points = full.traj_points;
+    if (full.has_traj3d !== undefined) item.has_traj3d = full.has_traj3d;
   }
 }
 
@@ -1645,15 +1707,23 @@ function renderViewer() {
   if (!stage) return;
   const sessions = state.data.sessions && Array.isArray(state.data.sessions.items)
     ? state.data.sessions.items : [];
-  const stereo = sessions.filter((s) => s.group === 'stereo');
-  if (!state.trajSession && stereo.length) {
-    // 有轨迹的优先，且点多的优先：历史里有只含 1 个有效点的空壳 traj3d。
-    const withTraj = [...stereo].sort((a, b) =>
-      (Number(b.traj_points) || 0) - (Number(a.traj_points) || 0))[0];
+  // 稳定类别优先（kind）；旧桥 payload 没有 kind 时回退到旧的 group 判据。
+  const stereo = sessions.filter((s) => (s.kind ? s.kind === 'stereo' : s.group === 'stereo'));
+  // 自动选「点最多」只在**点数已知**时进行：轻量首屏没有 traj_points，先展示完整
+  // 列表、不替用户选；点数合并回来后再按点数选。用户已选（sessionRel 已设）则永不被覆盖。
+  const known = stereo.filter((s) => typeof s.traj_points === 'number');
+  if (!state.trajSession && known.length) {
+    const withTraj = [...known].sort((a, b) => b.traj_points - a.traj_points)[0];
     state.trajSession = withTraj.rel;
     void loadTrajectory(withTraj.rel);
   }
-  const options = stereo.map((s) => `<option value="${esc(s.rel)}" ${state.trajSession === s.rel ? 'selected' : ''}>${esc(s.id)}${s.has_traj3d ? ` · 3D ${s.traj_points || 0}` : ''}</option>`).join('');
+  // 标签：点数未知显示「· 3D」，已知显示「· 3D N」，绝不用 0 冒充未知。
+  const options = stereo.map((s) => {
+    const suffix = s.has_traj3d
+      ? (typeof s.traj_points === 'number' ? ` · 3D ${s.traj_points}` : ' · 3D')
+      : '';
+    return `<option value="${esc(s.rel)}" ${state.trajSession === s.rel ? 'selected' : ''}>${esc(s.id)}${suffix}</option>`;
+  }).join('');
   const traj = state.traj;
   const meta = traj && traj.meta ? traj.meta : {};
   const baseline = meta.calibration && meta.calibration.baseline_mm != null

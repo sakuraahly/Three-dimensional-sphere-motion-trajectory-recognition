@@ -490,8 +490,14 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
         "returns": {"type": "object", "properties": ["role", "spec", "roles"]},
     },
     "session.list": {
-        "summary": "Enumerate recorded mono and stereo sessions on disk.",
-        "params": {},
+        "summary": "Enumerate recorded mono and stereo sessions on disk; lite=true skips traj3d.json parsing (no traj_points).",
+        "params": {
+            "lite": {
+                "type": "boolean",
+                "default": False,
+                "description": "When true, return the lightweight list (has_traj3d only, no traj_points).",
+            },
+        },
         "required": [],
         "returns": {"type": "object", "properties": ["items", "total"]},
     },

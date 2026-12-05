@@ -119,7 +119,8 @@
 
   function getStereoSessions() {
     const items = (hostCtx && hostCtx.getSessions && hostCtx.getSessions()) || [];
-    return items.filter((s) => s.group === 'stereo');
+    // 稳定类别优先（kind）；旧桥 payload 没有 kind 时回退到旧的 group 判据。
+    return items.filter((s) => (s.kind ? s.kind === 'stereo' : s.group === 'stereo'));
   }
 
   function normalizePoints(rawPoints) {
@@ -598,18 +599,24 @@
     if (!stage) return;
 
     const stereo = getStereoSessions();
-    if (!viewState.sessionRel && stereo.length) {
-      const best = [...stereo].sort((a, b) =>
-        (Number(b.traj_points) || 0) - (Number(a.traj_points) || 0))[0];
+    // 首屏走轻量查询（无 traj_points）：此时不自动选，只展示完整列表；等三维页
+    // 异步补齐点数后再按点数选默认。用户已选（sessionRel 已设）永不被覆盖。
+    const known = stereo.filter((s) => typeof s.traj_points === 'number');
+    if (!viewState.sessionRel && known.length) {
+      const best = [...known].sort((a, b) => b.traj_points - a.traj_points)[0];
       viewState.sessionRel = best.rel;
       if (viewState.active && !viewState.loading && !viewState.rawTraj) {
         void loadSession(best.rel);
       }
     }
 
-    const options = stereo.map((s) => (
-      `<option value="${esc(s.rel)}" ${viewState.sessionRel === s.rel ? 'selected' : ''}>${esc(s.id)}${s.has_traj3d ? ` · 3D ${s.traj_points || 0}` : ''}</option>`
-    )).join('');
+    // 标签：点数未知显示「· 3D」，已知显示「· 3D N」，绝不用 0 冒充未知。
+    const options = stereo.map((s) => {
+      const suffix = s.has_traj3d
+        ? (typeof s.traj_points === 'number' ? ` · 3D ${s.traj_points}` : ' · 3D')
+        : '';
+      return `<option value="${esc(s.rel)}" ${viewState.sessionRel === s.rel ? 'selected' : ''}>${esc(s.id)}${suffix}</option>`;
+    }).join('');
 
     const traj = viewState.rawTraj;
     const meta = (traj && traj.meta) || {};

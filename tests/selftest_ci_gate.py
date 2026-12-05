@@ -115,8 +115,9 @@ def _electron_bridge_checks() -> list[tuple[str, bool]]:
     checks.append(("Electron 查询桥工具已登记且存在", script.is_file()))
     if script.is_file():
         src = script.read_text(encoding="utf-8")
-        commands = ("sessions", "status", "tasks", "diagnostics")
-        checks.append(("桥只实现四个白名单子命令",
+        commands = ("sessions", "sessions-light", "status", "tasks",
+                    "diagnostics")
+        checks.append(("桥只实现五个白名单子命令",
                        all(cmd in src for cmd in commands)))
         main_js = (ROOT / "electron" / "src" / "main.js").read_text(
             encoding="utf-8")
@@ -126,7 +127,7 @@ def _electron_bridge_checks() -> list[tuple[str, bool]]:
 
         # 三个快命令运行时验证；diagnostics 含 check_standards，本机 ~84s，
         # 不放在 fast 档里（由手工命令单独验证）。
-        for command in ("sessions", "status", "tasks"):
+        for command in ("sessions", "sessions-light", "status", "tasks"):
             try:
                 proc = subprocess.run(
                     [sys.executable, "-B", str(script), command],

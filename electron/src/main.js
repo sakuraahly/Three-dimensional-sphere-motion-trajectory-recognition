@@ -102,7 +102,7 @@ function readSetting(fileName, allowed, fallback) {
   }
 }
 
-const PY_COMMANDS = new Set(['sessions', 'status', 'tasks', 'diagnostics']);
+const PY_COMMANDS = new Set(['sessions', 'sessions-light', 'status', 'tasks', 'diagnostics']);
 const PY_SCRIPT = path.join(ROOT, 'apps', 'tools', 'query_app_state.py');
 
 // ---- 动作桥（2026-11-28）：受控的相机 / 标定 / 录制 / 3D 任务 ----

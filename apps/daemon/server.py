@@ -1028,9 +1028,13 @@ def _rpc_camera_pin(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _rpc_session_list(_params: dict[str, Any]) -> dict[str, Any]:
+def _rpc_session_list(params: dict[str, Any]) -> dict[str, Any]:
     from apps.tools import query_app_state
 
+    # lite=true 走轻量查询（不解析 traj3d.json，不含 traj_points）；缺参 / false
+    # 保持原有完整契约，老调用方逐字不变。
+    if params.get("lite") is True:
+        return query_app_state.COMMANDS["sessions-light"]()
     return query_app_state.COMMANDS["sessions"]()
 
 
