@@ -1218,14 +1218,13 @@ def _argv_single_source_checks() -> list[tuple[str, bool]]:
     一边又内联一份（那正是从前那种漂移）。只要界面文件里再出现 ``"xxx.py"``，
     就说明有人在手工拼命令行，紧接着就是"同一个动作两份参数清单"。
 
-    经典界面（``apps/gui_main.py``）是**已知豁免**：它有 22 处内联，一次改完风险大。
-    但豁免是**棘轮**——只许减少、不许增加，否则它会悄悄长出新的内联 argv。
+    经典单窗口界面已封存（``legacy/gui_main_classic.py``，2026-12-04），
+    不再参与这条判据；现用界面文件仍是零字面量硬约束。
     """
     import ast
     from pathlib import Path as _P
 
     root = _P(__file__).resolve().parent.parent
-    legacy_budget = 22
 
     def py_literals(path):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1245,12 +1244,6 @@ def _argv_single_source_checks() -> list[tuple[str, bool]]:
         print(f"  [{'通过' if ok else '不达标'}] {f.name}: 脚本字面量 {len(hits)} 处"
               + ("" if ok else f"（行 {hits[:6]}）"))
         out.append((f"{f.name} 不许手写脚本路径", ok))
-
-    legacy = py_literals(root / "apps/gui_main.py")
-    ok = len(legacy) <= legacy_budget
-    print(f"  [{'通过' if ok else '不达标'}] 经典界面内联数 {len(legacy)} ≤ {legacy_budget}"
-          "（棘轮：只许减）")
-    out.append(("经典界面内联 argv 只减不增", ok))
 
     # 动作模块本身必须真的承载这些脚本（否则"零字面量"可以靠删功能达成）
     acts = (root / "apps" / "_actions.py").read_text(encoding="utf-8")
@@ -1286,17 +1279,16 @@ def _argv_single_source_checks() -> list[tuple[str, bool]]:
                 and 'camera_role_text("left")' not in stereo_src))
 
     # 文件选择框不能跟着 Windows 的“上次文件夹”（可能在文档/桌面）。
+    # 经典界面已封存（legacy/gui_main_classic.py），它的文件框控件不再纳入判据。
     tools_src = (root / "apps" / "tools_dialog.py").read_text(encoding="utf-8")
     mono_src = (root / "apps" / "_gui_mono.py").read_text(encoding="utf-8")
-    legacy_src = (root / "apps" / "gui_main.py").read_text(encoding="utf-8")
     out.append(("文件浏览默认回项目内目录（内参/轴向/工具台/单目）",
                 'PROJECT_ROOT / "config" / "calib"' in stereo_src
                 and "if not start.is_dir()" in stereo_src
                 and "initialdir=str(start)" in stereo_src
                 and "initialdir=self._browse_start" in stereo_src
                 and "initialdir=start" in tools_src
-                and "initialdir=str(start)" in mono_src
-                and "initialdir=start" in legacy_src))
+                and "initialdir=str(start)" in mono_src))
     return out
 
 
@@ -1659,11 +1651,26 @@ def _legacy_deprecation_checks() -> list[tuple[str, bool]]:
         return "已废止" in body and "gui_main.py --legacy" not in body
 
     actions_src = (ROOT / "apps" / "_actions.py").read_text(encoding="utf-8")
+    # 封存后入口壳不许把 legacy 重新 import 回来（只守「不可达」，不测旧窗口本体）。
+    import ast as _ast2
+
+    def imports_legacy(src: str) -> bool:
+        for node in _ast2.walk(_ast2.parse(src)):
+            if isinstance(node, _ast2.Import):
+                if any(a.name.startswith("legacy") for a in node.names):
+                    return True
+            elif isinstance(node, _ast2.ImportFrom):
+                if (node.module or "").startswith("legacy"):
+                    return True
+        return False
+
     results = [
         ("门厅按钮写明「经典界面（已废止）」", "经典界面（已废止）" in hub_src),
         ("点击「经典界面」只弹提示、不起任务", hub_ok(hub_src)),
         ("`--legacy` 被 main() 明确拒绝（不启动 Launcher）", main_ok(main_src)),
         ("`run.bat legacy` 只打印提示、不再起旧界面", bat_ok(bat_body)),
+        ("入口壳 apps/gui_main.py 不 import legacy（封存后不可达）",
+         not imports_legacy(main_src)),
         ("`_actions` 里没有 legacy_gui 第二入口",
          "def legacy_gui" not in actions_src),
     ]
@@ -1771,6 +1778,37 @@ def main() -> int:
         _tools = getattr(app.hub, "_tools_window", None)
         if _tools is not None and _tools.winfo_exists():
             windows.append(("tools", _tools))
+            # 分发用户不应见到解释器维护；开发者能看到并触发该动作。
+            # 用实际 Toplevel 构造验证入口，再截住任务启动，避免写运行环境。
+            from apps import run_policy
+            from apps.tools_dialog import ToolsDialog
+            user_text = " ".join(collect_texts(_tools))
+            results.append(("用户模式工具台没有 Python 解释器维护入口",
+                            "Python 运行环境" not in user_text
+                            and not hasattr(_tools, "_env_python")))
+            run_policy.configure("developer")
+            dev_tools = None
+            try:
+                dev_tools = ToolsDialog(app, app)
+                app.update_idletasks()
+                dev_text = " ".join(collect_texts(dev_tools))
+                results.append(("开发者模式工具台提供 Python 解释器维护入口",
+                                "Python 运行环境" in dev_text
+                                and hasattr(dev_tools, "_env_python")))
+                started = []
+                dev_tools._start = lambda argv, title, note: started.append(title)
+                dev_tools._env_python.insert(0, sys.executable)
+                dev_tools._do_env_switch()
+                results.append(("开发者模式可触发解释器验证任务",
+                                started == ["切换 Python 解释器"]))
+                run_policy.configure("user")
+                dev_tools._do_env_switch()
+                results.append(("用户模式不能绕过入口触发解释器切换",
+                                started == ["切换 Python 解释器"]))
+            finally:
+                if dev_tools is not None:
+                    dev_tools.destroy()
+                run_policy.reset()
         else:                                               # 开不出来本身就是缺陷
             results.append(("请点「工具 · 标定与训练…」能把工具台开出来", False))
         app.update_idletasks()

@@ -128,6 +128,8 @@ EN_US: dict[str, str] = {
     '⑤ 导出训练数据集（YOLO 单类）': '⑤ Export training dataset (YOLO single-class)',
     '⑥ 训练球检测器（YOLO11 单类）': '⑥ Train ball detector (YOLO11 single-class)',
     '⑦ Python 运行环境': '⑦ Python runtime',
+    '⑦ 复检双目标定（检查装置是否被碰动）': '7. Verify stereo calibration (check if rig moved)',
+    '点按钮后台跑，进度在右下角「任务日志」；产物路径写在各卡片的说明里': 'Tasks run in the background. Track progress in Task log; each card shows where to find its output.',
     '⑧ 复检双目标定（检查装置是否被碰动）': '8. Verify stereo calibration (check if rig moved)',
     '○ 已录制': '○ Recorded',
     '◐ 已点选': '◐ Centres picked',

@@ -948,7 +948,7 @@ def check_root(verbose: bool) -> list[str]:
         # 编译产物：双击入口就是它，不属于"脚本"
         "launcher.exe",
         # 仓库元文件
-        ".gitignore", ".gitattributes", "LICENSE", "README.md",
+        ".git", ".gitignore", ".gitattributes", "LICENSE", "README.md",
         # 规范（唯一权威）
         "AGENTS.md",
         # 环境声明与包配置

@@ -94,6 +94,8 @@ clean_junk 删掉硬保护               去掉 ``is_protected_output`` 那道�
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import sys
 import tempfile
@@ -862,6 +864,327 @@ def _check_index_scope(ck) -> None:
            index["n_sessions"] == len(sess_rels) == 1)
 
 
+# ----------------------------------------------------------------------
+# 17. 工作台会话摘要：用户可见的状态降级 + 按钮 gating
+# ----------------------------------------------------------------------
+def _check_workbench_summary(ck) -> None:
+    """工作台把一段会话判成什么状态、按钮能不能点（用户看得见的结果）。
+
+    迁移自 `selftest_launcher_params.py` §11，只保留**面向用户的业务断言**：
+    好会话可开三维、掉帧会话判坏、空壳会话禁点、老会话（仅有 CSV）仍能认出、
+    匹配点过少/质检不一致降级、默认会话按时间名排序。不迁内部实现细节。
+    全部用临时合成会话，不依赖这台机器录过什么。
+    """
+    print("----- 17. 工作台会话摘要：状态降级 + 按钮 gating（用户可见）-----")
+    from apps._workbench import button_states, scan_sessions, summarize_session
+
+    def _traj(sess: Path, n_samples: int, n_matched: int,
+              verdict: str = "") -> None:
+        (sess / "derived").mkdir(exist_ok=True)
+        samples = [
+            ({"matched": True, "xyz": [0.1, 0.05, 0.25], "residual_px": 1.5}
+             if i < n_matched else {"matched": False})
+            for i in range(n_samples)
+        ]
+        payload = {"schema": "sphere-stereo-trajectory", "version": 1,
+                   "samples": samples}
+        if verdict:
+            payload["quality"] = {"verdict": verdict, "note": "测试用"}
+        (sess / "derived" / "traj3d.json").write_text(
+            json.dumps(payload), encoding="utf-8")
+
+    def _csv(sess: Path, n_samples: int, n_matched: int) -> None:
+        (sess / "derived").mkdir(exist_ok=True)
+        header = ("frame,t,matched,X,Y,Z,u_left,v_left,u_right,v_right,"
+                  "epipolar_px,residual_px,confident,method_left,method_right")
+        rows = [header]
+        for i in range(n_samples):
+            if i < n_matched:
+                rows.append(",".join([
+                    str(i), f"{i / 30.0:.4f}", "1", "0.1", "0.05", "0.25",
+                    "100", "100", "200", "100", "0.2", "1.5", "1",
+                    "specular", "specular"]))
+            else:
+                rows.append(",".join([str(i), f"{i / 30.0:.4f}", "0", "", "",
+                                      "", "", "", "", "", "0", "0", "0",
+                                      "none", "none"]))
+        (sess / "derived" / "traj3d.csv").write_text(
+            "\n".join(rows) + "\n", encoding="utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="si_wb_") as td:
+        root = Path(td) / "stereo"
+
+        good = _mk_session(root, "parallel/20260101-120000", "wb-good",
+                           frames_l=302, frames_r=303)
+        (good / "derived").mkdir(exist_ok=True)
+        (good / "derived" / "seeds.json").write_text("{}", encoding="utf-8")
+        _traj(good, 300, 100)
+        s_good = summarize_session(good)
+
+        bad = _mk_session(root, "parallel/20260102-120000", "wb-bad",
+                          frames_l=302, frames_r=380)
+        s_bad = summarize_session(bad)
+
+        small = _mk_session(root, "parallel/20260103-120000", "wb-small",
+                            frames_l=364, frames_r=362)
+        s_small = summarize_session(small)
+
+        empty = _mk_session(root, "parallel/20260104-120000", "wb-empty",
+                            frames_l=0, frames_r=0)
+        s_empty = summarize_session(empty)
+
+        thin = _mk_session(root, "parallel/20260105-120000", "wb-thin",
+                           frames_l=903, frames_r=903)
+        _traj(thin, 903, 1)
+        s_thin = summarize_session(thin)
+
+        zero = _mk_session(root, "parallel/20260106-120000", "wb-zero",
+                           frames_l=300, frames_r=300)
+        _traj(zero, 300, 0)
+        s_zero = summarize_session(zero)
+
+        legacy = _mk_session(root, "20260107-120000", "wb-legacy",
+                             frames_l=304, frames_r=304)
+        _csv(legacy, 304, 276)
+        s_legacy = summarize_session(legacy)
+
+        geom = _mk_session(root, "parallel/20260108-120000", "wb-geom",
+                           frames_l=300, frames_r=300)
+        _traj(geom, 300, 290, verdict="geometry_mismatch")
+        s_geom = summarize_session(geom)
+
+        ck("好会话（302/303，100/300 匹配）-> traj ✓，按钮 seed/run/view 全开",
+           s_good.status == "traj" and s_good.symbol == "✓"
+           and s_good.can_view
+           and all(button_states(s_good, True)[k] for k in ("seed", "run", "view")))
+        ck("左右帧数差 78（≈26%）-> bad ✗，并写明「明显掉帧」",
+           s_bad.status == "bad"
+           and any("明显掉帧" in p for p in s_bad.problems))
+        ck("帧数 364/362（差 2 帧）-> **不算坏**，只提醒可继续",
+           s_small.status != "bad"
+           and any("可继续" in p for p in s_small.problems))
+        ck("0 帧 + 零产物 = 没录成 -> empty —，且按钮 seed/run/view 全禁",
+           s_empty.status == "empty" and s_empty.symbol == "—"
+           and not any(button_states(s_empty, True)[k]
+                       for k in ("seed", "run", "view")))
+        ck("903 帧仅 1 个匹配点（0.1%）-> traj_thin ◑，并说明匹配点过少",
+           s_thin.status == "traj_thin" and s_thin.symbol == "◑"
+           and any("匹配点过少" in p for p in s_thin.problems))
+        ck("跑过三维但零匹配 -> seeded ◐（产物在、结果空）",
+           s_zero.status == "seeded" and s_zero.symbol == "◐")
+        ck("老会话只有 traj3d.csv（276/304）-> 仍判 traj ✓，n_matched=276",
+           s_legacy.status == "traj" and s_legacy.symbol == "✓"
+           and s_legacy.n_matched == 276 and s_legacy.n_samples == 304)
+        ck("质检结论 geometry_mismatch：96% 匹配也判 traj_thin ◑ 并写原因",
+           s_geom.status == "traj_thin"
+           and any("geometry_mismatch" in p for p in s_geom.problems))
+        ck("坏会话在 specular 下禁用 seed/run/view（别让它白点）",
+           not any(button_states(s_bad, True)[k]
+                   for k in ("seed", "run", "view")))
+
+        # 默认会话按目录名里的时间戳倒序，不被 mtime 带跑（用户看到"打开最新一段"）。
+        now = datetime.now().timestamp()
+        os.utime(root / "parallel" / "20260101-120000", (now, now))
+        os.utime(root / "parallel" / "20260108-120000", (now - 86400, now - 86400))
+        order = [s.id for s in scan_sessions(root, limit=1)]
+        ck("默认会话按时间名倒序（最新在前），不被 mtime 带跑",
+           order == ["wb-geom"])
+
+
+# ----------------------------------------------------------------------
+# 18. 数据导出：实际包内容 / 分组路径 / 损坏输入恢复
+# ----------------------------------------------------------------------
+def _check_export_package(ck) -> None:
+    """把选中的会话导出成 zip，钉住**用户实际拿到的东西**。
+
+    迁移自 `selftest_launcher_params.py` §13，只保留现用且独有的业务结果：
+    包里真有文件、session.json 已脱敏、manifest 的单根/分组/无绝对路径、
+    坏 metadata 明确报错而不是静默消失、取消不留半成品。导出选项的纯实现细节
+    与界面交互不在此重复。
+    """
+    print("----- 18. 数据导出：实际包内容 / 分组路径 / 坏输入恢复 -----")
+    import zipfile
+
+    from apps._data_export import (
+        ExportOptions, export_zip, redact_session, scan_items,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="si_export_") as td:
+        base = Path(td) / "stereo"
+        sd = _mk_session(base, "parallel/20260101-120000", "exp-1")
+        sensitive = {
+            "schema": "sphere-stereo-session", "version": 1, "id": "exp-1",
+            "created": "2026-01-01 12:00:00", "label": "秘密会话",
+            "notes": "私人备注", "stereo_mode": "angled",
+            "left": {"frame_count": 3, "identity": "USB\\SECRET",
+                     "name": "cam-left", "port": "p1"},
+            "right": {"frame_count": 3, "identity": "USB\\SECRET2",
+                      "name": "cam-right", "port": "p2"},
+            "environment": {"platform": "Windows-private", "python": "3.14"},
+        }
+        (sd / "session.json").write_text(json.dumps(sensitive),
+                                         encoding="utf-8")
+        (sd / "derived").mkdir(exist_ok=True)
+        (sd / "derived" / "traj3d.json").write_text('{"samples": []}',
+                                                    encoding="utf-8")
+        (sd / "left.mkv").write_bytes(b"raw")
+
+        items = scan_items(base)
+        opts = ExportOptions(categories=frozenset({"metadata", "derived"}))
+        out = Path(td) / "export.zip"
+        export_zip(items, opts, out)
+        with zipfile.ZipFile(out) as zf:
+            names = zf.namelist()
+            sj = [n for n in names if n.endswith("metadata/session.json")][0]
+            red = json.loads(zf.read(sj))
+            manifest = json.loads(
+                zf.read([n for n in names if n.endswith("/manifest.json")][0]))
+
+        ck("导出包真有文件（session.json + derived + manifest）",
+           any(n.endswith("metadata/session.json") for n in names)
+           and any(n.endswith("derived/traj3d.json") for n in names)
+           and any(n.endswith("/manifest.json") for n in names))
+        ck("包内 session.json 已脱敏（相机身份/名称/端口 + label/notes/platform 全无）",
+           all(k not in red["left"] for k in ("identity", "name", "port"))
+           and all(k not in red["right"] for k in ("identity", "name", "port"))
+           and "label" not in red and "notes" not in red
+           and "platform" not in red.get("environment", {}))
+        ck("默认类别不含视频（有 left.mkv 也没被打进包）",
+           not any("/videos/raw/" in n for n in names))
+        ck("manifest 单根、无绝对路径、n_sessions 一致",
+           bool(names) and all(n.startswith(manifest["root"] + "/")
+                               for n in names)
+           and manifest["n_sessions"] == len(items)
+           and not any(re.match(r"^[A-Za-z]:[\\/]", f.get("path", ""))
+                       for f in manifest.get("files", [])))
+        ck("manifest 记录了分组路径与大角度模式（收包人能还原会话归属）",
+           any(s.get("group") == "平行双目"
+               and s.get("stereo_mode") == "angled"
+               for s in manifest.get("sessions", [])))
+
+        # 坏 metadata：明确报错，不能静默丢会话
+        bad = base / "parallel" / "20260102-120000"
+        bad.mkdir()
+        (bad / "session.json").write_text("{", encoding="utf-8")
+        bad_item = [it for it in scan_items(base) if it.sid == "20260102-120000"][0]
+        try:
+            export_zip([bad_item],
+                       ExportOptions(categories=frozenset({"metadata"})),
+                       Path(td) / "bad.zip")
+            ck("坏 metadata 导出明确报错（不静默消失）", False)
+        except ValueError:
+            ck("坏 metadata 导出明确报错（不静默消失）", True)
+
+        # 取消/失败不留半成品
+        cancel = Path(td) / "cancel.zip"
+        try:
+            export_zip(items, opts, cancel,
+                       progress=lambda _d, _t, _n: (_ for _ in ()).throw(
+                           RuntimeError("cancel")))
+            cancel_ok = False
+        except RuntimeError:
+            cancel_ok = not cancel.exists() and not cancel.with_name(
+                cancel.name + ".part").exists()
+        ck("取消/失败不留半成品 zip 或 .part", cancel_ok)
+
+        # 脱敏关闭时不谎称已移除
+        off = redact_session(sensitive, ExportOptions(
+            redact_camera=False, redact_labels=False, redact_platform=False))
+        ck("脱敏关闭时保留原字段且不谎称「已移除」",
+           "identity" in off["left"]
+           and "已移除" not in off["redacted"]["note"])
+
+
+def _check_session_rename_notes(ck) -> None:
+    """会话改名 / 改备注：用户看得见的三个结果 + 坏输入不损坏数据。
+
+    迁移自 `selftest_launcher_params.py` §17，只保留**有用户意义**的行为：
+    改名后备注持久化且会话仍能在数据列表里按新名找到、其它字段一字不动、
+    清空备注合法而空名称被拒、坏 JSON / 越界路径被拒且原文件一点没被改坏。
+    原子写与备份的纯实现细节已在第 14 节钉过，这里只验"改名这条路真的走得通"。
+    """
+    print("----- 19. 会话改名/备注：改名后仍可找到 + 备注持久化 + 坏输入不损坏 -----")
+    import hashlib
+
+    from apps.data_manager import update_session_meta
+
+    with tempfile.TemporaryDirectory(prefix="si_meta_") as td:
+        root = Path(td) / "stereo"
+        sess = root / "parallel" / "20260102-120000"
+        sess.mkdir(parents=True)
+        original = {
+            "schema": "sphere-stereo-session", "version": 1,
+            "id": "20260102-120000", "created": "2026-01-02 12:00:00",
+            "label": "GUI 录制", "notes": "GUI 录制", "stereo_mode": "parallel",
+            "left": {"frame_count": 7}, "right": {"frame_count": 7},
+        }
+        jf = sess / "session.json"
+        jf.write_text(json.dumps(original, ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+
+        renamed = update_session_meta(sess, label="金属球-左路虚",
+                                      notes="90度装置", sessions_root=root)
+        after = json.loads(jf.read_text(encoding="utf-8"))
+        other_keys_same = all(after.get(k) == v for k, v in original.items()
+                              if k not in ("label", "notes"))
+        ck("改名成功且 label/notes 落盘",
+           renamed.get("label") == "金属球-左路虚"
+           and renamed.get("notes") == "90度装置"
+           and after["label"] == "金属球-左路虚"
+           and after["notes"] == "90度装置")
+        ck("改名只动 label/notes，其它字段一字不改",
+           other_keys_same)
+
+        # 改名后仍能在数据列表里按新名找到（用户的重命名必须"看得见"）
+        item = [it for it in scan_items(root) if it.sid == "20260102-120000"][0]
+        ck("改名后数据列表仍能找到该会话，且显示新名 + 备注",
+           item.label == "金属球-左路虚" and item.notes == "90度装置")
+
+        # 清空备注空串合法；清空名称必须被拒
+        update_session_meta(sess, notes="", sessions_root=root)
+        ck("备注清空（空串）成功",
+           json.loads(jf.read_text(encoding="utf-8")).get("notes") == "")
+        empty_rejected = False
+        try:
+            update_session_meta(sess, label="", sessions_root=root)
+        except ValueError:
+            empty_rejected = True
+        ck("空名称被拒", empty_rejected)
+
+        # 坏 JSON 被拒且文件一字未改（md5 相同）
+        broke = root / "parallel" / "20260103-120000"
+        broke.mkdir()
+        (broke / "session.json").write_text('{"label": "坏了",}',
+                                            encoding="utf-8")
+        md5_bad_before = hashlib.md5(
+            (broke / "session.json").read_bytes()).hexdigest()
+        bad_json_kept = False
+        try:
+            update_session_meta(broke, label="x", sessions_root=root)
+        except ValueError:
+            bad_json_kept = (hashlib.md5(
+                (broke / "session.json").read_bytes()).hexdigest()
+                == md5_bad_before)
+        ck("坏 JSON 被拒且文件一字未改（md5 相同）", bad_json_kept)
+
+        # 路径逃逸 / sessions 根之外的绝对路径都必须被拒
+        escape_rejected = False
+        try:
+            update_session_meta(root / ".." / "outside", label="x",
+                                sessions_root=root)
+        except ValueError:
+            escape_rejected = True
+        outside_dir = Path(td) / "outside"
+        outside_dir.mkdir()
+        absolute_rejected = False
+        try:
+            update_session_meta(outside_dir, label="x", sessions_root=root)
+        except ValueError:
+            absolute_rejected = True
+        ck("`../xxx` 路径逃逸与 sessions 根之外绝对路径都被拒",
+           escape_rejected and absolute_rejected)
+
+
 def main() -> int:
     print("=" * 70)
     print("数据管理数据层自测（集合树 / 会话枚举 / 索引重建）")
@@ -888,6 +1211,9 @@ def main() -> int:
     _check_backup_helper(ck)
     _check_mode_conflict_hint(ck)
     _check_index_scope(ck)
+    _check_workbench_summary(ck)
+    _check_export_package(ck)
+    _check_session_rename_notes(ck)
 
     print()
     ok = all(v for _n, v in results)

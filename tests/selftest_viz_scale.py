@@ -1482,6 +1482,131 @@ def test_viewer_tick_step_scales_trajectory() -> bool:
     return all(k for _l, k in checks)
 
 
+def test_viewer_switch_session_and_bad_source() -> bool:
+    """第 13 节：3D 查看器换会话 / 无视频会话 / 坏源恢复（用户可见行为，2026-10-28）。
+
+    迁移自 `selftest_launcher_params.py` 的 `_check_view_3d_switch`，只保留
+    **现用且独有的用户业务行为**：换会话后点数/游标/标题跟着换；切到没有视频的
+    会话时上一段的解码帧必须被清掉、cap 关掉（否则「标题换了、画面还是上一条」）；
+    坏源抛错但**正在看的会话一点没动**。不迁视角预设 / 平面 / 缩放等已有覆盖项。
+
+    全部用临时合成会话，不依赖这台机器录过什么。
+    """
+    print("----- 13. 查看器换会话 / 无视频会话 / 坏源恢复 -----")
+    import json
+    import tempfile
+    import tkinter as tk
+
+    import cv2
+    import numpy as np
+
+    from apps.view_3d import Viewer3D, load_view
+
+    checks: list[tuple[str, bool]] = []
+
+    def ck(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}"
+              + (f"（{detail}）" if detail else ""))
+        checks.append((label, ok))
+
+    def mk(base: Path, name: str, *, n: int = 3, video: bool = True) -> Path:
+        sess = base / name
+        (sess / "derived").mkdir(parents=True)
+        pts = [{"xyz": [0.01 * i, 0.0, 1.0 + 0.001 * i], "frame": i,
+                "t": 0.01 * i} for i in range(n)]
+        (sess / "derived" / "visualization.json").write_text(json.dumps({
+            "schema": "sphere-stereo-visualization", "version": 1,
+            "session": name, "trajectory": pts,
+            "coordinate_system": "left_camera", "unit": "m",
+            "stereo_mode": "parallel"}, ensure_ascii=False), encoding="utf-8")
+        if video:
+            dst = sess / "derived" / "annotated.mp4"
+            vw = cv2.VideoWriter(str(dst), cv2.VideoWriter_fourcc(*"mp4v"),
+                                 5.0, (128, 64))
+            if not vw.isOpened():
+                raise RuntimeError(f"视频写不了：{dst}")
+            for i in range(6):
+                vw.write(np.full((64, 128, 3), 40 + i * 25, np.uint8))
+            vw.release()
+        return sess
+
+    # ① 换会话：点数 / 游标 / 标题都跟着换
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        a = mk(base, "20260101-000000", n=5, video=True)
+        b = mk(base, "20260202-000000", n=9, video=True)
+        root = tk.Tk()
+        root.withdraw()
+        v = None
+        try:
+            v = Viewer3D(root, load_view(a / "derived" / "visualization.json"))
+            n0, title0 = v.n, root.title()
+            v.idx = 3
+            v.open_source(b / "derived" / "visualization.json")
+            ck("换会话后点数换成新的（5 → 9）", v.n == 9 and n0 == 5)
+            ck("游标归零（不沿用上一个会话的帧号）", v.idx == 0)
+            ck("标题与滑杆上限都跟着换",
+               root.title() != title0 and "20260202-000000" in root.title()
+               and int(float(v.slider.cget("to"))) == 8)
+        finally:
+            if v is not None:
+                v.close()             # 释放 cap，否则临时目录删不掉（WinError 32）
+            else:
+                root.destroy()
+
+    # ② 切到没有视频的会话：上一段的解码帧必须清掉、cap 关掉
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        a = mk(base, "20260101-000000", n=4, video=True)
+        b = mk(base, "20260202-000000", n=4, video=False)
+        root = tk.Tk()
+        root.withdraw()
+        v = None
+        try:
+            v = Viewer3D(root, load_view(a / "derived" / "visualization.json"))
+            had = v._left_raw is not None and v._right_raw is not None
+            v.open_source(b / "derived" / "visualization.json")
+            ck("切换前确实解码到了帧（否则这条是空跑）", had)
+            ck("新会话没视频 → 两路都是 None（不是旧帧）",
+               v._left_raw is None and v._right_raw is None)
+            ck("cap 也关掉了（不占文件句柄）", v.cap is None)
+        finally:
+            if v is not None:
+                v.close()
+            else:
+                root.destroy()
+
+    # ③ 坏源：抛错，但不能把正在看的会话弄没
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        a = mk(base, "20260101-000000", n=6, video=False)
+        empty = base / "20260303-000000"
+        empty.mkdir()
+        root = tk.Tk()
+        root.withdraw()
+        v = None
+        try:
+            v = Viewer3D(root, load_view(a / "derived" / "visualization.json"))
+            before_path, before_n = str(v.data.get("_path")), v.n
+            raised = False
+            try:
+                v.open_source(empty)
+            except Exception:                               # noqa: BLE001
+                raised = True
+            ck("坏源抛错（不是静默忽略）", raised)
+            ck("当前视图没变（路径与点数都还是原来那个）",
+               str(v.data.get("_path")) == before_path and v.n == before_n)
+        finally:
+            if v is not None:
+                v.close()
+            else:
+                root.destroy()
+
+    print(f"  共 {len(checks)} 项：" + ("全部通过" if all(k for _l, k in checks)
+                                      else "有不达标项"))
+    return all(k for _l, k in checks)
+
+
 def main() -> int:
     print("=" * 70)
     print("叠加层缩放自测（viz.scale：整张图所有元素一起缩放）")
@@ -1501,7 +1626,8 @@ def main() -> int:
                test_mono_visualization_contract,
                test_valid_frame_gate_contract,
                test_viewer_inset_smoothing,
-               test_viewer_tick_step_scales_trajectory):
+               test_viewer_tick_step_scales_trajectory,
+               test_viewer_switch_session_and_bad_source):
         results.append(fn())
         print()
     ok = all(results)

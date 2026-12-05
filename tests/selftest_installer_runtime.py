@@ -82,19 +82,21 @@ def main() -> int:
     bundle = _read(BUNDLE)
     gi = _read(GITIGNORE)
 
-    # 1. 标准 Windows 向导页（不是 bat 交互）
-    checks.append((".iss 用 CreateInputOptionPage 做解释器单选",
-                   "CreateInputOptionPage" in iss))
-    checks.append((".iss 用 CreateInputFilePage 浏览选 python.exe",
-                   "CreateInputFilePage" in iss))
-    checks.append((".iss 按选择跳过路径页（ShouldSkipPage）",
-                   "ShouldSkipPage" in iss and "PathPage.ID" in iss))
-    checks.append((".iss 校验所选解释器能 import cv2/numpy",
-                   "import cv2, numpy" in iss))
-    checks.append((".iss 运行时按选择装到 C: 的 localappdata（Check: WantBundledPython）",
-                   "WantBundledPython" in iss
-                   and 'DestDir: "{localappdata}\\SphereMotion\\runtime"' in iss
-                   and "runtime\\*" in iss))
+    # 安装时固定内嵌运行时，覆盖升级也写回可预测的指针。
+    checks.append((".iss 不向用户展示解释器选择页",
+                   "CreateInputOptionPage" not in iss
+                   and "CreateInputFilePage" not in iss
+                   and "PathPage.ID" not in iss))
+    checks.append((".iss 总是安装内嵌运行时",
+                   'DestDir: "{localappdata}\\SphereMotion\\runtime"' in iss
+                   and "runtime\\*" in iss
+                   and "Check: WantBundledPython" not in iss))
+    checks.append((".iss 首装与升级都指向 bundled",
+                   "kind=bundled" in iss
+                   and "CurStepChanged" in iss
+                   and "ShouldWritePointer" not in iss))
+    checks.append(("开始菜单不暴露安装环境维护入口",
+                   'Name: "{group}\\安装环境与依赖"' not in iss))
     checks.append(("默认安装目录在 C 盘用户级 Programs",
                    "DefaultDirName={userpf}\\SphereMotion" in iss))
     checks.append((".iss 卸载用勾选框选择删除内容，程序文件必删",
@@ -245,6 +247,26 @@ def main() -> int:
                        parsed_abs is not None and parsed_abs.is_absolute()))
     except Exception as exc:  # 无 GUI/依赖也应能导入；导入失败就是回归
         checks.append((f"setup_env 可导入并解析指针（{exc}）", False))
+
+    # 2c. 一键安装器的唯一真实场景是"一个第三方包都没装" —— 那时它必须能跑，
+    # 所以只能用标准库。一旦有人顺手 import cv2/numpy，首装就会在探测前崩掉。
+    import ast
+    imported: set[str] = set()
+    for node in ast.walk(ast.parse(_read(SETUP_ENV))):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    stdlib = set(getattr(sys, "stdlib_module_names", ()))
+    foreign = sorted(imported - stdlib)
+    checks.append((f"安装器只用标准库（首装时依赖还没装；多出 {foreign}）",
+                   not foreign))
+
+    # 2d. 装完之后每次启动都该用**同一个**登记环境：run.bat 先读安装器写下的
+    # 指针，而不是重新探测（否则声明的解释器和真正跑的会悄悄分叉）。
+    checks.append(("run.bat 优先读安装器指针（装完即用同一环境）",
+                   "config\\python_env.txt" in rb
+                   and "安装器登记的环境" in rb))
 
     # 3. Go launcher 还原相对指针
     checks.append(("launcher 把相对 python= 按 root 还原",

@@ -116,7 +116,7 @@ BACKLOG = ROOT / "docs" / "待办清单.md"
 # 9 条判据当时写进了 `selftest_launcher_params.py` 第 8d 节，没有新建
 # `selftest_view_3d.py` —— 理由是那只是既有功能的一个 bug 修复，不该顺手把测试
 # 预算扩一格。这条理由**对本次不成立**：本次是新增一层模块，不是修 bug。
-REAL_TEST_COUNT = 47
+REAL_TEST_COUNT = 46
 # 测试命名规范（AGENTS.md §4）
 TEST_NAME_RE = re.compile(r"^selftest_[a-z0-9_]+\.(py|js)$")
 # 临时探针用的假路径（造一处新漂移用；用完即删）
@@ -463,9 +463,14 @@ def test_handover_section_13_claims() -> bool:
     FACTS = [
         ("标定默认 40 / 20", "apps/calibrate_stereo.py",
          ["default=40", "default=20"]),
-        ("GUI 把 --display-width 传下去", "apps/gui_main.py", ["--display-width"]),
-        ("GUI 用 resolve_roles（两个角色不撞车）", "apps/gui_main.py", ["resolve_roles"]),
-        ("GUI 有任务管理器且杀进程树", "apps/gui_main.py", ["def stop_task", "taskkill"]),
+        # 2026-12-04：经典界面封存后，这些行为都由现役实现承担 ——
+        # display-width 的唯一产地是 `_actions.stereo_realtime_args`（`_gui_stereo` 只调它），
+        # 角色解析保留在 `camera_registry.resolve_roles`（下面单独核），任务停树在 `_task_runner`。
+        ("GUI 用 _actions 拼实时 argv（含 display-width）", "apps/_gui_stereo.py",
+         ["stereo_realtime_args"]),
+        ("实时 argv 的 --display-width 产地", "apps/_actions.py", ["--display-width"]),
+        ("任务管理器停进程树（_task_runner 权威实现）", "apps/_task_runner.py",
+         ["def stop", "def kill_pid_tree", "taskkill"]),
         ("同名相机歧义会被拦下", "src/sphere_tracker/camera_registry.py",
          ["class AmbiguousMatch", "def resolve_roles"]),
         ("「打开了但没帧」报错且不自动换后端", "src/sphere_tracker/sources.py",
@@ -498,17 +503,26 @@ def test_handover_section_13_claims() -> bool:
             print(f"    {rel} 缺：{missing}")
         checks.append((label, ok))
 
-    # GUI 标定面板的默认值：断言**值**，不断言"源码里有这几个字符串"（2026-10-26）。
-    # 旧写法要求 apps/gui_main.py 里出现 '"40"'/'"20"'/'"24"' —— 一旦控件换成 IntVar/Spinbox，
-    # 行为完全正确也会红。现在默认值提成模块常量，直接读常量值。
+    # GUI 标定面板的默认值：断言**行为**，不断言薄壳里的字面量（2026-12-04）。
+    #
+    # 经典界面封存后，`apps/gui_main.py` 只是入口薄壳，`CALIB_TARGET_PAIRS` 等常量
+    # 已随旧实现搬进 `legacy/gui_main_classic.py`（存档、不 import）。现役权威在
+    # `_actions.BOARD_DEFAULTS` + `_actions.calibrate_args`（`_gui_stereo` 只把界面
+    # 值喂给它）。所以这里改成核**实际 argv**：默认目标 40 对 → 兜底 `--min-pairs 20`，
+    # 且无帧率输入时不拼 `--fps`（空 = 让后端按标定档/默认帧率决定）。
     try:
-        from apps import gui_main as _gui
-        got = (_gui.CALIB_TARGET_PAIRS, _gui.CALIB_MIN_PAIRS, _gui.CALIB_FPS_DEFAULT)
+        from apps import _actions as _act
+        argv = _act.calibrate_args("joint", {"target": "40"})
+        ok_defaults = (_act.BOARD_DEFAULTS["target"] == "40"
+                       and "--min-pairs" in argv
+                       and argv[argv.index("--min-pairs") + 1] == "20"
+                       and "--fps" not in argv)
+        err = ""
     except Exception as exc:                      # noqa: BLE001 - 导入失败本身就是问题
-        got, err = None, f"{type(exc).__name__}: {exc}"
-        print(f"    导入 apps.gui_main 失败：{err}")
-    checks.append(("GUI 标定面板默认 40 / 20 / 24（按常量值断言，不靠源码字面量）",
-                   got == (40, 20, "24")))
+        ok_defaults, err = False, f"{type(exc).__name__}: {exc}"
+        print(f"    导入 apps._actions 失败：{err}")
+    checks.append(("标定面板默认目标 40 对 → argv 兜底 --min-pairs 20、无帧率不拼 --fps",
+                   ok_defaults))
 
     # 默认检测方法必须是 color（§13.5 的核心结论之一）
     cfg = (ROOT / "src" / "sphere_tracker" / "config.py").read_text(encoding="utf-8")

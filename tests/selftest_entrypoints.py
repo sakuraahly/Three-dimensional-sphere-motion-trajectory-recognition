@@ -168,27 +168,30 @@ def test_bat_uses_runner() -> bool:
 
 
 def test_gui_uses_runner() -> bool:
-    """第 3 节：图形界面的测试/自查按钮走公共设施。"""
-    print("----- 3. apps/gui_main.py（图形界面） -----")
-    text = _read(GUI)
-    has_fast = '"run_tests.py"), "fast"' in text or "'run_tests.py'), 'fast'" in text
-    has_full = '"run_tests.py"), "full"' in text or "'run_tests.py'), 'full'" in text
-    has_std = '"check_standards.py"' in text
-    hardcoded = "selftest_synthetic.py" in text and "run_tests.py" not in text
-    # 三个按钮都要挂在界面上
-    buttons = text.count("_run_tests_fast") + text.count("_run_tests_full") + \
-        text.count("_run_standards")
+    """第 3 节：图形界面入口薄壳**委托给新 GUI**，不再承载旧窗口按钮。
 
-    print(f"  快测按钮 -> fast: {has_fast}；全套按钮 -> full: {has_full}")
-    print(f"  规范自查按钮 -> check_standards.py: {has_std}")
-    print(f"  三个入口函数被引用的次数：{buttons}（每个至少 1 次定义 + 1 次绑定）")
+    ## 为什么改了（2026-12-04）
+
+    经典界面的旧实现已封存到 `legacy/gui_main_classic.py`，`apps/gui_main.py`
+    只剩「启动新 GUI / 拒绝 `--legacy`」两件事。所以不能再要求这个薄壳里
+    出现 `_run_tests_fast` / `_run_standards` 之类**旧窗口按钮**（它们随旧窗口
+    一起删掉了）。这里改为验证「入口壳确实把用户交给新 GUI」，那才是这个文件
+    现在唯一的职责；`run.bat` 与 CLI 的运行器接线仍由第 2 / 4 节守。
+    """
+    print("----- 3. apps/gui_main.py（新 GUI 入口薄壳） -----")
+    text = _read(GUI)
+    delegates = "from apps._gui_app import run" in text
+    legacy_returns_2 = "--legacy" in text and "return 2" in text
+    # 薄壳不许再自己拼一份测试清单（旧缺陷：硬编码只跑 selftest_synthetic.py）
+    hardcoded = "selftest_synthetic.py" in text and "run_tests.py" not in text
+
+    print(f"  委托新 GUI（from apps._gui_app import run）: {delegates}")
+    print(f"  --legacy 返回 2（已废止说明）: {legacy_returns_2}")
 
     checks = [
-        ("快测按钮走 run_tests.py fast", has_fast),
-        ("全套按钮走 run_tests.py full", has_full),
-        ("规范自查按钮走 check_standards.py", has_std),
-        ("不再只跑 selftest_synthetic.py", not hardcoded),
-        ("三个入口函数都定义且被绑定（引用次数 >= 6）", buttons >= 6),
+        ("入口壳委托给新 GUI（apps._gui_app.run）", delegates),
+        ("--legacy 只打印废止说明并返回 2（不启动旧窗口）", legacy_returns_2),
+        ("不再硬编码只跑 selftest_synthetic.py", not hardcoded),
     ]
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")
@@ -243,11 +246,15 @@ def test_cli_uses_runner() -> bool:
 
 
 def test_agreement_across_entrypoints() -> bool:
-    """第 5 节：三个入口引用的**运行器路径字符串完全一致**（不许各写一份）。"""
-    print("----- 5. 三个入口对运行器的引用是否一致 -----")
+    """第 5 节：仍会「跑测试」的入口引用**同一个**运行器路径（不许各写一份）。
+
+    新 GUI 入口薄壳（`apps/gui_main.py`）不再承载测试按钮，它把用户交给
+    新 GUI，所以不在此列；运行器接线只剩 `run.bat` 与 `apps/cli_main.py`
+    两处 —— 这两处必须指向同一个 `apps/run_tests.py`。
+    """
+    print("----- 5. run.bat 与 CLI 对运行器的引用是否一致 -----")
     variants = {
         "run.bat": "run_tests.py",
-        "apps/gui_main.py": "run_tests.py",
         "apps/cli_main.py": "run_tests.py",
     }
     found: dict[str, str] = {}
@@ -260,7 +267,8 @@ def test_agreement_across_entrypoints() -> bool:
 
     normalised = {v.replace("\\", "/") for v in found.values()}
     checks = [
-        ("三个入口都引用了运行器", all(v != "(没引用)" for v in found.values())),
+        ("两个跑测试的入口都引用了运行器",
+         all(v != "(没引用)" for v in found.values())),
         ("引用的是同一个路径（只差斜杠方向）", len(normalised) == 1),
     ]
     for name, ok in checks:

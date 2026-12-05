@@ -1217,6 +1217,10 @@ SEED: dict[str, str] = {
     "④同框相机": "Pair camera (4)",
     "⑧ 复检双目标定（检查装置是否被碰动）":
         "8. Verify stereo calibration (check if rig moved)",
+    "⑦ 复检双目标定（检查装置是否被碰动）":
+        "7. Verify stereo calibration (check if rig moved)",
+    "点按钮后台跑，进度在右下角「任务日志」；产物路径写在各卡片的说明里":
+        "Tasks run in the background. Track progress in Task log; each card shows where to find its output.",
     "「拍地面棋盘图」已经在跑了 —— 请先在已开的取景窗内完成拍摄":
         "Capture floor board image is already running — finish capture in the open preview window",
     "两步正对图都拍完了。点「检查链式输入」，再点「开始标定」":

@@ -80,7 +80,7 @@ DEFAULT_SLOW_THRESHOLD = 60.0
 #:   - contract ：入口、权限、配置接线、打包、文档事实与变异门禁
 TIER_NAMES = ("unit", "pipeline", "gui", "contract")
 TEST_TIERS: dict[str, str] = {
-    # ---- unit (17) ----
+    # ---- unit (16) ----
     "selftest_api_kernel.py": "unit",
     "selftest_app_icon.py": "unit",
     "selftest_board_corner_order.py": "unit",
@@ -116,7 +116,7 @@ TEST_TIERS: dict[str, str] = {
     "selftest_single_instance.py": "gui",
     "selftest_task_manager.py": "gui",
     "selftest_window_mode.py": "gui",
-    # ---- contract (14) ----
+    # ---- contract (13) ----
     "selftest_bridge_contract.py": "contract",
     "selftest_camera_registry.py": "contract",
     "selftest_ci_gate.py": "contract",
@@ -127,7 +127,6 @@ TEST_TIERS: dict[str, str] = {
     "selftest_entrypoints.py": "contract",
     "selftest_installer_runtime.py": "contract",
     "selftest_launcher_env.py": "contract",
-    "selftest_launcher_params.py": "contract",
     "selftest_multi_entry.py": "contract",
     "selftest_mutation_guards.py": "contract",
     "selftest_package.py": "contract",
@@ -185,10 +184,10 @@ NEVER_FAST = (
 # CI 上**依赖本机资产 / 真实 GUI 显示器**的测试：显式跳过，逐条写原因。
 #
 # 为什么可以跳过而不算"放松判据"（2026-11-22 CI 首次真跑拍板）：
-#   这些测试在**本地 pre-push 门每次 push 都全量跑**（26/26），本机有真机标定
+#   这些测试在**本地 pre-push 门每次 push 都全量跑**（不做任何跳过），本机有真机标定
 #   （config/calib/*）、走查报告、真实屏幕与 UTF-8 终端，所以它们绿；CI runner 的
 #   config/ 只有 .gitkeep、无真实显示器（reqheight 上限 637px）、stdout cp1252，
-#   这 8 个在 CI 上**根本无法运行**，红是环境差异不是代码回归（已逐个本地复验全绿）。
+#   名单里的这些测试在 CI 上**根本无法运行**，红是环境差异不是代码回归（已逐个本地复验全绿）。
 #   gate.yml 注释从一开始就写明选项："把 GUI 测试在 CI 上显式跳过并写清原因"。
 #   **跳过 ≠ 通过**：skip 会打印原因并单独计入结果 JSON 的 ci_skipped 块。
 # 触发方式：环境变量 CI_SKIP_LOCAL_ASSET_TESTS=1（只 CI 设；本地绝不设）。
@@ -198,7 +197,6 @@ CI_LOCAL_ASSET_SKIP = {
     "selftest_config_wiring.py": "装置档案解析真机标定 base（CI 无 config/calib/*）",
     "selftest_entrypoints.py": "i18n 资源覆盖断言 + 回收站目录依赖本机 data/ 资产",
     "selftest_gui_budget.py": "界面文案资源检查依赖本机生成的 i18n/走查产物",
-    "selftest_launcher_params.py": "子进程 cp1252 解码 + Tk after 回调需真实 GUI 显示器",
     "selftest_plugins.py": "装置档案标定冲突用例读 config/calib/* 真机标定",
     "selftest_stereo_calib.py": "子进程 cp1252 解码 + 真机标定备份路径",
     "selftest_window_mode.py": "窗口高度断言对比真实屏幕（CI 虚拟屏仅 637px）+ 走查报告缺失",

@@ -185,7 +185,7 @@ def offline_cmd(s: SessionSummary, *, method: str = "", preset: str = "",
     has_seed = bool(s.has_seeds and seed.is_file())
     used = str(method or "").strip()
     if not used and has_seed:
-        used = METHOD_METAL
+        used = "specular"
     return _actions.offline_stereo(
         s.path, method=used, seed_json=(seed if has_seed else ""),
         preset=preset, min_radius=min_radius, max_radius=max_radius,

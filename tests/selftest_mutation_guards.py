@@ -88,24 +88,6 @@ for _p in (ROOT / "src",):
 #   old/new    注入内容（old 必须在 target 里**恰好出现 1 次**）
 MUTATIONS: list[dict[str, str]] = [
     {
-        "key": "kill",
-        "target": "apps/gui_main.py",
-        "test": "tests/selftest_task_manager.py",
-        "why": "stop_task 用 capture_output 调 taskkill 却**不看返回码** —— "
-               "「没杀掉」被报成「停好了」，界面显示已停、进程还在、相机仍被占着",
-        "old": "        if r.returncode == 0:",
-        "new": "        if r.returncode >= 0:   # ← 注入：返回码不再有意义（失败也算停好了）",
-    },
-    {
-        "key": "kill-lie",
-        "target": "apps/gui_main.py",
-        "test": "tests/selftest_task_manager.py",
-        "why": "stop_task 永远 return True —— 返回值失去意义（原来是「是否真的下手了」）",
-        "old": "        self._kill_leftover(kids, task)\n"
-               "        return self._confirm_dead(task, kids)",
-        "new": "        self._kill_leftover(kids, task)\n        return True",
-    },
-    {
         "key": "hud-font",
         "target": "src/sphere_tracker/pipeline.py",
         "test": "tests/selftest_viz_scale.py",
@@ -115,40 +97,6 @@ MUTATIONS: list[dict[str, str]] = [
         "old": "            scale *= float(display_width) / float(frame.shape[1])",
         "new": "            scale *= float(display_width) / float(frame.shape[1])\n"
                "        overlay_scale = scale   # ← 注入：字号退回乘 display_width",
-    },
-    {
-        "key": "launcher-method",
-        "target": "apps/gui_main.py",
-        "test": "tests/selftest_launcher_params.py",
-        "why": "界面默认后端/方法写死回旧值 —— 界面与命令行/文档脱节"
-               "（当年界面默认 fusion，从界面走必然吃 265 ms/帧）",
-        # 2026-10-26 插件化后：界面默认值来自注册表（`plugins.default("detector")`），
-        # `METHODS[0]` 这种"列表首项即默认"的隐式约定已被删掉。锚点跟着改成
-        # `set(DEFAULT_METHOD)` —— 语义不变：把默认值写死回 fusion。
-        "old": "        self.method.set(DEFAULT_METHOD)",
-        "new": '        self.method.set("fusion")',
-    },
-    {
-        "key": "launcher-methods-order",
-        # 2026-10-26 插件化后：`METHODS` 由注册表按注册顺序生成，"改列表顺序"已无处可改。
-        # 语义等价的新锚点：把界面改回**手写清单**、且首项是 fusion ——
-        # 正是插件化之前的缺陷（GUI 7 项 / 命令行 5 项各自漂移，首项还被埋在 fusion）。
-        "target": "apps/gui_main.py",
-        "test": "tests/selftest_launcher_params.py",
-        "why": "界面回到手写清单且首项是 fusion —— 清单与注册表漂移，"
-               "下拉首项不再是不传参数时真正生效的那个",
-        "old": 'METHODS = _plugin_names("detector")',
-        "new": 'METHODS = ["fusion", "specular", "color", "hough", "motion", "yolo", "yolo_sam"]'
-               "   # ← 注入：手写清单，首项 fusion",
-    },
-    {
-        "key": "backend-wiring",
-        "target": "apps/gui_main.py",
-        "test": "tests/selftest_launcher_params.py",
-        "why": "标定命令把 --backend 写死 —— 界面没有选择权，"
-               "而本机 MSMF 打开两路 34.6 s、DSHOW 11.8 s",
-        "old": "        args += self._backend_args()",
-        "new": '        args += ["--backend", "msmf"]   # ← 注入：写死回旧行为',
     },
     {
         # ⚠️ 这条替换了旧的 `auto-backend`（它的语义已被 2026-10-18 的修复反转：
@@ -245,8 +193,12 @@ except ImportError:       # 被别处以模块方式运行时兜底
     from tests._journal import begin, end, recover      # type: ignore
 
 
-# 变异总数下限：删掉一条变异等于关掉一个守卫，而"少跑几条"最容易悄悄发生
-MIN_MUTATIONS = 13
+# 变异总数下限：删掉一条变异等于关掉一个守卫，而"少跑几条"最容易悄悄发生。
+# 2026-12-04：经典界面旧实现封存后，5 条打在 `apps/gui_main.py` 旧 Launcher 上的
+# 变异（kill / kill-lie / launcher-method / launcher-methods-order / backend-wiring）
+# 的锚点已随旧窗口一起从活跃代码消失（其目标测试 selftest_launcher_params 也已删除），
+# 故一并移除；下限跟着降到剩下的真实变异数，仍能抓「又被悄悄删了几条」。
+MIN_MUTATIONS = 8
 
 
 def _sha(path: pathlib.Path) -> str:

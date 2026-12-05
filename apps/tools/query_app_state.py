@@ -246,6 +246,28 @@ def _tasks() -> dict:
     return {"items": items, "total": len(items)}
 
 
+def _guard() -> dict:
+    """只跑多语言门禁（开发者诊断窗的「运行多语言门禁」）。"""
+    from apps.tools import i18n_guard
+    found = i18n_guard.scan_repo(registered=i18n_guard._registered())
+    return {"ok": not found, "findings": len(found),
+            # 渲染好的"文件:行号 原文"清单；GUI 自检窗直接显示，
+            # 不用把 guard 的渲染逻辑再抄一份到 run_policy。
+            "items": [f.render() for f in found[:30]]}
+
+
+def _standards() -> dict:
+    """只跑规范自查（开发者诊断窗的「运行规范自查」）。"""
+    from apps.tools import check_standards
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = check_standards.main([])
+    tail = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+    # rc==2 是"本环境没有开发文档，明确跳过"（交付包）。它不是通过，
+    # 也不是失败 —— GUI 需要第三种显示，否则安装后自检永远一条红。
+    return {"ok": rc == 0, "skipped": rc == 2, "rc": rc, "tail": tail[-8:]}
+
+
 def _diagnostics() -> dict:
     """只读自检；process 内调用，不 spawn 任何子进程。
 
@@ -256,24 +278,11 @@ def _diagnostics() -> dict:
     """
     out: dict = {}
     try:
-        from apps.tools import i18n_guard
-        found = i18n_guard.scan_repo(registered=i18n_guard._registered())
-        out["i18n"] = {"ok": not found, "findings": len(found),
-                       # 渲染好的"文件:行号 原文"清单；GUI 自检窗直接显示，
-                       # 不用把 guard 的渲染逻辑再抄一份到 run_policy。
-                       "items": [f.render() for f in found[:30]]}
+        out["i18n"] = _guard()
     except Exception as exc:                            # noqa: BLE001
         out["i18n"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     try:
-        from apps.tools import check_standards
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = check_standards.main([])
-        tail = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
-        # rc==2 是"本环境没有开发文档，明确跳过"（交付包）。它不是通过，
-        # 也不是失败 —— GUI 需要第三种显示，否则安装后自检永远一条红。
-        out["standards"] = {"ok": rc == 0, "skipped": rc == 2,
-                            "tail": tail[-8:]}
+        out["standards"] = _standards()
     except Exception as exc:                            # noqa: BLE001
         out["standards"] = {
             "ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -285,6 +294,8 @@ COMMANDS = {
     "status": _status,
     "tasks": _tasks,
     "diagnostics": _diagnostics,
+    "guard": _guard,
+    "standards": _standards,
 }
 
 

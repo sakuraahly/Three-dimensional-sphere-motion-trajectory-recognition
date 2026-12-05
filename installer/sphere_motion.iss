@@ -10,17 +10,20 @@
 ;   2. 卸载用 Inno 自带卸载器（可靠、可回滚），卸载时让用户选择
 ;      「只删程序」或「程序+用户数据」；uninstall.bat 只作为文件保留给
 ;      高级用户，不作为卸载入口 —— 两套删除逻辑并存必然打架；
-;   3. 安装向导里让用户选解释器：默认用安装包自带的 Python 3.14（开箱即用，
-;      不用自己装 Python），也可选本机已有 python.exe。选定后写入
-;      config/python_env.txt —— 与 setup_env.py 的 write_pointer 同格式，
+;   3. **运行环境只有一种**（2026-12-04 用户裁决）：内嵌 Python 运行时总是
+;      随安装包装到 {localappdata}\SphereMotion\runtime，安装最后一步总是写
+;      config/python_env.txt 指向它（kind=bundled）。向导里不再询问解释器，
+;      也不接受本机已有的 python.exe —— 少一个选择就少一类"装完打不开"。
+;      指针仍与 setup_env.py 的 write_pointer 同格式，
 ;      Go launcher / bat / Python 三方同读这一份真相；
-;   4. 内嵌运行时按选择装：选"自带"才复制到 {localappdata}\SphereMotion\runtime
-;      （几百 MB，固定 C: 盘；Windows 相机权限会拒绝非系统盘进程），
-;      选"自己的"就不复制，避免白占磁盘。
+;   4. 运行时固定 C: 盘（几百 MB）：Windows 相机权限在部分机器上会拒绝
+;      非系统盘上的进程。应用本身允许装在其他盘，运行时例外。
 ; ===========================================================================
 
 #define AppName "球形物体三维运动轨迹识别"
 #define AppVer "0.3.4"
+; 与 installer/build_runtime.py 的 PY_VERSION 保持一致（两边对不上就是打包错了）。
+#define PyVersion "3.14.10"
 #define Publisher "SphereMotion"
 #define AppId "6E4A1B7C-2D9F-4A3E-9B11-5C8D7E2F0A44"
 ; ISCC 把脚本所在目录（installer\）当相对路径基准，回退一层到仓库根。
@@ -63,8 +66,7 @@ UsePreviousLanguage=yes
 ; 升级时如果程序还开着，让安装器请求它退出，否则 .pyd/.exe 被占用会写不进去。
 CloseApplications=yes
 RestartApplications=no
-; 需要展示自定义向导页（单选项 + 文件选择），不能用 /VERYSILENT 时静默跳过
-; —— 但 silent 安装时 NextButtonClick 仍会被调用，默认值可用。
+; 安装过程使用固定内嵌运行时，免去解释器选择页。
 
 [Languages]
 ; 中文语言文件随仓库提供（installer/ChineseSimplified.isl，来自 jrsoftware/issrc），
@@ -81,22 +83,23 @@ Name: "startmenu"; Description: "创建开始菜单快捷方式 / Create Start M
 [Files]
 ; 源码 + 文档 + 标定板 + launcher.exe（永远装）
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "runtime\*"
-; 内嵌 Python 运行时：只有用户选"用自带的"才复制（几百 MB，按需）。
+; 内嵌 Python 运行时：**无条件安装**。2026-12-04 起没有"用本机 Python"
+; 这条路径，所以这里不能再有 Check: —— 向导里也没有解释器页了。
+;
 ; **必须放 C: 盘**：Windows 相机权限在部分机器上会拒绝 D: 等非系统盘上的进程，
-; MSMF/DSHOW 都会报“can't be used to capture by index”（内置相机也一样）。
+; MSMF/DSHOW 都会报"can't be used to capture by index"（内置相机也一样）。
 ; 应用本身允许装在其他盘，但 Python 进程固定到 {localappdata}（默认 C:）。
 ;
 ; `uninsneveruninstall`（0.3.4 补，别删）：Inno 默认会删掉自己安装过的**全部**
 ; 文件，那条规则会越过 [Code] 的勾选逻辑，让卸载页的「删除内嵌 Python 运行时」
 ; 勾了没勾都一样。加了它，安装器不再自动删 runtime，删不删只由
 ; CurUninstallStepChanged 里的 DelTree(DeleteRuntime) 决定 —— 勾选语义才成立。
-Source: "{#StageDir}\runtime\*"; DestDir: "{localappdata}\SphereMotion\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall; Check: WantBundledPython
+Source: "{#StageDir}\runtime\*"; DestDir: "{localappdata}\SphereMotion\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
 
 [Icons]
 ; 快捷方式图标显式指向应用母版：launcher.exe 可能是上一版编译的（嵌入的是旧标志），
 ; 不写 IconFilename 就会出现"桌面一个样、窗口另一个样"（2026-11-28 用户报图标没改）。
 Name: "{group}\{#AppName}"; Filename: "{app}\launcher.exe"; IconFilename: "{app}\assets\icons\app.ico"; Tasks: startmenu
-Name: "{group}\安装环境与依赖"; Filename: "{app}\install.bat"; IconFilename: "{app}\assets\icons\app.ico"; Tasks: startmenu
 Name: "{group}\卸载"; Filename: "{uninstallexe}"; Tasks: startmenu
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\launcher.exe"; IconFilename: "{app}\assets\icons\app.ico"; Tasks: desktopicon
 
@@ -149,24 +152,18 @@ Type: filesandordirs; Name: "{app}\.venv"
 
 [Code]
 // ---------------------------------------------------------------------------
-// 解释器选择：两个标准向导页 + 写环境指针。
-// 用 CreateInputOptionPage / CreateInputFilePage / ShouldSkipPage /
-// NextButtonClick / CurStepChanged 全部是 Inno 6 官方 API（见 is6help）。
+// 安装：内嵌运行时 + 指针文件。向导里没有自定义页。
+//
+// 2026-12-04 用户裁决：**只装内嵌运行时**。安装路径上不再提供"用本机已有的
+// python.exe"这个选择 —— 安装后的开发者模式仍可用「Python 运行环境」
+// 走 apps/setup_env.py --adopt 进行维护，而它带来的
+// "选错解释器、装完打不开"却发生在最不该出问题的时刻。
+//
+// 指针协议：与 apps/setup_env.py 的 write_pointer() 同格式，纯文本 key=value。
+// 安装那一刻可能连 Python 都没配好，所以不能靠 Python 解析；Go launcher 按
+// `python=` 行取值，run.bat 用 for /f 读同一行 —— 三方同读一份真相。
 // ---------------------------------------------------------------------------
 var
-  ChoicePage: TInputOptionWizardPage;
-  PathPage: TInputFileWizardPage;
-  ChosenPython: String;
-  ChosenKind: String;
-  // 本次向导里用户是否**主动改过**解释器页。默认 False。
-  // 覆盖升级时默认走「自带」；不记这个标志就会把用户上次选的
-  // conda/外部解释器静默改回 bundled（0.3.4 修的就是这个）。
-  InterpTouched: Boolean;
-  // 解释器页是否已按磁盘上的旧选择预选过（只预选一次）。
-  InterpSeeded: Boolean;
-  // 磁盘上已有指针的 kind/python，用于判断"用户到底改了没有"。
-  OldKind: String;
-  OldPython: String;
   DeleteData: Boolean;
   DeleteConfig: Boolean;
   DeleteLogs: Boolean;
@@ -178,291 +175,57 @@ begin
   Result := ActiveLanguage = 'chinesesimplified';
 end;
 
-// 单选页本身在 Inno 6 里**没有** OnClick 事件（那是 TNewCheckBox 等控件的属性），
-// 所以"用户是否动过解释器页"不能靠页面点击事件记。这里用两条标准事件凑出来，
-// 语义等价且都走官方 API：
-//   1. CurPageChanged：解释器页第一次显示时，把磁盘上已有的
-//      config\python_env.txt 预选进向导 —— 于是"默认值"=「用户上次的选择」，
-//      升级时一路 Next 不会改变任何东西；
-//   2. NextButtonClick：对比"向导当前选择"与"磁盘旧值"，只要不同就置位
-//      InterpTouched。删掉/没动过 → 不置位。
-// ssPostInstall 再按这个标志决定写不写，见 CurStepChanged。
-procedure InitializeWizard;
+// 内嵌解释器的绝对路径：运行时固定在 C:，不跟 {app} 走（见 [Files] 的说明）。
+function BundledPython: String;
 begin
-  // 默认 False：首次安装、静默安装、一路 Next 都不算"用户改过解释器"。
-  InterpTouched := False;
-  InterpSeeded := False;
-
-  // 单选页：绑在"选择安装位置"之后。Exclusive=True → 单选按钮。
-  if IsChinese then
-  begin
-    ChoicePage := CreateInputOptionPage(wpSelectDir,
-      'Python 运行环境',
-      '选择要使用的 Python 解释器',
-      '安装包自带可用的 Python 3.14 运行时和全部依赖（OpenCV、NumPy、' +
-        'SciPy、Tkinter）。也可以使用本机已经安装的 Python。' +
-        '之后可以编辑 config\python_env.txt 更改。',
-      True, False);
-    ChoicePage.Add('使用安装包自带的 Python 3.14（推荐，无需另外安装）');
-    ChoicePage.Add('使用本机已安装的 Python 解释器');
-    ChoicePage.SelectedValueIndex := 0;
-
-    PathPage := CreateInputFilePage(ChoicePage.ID,
-      '选择 Python 解释器',
-      '定位 python.exe',
-      '选择要使用的 python.exe。它必须能够 import cv2 和 numpy。');
-    PathPage.Add('python.exe：', 'Python executable|python.exe|All files|*.*', '.exe');
-  end
-  else
-  begin
-    ChoicePage := CreateInputOptionPage(wpSelectDir,
-      'Python runtime',
-      'Choose which Python interpreter to use',
-      'This package includes a ready-to-use Python 3.14 runtime with all dependencies ' +
-        '(OpenCV, NumPy, SciPy, Tkinter). You may also use a Python already installed ' +
-        'on this computer. You can change this later by editing config\python_env.txt.',
-      True, False);
-    ChoicePage.Add('Use the bundled Python 3.14 (recommended, nothing else to install)');
-    ChoicePage.Add('Use a Python interpreter already installed on this computer');
-    ChoicePage.SelectedValueIndex := 0;
-
-    PathPage := CreateInputFilePage(ChoicePage.ID,
-      'Select Python interpreter',
-      'Locate python.exe',
-      'Select the python.exe to use. It must be able to import cv2 and numpy.');
-    PathPage.Add('python.exe:', 'Python executable|python.exe|All files|*.*', '.exe');
-  end;
-  PathPage.Values[0] := '';
+  Result := ExpandConstant('{localappdata}\SphereMotion\runtime\python\python.exe');
 end;
 
-// 选"自带的"时跳过文件选择页。
-function ShouldSkipPage(PageID: Integer): Boolean;
-begin
-  Result := False;
-  if (PageID = PathPage.ID) and (ChoicePage.SelectedValueIndex = 0) then
-    Result := True;
-end;
-
-// [Files] 的 Check：选"自带的"才复制 runtime\。
-function WantBundledPython: Boolean;
-begin
-  Result := ChoicePage.SelectedValueIndex = 0;
-end;
-
-// ---------------------------------------------------------------------------
-// 指针文件读写：覆盖升级必须**保留**用户上次的解释器选择。
-// 协议与 apps/setup_env.py 的 parse_pointer 一致：跳过 # 注释，认 `key=value`。
-// ---------------------------------------------------------------------------
 function PointerPath: String;
 begin
   Result := ExpandConstant('{app}\' + '{#PointerRel}');
 end;
 
-function ReadPointerKey(const Path, Key: String): String;
-var
-  lines: TStringList;
-  i, eq: Integer;
-  line: String;
-begin
-  Result := '';
-  if not FileExists(Path) then Exit;
-  lines := TStringList.Create;
-  try
-    lines.LoadFromFile(Path);
-    for i := 0 to lines.Count - 1 do
-    begin
-      line := Trim(lines[i]);
-      if (line = '') or (Copy(line, 1, 1) = '#') then Continue;
-      eq := Pos('=', line);
-      if eq < 2 then Continue;
-      if CompareText(Trim(Copy(line, 1, eq - 1)), Key) = 0 then
-      begin
-        Result := Trim(Copy(line, eq + 1, Length(line)));
-        Exit;
-      end;
-    end;
-  finally
-    lines.Free;
-  end;
-end;
-
-// 把磁盘上已有的选择预选进向导 —— 关键一步：升级时"默认值"就等于
-// 用户上次的选择，"一路 Next"因此不会改变任何东西。
-procedure CurPageChanged(CurPageID: Integer);
-var
-  kind, py: String;
-begin
-  if (CurPageID <> ChoicePage.ID) or InterpSeeded then Exit;
-  InterpSeeded := True;
-
-  kind := ReadPointerKey(PointerPath, 'kind');
-  py := ReadPointerKey(PointerPath, 'python');
-  OldKind := kind;
-  OldPython := py;
-
-  if CompareText(kind, 'adopted') = 0 then
-  begin
-    ChoicePage.SelectedValueIndex := 1;
-    if py <> '' then
-      PathPage.Values[0] := py;
-  end
-  else if CompareText(kind, 'bundled') = 0 then
-    ChoicePage.SelectedValueIndex := 0;
-end;
-
-// 向导当前选择是否**不等于**磁盘旧值 —— 不看控件事件，只看结果，
-// 所以键盘、鼠标、静默、脚本跑法都一样算数。
-procedure NoteInterpChanged;
-begin
-  if not InterpSeeded then Exit;            // 没有旧值可保：属首次安装
-  if WantBundledPython then
-  begin
-    if CompareText(OldKind, 'bundled') <> 0 then InterpTouched := True;
-  end
-  else
-  begin
-    if CompareText(OldKind, 'adopted') <> 0 then
-      InterpTouched := True
-    else if CompareText(Trim(PathPage.Values[0]), OldPython) <> 0 then
-      InterpTouched := True;
-  end;
-end;
-
-// 校验用户选的 python.exe：存在 + 能 import cv2/numpy。
-// 静默安装（/VERYSILENT）时也会走到这里，默认值=0 不需要校验路径。
-function NextButtonClick(CurPageID: Integer): Boolean;
-var
-  py: String;
-  rc: Integer;
-begin
-  Result := True;
-  // 离开解释器相关页面时结算一次"用户到底改了没有"（见 NoteInterpChanged）。
-  // 放在这里而不是页面事件里：向导页没有点击事件，而"结果是否不同"比
-  // "点没点过"更贴近语义（键盘/鼠标/静默跑法一致）。
-  if (CurPageID = ChoicePage.ID) or (CurPageID = PathPage.ID) then
-    NoteInterpChanged;
-
-  if CurPageID <> PathPage.ID then Exit;
-  if ChoicePage.SelectedValueIndex = 0 then Exit;
-
-  py := Trim(PathPage.Values[0]);
-  if (py = '') or not FileExists(py) then
-  begin
-    if IsChinese then
-      MsgBox('请选择有效的 python.exe 路径。', mbError, MB_OK)
-    else
-      MsgBox('Please select a valid python.exe path.', mbError, MB_OK);
-    Result := False;
-    Exit;
-  end;
-  // -c 探针：真跑一次 import，不靠"路径看起来对"。SW_HIDE 避免弹黑框。
-  if Exec(py, '-c "import cv2, numpy"', '', SW_HIDE, ewWaitUntilTerminated, rc) then
-  begin
-    if rc <> 0 then
-    begin
-      if IsChinese then
-        MsgBox('这个 Python 无法 import cv2 和 numpy。' + #13#10 +
-               '请换一个解释器，或使用安装包自带的 Python。', mbError, MB_OK)
-      else
-        MsgBox('This Python cannot import cv2 and numpy.' + #13#10 +
-               'Please choose another interpreter, or use the bundled one.', mbError, MB_OK);
-      Result := False;
-    end;
-  end
-  else
-  begin
-    if IsChinese then
-      MsgBox('无法运行所选的 Python。请检查路径后重试。', mbError, MB_OK)
-    else
-      MsgBox('Could not run the selected Python. Check the path and try again.', mbError, MB_OK);
-    Result := False;
-  end;
-end;
-
-// 安装完成时写 config/python_env.txt。
-// 格式与 apps/setup_env.py 的 write_pointer() 一致：
-//   python=<相对或绝对路径>  kind=...  created=...  python_version=...  verified=...
-function PyVer: String;
-begin
-  if WantBundledPython then Result := '3.14.10' else Result := 'external';
-end;
-
-function VerifiedList: String;
-begin
-  if WantBundledPython then Result := 'cv2,numpy,scipy,tkinter' else Result := 'cv2,numpy';
-end;
-
-// 是否该写指针（0.3.4 修：升级不再静默改回 bundled）。
+// 安装最后一步：写 config\python_env.txt，**永远**指向内嵌运行时。
 //
-//   - 没有旧文件            → 写（首次安装，默认 bundled 合理）；
-//   - 有旧文件且没动过向导页 → **不写**（保留用户上次选的 conda / 外部解释器）；
-//   - 有旧文件且改过        → 写（用户这次明确要换）。
-//
-// "动过"由 NoteInterpChanged 结算：它比的是"向导当前选择 vs 磁盘旧值"，
-// 而 CurPageChanged 已把向导默认值预选成磁盘旧值 —— 所以一路 Next 必然相等。
-function ShouldWritePointer: Boolean;
-var
-  kind, py: String;
-begin
-  if not FileExists(PointerPath) then
-  begin
-    Result := True;                       // 首次安装
-    Exit;
-  end;
-
-  if InterpTouched then
-  begin
-    Result := True;                       // 用户明确换了
-    Exit;
-  end;
-
-  // 兜底再比一次：老版本安装器/手写指针可能缺 kind 行，逐项比。
-  kind := ReadPointerKey(PointerPath, 'kind');
-  py := ReadPointerKey(PointerPath, 'python');
-  if WantBundledPython then
-    Result := CompareText(kind, 'bundled') <> 0
-  else
-    Result := (CompareText(kind, 'adopted') <> 0)
-              or (CompareText(py, Trim(PathPage.Values[0])) <> 0);
-end;
-
+// 升级也走这里：旧用户如果曾选过外部解释器（kind=adopted），本次升级会改回
+// bundled —— 与"内嵌运行时是产品的固定组成部分"一致。config\ 下的**其它**
+// 文件不动（装置档案、标定路径都保留）：[InstallDelete] 从不列 config\，
+// 这一处也只覆盖 python_env.txt 一个文件。
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   lines: TStringList;
+  py: String;
 begin
   if CurStep <> ssPostInstall then Exit;
 
-  if WantBundledPython then
+  py := BundledPython;
+
+  // 运行时缺失 = 这次安装是坏的（payload 不全，或复制被安全软件拦下）。
+  // 当前安装器显示错误并记录日志，但不会自动回滚；此项需要安装实测验证。
+  if not FileExists(py) then
   begin
-    // 绝对路径：运行时不跟 {app} 走，固定放 C:（见 [Files] 的说明）。
-    ChosenPython := ExpandConstant('{localappdata}\SphereMotion\runtime\python\python.exe');
-    ChosenKind := 'bundled';
-  end
-  else
-  begin
-    ChosenPython := Trim(PathPage.Values[0]);
-    ChosenKind := 'adopted';
+    Log('警告：内嵌 Python 运行时不存在：' + py);
+    SuppressibleMsgBox(
+      '内嵌 Python 运行时没有装好：' + #13#10 + py + #13#10#13#10 +
+      '程序仍会安装，但启动时可能找不到解释器。请重跑安装程序；' +
+      '若反复如此，看安装日志的 [Files] 段，确认 runtime 是否被安全软件拦下。',
+      mbError, MB_OK, IDOK);
   end;
 
-  // 覆盖升级：用户没主动改解释器页就保留原文件，别把 conda 静默改回 bundled。
-  if not ShouldWritePointer then
-  begin
-    Log('保留既有 config\python_env.txt（本次向导未改变解释器选择）');
-    Exit;
-  end;
+  // 确保 config\ 存在（源码包里有 .gitkeep，正常已随 [Files] 装好）
+  if not DirExists(ExpandConstant('{app}\config')) then
+    CreateDir(ExpandConstant('{app}\config'));
 
   lines := TStringList.Create;
   try
     lines.Add('# sphere-python-env v1 - generated by installer; do not edit');
-    lines.Add('python=' + ChosenPython);
-    lines.Add('kind=' + ChosenKind);
+    lines.Add('python=' + py);
+    lines.Add('kind=bundled');
     lines.Add('created=by-installer');
-    lines.Add('python_version=' + PyVer);
-    lines.Add('verified=' + VerifiedList);
-    // 确保 config\ 存在（源码包里有 .gitkeep，已随 [Files] 装好）
-    if not DirExists(ExpandConstant('{app}\config')) then
-      CreateDir(ExpandConstant('{app}\config'));
-    lines.SaveToFile(ExpandConstant('{app}\' + '{#PointerRel}'));
+    lines.Add('python_version={#PyVersion}');
+    lines.Add('verified=cv2,numpy,scipy,tkinter');
+    lines.SaveToFile(PointerPath);
   finally
     lines.Free;
   end;

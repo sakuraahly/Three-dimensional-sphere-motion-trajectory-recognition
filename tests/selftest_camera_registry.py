@@ -503,7 +503,9 @@ def test_resolve_camera_arg() -> bool:
                    and not any(v.startswith("#0") or v.startswith("#1") for v in vals)))
 
     # 生产入口的 is_avoided 必须传 settings；否则用户配置的 avoid_names 被忽略。
-    for rel in ("apps/cli_main.py", "apps/gui_main.py"):
+    # 2026-12-04：经典界面已封存，`apps/gui_main.py` 只剩入口薄壳（不再做相机设置），
+    # 从候选里去掉；现用入口保留 CLI。
+    for rel in ("apps/cli_main.py",):
         src = (Path(__file__).resolve().parents[1] / rel).read_text(encoding="utf-8")
         checks.append((f"{rel} 的 is_avoided 传 reg.settings",
                        "is_avoided(name, reg.settings)" in src))
@@ -3315,10 +3317,11 @@ def test_modes_and_fps_settings() -> bool:
     checks.append(("probe_mode 全黑 -> ok=False 且原因明确",
                    (not rb.ok) and "全黑" in rb.error))
 
-    before_cfg = (ROOT / "config" / "cameras.json").read_bytes()
+    _cfg_path = ROOT / "config" / "cameras.json"
+    before_cfg = _cfg_path.read_bytes() if _cfg_path.exists() else b""
     before_cache = _TMP_MODE_CACHE.read_bytes() if _TMP_MODE_CACHE.exists() else b""
     cr.probe_mode(0, 1920, 1080, sample_s=0.02, opener=opener)
-    after_cfg = (ROOT / "config" / "cameras.json").read_bytes()
+    after_cfg = _cfg_path.read_bytes() if _cfg_path.exists() else b""
     after_cache = _TMP_MODE_CACHE.read_bytes() if _TMP_MODE_CACHE.exists() else b""
     checks.append(("probe_mode 不写 cameras.json / camera_modes.json",
                    before_cfg == after_cfg and before_cache == after_cache))

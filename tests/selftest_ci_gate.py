@@ -2,11 +2,11 @@
 
 为什么需要它
 ------------
-2026-11-22 CI 首次真跑：standards 修好后，8 个测试在 runner 上红、本地全绿 ——
+2026-11-22 CI 首次真跑：standards 修好后，一批测试在 runner 上红、本地全绿 ——
 它们依赖本机真机标定（config/calib/*）、走查报告、真实 GUI 显示器与 UTF-8 终端，
 CI 的 config/ 只有 .gitkeep、虚拟屏只有 637px、stdout 是 cp1252，**根本无法运行**。
-按项目铁律"不为让绿而放松判据"，拍板方案是：**CI 显式跳过这 8 个并逐条写原因**，
-本地 pre-push 门每次 push 仍全量跑（26/26），覆盖不打折。
+按项目铁律"不为让绿而放松判据"，拍板方案是：**CI 显式跳过这批测试并逐条写原因**，
+本地 pre-push 门每次 push 仍全量跑（不做任何跳过），覆盖不打折。
 
 机制（`apps/run_tests.py`）：
   - `CI_SKIP_ENV` 环境变量置 1 时，从测试清单里移除 `CI_LOCAL_ASSET_SKIP` 的测试；
@@ -48,6 +48,23 @@ def _listed(env_extra: dict[str, str] | None) -> list[str]:
     )
     return [ln.strip() for ln in (proc.stdout or "").splitlines()
             if ln.startswith(LIST_LINE_PREFIX)]
+
+
+def _skip_list_ok(skip: dict[str, str], discovered: set[str]) -> bool:
+    """跳过名单是否只由**磁盘上真实存在的测试**组成（由实际清单驱动）。
+
+    为什么不再写死个数（2026-12-05）：旧判据是 ``len(skip) == 8``，本质是
+    "每次增删测试都要同步手数"。启动器封存删掉 ``selftest_launcher_params.py``
+    后名单**合法地**变成 7，断言却仍要求 8 —— 正确的删除反而判红，而它想防的
+    "往名单里塞无关测试来放松 CI" 其实由下面 ``gone == set(skip)`` 真跑验证着。
+    现在改成按实际 ``discover()`` 清单判断：名单必须非空、全部命中磁盘上的测试、
+    且都是 ``selftest_`` 命名。删掉测试却忘了清名单（残留项不再存在）会立刻红，
+    塞一个不存在的名字也会红。
+    """
+    names = set(skip)
+    return (bool(names)
+            and all(n.startswith("selftest_") for n in names)
+            and names <= discovered)
 
 
 def _child_window_checks() -> list[tuple[str, bool]]:
@@ -686,28 +703,36 @@ def main() -> int:
     checks: list[tuple[str, bool]] = []
 
     skip = run_tests.CI_LOCAL_ASSET_SKIP
+    discovered = set(run_tests.discover())
     # ① 名单是真的测试文件 + 每条有原因
     checks.append(("CI 跳过名单非空（否则本机制形同虚设）", len(skip) > 0))
     checks.append(("名单里每个测试文件都真实存在",
                    all((ROOT / "tests" / n).is_file() for n in skip)))
     checks.append(("每条跳过都有非空原因（不许静默跳过）",
                    all(isinstance(w, str) and w.strip() for w in skip.values())))
-    checks.append(("名单不会误伤 MUST_RUN 之外的不相关测试（8 个，逐条可数）",
-                   len(skip) == 8 and all(n.startswith("selftest_") for n in skip)))
+    # 由实际磁盘清单驱动，不写死个数：名单必须只由真实存在的 selftest 组成。
+    checks.append(("名单只由磁盘上真实存在的 selftest 组成（由实际清单驱动）",
+                   _skip_list_ok(skip, discovered)))
+    # 反向自证：删掉某个测试却忘了清名单（残留一个不存在的名字）必须被判红，
+    # 否则上面那条只是"永远为真"的空转判据。
+    checks.append(("反证：名单残留一个已删除的测试会被判红（判据不空转）",
+                   not _skip_list_ok(
+                       {**skip, "selftest_zz_missing.py": "probe"},
+                       discovered)))
 
     base = _listed(None)
     ci = _listed({run_tests.CI_SKIP_ENV: "1"})
     # ② 本地全量
     checks.append(("不设环境变量时 --list 至少 29 个（本地全量不受影响）",
                    len(base) >= 29))
-    # ③ CI 正好少 8 个
+    # ③ CI 正好少 len(skip) 个（个数由名单驱动，不写死）
     checks.append((f"CI 模式正好少 {len(skip)} 个",
                    len(base) - len(ci) == len(skip)))
     # --list 行形如 "[快] selftest_x.py   中位 1.3s 历史 [...]"，文件名是第 2 个 token
     base_names = {ln.split()[1] for ln in base}
     ci_names = {ln.split()[1] for ln in ci}
     gone = base_names - ci_names
-    checks.append(("少的正是名单里的那些（不是随便砍 8 个）", gone == set(skip)))
+    checks.append(("少的正是名单里的那些（不是随便砍）", gone == set(skip)))
     checks.append(("CI 没多出任何测试（清单不是被改乱）", not (ci_names - base_names)))
 
     checks.extend(_child_window_checks())

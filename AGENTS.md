@@ -340,7 +340,7 @@ Tk 用的 `--preview/--wait-key`；离线标定是唯一例外（`_actions` 没�
 
 ```
 run.bat / install.bat / uninstall.bat         ← 根目录：运行 / 安装 / 卸载入口（全英文）
-apps/gui_main.py / apps/cli_main.py          ← 入口壳：默认启动新 GUI（经典界面已废止，2026-11-20；实现仅存档，`--legacy` 已关闭）/ CLI 主程序（已搬出根目录）
+apps/gui_main.py / apps/cli_main.py          ← 入口壳：`apps/gui_main.py` 只做两件事 —— 默认启动新 GUI + 拒绝 `--legacy`（经典界面已废止并封存，2026-12-04；旧 `Launcher` 存档于 `legacy/gui_main_classic.py`，任何入口都不 import）/ CLI 主程序（已搬出根目录）
 launcher.exe                                ← 编译产物（不是脚本），双击静默起 GUI
 native/launcher/  Go 源码 + 图标 + build.bat ← 重建 launcher.exe 的唯一来源
 sphere_tracker/   单目核心库（检测 → 跟踪 → 预测）；discovery.py = 会话目录枚举（全仓库唯一口径，纯 stdlib，不拉 cv2/scipy）；video_files.py = 原始左右录像文件名唯一产地；api/ = **新内核契约面**（结构化结果，与现有实现并存）
@@ -348,9 +348,9 @@ calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（47 个，改动后必跑）
+tests/            回归测试（46 个，改动后必跑）
 docs/             文档
-assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物
+assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物 / 旧实现存档（`legacy/gui_main_classic.py` = 已封存的经典 Launcher，只存档、不可 import）
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
 ```
 
@@ -358,7 +358,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 47 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 46 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -706,11 +706,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：47 个回归测试
+## 7. 质量底线：46 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 47 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 46 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -754,7 +754,6 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_viz_scale.py` | `viz.scale`：整张图的**所有叠加**都随画布一起缩放（不只是预测线） |
 | `selftest_capture_health.py` | 采集健康度：**「相机没了」必须与「球没动」分得开**（`read_errors` / `stalled()`） |
 | `selftest_camera_presence.py` | 没有相机时**必须立刻说清并指对方向**（判定可注入，沙箱里可跑全分支） |
-| `selftest_launcher_params.py` | 启动器标定参数面板：**默认是正式档**（40/20）、留空不传、非法输入被拦住；录制前体检「模式 vs 标定」；**3D 查看器能换任意会话**（切到没视频的会话不许留旧画面、坏源不毁当前视图） |
 | `selftest_api_kernel.py` | **新内核与旧实现逐项等价**（69 项）：`CalibQuality.code` 与旧中文 `grade` **双向一一对应**（建映射表并断言互逆）；中文「不可用」必须映射成 `insufficient` 之外的语义不得混；`check_frame.mean_brightness` 与旧 print 文案里解析出的数字差 < 1e-6；`open_pair` 无相机时不抛未捕获异常且 `on_event` 收到 `failed`；**反向自证** 三条变异（改映射表项 / 写非法 code / 删「不可用」）都必须变红，恢复后必须复绿。另含结构纪律：`sphere_tracker/api/` 里 **零 print、零 argparse.Namespace/from_args、零 import apps.**；公开名字只有 `__all__` 一份 |
 | `selftest_bridge_contract.py` | **桥接契约**（83 项）：`Envelope.to_json()` 必含 `schema`/`version`/`ok`/`code`；`from_exception` 的 code 落进错误码表且 `error` 非空；`describe.commands()` 的键集合 **等于** `query_app_state.COMMANDS`、`actions()` **等于** `app_command.ACTIONS`（**导出而非手抄**）；**反向自证**：临时往 `COMMANDS` 塞一个假命令 → `describe` 立刻包含它、删掉立刻恢复，证明不是 import 时缓存；`spec()` 的 schema/version 与信封同源、命令表与直接调一致；旧实现 6 个关键文件仍在原位（未搬走未删） |
 | `selftest_app_icon.py` | **Tk 图标真的设到窗口上**（不是只看资源存在）：`WM_GETICON` 读**顶层 HWND**（`winfo_id()` 是子窗口，对它发永远 0）；对照组不设时三种句柄全 0、设置后全非 0；并证明 **Toplevel 不继承**根窗图标（这正是以前漏的原因）。另含静态断言：三个独立 Tk root（启动模式窗 / 3D 查看器 / 数据管理）与门厅都调了身份函数 |
@@ -902,7 +901,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 
 1. **标准 `src/` 布局 + 业务目录零测试代码**：核心业务库（`src/sphere_tracker/`、`src/calib/`、`src/stereo/`，由根目录 `pyproject.toml` 声明）与 `apps/` 内**禁止**定义内联 `def _self_test()` / `def self_test()`；大角度三模块原有的 600 行内联单测已迁出至 `tests/_angled_unit.py`。
 2. **禁止反向依赖与界面侵入核心**：核心业务库（`src/sphere_tracker/`、`src/calib/`、`src/stereo/`）内**禁止** `import tests`、`apps`、`scripts` 或 `tkinter`。
-3. **测试运行器归属 `tests/` + 四层分级**：唯一实现在 `tests/runner.py`（支持 `run.bat test unit|pipeline|gui|contract` 与 `fast`/`full`，全部 47 个测试均须归入 `TEST_TIERS` 四层架构）；`apps/run_tests.py` 仅保留兼容转发垫片直至后续阶段退役。
+3. **测试运行器归属 `tests/` + 四层分级**：唯一实现在 `tests/runner.py`（支持 `run.bat test unit|pipeline|gui|contract` 与 `fast`/`full`，全部 46 个测试均须归入 `TEST_TIERS` 四层架构）；`apps/run_tests.py` 仅保留兼容转发垫片直至后续阶段退役。
 4. **应用层与工程层边界**：`apps/gui/`（延迟导出 Tk 界面层）、`apps/cli/`（21 个 CLI 入口目录）与 `scripts/dev/`、`scripts/release/`（研发门禁与发布打包，不进用户安装包）明确分层。
 5. **可执行守卫**：上述条款由 `tests/selftest_ci_gate.py` 用 AST 自动检查，违者直接红灯。
 
@@ -950,10 +949,18 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 - **经典界面已废止（2026-11-20 用户裁决）**：新 GUI 已覆盖完整流程。
   三个入口全部关闭 —— 门厅按钮「经典界面（已废止）」只弹提示、不起任务；
   `apps/gui_main.py --legacy` 打印说明并返回 2；`run.bat legacy` 只打印提示；
-  `apps/_actions.legacy_gui()` 已删除。`Launcher` 的 3000+ 行实现**保留但不可达**：
-  多个回归测试按文本与导入引用它，B-102（删旧 Launcher）仍是 `wontfix`。
+  `apps/_actions.legacy_gui()` 已删除。
   **不要把它重新接回任何入口**；要恢复必须先改 `docs/决策记录.md` 的 2026-11-20
   决策并补独立 Critic 判据。判据：`selftest_gui_budget._legacy_deprecation_checks`。
+- **旧经典 Launcher 封存到 `legacy/gui_main_classic.py`（2026-12-04 用户裁决）**：
+  把 2026-11-20 的"入口废止"升级为"代码封存"—— 旧 `Launcher`（~3000 行）整体搬到
+  `legacy/gui_main_classic.py` 只作存档，**任何入口 / 界面 / 运行期代码都不 import 它**；
+  `apps/gui_main.py` 只保留两件事：①默认启动新 GUI；②`--legacy` 打印废止说明并返回 2，
+  不再承载任何旧窗口实现。**旧窗口专属的回归测试随封存一起取消**（如
+  `selftest_launcher_params` 里 `Launcher()` 的段落、`selftest_task_manager` 中针对旧
+  任务表的断言）—— 它们守的对象已不存在；保留的是"入口不可达"类判据。
+  B-102（删旧 Launcher）从 `wontfix` 转为可执行，状态只在 `docs/待办清单.md` 登记。
+  **先规范后代码**：本轮只改规范（本文 + `docs/决策记录.md`），搬文件/改测试是后续独立提交。
 - **不把 `docs/` 再分目录**：会打断几十处交叉引用，收益只是"好看"。
 - **不做大范围样板统一**（ROOT 引导 25 处、`make_scratch_dir` 3 份）：
   纯样式，动 20+ 文件换整洁，风险大于收益。**记录在案，不假装不存在。**

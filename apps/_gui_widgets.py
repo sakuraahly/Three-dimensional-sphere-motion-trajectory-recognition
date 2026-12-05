@@ -311,7 +311,7 @@ RADIUS_ADV_TITLE = "高级：半径与直径"
 RADIUS_ADV_SUMMARY = "像素门限留空=自动阶梯"
 
 #: 球种类 → 检测方法（注册表里的名字）。「自定义」不在表里 = 由下拉自己决定。
-METHOD_METAL = "specular"
+METHOD_METAL = "metal"
 METHOD_PLASTIC = "color"
 _BALL_KIND_METHOD = {BALL_METAL: METHOD_METAL, BALL_PLASTIC: METHOD_PLASTIC}
 #: 球种类 → 写进 `seeds.json` 的 `ball_kind`（英文键，给命令行读）。
@@ -659,7 +659,7 @@ class BallSettings:
             return METHOD_PLASTIC, _preset_value(preset)
         m = str(method or "").strip()
         # 自定义档也可能落到 specular 上（它在注册表里是可选项）：一样不传预设。
-        return m, ("" if m == METHOD_METAL else _preset_value(preset))
+        return m, ("" if m in ("metal", "specular") else _preset_value(preset))
 
     def kind(self) -> str:
         """当前显示的球种类 —— **由方法反推**，因此永远与实际下传的一致。"""

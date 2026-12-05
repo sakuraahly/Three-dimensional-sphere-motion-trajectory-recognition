@@ -22,14 +22,19 @@ if exist "icon.ico" if exist "icon.rc" (
     where windres >nul 2>nul
     if not errorlevel 1 (
         windres -i icon.rc -o icon.syso -O coff
+        if errorlevel 1 (
+            rem 某些 MSYS 安装的 gcc 预处理器损坏；这份 rc 无宏，可直接读取。
+            windres --preprocessor "cmd.exe /c type" -i icon.rc -o icon.syso -O coff
+        )
         if not errorlevel 1 (
             set "HAS_ICON=1"
         ) else (
-            echo [警告] 图标资源编译失败，改出无图标版本。
-            del /q icon.syso 2>nul
+            echo [失败] 图标和管理员清单资源编译失败，不能生成降级启动器。
+            exit /b 1
         )
     ) else (
-        echo [提示] 没找到 windres，跳过图标，exe 仍可正常编译。
+        echo [失败] 没找到 windres，不能生成带管理员清单的启动器。
+        exit /b 1
     )
 )
 

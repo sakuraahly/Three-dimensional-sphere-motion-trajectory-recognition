@@ -48,7 +48,7 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from apps import _actions, i18n                              # noqa: E402
+from apps import _actions, i18n, run_policy                  # noqa: E402
 from apps import setup_env as _setup_env                     # noqa: E402
 from apps._gui_widgets import BG, Surface, ScrollPage, StatusBar  # noqa: E402
 
@@ -92,11 +92,11 @@ class ToolsDialog(tk.Toplevel):
         self._build_export_calib(body)
         self._build_dataset(body)
         self._build_train(body)
-        self._build_env(body)
+        if run_policy.active().developer:
+            self._build_env(body)
         self._build_verify(body)
 
         self.status.set_status(
-            "这些是「跑一次、隔很久再跑」的离线步骤；末尾可以切换 Python 运行环境。"
             "点按钮后台跑，进度在右下角「任务日志」；产物路径写在各卡片的说明里",
             "info")
 
@@ -532,6 +532,8 @@ class ToolsDialog(tk.Toplevel):
                          else i18n.t("未登记（由启动器/安装器决定）")))
 
     def _do_env_switch(self) -> None:
+        if not run_policy.active().developer:
+            return
         python = self._text(self._env_python)
         if not python:
             self.status.set_status(
@@ -546,8 +548,10 @@ class ToolsDialog(tk.Toplevel):
     # ⑧ 复检双目标定
     # ------------------------------------------------------------------ #
     def _build_verify(self, body) -> None:
+        title = ("⑧ 复检双目标定（检查装置是否被碰动）" if run_policy.active().developer
+                 else i18n.t("⑦ 复检双目标定（检查装置是否被碰动）"))
         box = self.surface.card(
-            body, "⑧ 复检双目标定（检查装置是否被碰动）",
+            body, title,
             "双目使用一段时间后，用同一块棋盘拍几帧检验极线误差是否漂移；"
             "零共视 ~90° 装置若两路无法同时见板，会给出重拍参考对重标的说明。")
         calib = self._path_row(
