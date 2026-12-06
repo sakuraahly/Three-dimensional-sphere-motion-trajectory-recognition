@@ -2,14 +2,20 @@
 
 // 模块化视图：中轴 90° 双路独立内参标定面板（Axial 90° Dual Intrinsics Calibration），
 // 挂载到 window.Views.calibrationD90，由标定页的 #calib-d90-mount 容器托管。
+//
+// 本面板只做**离线标定**：读取已有 A/B 两段图像 + 外部内参，不在现场拍图。
+// 发送字段必须与 apps/daemon/server.py::_rpc_calib_device90_start 逐项一致
+// （root / axis / angle_deg / board_cols / board_rows / square_mm / out /
+//   left_intrinsics+right_intrinsics 或 intrinsics / z_a_mm / z_b_mm / expected_baseline_mm）。
+// 参数在 daemonCall 之前校验；不合格直接拦下，不发子进程。
 
 (function () {
   window.Views = window.Views || {};
 
   const I18N = {
     'zh-CN': {
-      title: '中轴 90° 双路独立内参标定',
-      sub: '板绕中轴转 90° 分别正对左右相机，无需共视；支持左右独立单目内参或合并 .npz',
+      title: '中轴 90° 离线标定（用已有 A/B 图）',
+      sub: '用已有 A/B 图标定，不负责现场拍图：板绕中轴转 90° 分别正对左右相机，可提供成对左右内参或合并 .npz。',
       btnLoadProfile: '从当前装置档案载入',
       loadingProfile: '正在读取当前装置档案…',
       activeProfileLabel: '当前档案',
@@ -18,16 +24,23 @@
       profileNoIntr: '当前档案尚未配置左右单目内参路径',
       fieldLeftIntr: '左相机内参 (.json / .npz)',
       fieldRightIntr: '右相机内参 (.json / .npz)',
-      fieldCaptureDir: '采集根目录（含 a_board / b_board 或 left / right）',
+      fieldMergedIntr: '合并内参 (.npz，可选；与左右内参二选一)',
+      fieldRoot: '采集根目录（含 a_board / b_board 或 left / right）',
       fieldAxis: '旋转中轴',
       fieldAngle: '旋转角度 (°)',
+      fieldZA: 'Z_A：左相机光心到板中心深度 (mm，可留空)',
+      fieldZB: 'Z_B：右相机光心到板中心深度 (mm，可留空)',
       fieldBaseline: '预期基线 (mm，可选)',
       fieldCols: '棋盘列数（内角点）',
       fieldRows: '棋盘行数（内角点）',
       fieldSquare: '方格边长 (mm)',
       fieldOutput: '输出路径基名',
+      hintZ: '留空将由图像求解；填写时须为正数（mm），不是板的移动量。',
       phIntr: '例如 config/mono_left.json 或 config/intrinsics.npz',
+      phMerged: '例如 config/intrinsics.npz',
       phDir: '选择采集图像根目录…',
+      phZA: '留空由图像求解，例如 1200',
+      phZB: '留空由图像求解，例如 1180',
       phBaseline: '卷尺实测镜头中心距，例如 707',
       phOutput: '默认跟随当前档案标定路径',
       btnBrowseFile: '浏览…',
@@ -38,15 +51,20 @@
       pickIntrTitle: '选择相机内参文件 (.json / .npz)',
       pickDirTitle: '选择中轴 90° 采集根目录',
       errDirRequired: '请先选择采集根目录',
-      errIntrRequired: '请至少指定左/右相机内参文件',
-      errBoardInvalid: '棋盘列数、行数和方格边长必须是合法正数',
+      errIntrPairRequired: '左右内参必须成对填写；或只填合并内参 (.npz)',
+      errIntrConflict: '请只用一种内参方式：成对左右内参，或合并 .npz',
+      errBoardInvalid: '棋盘列数、行数必须是大于等于 2 的整数；方格边长必须是正数',
+      errAngleInvalid: '旋转角度必须是有限数值且不能为 0（中轴 90° 模型）',
+      errZInvalid: 'Z_A / Z_B 必须是正数（留空表示由图像求解）',
+      errBaselineInvalid: '预期基线必须是正数（留空表示不提供）',
+      hintBaselineBlank: '未填预期基线：面板无法自动校验相机是否装反（左右对调），需另做人工确认。',
       statusStarted: '任务已提交',
       statusFailed: '启动失败',
       taskKeyLabel: '任务标识',
     },
     'en-US': {
-      title: 'Axial 90° Dual Intrinsics Calibration',
-      sub: 'Board rotates 90° around its central axis facing each camera — no shared FOV needed; accepts independent L/R intrinsics or merged .npz',
+      title: 'Axial 90° Offline Calibration (existing A/B images)',
+      sub: 'Calibrate from existing A/B images — no on-site capture. The board rotates 90° to face each camera; supply paired L/R intrinsics or a merged .npz.',
       btnLoadProfile: 'Load from Active Profile',
       loadingProfile: 'Loading active rig profile…',
       activeProfileLabel: 'Active profile',
@@ -55,16 +73,23 @@
       profileNoIntr: 'Active profile has no left/right intrinsics configured yet',
       fieldLeftIntr: 'Left camera intrinsics (.json / .npz)',
       fieldRightIntr: 'Right camera intrinsics (.json / .npz)',
-      fieldCaptureDir: 'Capture root directory',
+      fieldMergedIntr: 'Merged intrinsics (.npz, optional; use instead of L/R)',
+      fieldRoot: 'Capture root directory',
       fieldAxis: 'Rotation axis',
       fieldAngle: 'Rotation angle (°)',
+      fieldZA: 'Z_A: left camera to board center depth (mm, optional)',
+      fieldZB: 'Z_B: right camera to board center depth (mm, optional)',
       fieldBaseline: 'Expected baseline (mm, optional)',
       fieldCols: 'Board cols (inner corners)',
       fieldRows: 'Board rows (inner corners)',
       fieldSquare: 'Square size (mm)',
       fieldOutput: 'Output stem',
+      hintZ: 'Leave blank to solve from images; if filled it must be a positive number (mm), not board displacement.',
       phIntr: 'e.g. config/mono_left.json or config/intrinsics.npz',
+      phMerged: 'e.g. config/intrinsics.npz',
       phDir: 'Select capture root folder…',
+      phZA: 'Blank = solve from images, e.g. 1200',
+      phZB: 'Blank = solve from images, e.g. 1180',
       phBaseline: 'Tape-measured lens spacing, e.g. 707',
       phOutput: 'Defaults to active profile calibration_path',
       btnBrowseFile: 'Browse…',
@@ -75,8 +100,13 @@
       pickIntrTitle: 'Select Camera Intrinsics (.json / .npz)',
       pickDirTitle: 'Select Axial 90° Capture Root Folder',
       errDirRequired: 'Capture root directory is required',
-      errIntrRequired: 'Please specify left and/or right intrinsics path',
-      errBoardInvalid: 'Board cols, rows and square size must be valid positive numbers',
+      errIntrPairRequired: 'Left and right intrinsics must be provided together; or specify only merged .npz',
+      errIntrConflict: 'Use one intrinsics mode only: paired L/R, or merged .npz',
+      errBoardInvalid: 'Board cols and rows must be integers >= 2; square size must be a positive number',
+      errAngleInvalid: 'Rotation angle must be a finite number and must not be 0 (axial 90° model)',
+      errZInvalid: 'Z_A / Z_B must be positive numbers (blank means solve from images)',
+      errBaselineInvalid: 'Expected baseline must be a positive number (blank means not provided)',
+      hintBaselineBlank: 'No expected baseline given: the panel cannot auto-verify whether the cameras are swapped (L/R reversed); confirm manually.',
       statusStarted: 'Task submitted',
       statusFailed: 'Start failed',
       taskKeyLabel: 'Task key',
@@ -95,14 +125,17 @@
     form: {
       left_intrinsics: '',
       right_intrinsics: '',
-      capture_dir: '',
-      rot_axis: 'y',
-      rot_angle: '90',
+      merged_intrinsics: '',
+      root: '',
+      axis: 'y',
+      angle_deg: '90',
       expected_baseline_mm: '',
-      cols: '8',
-      rows: '5',
+      z_a_mm: '',
+      z_b_mm: '',
+      board_cols: '8',
+      board_rows: '5',
       square_mm: '25',
-      output: 'config/stereo_calibration',
+      out: 'config/stereo_calibration',
     },
   };
 
@@ -123,6 +156,10 @@
 
   function toast(msg) {
     if (hostCtx && hostCtx.toast) hostCtx.toast(msg);
+  }
+
+  function trim(value) {
+    return String(value ?? '').trim();
   }
 
   function extractError(res, fallback) {
@@ -176,8 +213,10 @@
       viewState.form.right_intrinsics = prof.right_intrinsics_path;
       filled += 1;
     }
+    // 载入成对左右内参后清除先前填过的合并 .npz，避免载入后无端触发「二选一冲突」。
+    if (filled > 0) viewState.form.merged_intrinsics = '';
     if (prof.calibration_path) {
-      viewState.form.output = prof.calibration_path;
+      viewState.form.out = prof.calibration_path;
     }
     if (!quiet) {
       toast(filled > 0
@@ -212,82 +251,131 @@
     }
     const res = await window.shell.openFile({
       title: tr('pickDirTitle'),
-      defaultPath: viewState.form.capture_dir || 'data',
+      defaultPath: viewState.form.root || 'data',
       directory: true,
     });
     if (!res || res.canceled) return;
-    viewState.form.capture_dir = res.relPath || res.path || '';
+    viewState.form.root = res.relPath || res.path || '';
     render();
   }
 
-  async function startCalibration() {
+  // 深度：留空 = 由图像求解（不下发）；非空必须是正数且有限。
+  function parsePositive(raw) {
+    const text = trim(raw);
+    if (!text) return { state: 'empty' };
+    const num = Number(text);
+    if (!Number.isFinite(num) || num <= 0) return { state: 'invalid' };
+    return { state: 'ok', value: num };
+  }
+
+  // 棋盘内角点：必须是整数（8.5 不许被 Math.round 悄悄当 9）。
+  function parseBoardInt(raw) {
+    const text = trim(raw);
+    if (!text) return { state: 'invalid' };
+    const num = Number(text);
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 2) return { state: 'invalid' };
+    return { state: 'ok', value: num };
+  }
+
+  function startCalibration() {
     viewState.error = '';
     const f = viewState.form;
-    const captureDir = String(f.capture_dir || '').trim();
-    const leftIntr = String(f.left_intrinsics || '').trim();
-    const rightIntr = String(f.right_intrinsics || '').trim();
-    const cols = Number(f.cols);
-    const rows = Number(f.rows);
+    const root = trim(f.root);
+    const leftIntr = trim(f.left_intrinsics);
+    const rightIntr = trim(f.right_intrinsics);
+    const mergedIntr = trim(f.merged_intrinsics);
+    const cols = parseBoardInt(f.board_cols);
+    const rows = parseBoardInt(f.board_rows);
     const squareMm = Number(f.square_mm);
-    const rotAngle = Number(f.rot_angle);
+    const angle = Number(f.angle_deg);
 
-    if (!captureDir) {
+    if (!root) {
       viewState.error = tr('errDirRequired');
       render();
       return;
     }
-    if (!leftIntr && !rightIntr) {
-      viewState.error = tr('errIntrRequired');
+
+    // 内参二选一：成对左右，或合并单字段。半对 / 两种都给都拦下。
+    const hasLeft = !!leftIntr;
+    const hasRight = !!rightIntr;
+    if (mergedIntr) {
+      if (hasLeft || hasRight) {
+        viewState.error = tr('errIntrConflict');
+        render();
+        return;
+      }
+    } else if (!hasLeft || !hasRight) {
+      viewState.error = tr('errIntrPairRequired');
       render();
       return;
     }
-    if (!Number.isFinite(cols) || cols < 2 || !Number.isFinite(rows) || rows < 2
+
+    if (cols.state === 'invalid' || rows.state === 'invalid'
       || !Number.isFinite(squareMm) || squareMm <= 0) {
       viewState.error = tr('errBoardInvalid');
       render();
       return;
     }
-
-    const params = {
-      capture_dir: captureDir,
-      rot_axis: f.rot_axis === 'x' ? 'x' : 'y',
-      rot_angle: Number.isFinite(rotAngle) ? rotAngle : 90,
-      cols: Math.round(cols),
-      rows: Math.round(rows),
-      square_mm: squareMm,
-    };
-    if (leftIntr) params.left_intrinsics = leftIntr;
-    if (rightIntr) params.right_intrinsics = rightIntr;
-    const baselineRaw = String(f.expected_baseline_mm || '').trim();
-    if (baselineRaw) {
-      const b = Number(baselineRaw);
-      if (Number.isFinite(b) && b > 0) params.expected_baseline_mm = b;
-    }
-    const output = String(f.output || '').trim();
-    if (output) params.output = output;
-
-    viewState.starting = true;
-    render();
-    const res = await daemonCall('calib.device90.start', params);
-    viewState.starting = false;
-
-    if (!res || !res.ok) {
-      viewState.error = extractError(res, tr('statusFailed'));
-      toast(`${tr('statusFailed')}: ${viewState.error}`);
+    if (!Number.isFinite(angle) || angle === 0) {
+      viewState.error = tr('errAngleInvalid');
       render();
       return;
     }
 
-    const data = res.data || {};
-    viewState.lastTask = {
-      key: data.key || 'device90',
-      title: data.title || tr('title'),
-      log: data.log || '',
-      startedAt: new Date().toLocaleTimeString('en-GB', { hour12: false }),
+    const za = parsePositive(f.z_a_mm);
+    const zb = parsePositive(f.z_b_mm);
+    if (za.state === 'invalid' || zb.state === 'invalid') {
+      viewState.error = tr('errZInvalid');
+      render();
+      return;
+    }
+    const baseline = parsePositive(f.expected_baseline_mm);
+    if (baseline.state === 'invalid') {
+      viewState.error = tr('errBaselineInvalid');
+      render();
+      return;
+    }
+
+    const params = {
+      root,
+      axis: f.axis === 'x' ? 'x' : 'y',
+      angle_deg: angle,
+      board_cols: cols.value,
+      board_rows: rows.value,
+      square_mm: squareMm,
     };
-    toast(`${tr('statusStarted')} · ${viewState.lastTask.key}`);
-    if (hostCtx && hostCtx.onChanged) hostCtx.onChanged();
+    if (mergedIntr) params.intrinsics = mergedIntr;
+    else {
+      params.left_intrinsics = leftIntr;
+      params.right_intrinsics = rightIntr;
+    }
+    if (za.state === 'ok') params.z_a_mm = za.value;
+    if (zb.state === 'ok') params.z_b_mm = zb.value;
+    if (baseline.state === 'ok') params.expected_baseline_mm = baseline.value;
+    const out = trim(f.out);
+    if (out) params.out = out;
+
+    viewState.starting = true;
     render();
+    return daemonCall('calib.device90.start', params).then((res) => {
+      viewState.starting = false;
+      if (!res || !res.ok) {
+        viewState.error = extractError(res, tr('statusFailed'));
+        toast(`${tr('statusFailed')}: ${viewState.error}`);
+        render();
+        return;
+      }
+      const data = res.data || {};
+      viewState.lastTask = {
+        key: data.key || 'device90',
+        title: data.title || tr('title'),
+        log: data.log_path || data.log || '',
+        startedAt: new Date().toLocaleTimeString('en-GB', { hour12: false }),
+      };
+      toast(`${tr('statusStarted')} · ${viewState.lastTask.key}`);
+      if (hostCtx && hostCtx.onChanged) hostCtx.onChanged();
+      render();
+    });
   }
 
   function render() {
@@ -343,44 +431,62 @@
           </div>
         </label>
 
-        <label class="span-2-field">${esc(tr('fieldCaptureDir'))}
+        <label class="span-2-field">${esc(tr('fieldMergedIntr'))}
           <div class="input-browse-row">
-            <input id="d90-capture-dir" class="mono" value="${esc(f.capture_dir)}" placeholder="${esc(tr('phDir'))}">
+            <input id="d90-merged-intr" class="mono" value="${esc(f.merged_intrinsics)}" placeholder="${esc(tr('phMerged'))}">
+            <button class="btn small" type="button" id="d90-browse-merged">${esc(tr('btnBrowseFile'))}</button>
+          </div>
+        </label>
+
+        <label class="span-2-field">${esc(tr('fieldRoot'))}
+          <div class="input-browse-row">
+            <input id="d90-root" class="mono" value="${esc(f.root)}" placeholder="${esc(tr('phDir'))}">
             <button class="btn small" type="button" id="d90-browse-dir">${esc(tr('btnBrowseDir'))}</button>
           </div>
         </label>
 
         <label>${esc(tr('fieldAxis'))}
           <select id="d90-axis">
-            <option value="y" ${f.rot_axis === 'y' ? 'selected' : ''}>Y (vertical axis)</option>
-            <option value="x" ${f.rot_axis === 'x' ? 'selected' : ''}>X (horizontal axis)</option>
+            <option value="y" ${f.axis === 'y' ? 'selected' : ''}>Y (vertical axis)</option>
+            <option value="x" ${f.axis === 'x' ? 'selected' : ''}>X (horizontal axis)</option>
           </select>
         </label>
 
         <label>${esc(tr('fieldAngle'))}
-          <input id="d90-angle" type="number" step="1" value="${esc(f.rot_angle)}">
+          <input id="d90-angle" type="number" step="1" value="${esc(f.angle_deg)}">
+        </label>
+
+        <label>${esc(tr('fieldZA'))}
+          <input id="d90-z-a" type="number" min="0" step="1" value="${esc(f.z_a_mm)}" placeholder="${esc(tr('phZA'))}">
+        </label>
+
+        <label>${esc(tr('fieldZB'))}
+          <input id="d90-z-b" type="number" min="0" step="1" value="${esc(f.z_b_mm)}" placeholder="${esc(tr('phZB'))}">
         </label>
 
         <label>${esc(tr('fieldBaseline'))}
           <input id="d90-baseline" type="number" min="0" step="0.1" value="${esc(f.expected_baseline_mm)}" placeholder="${esc(tr('phBaseline'))}">
+          ${trim(f.expected_baseline_mm) ? '' : `<small class="form-hint" id="d90-baseline-hint">${esc(tr('hintBaselineBlank'))}</small>`}
         </label>
 
         <label>${esc(tr('fieldOutput'))}
-          <input id="d90-output" class="mono" value="${esc(f.output)}" placeholder="${esc(tr('phOutput'))}">
+          <input id="d90-output" class="mono" value="${esc(f.out)}" placeholder="${esc(tr('phOutput'))}">
         </label>
 
         <label>${esc(tr('fieldCols'))}
-          <input id="d90-cols" type="number" min="2" max="40" step="1" value="${esc(f.cols)}">
+          <input id="d90-cols" type="number" min="2" max="60" step="1" value="${esc(f.board_cols)}">
         </label>
 
         <label>${esc(tr('fieldRows'))}
-          <input id="d90-rows" type="number" min="2" max="40" step="1" value="${esc(f.rows)}">
+          <input id="d90-rows" type="number" min="2" max="60" step="1" value="${esc(f.board_rows)}">
         </label>
 
         <label>${esc(tr('fieldSquare'))}
           <input id="d90-square" type="number" min="0.1" step="0.5" value="${esc(f.square_mm)}">
         </label>
       </div>
+
+      <p class="form-hint">${esc(tr('hintZ'))}</p>
 
       <div class="task-bar">
         <button class="btn primary" id="d90-start" ${viewState.starting ? 'disabled' : ''}>
@@ -399,14 +505,17 @@
     const INPUT_MAP = {
       'd90-left-intr': 'left_intrinsics',
       'd90-right-intr': 'right_intrinsics',
-      'd90-capture-dir': 'capture_dir',
-      'd90-axis': 'rot_axis',
-      'd90-angle': 'rot_angle',
+      'd90-merged-intr': 'merged_intrinsics',
+      'd90-root': 'root',
+      'd90-axis': 'axis',
+      'd90-angle': 'angle_deg',
+      'd90-z-a': 'z_a_mm',
+      'd90-z-b': 'z_b_mm',
       'd90-baseline': 'expected_baseline_mm',
-      'd90-cols': 'cols',
-      'd90-rows': 'rows',
+      'd90-cols': 'board_cols',
+      'd90-rows': 'board_rows',
       'd90-square': 'square_mm',
-      'd90-output': 'output',
+      'd90-output': 'out',
     };
 
     document.addEventListener('input', (event) => {
@@ -430,6 +539,10 @@
       }
       if (event.target.closest('#d90-browse-right')) {
         void browseFile('right_intrinsics');
+        return;
+      }
+      if (event.target.closest('#d90-browse-merged')) {
+        void browseFile('merged_intrinsics');
         return;
       }
       if (event.target.closest('#d90-browse-dir')) {

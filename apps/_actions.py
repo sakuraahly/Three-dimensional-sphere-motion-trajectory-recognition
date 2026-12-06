@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -1123,6 +1124,7 @@ def capture_chain_frames(
     dirs: dict | None = None,
     high_speed: bool = False,
     exposure_us: str = "",
+    manual: bool = False,
 ) -> list[str]:
     """采集链式标定的某一段图（`capture_board.py`），落进 `chain_dirs()` 对应目录。
 
@@ -1153,6 +1155,12 @@ def capture_chain_frames(
     会话失效**（2026-11-05，1920x1080 则两台 15/15 帧稳定）。若照默认拍标定图，
     标定的 capture_size 会被记成 2560，之后录制按它请求双开 → 必然失败。
     所以采集档要随档案走，拍图与录制用同一档。
+
+    ``manual``（可选，默认 ``False``）：``True`` 时**只去掉** ``--auto``，
+    改由用户按键触发拍摄；**张数仍由调用方传的 ``target`` 决定**，
+    ``manual`` 本身不等于「单张」——只有调用方传 ``target=1`` 时才是单张。
+    它不隐式修改 ``target``、不加 ``--no-show``、不动相机 / 板 / 路径参数。
+    默认 ``False`` 保留既有 ``--auto`` 行为，其他链式调用点逐字不变。
     """
     d = dirs if dirs is not None else chain_dirs()
     # 同 calibrate_args：容忍只给部分键的自定义 dirs。
@@ -1182,6 +1190,10 @@ def capture_chain_frames(
         both_cams += ["--camera-left", _l_cam]
     if _r_cam and _r_cam != "right":
         both_cams += ["--camera-right", _r_cam]
+    # ``manual=True`` 只去掉 ``--auto``（改由用户按键触发）；张数仍由 ``target``
+    # 决定，``manual`` 本身不代表单张。其余参数逐字不变；默认 ``False`` 保留
+    # 既有 ``--auto`` 行为，其他链式调用点不受影响。
+    auto_flag: list[str] = [] if manual else ["--auto"]
     if stage == "ref":
         return _argv(
             _TOOLS / "capture_board.py",
@@ -1198,7 +1210,7 @@ def capture_chain_frames(
             str(square),
             "--target",
             str(target),
-            "--auto",
+            *auto_flag,
             *both_cams,
             *cap,
         )
@@ -1222,7 +1234,7 @@ def capture_chain_frames(
             str(square),
             "--target",
             str(target),
-            "--auto",
+            *auto_flag,
             "--stage",
             "ref",
             *both_cams,
@@ -1246,7 +1258,7 @@ def capture_chain_frames(
             str(square),
             "--target",
             str(target),
-            "--auto",
+            *auto_flag,
             *(["--min-cover", str(min_cover)] if min_cover > 0 else []),
             *(["--relax-after", str(relax_after)] if relax_after > 0 else []),
             *(["--per-region", str(per_region)] if per_region > 0 else []),
@@ -1271,7 +1283,7 @@ def capture_chain_frames(
         str(square),
         "--target",
         str(target),
-        "--auto",
+        *auto_flag,
         *(["--min-cover", str(min_cover)] if min_cover > 0 else []),
         *(["--relax-after", str(relax_after)] if relax_after > 0 else []),
         *(["--per-region", str(per_region)] if per_region > 0 else []),
@@ -1955,6 +1967,424 @@ def set_current_chain_session(
         encoding="utf-8",
     )
     return chain_dirs(target)
+
+
+# --------------------------------------------------------------------------- #
+# 中轴 90°（device90）会话记录：A/B 两段的照片 / 深度 / 状态（2026-12-05）
+# --------------------------------------------------------------------------- #
+# 为什么放在 `_actions` 而不是界面里（计划 §3.4）：这份记录是**标定的输入来源**，
+# 界面只是它的一个写者。读写各只有一份实现，界面、Electron 桥、标定器都调它，
+# 否则"从会话取 Z"会被三处各拼一遍，迟早对不上。
+#
+# 结构（写在会话目录里既有的 `session.json`，不新建文件）::
+#
+#     device90: {
+#       stages: {
+#         A: { status, frames: [...], z_mm, z_source, updated_at },
+#         B: { ... }
+#       },
+#       geometry: { rot_axis, rot_angle_deg, baseline_mm }   # 可选
+#     }
+#
+# 硬规则（每条都对应一个会被测试钉住的行为）：
+#   * **只更新指定 stage**：写 B 不动 A，也不动 board/profile 等既有字段；
+#   * **缺字段安全读空**：旧会话没有 device90 段时读成空结构，**绝不从 prefs 回落**
+#     （"从会话取 Z"正是为了摆脱旧 prefs）；
+#   * **照片路径必须在当前 stage 目录内**：A 的图只能来自 `left/`，B 只能来自
+#     `board_b/`。这条保证标定器只扫描当前阶段目录时**不会把别的段/旧图混进来**；
+#   * **原子写**：走 `apps._common.atomic_write_with_backup`（临时文件 + os.replace），
+#     与其它 session.json 写入点同源；
+#   * **重拍不归这里管**：旧图由既有 `reshoot_chain_stage` / `restore_chain_stage`
+#     移到/取回回收站，本模块只记录"当前有效照片"，**不新造删除通道**。
+DEVICE90_STAGES = ("A", "B")
+#: stage → 采集目录键（与 `capture_chain_frames` 的落盘一致：A 拍 left，B 拍 board_b）。
+_DEVICE90_STAGE_DIRS = {"A": "left", "B": "board_b"}
+_DEVICE90_Z_SOURCES = ("user", "image_pending", "image")
+
+
+def _device90_stage_check(stage) -> str:
+    s = str(stage or "").strip().upper()
+    if s not in _DEVICE90_STAGE_DIRS:
+        raise ValueError(f"非法的 device90 阶段：{stage!r}（只允许 A / B）")
+    return s
+
+
+def device90_stage_dir(session_dir: str | Path, stage) -> Path:
+    """某一段的采集目录（A → ``left/``，B → ``board_b/``）。"""
+    s = _device90_stage_check(stage)
+    return Path(session_dir) / _DEVICE90_STAGE_DIRS[s]
+
+
+def _device90_require_session(session_dir: str | Path) -> Path:
+    d = Path(session_dir)
+    if not (d / "session.json").is_file():
+        raise FileNotFoundError(f"不是标定会话目录（缺 session.json）：{d}")
+    return d
+
+
+def _device90_empty_stage() -> dict:
+    return {"status": "", "frames": [], "z_mm": None, "z_source": "", "updated_at": ""}
+
+
+def _device90_rel_frame(session_dir: Path, stage: str, rel) -> str:
+    """校验照片相对路径：非空、非绝对、无 ``..``、且落在**当前 stage 目录内**。
+
+    返回统一用正斜杠的相对路径（跨平台可读）。路径是否真的存在不在这里判 ——
+    调用方可能在拍完写记录、文件仍在写盘；"存在性"由标定器读图时负责。
+    """
+    raw = str(rel or "").replace("\\", "/").strip()
+    if not raw:
+        raise ValueError("照片路径为空")
+    if raw.startswith("/") or (len(raw) > 1 and raw[1] == ":"):
+        raise ValueError(f"照片路径不许是绝对路径：{rel!r}")
+    parts = Path(raw).parts
+    if ".." in parts:
+        raise ValueError(f"照片路径越界（含 ..）：{rel!r}")
+    stage_r = (session_dir / _DEVICE90_STAGE_DIRS[stage]).resolve()
+    target = (session_dir / raw).resolve()
+    if target == stage_r or not target.is_relative_to(stage_r):
+        raise ValueError(
+            f"照片不在 {_DEVICE90_STAGE_DIRS[stage]}/ 段目录内：{rel!r}"
+        )
+    return raw
+
+
+def _device90_positive_finite(value, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} 必须是数字：{value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} 必须是数字：{value!r}") from None
+    if not math.isfinite(num) or num <= 0.0:
+        raise ValueError(f"{label} 必须是正有限数：{value!r}")
+    return num
+
+
+def _device90_finite_nonzero(value, label: str) -> float:
+    """有限且非零的数，**允许负值**（转向角 -90 是有效方向）。
+
+    与 ``_device90_positive_finite`` 的区别只在符号：转向角朝两个方向都合法，
+    0 意味着"没转"（等于没做 90° 装置），NaN/inf 无法参与后续几何计算。
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{label} 必须是数字：{value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} 必须是数字：{value!r}") from None
+    if not math.isfinite(num) or num == 0.0:
+        raise ValueError(f"{label} 必须是有限的非零数：{value!r}")
+    return num
+
+
+def read_device90_stage(session_dir: str | Path, stage) -> dict:
+    """读某一段的 device90 记录；文件缺失 / 坏 / 旧会话无该段 → **安全返回空结构**。
+
+    空结构固定为 ``{"status": "", "frames": [], "z_mm": None, "z_source": "",
+    "updated_at": ""}`` —— 调用方据此知道"这段还没记录过"，**不会去读 prefs**。
+    """
+    s = _device90_stage_check(stage)
+    empty = _device90_empty_stage()
+    sp = Path(session_dir) / "session.json"
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    dev = data.get("device90")
+    if not isinstance(dev, dict):
+        return empty
+    stages = dev.get("stages")
+    if not isinstance(stages, dict):
+        return empty
+    st = stages.get(s)
+    if not isinstance(st, dict):
+        return empty
+    out = _device90_empty_stage()
+    if isinstance(st.get("status"), str):
+        out["status"] = st["status"]
+    fr = st.get("frames")
+    if isinstance(fr, list):
+        out["frames"] = [f for f in fr if isinstance(f, str)]
+    z = st.get("z_mm")
+    if isinstance(z, (int, float)) and not isinstance(z, bool) and math.isfinite(float(z)):
+        out["z_mm"] = float(z)
+    if isinstance(st.get("z_source"), str) and st["z_source"] in _DEVICE90_Z_SOURCES:
+        out["z_source"] = st["z_source"]
+    if isinstance(st.get("updated_at"), str):
+        out["updated_at"] = st["updated_at"]
+    return out
+
+
+def record_device90_stage(
+    session_dir: str | Path,
+    stage,
+    *,
+    status: str | None = None,
+    z_mm: float | int | str | None = None,
+    z_source: str = "",
+    frames: list | None = None,
+    image: str | None = None,
+    geometry: dict | None = None,
+) -> dict:
+    """把某一段的 device90 记录写进会话的 ``session.json``，返回写入后的该段记录。
+
+    只更新**指定 stage**：另一段、``board`` / ``profile`` 等既有字段原样保留。
+    写入走原子替换，非法输入**在写盘前**就抛 ``ValueError`` / ``FileNotFoundError``，
+    文件逐字节不变（测试会钉住这一点）。
+
+    参数语义：
+
+    * ``stage``：``"A"`` / ``"B"``（大小写不敏感），其它一律拒绝；
+    * ``z_mm``：None 或**正有限数**；NaN / inf / 0 / 负 / 非数字一律拒绝；
+    * ``z_source``：``user`` / ``image_pending`` / ``image``，空串按 ``z_mm`` 推导
+      （给了正数 → ``user``，没给 → ``image_pending``）。**留空阶段一律记
+      ``image_pending``**（"待由图像求解"，还没估出，不写 ``image``）——
+      这正是计划 §3.4 的口径；
+    * ``frames``：给的是一整段照片列表（相对会话目录），会整体替换该段列表；
+    * ``image``：追加一张当前有效照片（已在列表里则去重）；与 ``frames`` 可同用；
+    * ``status``：任意状态串；None 表示沿用既有状态。
+
+    ``z_mm`` 与 ``z_source`` 都不给时：**旧记录已有 Z 就沿用**（便于只更新状态 /
+    照片），从未记录过就写成 ``image_pending``。
+
+    ``geometry``：可选，``rot_axis`` ∈ {x,y}、``rot_angle_deg`` 有限数、
+    ``baseline_mm`` 正有限数；只覆盖给出的键。``baseline_mm=None`` 表示**显式
+    清除**会话里旧的基线键（用户把卷尺基线清空时必须让旧值消失），而**不给**
+    ``baseline_mm`` 这个键则保持原值。
+    """
+    s = _device90_stage_check(stage)
+    d = _device90_require_session(session_dir)
+    sp = d / "session.json"
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取会话记录：{sp}（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"会话记录不是 JSON 对象：{sp}")
+
+    existing = read_device90_stage(d, s)
+
+    # ---- z_mm / z_source：先校验，再决定沿用还是覆盖（不能先写后验） ----
+    src = str(z_source or "").strip()
+    if src and src not in _DEVICE90_Z_SOURCES:
+        raise ValueError(f"非法 z_source：{z_source!r}（只允许 {_DEVICE90_Z_SOURCES}）")
+    if z_mm is None and not src:
+        if existing["z_source"]:
+            z_val, src = existing["z_mm"], existing["z_source"]
+        else:
+            z_val, src = None, "image_pending"
+    else:
+        z_val = None if z_mm is None else _device90_positive_finite(z_mm, "z_mm")
+        if not src:
+            src = "user" if z_val is not None else "image_pending"
+        if src == "user" and z_val is None:
+            raise ValueError("z_source=user 但没有给 z_mm")
+        if src == "image_pending" and z_val is not None:
+            raise ValueError("z_source=image_pending 却给了 z_mm")
+
+    # ---- 照片路径：全部校验通过才开始动内存里的 data ----
+    fr = list(existing["frames"]) if frames is None else []
+    for f in frames or []:
+        fr.append(_device90_rel_frame(d, s, f))
+    if image is not None:
+        rel = _device90_rel_frame(d, s, image)
+        if rel not in fr:
+            fr.append(rel)
+
+    # ---- geometry（可选）：只覆盖给出的键，且逐项校验 ----
+    # baseline_mm=None 表示显式清除旧键（见 docstring）；用单独集合记录要删的键。
+    geom_out: dict = {}
+    geom_clear: set[str] = set()
+    if geometry is not None:
+        if not isinstance(geometry, dict):
+            raise ValueError("geometry 必须是 dict")
+        if "rot_axis" in geometry:
+            axis = str(geometry["rot_axis"]).strip().lower()
+            if axis not in ("x", "y"):
+                raise ValueError(f"rot_axis 只允许 x / y：{geometry['rot_axis']!r}")
+            geom_out["rot_axis"] = axis
+        if "rot_angle_deg" in geometry:
+            geom_out["rot_angle_deg"] = _device90_finite_nonzero(
+                geometry["rot_angle_deg"], "rot_angle_deg")
+        if "baseline_mm" in geometry:
+            if geometry["baseline_mm"] is None:
+                geom_clear.add("baseline_mm")
+            else:
+                geom_out["baseline_mm"] = _device90_positive_finite(
+                    geometry["baseline_mm"], "baseline_mm")
+
+    # ---- 组装：只碰 device90.stages[s]，其余原样 ----
+    st = {
+        "status": str(status) if status is not None else existing["status"],
+        "frames": fr,
+        "z_mm": z_val,
+        "z_source": src,
+        "updated_at": _now(),
+    }
+    dev = data.get("device90")
+    if not isinstance(dev, dict):
+        dev = {}
+        data["device90"] = dev
+    stages = dev.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+        dev["stages"] = stages
+    stages[s] = st
+    if geom_out or geom_clear:
+        g = dev.get("geometry")
+        if not isinstance(g, dict):
+            g = {}
+            dev["geometry"] = g
+        g.update(geom_out)
+        for key in geom_clear:
+            g.pop(key, None)
+
+    # 延迟 import：本模块常规加载只需标准库；与 reshoot_chain_stage 同一做法。
+    from apps._common import atomic_write_with_backup
+
+    # session.json 的回滚点是"写时不裁剪"，由 `_junk` 在清理阶段统一保留
+    # （见 AGENTS.md §4 第 7 条），所以这里 keep_backups=None。
+    atomic_write_with_backup(sp, data, keep_backups=None)
+    return st
+
+
+def update_device90_final_inputs(
+    session_dir: str | Path,
+    *,
+    z_a_mm,
+    z_b_mm,
+    rot_axis,
+    rot_angle_deg,
+    baseline_mm,
+) -> dict:
+    """最终核对时**一次性**写入 A/B 深度 + 几何参数（计划 §3.4 会话契约的原子实现）。
+
+    为什么需要它（不是"顺手包一层"）：``record_device90_stage`` 每次只写一段，
+    "拍完改两个 Z"要调两次 —— 两次原子写之间如果第二次失败，会话就停在一个
+    **半新半旧**的状态（A 已是新 Z、B 还是旧值），而它正是标定的输入，用户在界面上
+    看到的是"都改好了"。本函数把"读 → 校验全部输入 → 一次原子写"合成一步：
+    任何一项非法或缺照片，``session.json`` **逐字节不变**。
+
+    前置条件（不满足就抛 ``ValueError``，且不写盘）：
+
+    * A、B 两段的 ``status`` 都必须是 ``done``，``frames`` 非空，且每张照片文件
+      **确实存在**于各自的 ``left/`` / ``board_b/`` 目录内；
+    * ``z_a_mm`` / ``z_b_mm``：None 或正有限数。None → ``z_source=image_pending``
+      （待由图像求解），有值 → ``z_source=user``；
+    * ``rot_axis`` ∈ {x, y}；``rot_angle_deg`` 有限非零（``-90`` 是有效转向）；
+    * ``baseline_mm``：None 或正有限数。``None`` 表示**从 geometry 清除旧 baseline**
+      （用户清空卷尺基线），有值则写入。
+
+    写入只碰 ``device90.stages[A/B].{z_mm,z_source,updated_at}`` 与
+    ``device90.geometry.{rot_axis,rot_angle_deg,baseline_mm}``：两段的
+    ``frames`` / ``status`` 与其它会话字段（``board`` / ``profile`` …）原样保留。
+    返回写入后的 ``read_device90_stages`` 结构。
+    """
+    d = _device90_require_session(session_dir)
+    sp = d / "session.json"
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取会话记录：{sp}（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"会话记录不是 JSON 对象：{sp}")
+
+    dev = data.get("device90")
+    stages = dev.get("stages") if isinstance(dev, dict) else None
+    if not isinstance(stages, dict):
+        stages = {}
+
+    # ---- 先校验全部输入（含 A/B 就绪），任何一项失败都在写盘前抛出 ----
+    def _read_ready(stage: str) -> tuple[dict, list[str]]:
+        raw = stages.get(stage)
+        if not isinstance(raw, dict):
+            raise ValueError(f"device90 段 {stage} 尚未记录，不能做最终核对")
+        if raw.get("status") != "done":
+            raise ValueError(
+                f"device90 段 {stage} 的 status 不是 done（{raw.get('status')!r}），"
+                "不能做最终核对")
+        raw_frames = raw.get("frames")
+        if not isinstance(raw_frames, list) or not raw_frames:
+            raise ValueError(f"device90 段 {stage} 没有照片，不能做最终核对")
+        frames: list[str] = []
+        for f in raw_frames:
+            rel = _device90_rel_frame(d, stage, f)
+            if not (d / rel).is_file():
+                raise ValueError(
+                    f"device90 段 {stage} 的照片文件不存在：{rel}")
+            frames.append(rel)
+        return raw, frames
+
+    raw_a, frames_a = _read_ready("A")
+    raw_b, frames_b = _read_ready("B")
+
+    z_a = None if z_a_mm is None else _device90_positive_finite(z_a_mm, "z_a_mm")
+    z_b = None if z_b_mm is None else _device90_positive_finite(z_b_mm, "z_b_mm")
+    src_a = "user" if z_a is not None else "image_pending"
+    src_b = "user" if z_b is not None else "image_pending"
+
+    axis = str(rot_axis or "").strip().lower()
+    if axis not in ("x", "y"):
+        raise ValueError(f"rot_axis 只允许 x / y：{rot_axis!r}")
+    angle = _device90_finite_nonzero(rot_angle_deg, "rot_angle_deg")
+    if baseline_mm is None:
+        baseline = None
+        clear_baseline = True
+    else:
+        baseline = _device90_positive_finite(baseline_mm, "baseline_mm")
+        clear_baseline = False
+
+    # ---- 全部校验通过，才开始改内存里的 data（一次原子写落盘） ----
+    now = _now()
+    for stage, raw, frames, z_val, src in (
+        ("A", raw_a, frames_a, z_a, src_a),
+        ("B", raw_b, frames_b, z_b, src_b),
+    ):
+        new_st = dict(raw)
+        new_st["frames"] = frames
+        new_st["z_mm"] = z_val
+        new_st["z_source"] = src
+        new_st["updated_at"] = now
+        stages[stage] = new_st
+
+    if not isinstance(dev, dict):
+        dev = {}
+        data["device90"] = dev
+    dev["stages"] = stages
+    g = dev.get("geometry")
+    if not isinstance(g, dict):
+        g = {}
+        dev["geometry"] = g
+    g["rot_axis"] = axis
+    g["rot_angle_deg"] = angle
+    if clear_baseline:
+        g.pop("baseline_mm", None)
+    else:
+        g["baseline_mm"] = baseline
+
+    from apps._common import atomic_write_with_backup
+
+    atomic_write_with_backup(sp, data, keep_backups=None)
+    return read_device90_stages(d)
+
+
+def read_device90_stages(session_dir: str | Path) -> dict:
+    """一次读回 A / B 两段 + geometry（缺的段返回空结构，不抛）。"""
+    out = {"A": read_device90_stage(session_dir, "A"),
+           "B": read_device90_stage(session_dir, "B"),
+           "geometry": {}}
+    sp = Path(session_dir) / "session.json"
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    dev = data.get("device90") if isinstance(data, dict) else None
+    if isinstance(dev, dict) and isinstance(dev.get("geometry"), dict):
+        out["geometry"] = dict(dev["geometry"])
+    return out
 
 
 def list_chain_trash_batches(

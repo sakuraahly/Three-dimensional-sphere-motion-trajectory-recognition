@@ -1558,6 +1558,85 @@ SEED: dict[str, str] = {
     "画面是主": "Feed is Main",
     "角色「{role}」的采集索引尚未实测：请点「换相机…」预览出画面后点「画面是主」，或直接选择「#编号」相机":
         "Role '{role}' has no verified capture_index yet: open 'Cameras…', preview the feed and click 'Feed is Main', or pick a '#N' device directly",
+
+    # ---- 2026-12-05 中轴 90° 手动采集对话框与最终核对 ----
+    "中轴90°手动采集": "Mid-axis 90° manual capture",
+    "中轴90°采集任务还在运行，等它结束再打开对话框":
+        "The mid-axis 90° capture task is still running; wait for it to finish before opening the dialog",
+    "每段在取景窗里按空格拍 1 张；两段互不自动推进。":
+        "Press Space in the preview window to take one shot per stage; the two stages do not advance automatically.",
+    "深度 Z：该段左/右相机光心到板中心的距离（mm，不是板移动量），可留空。":
+        "Depth Z: distance from this stage's left/right camera optical centre to the board centre (mm, not the board's travel); may be left blank.",
+    "{who}相机光心→板中心深度 Z_{letter} mm（可空）":
+        "{who} camera centre → board centre depth Z_{letter} mm (optional)",
+    "最终核对（写入本次会话，随后开始标定）":
+        "Final verification (writes to this session, then starts calibration)",
+    "旋转角 °（允许 -90）": "Rotation angle ° (-90 allowed)",
+    "卷尺基线 mm（可留空）": "Tape-measure baseline mm (optional)",
+    "基线留空将无法自动验证左右是否装反，请人工确认；旋转角偏离 90° 只提醒人工核对，不硬拦。":
+        "If the baseline is left blank, left/right swapped mounting cannot be verified automatically—confirm it manually. A rotation angle off 90° only triggers a manual check, never a hard block.",
+    "核对并开始标定": "Verify and start calibration",
+    "① 拍 A 板：正对相机 1（取景窗里按空格拍 1 张）":
+        "1. Capture Board A: facing camera 1 (press Space in the preview window to take one shot)",
+    "② 绕中轴转 90°，拍 B 板：正对相机 2（按空格拍 1 张）":
+        "2. Rotate 90° around the mid-axis, capture Board B: facing camera 2 (press Space to take one shot)",
+    "未开始": "Not started",
+    "进行中…": "In progress…",
+    "上次{state} · {n} 张": "Last {state} · {n} images",
+    "已完成 · {n} 张": "Completed · {n} images",
+    "已拍 {n} 张（未确认）": "Captured {n} images (unconfirmed)",
+    "深度必须是数字": "Depth must be a number",
+    "深度必须是正有限数": "Depth must be positive and finite",
+    "准备失败：{exc}": "Preparation failed: {exc}",
+    "拍完但记录失败": "Captured but failed to record",
+    "没拍到图，已恢复旧图": "No image captured; old images restored",
+    "没拍到图；{why}": "No image captured; {why}",
+    "已中断，已恢复旧图": "Aborted; old images restored",
+    "已中断；{why}": "Aborted; {why}",
+    "失败（退出码 {code}），已恢复旧图": "Failed (exit code {code}); old images restored",
+    "失败（退出码 {code}）；{why}": "Failed (exit code {code}); {why}",
+    "启动失败，已恢复旧图": "Start failed; old images restored",
+    "启动失败；{why}": "Start failed; {why}",
+    "清理新图失败，旧批次未动，请人工处理":
+        "Failed to clean up new images; the old batch is untouched—handle it manually",
+    "恢复旧图失败（旧批次保留于 {batch}）":
+        "Failed to restore old images (old batch kept at {batch})",
+    "旧批次未能恢复": "The old batch could not be restored",
+    "旧图未恢复（{why}）": "Old images not restored ({why})",
+    "中轴只能是 x 或 y": "The mid-axis must be x or y",
+    "旋转角必须是数字": "Rotation angle must be a number",
+    "旋转角必须是有限非零数（允许 -90）":
+        "Rotation angle must be a finite non-zero number (-90 allowed)",
+    "基线必须是数字（或留空）": "Baseline must be a number (or left blank)",
+    "基线必须是正有限数（或留空）":
+        "Baseline must be positive and finite (or left blank)",
+    "空": "empty",
+    "{letter} 段尚未完成（status={status}），先拍完两段":
+        "Stage {letter} is not finished (status={status}); capture both stages first",
+    "{letter} 段尚未完成（status={status}）：先在「采集标定板图…」里拍完两段":
+        "Stage {letter} is not finished (status={status}): capture both stages in 'Capture calibration frames…' first",
+    "{letter} 段没有有效照片记录，先重拍该段":
+        "Stage {letter} has no valid photo record; reshoot it first",
+    "{letter} 段记录的照片缺失（如 {path}），先重拍该段":
+        "Photos recorded for stage {letter} are missing (e.g. {path}); reshoot it first",
+    "当前会话已被切换到别处，本次核对取消；请回到本会话所在采集再核对":
+        "The current session was switched elsewhere, so this verification is cancelled; return to this session's capture and verify again",
+    "写入几何到会话失败：{exc}": "Failed to write geometry into the session: {exc}",
+    "已核对，正在开始标定…": "Verified; starting calibration…",
+    "；旋转角偏离 90°，请人工核对装置":
+        "; rotation angle deviates from 90°, check the rig manually",
+    "；基线留空，无法自动验证左右是否装反，请人工确认":
+        "; baseline left blank, left/right swapped mounting cannot be auto-verified, confirm manually",
+    "{letter} 段深度无效：{why}": "Invalid depth for stage {letter}: {why}",
+    "中轴90°采集任务还在运行，等它结束再标定":
+        "The mid-axis 90° capture task is still running; wait for it to finish before calibrating",
+    "写入 A/B 深度与几何到会话失败：{exc}":
+        "Failed to write A/B depths and geometry into the session: {exc}",
+    "拍完但记录失败，且未能恢复旧图":
+        "Captured but failed to record, and could not restore old images",
+    "拍完但记录失败，已恢复旧图":
+        "Captured but failed to record; old images restored",
+    "拍完但记录失败；{why}": "Captured but failed to record; {why}",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

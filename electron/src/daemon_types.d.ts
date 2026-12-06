@@ -202,17 +202,19 @@ export interface MonoErrorBudgetResult {
 }
 
 export interface CalibDevice90StartParams {
+  root: string;
   left_intrinsics?: string;
   right_intrinsics?: string;
   intrinsics?: string;
-  capture_dir: string;
-  rot_axis?: 'x' | 'y';
-  rot_angle?: number;
+  axis?: 'x' | 'y' | 'z' | '-x' | '-y' | '-z';
+  angle_deg?: number;
+  z_a_mm?: number;
+  z_b_mm?: number;
   expected_baseline_mm?: number | null;
-  cols?: number;
-  rows?: number;
+  board_cols?: number;
+  board_rows?: number;
   square_mm?: number;
-  output?: string;
+  out?: string;
   force_save?: boolean;
 }
 

@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import json
+import math
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -45,7 +46,9 @@ from apps._actions import (CHAIN_ROOT, board_args, calibrate_args,
                            chain_dirs, check_chain_inputs, check_setup_args,
                            capture_chain_frames, capture_pair_frame,
                            current_chain_dirs, new_chain_session,
-                           offline_args, record_args, verify_stereo)
+                           offline_args, read_device90_stages,
+                           record_args, record_device90_stage,
+                           update_device90_final_inputs, verify_stereo)
 from apps._open_in_explorer import OpenInExplorerError, open_in_explorer
 from apps import _actions
 from apps._stereo_layout import (
@@ -873,10 +876,8 @@ class StereoWindow(tk.Toplevel):
             value=prefs.get_str("calib.device90.rot_axis", "y"))
         self.var_d90_angle = tk.StringVar(
             value=prefs.get_str("calib.device90.rot_angle", "90"))
-        self.var_d90_za = tk.StringVar(
-            value=prefs.get_str("calib.device90.z_a_mm", ""))
-        self.var_d90_zb = tk.StringVar(
-            value=prefs.get_str("calib.device90.z_b_mm", ""))
+        self.var_d90_za = tk.StringVar(value="")
+        self.var_d90_zb = tk.StringVar(value="")
         self.var_session = tk.StringVar(value="")
         self._chain_step = 0     # 「采集标定板图」分步流程的游标（双板 4 步 / 单板 3 步）
         #: 关窗旗标。链式采集的 on_done 递归（run_next）会在关窗停任务后仍被
@@ -1847,16 +1848,20 @@ class StereoWindow(tk.Toplevel):
         key = self._method_key()
         self._ensure_method_controls(key)
         self._show_method_controls(key)
-        # device90 只有 ①② 两步：（重拍某一步 / 检查链式输入）里的 ③④ 对它
-        # 没有意义，置灰避免用户走进一条必然报"缺参考对"的死路。
+        # device90 的重拍由专用对话框（每段一个「开始」按钮）管理，旧「重拍某一步」
+        # 只认 ①②③④ 链式段，对它没有意义，置灰；「采集」「检查链式输入」仍可用。
         self._sync_chain_buttons(key)
 
     def _sync_chain_buttons(self, key: str) -> None:
         for attr in ("btn_capture_chain", "btn_reshoot_chain", "btn_check_chain"):
             btn = getattr(self, attr, None)
             if btn is not None:
-                btn.configure(state=("disabled" if key == "joint"
-                                     else "normal"))
+                if key == "joint":
+                    btn.configure(state="disabled")
+                elif key == "device90" and attr == "btn_reshoot_chain":
+                    btn.configure(state="disabled")
+                else:
+                    btn.configure(state="normal")
 
     def _ensure_method_controls(self, key: str) -> None:
         """懒建 axial / device90 的专属输入行，放进现有「高级」折叠区。"""
@@ -1919,12 +1924,6 @@ class StereoWindow(tk.Toplevel):
                              side="left", padx=(6, 12))
             ttk.Label(row2, text="旋转角 °").pack(side="left")
             ttk.Entry(row2, textvariable=self.var_d90_angle, width=6).pack(
-                side="left", padx=(6, 0))
-            ttk.Label(row2, text="Z_A mm（可空）").pack(side="left", padx=(12, 0))
-            ttk.Entry(row2, textvariable=self.var_d90_za, width=7).pack(
-                side="left", padx=(6, 0))
-            ttk.Label(row2, text="Z_B mm（可空）").pack(side="left", padx=(12, 0))
-            ttk.Entry(row2, textvariable=self.var_d90_zb, width=7).pack(
                 side="left", padx=(6, 0))
             self._method_rows["device90_extra"] = row2
         self._method_rows[key] = row
@@ -2201,20 +2200,95 @@ class StereoWindow(tk.Toplevel):
                                  owner=self.task_owner)
             return
         if method == "device90":
+            # 采集任务运行中：主窗与对话框两个入口都拒绝标定 —— 相机正被这一段
+            # 占用，且 A/B 记录可能处于半拍状态，此时标定会拿半套数据。
+            if getattr(self, "_device90_busy", False):
+                self.status.set_status(
+                    i18n.t("中轴90°采集任务还在运行，等它结束再标定"), "warn")
+                return
             d90 = current_chain_dirs()
             if d90 is None:
                 self.status.set_status(
                     "还没有标定会话：先点「采集标定板图…」拍 ①②（A 板 / B 板）",
                     "warn")
                 return
-            need = {"left": "① A 板", "board_b": "② B 板"}
-            missing = [friendly for key, friendly in need.items()
-                       if not d90[key].is_dir() or not any(d90[key].iterdir())]
-            if missing:
-                self.status.set_status(
-                    "还差 " + "、".join(missing) + " 没拍；中轴90°模式不需要 ③④",
-                    "warn")
+            _sess_dir = d90["left"].parent
+            # 同一 device90 对话框还开着：委托它的 _final_verify —— 用户在对话框
+            # 里可能刚改了 Z / 几何，「开始标定」（含开发者「强制保存」）都必须先
+            # 让对话框把当前输入存进会话再标定，否则会拿**旧会话 Z** 直接标定。
+            # 所以委托不看 force_save，flag 原样透传给 _final_verify。
+            # _device90_finalizing 防递归：_final_verify 末尾又调 _start_calibrate，
+            # 不置标志会无限回到这里。
+            _delegate = getattr(self, "_device90_final_verify", None)
+            _dlg_sess = getattr(self, "_device90_session_dir", None)
+            if (_delegate is not None and _dlg_sess is not None
+                    and not getattr(self, "_device90_finalizing", False)):
+                try:
+                    _same = _dlg_sess.resolve() == _sess_dir.resolve()
+                except Exception:                       # noqa: BLE001
+                    _same = False
+                if not _same:
+                    # 对话框指向的会话与当前会话不同：绝不静默标定「另一段」，
+                    # 界面上两块数据对不上时用户无从发现。
+                    self.status.set_status(
+                        i18n.t("当前会话已被切换到别处，本次核对取消；"
+                               "请回到本会话所在采集再核对"), "warn")
+                    return
+                self._device90_finalizing = True
+                try:
+                    _delegate(force_save=force_save)
+                finally:
+                    self._device90_finalizing = False
                 return
+            # 「开始标定」不经过对话框 _final_verify（或无对话框），这里做同等最小校验：
+            # 两段 status=done、照片存在、中轴 x/y、角度有限非零、基线空或正有限。
+            # 光看目录 any() 不够 —— 半拍一段、或照片记录了却丢失，都会混进标定。
+            _recs = read_device90_stages(_sess_dir)
+            for _letter in ("A", "B"):
+                _st = _recs.get(_letter) or {}
+                if str(_st.get("status") or "").strip() != "done":
+                    self.status.set_status(
+                        i18n.tf("{letter} 段尚未完成（status={status}）："
+                                "先在「采集标定板图…」里拍完两段",
+                                letter=_letter,
+                                status=_st.get("status") or i18n.t("空")), "warn")
+                    return
+                _frames = [f for f in (_st.get("frames") or []) if isinstance(f, str)]
+                if not _frames:
+                    self.status.set_status(
+                        i18n.tf("{letter} 段没有有效照片记录，先重拍该段",
+                                letter=_letter), "warn")
+                    return
+                _gone = [f for f in _frames if not (_sess_dir / f).is_file()]
+                if _gone:
+                    self.status.set_status(
+                        i18n.tf("{letter} 段记录的照片缺失（如 {path}），先重拍该段",
+                                letter=_letter, path=_gone[0]), "warn")
+                    return
+            _axis = self.var_d90_axis.get().strip().lower()
+            if _axis not in ("x", "y"):
+                self.status.set_status(i18n.t("中轴只能是 x 或 y"), "warn")
+                return
+            try:
+                _angle = float(self.var_d90_angle.get().strip())
+            except ValueError:
+                self.status.set_status(i18n.t("旋转角必须是数字"), "warn")
+                return
+            if not math.isfinite(_angle) or _angle == 0.0:
+                self.status.set_status(
+                    i18n.t("旋转角必须是有限非零数（允许 -90）"), "warn")
+                return
+            _base_raw = self.var_baseline.get().strip()
+            if _base_raw:
+                try:
+                    _base = float(_base_raw)
+                except ValueError:
+                    self.status.set_status(i18n.t("基线必须是数字（或留空）"), "warn")
+                    return
+                if not math.isfinite(_base) or _base <= 0.0:
+                    self.status.set_status(
+                        i18n.t("基线必须是正有限数（或留空）"), "warn")
+                    return
             left_i = self.var_d90_left_intr.get().strip()
             right_i = self.var_d90_right_intr.get().strip()
             if bool(left_i) != bool(right_i):
@@ -2235,6 +2309,15 @@ class StereoWindow(tk.Toplevel):
                 cand = PROJECT_ROOT / p
                 return cand if cand.exists() else p
 
+            # Z（左/右相机光心到板中心的深度 mm）只认会话记录里**已确认**的值，
+            # 不再从高级区输入读。某段还没值就传空串，标定器按"未给"处理。
+            _stages = read_device90_stages(d90["left"].parent)
+            def _z_arg(stage: str) -> str:
+                z = _stages.get(stage, {}).get("z_mm")
+                return "" if z is None else f"{float(z):g}"
+            z_a_mm = _z_arg("A")
+            z_b_mm = _z_arg("B")
+
             if left_i and right_i:
                 lp = _resolve_d90(left_i)
                 rp = _resolve_d90(right_i)
@@ -2252,8 +2335,8 @@ class StereoWindow(tk.Toplevel):
                     board=board_now, out=(prof or ""),
                     rot_axis=self.var_d90_axis.get().strip() or "y",
                     rot_angle=self.var_d90_angle.get().strip() or "90",
-                    z_a_mm=self.var_d90_za.get().strip(),
-                    z_b_mm=self.var_d90_zb.get().strip(),
+                    z_a_mm=z_a_mm,
+                    z_b_mm=z_b_mm,
                     expected_baseline_mm=self.var_baseline.get(),
                     force_save=force_save)
             else:
@@ -2277,8 +2360,8 @@ class StereoWindow(tk.Toplevel):
                     intrinsics=intr_use, board=board_now, out=(prof or ""),
                     rot_axis=self.var_d90_axis.get().strip() or "y",
                     rot_angle=self.var_d90_angle.get().strip() or "90",
-                    z_a_mm=self.var_d90_za.get().strip(),
-                    z_b_mm=self.var_d90_zb.get().strip(),
+                    z_a_mm=z_a_mm,
+                    z_b_mm=z_b_mm,
                     expected_baseline_mm=self.var_baseline.get(),
                     force_save=force_save)
             self.status.set_status("正在按中轴 90° 装置做标定…", "info")
@@ -2520,15 +2603,19 @@ class StereoWindow(tk.Toplevel):
         """
         if self._method_key() == "device90":
             # 中轴 90° 装置：只拍 ①② 两段正对图（板 A 正对相机 1、绕中轴转
-            # 90° 后板 B 正对相机 2）。每步拍满 5 张停稳图自动进入下一步。
+            # 90° 后板 B 正对相机 2）。两段都是**手动单张**：取景窗里按空格拍 1 张，
+            # 不传 `--auto`、不自动串到下一段（B 由用户在对话框里显式点击）。
             steps = [
-                ("① 拍 A 板：正对相机 1（板放稳不动，满 5 张自动收工）", ("left",),
+                ("① 拍 A 板：正对相机 1（取景窗里按空格拍 1 张）", ("left",),
                  capture_chain_frames(stage="left", left=left, right=right,
-                                      target="5", stationary_stage=True,
+                                      target="1", manual=True,
+                                      stationary_stage=True,
                                       dirs=d, **board_base, **cap_kw)),
-                ("② 绕中轴转 90°，拍 B 板：正对相机 2（满 5 张自动收工）", ("board_b",),
+                ("② 绕中轴转 90°，拍 B 板：正对相机 2（按空格拍 1 张）",
+                 ("board_b",),
                  capture_chain_frames(stage="dual_b", left=left, right=right,
-                                      target="5", stationary_stage=True,
+                                      target="1", manual=True,
+                                      stationary_stage=True,
                                       dirs=d, **board_base, **cap_kw)),
             ]
         elif self._method_key() == "chain_dual":
@@ -2577,8 +2664,548 @@ class StereoWindow(tk.Toplevel):
             ]
         return steps
 
+    def _open_device90_capture_dialog(self) -> None:
+        """中轴 90°：手动采集对话框（A / B 两段各自一个按钮，按空格拍 1 张）。
+
+        与链式自动连拍的区别：**不自动从 A 推进到 B**，每段由用户显式点击；
+        失败 / 取消不推进；两段按钮在任务运行期间同时禁用，避免同一对相机被
+        两路并发打开。对话框关掉后任务仍继续，但磁盘与记录的处理**不依赖窗口存活**，
+        只有控件更新才在 ``winfo_exists()`` 之后做。
+        """
+        # 同一窗口内已有对话框就抬到前面，避免点两次开出两个并发窗口（各起一对
+        # 相机）。旧窗口已销毁时 winfo_exists() 为 0，照常新建。
+        _existing = getattr(self, "_device90_dlg", None)
+        if _existing is not None:
+            try:
+                if _existing.winfo_exists():
+                    _existing.deiconify()
+                    _existing.lift()
+                    return
+            except Exception:                              # noqa: BLE001
+                pass
+        # 对话框随手关了但采集任务还在跑：不能再开第二个去抢占同一对相机。
+        # 忙标志由 finish 的 finally 清掉（无论落盘成没成）。
+        if getattr(self, "_device90_busy", False):
+            self.status.set_status(
+                i18n.t("中轴90°采集任务还在运行，等它结束再打开对话框"), "warn")
+            return
+        c = self._chain_common()
+        d = current_chain_dirs()
+        reuse = False
+        if d is not None:
+            try:
+                raw = json.loads((d["left"].parent / "session.json").read_text(
+                    encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+            # 「当前会话不是 device90」就新建：只有显式记录 method=device90
+            # 的会话才复用。chain_dual 与 device90 都记 stereo_mode=angled，
+            # 所以不能按模式判断，否则会复用平行链会话、混进别的图。
+            reuse = (isinstance(raw, dict)
+                     and str(raw.get("method") or "").strip().lower() == "device90")
+        if not reuse:
+            d = new_chain_session(profile=c["prof_name"], mode=self.mode,
+                                  board=c["board_base"], capture=c["cap_kw"])
+            # 标记 method=device90，下次进这里就能复用同一会话（否则每次都
+            # 新建，前一段刚拍的图被丢在另一个会话里）。
+            from apps._common import atomic_write_with_backup
+            sess = d["left"].parent / "session.json"
+            try:
+                meta = json.loads(sess.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                meta = {}
+            if isinstance(meta, dict):
+                meta["method"] = "device90"
+                atomic_write_with_backup(sess, meta, keep_backups=None)
+            print(f"[标定会话] {d['left'].parent.name} → {d['left'].parent}",
+                  flush=True)
+        for p in (d["left"], d["board_b"]):
+            p.mkdir(parents=True, exist_ok=True)
+        steps = self._chain_steps(
+            d, left=c["left"], right=c["right"], board_base=c["board_base"],
+            cap_kw=c["cap_kw"], relax_after=c["relax_after"])
+
+        # 回调期间一律用这份固定会话指针，**不再**读 current_chain_dirs ——
+        # 用户在别处切换会话时，当前会话指针会变，任务结果却属于这一段。
+        session_dir = d["left"].parent
+        stage_letters = ("A", "B")
+        stage_dirs = (d["left"], d["board_b"])
+        stages = read_device90_stages(session_dir)
+
+        def _photo_rel(stage_dir: Path) -> list[str]:
+            out: list[str] = []
+            if not stage_dir.is_dir():
+                return out
+            for f in sorted(stage_dir.iterdir()):
+                if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png"):
+                    try:
+                        out.append(f.relative_to(session_dir).as_posix())
+                    except ValueError:
+                        continue
+            return out
+
+        def _stage_status_text(letter: str) -> str:
+            st = stages.get(letter) or {}
+            n = len(_photo_rel(stage_dirs[stage_letters.index(letter)]))
+            src = str(st.get("status") or "").strip()
+            if src == "done":
+                return i18n.tf("已完成 · {n} 张", n=n)
+            if src in ("cancelled", "failed"):
+                return i18n.tf("上次{state} · {n} 张", n=n,
+                               state=i18n.t("取消" if src == "cancelled" else "失败"))
+            if n:
+                return i18n.tf("已拍 {n} 张（未确认）", n=n)
+            return i18n.t("未开始")
+
+        def _default_z(letter: str) -> str:
+            z = (stages.get(letter) or {}).get("z_mm")
+            return "" if z is None else f"{float(z):g}"
+
+        def _parse_z(raw: str) -> float | None | str:
+            """返回 float（正有限）/ None（空）/ 字符串（错误提示）。"""
+            txt = raw.strip()
+            if not txt:
+                return None
+            try:
+                val = float(txt)
+            except ValueError:
+                return i18n.t("深度必须是数字")
+            if not math.isfinite(val) or val <= 0.0:
+                return i18n.t("深度必须是正有限数")
+            return val
+
+        dlg = tk.Toplevel(self)
+        self._device90_dlg = dlg
+        dlg.title(i18n.t("中轴90°手动采集"))
+        dlg.configure(bg=BG)
+        dlg.resizable(True, True)  # 标准窗口三按钮（AGENTS.md §7.1）
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=i18n.t("每段在取景窗里按空格拍 1 张；两段互不自动推进。"),
+                  foreground=MUTED, wraplength=460).pack(anchor="w", pady=(0, 4))
+        ttk.Label(body, text=i18n.t("深度 Z：该段左/右相机光心到板中心的距离（mm，"
+                                    "不是板移动量），可留空。"),
+                  foreground=MUTED, wraplength=460).pack(anchor="w", pady=(0, 10))
+
+        status_vars = [tk.StringVar(value=_stage_status_text(stage_letters[i]))
+                       for i in range(2)]
+        z_vars = [tk.StringVar(value=_default_z(stage_letters[i]))
+                  for i in range(2)]
+        btns: list[ttk.Button] = []
+        for idx in range(2):
+            row = ttk.Frame(body)
+            row.pack(fill="x", pady=4)
+            ttk.Label(row, text=steps[idx][0], wraplength=320).pack(
+                side="left", anchor="w")
+            ttk.Label(row, textvariable=status_vars[idx], foreground=MUTED,
+                      width=16).pack(side="right", padx=(6, 6))
+            btns.append(ttk.Button(row, text=i18n.t("开始")))
+            btns[-1].pack(side="right")
+            zrow = ttk.Frame(body)
+            zrow.pack(fill="x", pady=(0, 6))
+            who = i18n.t("左" if idx == 0 else "右")
+            ttk.Label(zrow, text=i18n.tf(
+                "{who}相机光心→板中心深度 Z_{letter} mm（可空）",
+                who=who, letter=stage_letters[idx])).pack(side="left")
+            ttk.Entry(zrow, textvariable=z_vars[idx], width=8).pack(
+                side="left", padx=(6, 0))
+
+        # ---- 最终核对区：直接显示并可编辑现有中轴/角度/基线变量 ----
+        # 与「高级」折叠区共用同一批 StringVar，这里编辑即等于在那边编辑。
+        ttk.Separator(body, orient="horizontal").pack(fill="x", pady=(6, 8))
+        ttk.Label(body, text=i18n.t("最终核对（写入本次会话，随后开始标定）"),
+                  foreground=INK).pack(anchor="w", pady=(0, 4))
+        geo = ttk.Frame(body)
+        geo.pack(fill="x", pady=(0, 2))
+        ttk.Label(geo, text=i18n.t("中轴")).pack(side="left")
+        ttk.Combobox(geo, textvariable=self.var_d90_axis, width=5,
+                     state="readonly", values=("x", "y")).pack(
+                         side="left", padx=(6, 12))
+        ttk.Label(geo, text=i18n.t("旋转角 °（允许 -90）")).pack(side="left")
+        ttk.Entry(geo, textvariable=self.var_d90_angle, width=6).pack(
+            side="left", padx=(6, 12))
+        ttk.Label(geo, text=i18n.t("卷尺基线 mm（可留空）")).pack(side="left")
+        ttk.Entry(geo, textvariable=self.var_baseline, width=8).pack(
+            side="left", padx=(6, 0))
+        ttk.Label(body, text=i18n.t("基线留空将无法自动验证左右是否装反，请人工确认；"
+                                    "旋转角偏离 90° 只提醒人工核对，不硬拦。"),
+                  foreground=MUTED, wraplength=460).pack(anchor="w", pady=(2, 4))
+        final_status = tk.StringVar(value="")
+        ttk.Label(body, textvariable=final_status, foreground=WARN,
+                  wraplength=460).pack(anchor="w", pady=(0, 4))
+        final_btn = ttk.Button(body, text=i18n.t("核对并开始标定"))
+        final_btn.pack(anchor="e")
+        # 采集任务运行期间连同两段按钮一起禁用，避免半途启动标定。
+        action_btns = btns + [final_btn]
+
+        def _alive() -> bool:
+            try:
+                return bool(dlg.winfo_exists())
+            except Exception:                              # noqa: BLE001
+                return False
+
+        def _set_status(idx: int, text: str) -> None:
+            # 控件更新只在窗口存活时做：磁盘与记录的可靠性不依赖它。
+            if _alive():
+                status_vars[idx].set(text)
+
+        def _enable_buttons() -> None:
+            if not _alive():
+                return
+            for b in action_btns:
+                b.state(["!disabled"])
+
+        def finish(idx: int, task, *, batch, old_record, z) -> None:
+            # 无论对话框是否还在，先把磁盘与记录处理干净 —— 成功图必须记录，
+            # 失败必须恢复旧图，绝不因窗口被关就丢弃结果。
+            letter = stage_letters[idx]
+            stage_dir = stage_dirs[idx]
+            code = getattr(task, "exit_code", None)
+            try:
+                if code == 0:
+                    frames = _photo_rel(stage_dir)
+                    if frames:
+                        # 至少一张新图才算完成；用开始前固定的 z，不读可编辑 Entry。
+                        try:
+                            record_device90_stage(
+                                session_dir, letter, status="done", frames=frames,
+                                z_mm=z,
+                                z_source="user" if z is not None
+                                else "image_pending")
+                        except Exception as exc:            # noqa: BLE001
+                            # 成功图却写记录失败：会话可能仍留着旧 done + 新同名
+                            # 照片，主窗入口会把它误认成有效段。先尝试恢复旧图，
+                            # 恢复失败再 best-effort 把本段标 failed/frames=[]。
+                            print(f"[device90] 记录阶段 {letter} 失败：{exc}",
+                                  flush=True)
+                            ok, why = _restore_old(
+                                letter, batch, old_record,
+                                keys=steps[idx][1], status="failed")
+                            if ok:
+                                _set_status(idx, i18n.t("拍完但记录失败，已恢复旧图"))
+                            else:
+                                marked = _mark_failed_best_effort(letter)
+                                _set_status(
+                                    idx,
+                                    i18n.t("拍完但记录失败，且未能恢复旧图")
+                                    if marked else
+                                    i18n.tf("拍完但记录失败；{why}", why=why))
+                        else:
+                            _set_status(idx, i18n.tf("已完成 · {n} 张",
+                                                     n=len(frames)))
+                    else:
+                        # 成功退出却一张图没拍到：按失败处理，恢复旧图与旧记录。
+                        ok, why = _restore_old(
+                            letter, batch, old_record,
+                            keys=steps[idx][1], status="failed")
+                        if ok:
+                            _set_status(idx, i18n.t("没拍到图，已恢复旧图"))
+                        else:
+                            _after_restore_failed(letter)
+                            _set_status(idx, i18n.tf("没拍到图；{why}", why=why))
+                elif code is None:
+                    ok, why = _restore_old(
+                        letter, batch, old_record,
+                        keys=steps[idx][1], status="cancelled")
+                    if ok:
+                        _set_status(idx, i18n.t("已中断，已恢复旧图"))
+                    else:
+                        _after_restore_failed(letter)
+                        _set_status(idx, i18n.tf("已中断；{why}", why=why))
+                else:
+                    ok, why = _restore_old(
+                        letter, batch, old_record,
+                        keys=steps[idx][1], status="failed")
+                    if ok:
+                        _set_status(idx, i18n.tf("失败（退出码 {code}），已恢复旧图",
+                                                 code=code))
+                    else:
+                        _after_restore_failed(letter)
+                        _set_status(idx, i18n.tf("失败（退出码 {code}）；{why}",
+                                                 code=code, why=why))
+            except Exception as exc:                        # noqa: BLE001
+                print(f"[device90] 记录阶段 {letter} 失败：{exc}", flush=True)
+                _set_status(idx, i18n.t("拍完但记录失败"))
+            finally:
+                # 无论落盘成没成，这一段都不再占用相机；清标志后允许再开对话框。
+                self._device90_busy = False
+            _enable_buttons()
+
+        def _restore_old(letter: str, batch, old_record: dict,
+                         *, keys: tuple[str, ...], status: str) -> tuple[bool, str]:
+            """失败 / 取消：先移走本段新图重建空目录，再把旧图搬回并恢复旧记录。
+
+            返回 ``(ok, why)``。**任一恢复步骤失败都必须如实返回 False**，绝不
+            吞掉异常后把旧记录伪造成 ``done`` —— 那会让界面显示"已完成"而磁盘
+            上的新图已经被清掉，旧批次却没回到会话，用户失去唯一可追溯的证据。
+            """
+            # 本次 start 已把该段旧图软移进回收站并重建空目录；失败时先清掉
+            # 这段可能拍了一半的新图（同一软移通道），再恢复旧批次。
+            try:
+                _actions.reshoot_chain_stage(
+                    d, keys, label="device90-" + letter)
+            except Exception as exc:                        # noqa: BLE001
+                print(f"[device90] 清理 {letter} 新图失败：{exc}", flush=True)
+                return False, i18n.t("清理新图失败，旧批次未动，请人工处理")
+            if batch is not None:
+                try:
+                    res = _actions.restore_chain_stage(batch)
+                except Exception as exc:                    # noqa: BLE001
+                    print(f"[device90] 恢复 {letter} 旧图失败：{exc}", flush=True)
+                    return False, i18n.tf("恢复旧图失败（旧批次保留于 {batch}）",
+                                          batch=batch)
+                if not res.get("restored"):
+                    # restore_chain_stage 在目标非空时整批拒绝，restored=0。
+                    why = str(res.get("reason") or i18n.t("旧批次未能恢复"))
+                    print(f"[device90] 恢复 {letter} 旧图被拒：{why}", flush=True)
+                    return False, i18n.tf("旧图未恢复（{why}）", why=why)
+            if old_record.get("status") == "done" and old_record.get("frames"):
+                # 旧记录曾是一段有效段：连同 frames / z / z_source 一起恢复。
+                record_device90_stage(
+                    session_dir, letter, status="done",
+                    frames=old_record["frames"],
+                    z_mm=old_record.get("z_mm"),
+                    z_source=old_record.get("z_source") or "image_pending")
+            else:
+                # 没有旧有效段：记录 failed/cancelled 且 frames=[]，新目录为空。
+                record_device90_stage(
+                    session_dir, letter, status=status, frames=[],
+                    z_mm=None, z_source="image_pending")
+            return True, ""
+
+        def _mark_failed_best_effort(letter: str) -> bool:
+            """恢复旧图失败后的兜底：把该段标 failed/frames=[]，绝不静默。
+
+            为什么需要它：成功图写记录抛异常、且 _restore_old 也失败（新图清不掉 /
+            旧批次搬不回）时，会话里可能还留着**旧 done 记录 + 同名新照片**。
+            主窗「开始标定」只看 status=done 且 frames 文件存在，会把这段误认成
+            有效段、拿混了旧记录的图去标定。这里 best-effort 把记录改成
+            ``status=failed, frames=[]``，让入口判定"未完成"从而拒绝。
+            返回是否成功写入。失败只打印，不再抛 —— 它本身已是最后兜底。
+            """
+            try:
+                record_device90_stage(
+                    session_dir, letter, status="failed", frames=[],
+                    z_mm=None, z_source="image_pending")
+                return True
+            except Exception as exc:                        # noqa: BLE001
+                print(f"[device90] 兜底标记 {letter} failed 失败：{exc}",
+                      flush=True)
+                return False
+
+        def _after_restore_failed(letter: str) -> None:
+            """取消 / 失败分支 _restore_old 返回 False 时的兜底标记。
+
+            与成功图写记录失败走同一个兜底：旧 done 记录 + 新同名照片若原样留着，
+            主窗入口会把它当成有效段。这里 best-effort 把该段改成 failed/frames=[]，
+            让入口判定"未完成"从而拒绝。
+            """
+            if not _mark_failed_best_effort(letter):
+                print(f"[device90] {letter} 段恢复失败且未能兜底标记，"
+                      "会话可能残留旧 done + 新同名图", flush=True)
+
+        def start(idx: int) -> None:
+            letter = stage_letters[idx]
+            # 开始前固定 z：回调不再从可编辑 Entry 读，避免用户中途改值。
+            z = _parse_z(z_vars[idx].get())
+            if isinstance(z, str):
+                status_vars[idx].set(z)
+                return
+            # 先软移本段旧图并重建空目录，另一段不动；失败则不启动相机。
+            try:
+                old_record = _actions.read_device90_stage(session_dir, letter)
+                info = _actions.reshoot_chain_stage(
+                    d, steps[idx][1], label="device90-" + letter)
+                batch = info.get("batch")
+            except Exception as exc:                        # noqa: BLE001
+                status_vars[idx].set(i18n.tf("准备失败：{exc}", exc=exc))
+                return
+            for b in action_btns:
+                b.state(["disabled"])
+            status_vars[idx].set(i18n.t("进行中…"))
+            self._device90_busy = True
+            _started = False
+            try:
+                self.app.tasks.start(
+                    steps[idx][2], steps[idx][0],
+                    on_done=lambda task, _idx=idx, _batch=batch,
+                    _old=old_record, _z=z: finish(
+                        _idx, task, batch=_batch, old_record=_old, z=_z),
+                    owner=self.task_owner)
+                _started = True
+            except Exception as exc:                        # noqa: BLE001
+                # 起任务就抛：本次 start 已把旧图软移走了，必须搬回并恢复按钮，
+                # 否则相机没开、旧批次也被清掉。
+                print(f"[device90] 启动采集任务失败：{exc}", flush=True)
+                ok, why = _restore_old(
+                    letter, batch, old_record, keys=steps[idx][1],
+                    status="failed")
+                if ok:
+                    status_vars[idx].set(i18n.t("启动失败，已恢复旧图"))
+                else:
+                    _after_restore_failed(letter)
+                    status_vars[idx].set(
+                        i18n.tf("启动失败；{why}", why=why))
+            finally:
+                if not _started:
+                    self._device90_busy = False
+                    _enable_buttons()
+
+        for idx, b in enumerate(btns):
+            b.configure(command=lambda i=idx: start(i))
+
+        def _final_verify(*, force_save: bool = False) -> None:
+            """核对 A/B 记录与几何参数，合法则写入会话并开始标定。
+
+            ``force_save`` 只在主窗开发者「强制保存」委托进来时为 True，一路透传给
+            ``_start_calibrate``；对话框按钮本身不传参，仍走普通标定。
+            """
+            final_status.set("")
+            # ---- 0) 采集任务运行中：无论主窗委托还是对话框按钮，都拒绝标定 ----
+            if getattr(self, "_device90_busy", False):
+                msg = i18n.t("中轴90°采集任务还在运行，等它结束再标定")
+                final_status.set(msg)
+                self.status.set_status(msg, "warn")
+                return
+            # ---- 1) 指针必须仍指向本对话框的会话 ----
+            cur = current_chain_dirs()
+            cur_dir = cur["left"].parent if cur is not None else None
+            if cur_dir is None or cur_dir.resolve() != session_dir.resolve():
+                msg = i18n.t("当前会话已被切换到别处，本次核对取消；"
+                             "请回到本会话所在采集再核对")
+                final_status.set(msg)
+                self.status.set_status(msg, "warn")
+                return
+            # ---- 2) 两段记录 status=done，且对应活动照片真实存在 ----
+            fresh = read_device90_stages(session_dir)
+            for letter in stage_letters:
+                st = fresh.get(letter) or {}
+                if str(st.get("status") or "").strip() != "done":
+                    msg = i18n.tf(
+                        "{letter} 段尚未完成（status={status}），先拍完两段",
+                        letter=letter,
+                        status=st.get("status") or i18n.t("空"))
+                    final_status.set(msg)
+                    self.status.set_status(msg, "warn")
+                    return
+                frames = [f for f in (st.get("frames") or []) if isinstance(f, str)]
+                if not frames:
+                    msg = i18n.tf("{letter} 段没有有效照片记录，先重拍该段",
+                                  letter=letter)
+                    final_status.set(msg)
+                    self.status.set_status(msg, "warn")
+                    return
+                missing = [f for f in frames if not (session_dir / f).is_file()]
+                if missing:
+                    msg = i18n.tf("{letter} 段记录的照片缺失（如 {path}），先重拍该段",
+                                  letter=letter, path=missing[0])
+                    final_status.set(msg)
+                    self.status.set_status(msg, "warn")
+                    return
+            # ---- 3) axis 仅 x/y、angle 有限非零、baseline 空或正有限 ----
+            axis = self.var_d90_axis.get().strip().lower()
+            if axis not in ("x", "y"):
+                msg = i18n.t("中轴只能是 x 或 y")
+                final_status.set(msg)
+                self.status.set_status(msg, "warn")
+                return
+            try:
+                angle = float(self.var_d90_angle.get().strip())
+            except ValueError:
+                msg = i18n.t("旋转角必须是数字")
+                final_status.set(msg)
+                self.status.set_status(msg, "warn")
+                return
+            if not math.isfinite(angle) or angle == 0.0:
+                msg = i18n.t("旋转角必须是有限非零数（允许 -90）")
+                final_status.set(msg)
+                self.status.set_status(msg, "warn")
+                return
+            base_raw = self.var_baseline.get().strip()
+            baseline = None
+            if base_raw:
+                try:
+                    baseline = float(base_raw)
+                except ValueError:
+                    msg = i18n.t("基线必须是数字（或留空）")
+                    final_status.set(msg)
+                    self.status.set_status(msg, "warn")
+                    return
+                if not math.isfinite(baseline) or baseline <= 0.0:
+                    msg = i18n.t("基线必须是正有限数（或留空）")
+                    final_status.set(msg)
+                    self.status.set_status(msg, "warn")
+                    return
+            # ---- 4) 读取两段当下 Z（用户在拍后改了 Z 也要生效）----
+            z_vals: list[float | None] = []
+            for idx in range(2):
+                z = _parse_z(z_vars[idx].get())
+                if isinstance(z, str):
+                    msg = i18n.tf("{letter} 段深度无效：{why}",
+                                  letter=stage_letters[idx], why=z)
+                    final_status.set(msg)
+                    self.status.set_status(msg, "warn")
+                    return
+                z_vals.append(z)
+            # ---- 5) 一次性原子写入 A/B 最终 Z + 几何到当前 session ----
+            # 不再分两次 record_device90_stage：两次原子写之间失败会留下半新半旧
+            # 状态（A 新 Z、B 旧值），而它就是标定输入。update_device90_final_inputs
+            # 把校验与一次原子写合成一步，任一项非法 session.json 逐字节不变。
+            # baseline_mm 必须**始终带上**：留空时传 None 显式清除旧键。
+            try:
+                update_device90_final_inputs(
+                    session_dir,
+                    z_a_mm=z_vals[0], z_b_mm=z_vals[1],
+                    rot_axis=axis, rot_angle_deg=angle,
+                    baseline_mm=baseline)
+            except Exception as exc:                        # noqa: BLE001
+                msg = i18n.tf("写入 A/B 深度与几何到会话失败：{exc}", exc=exc)
+                print(f"[device90] {msg}", flush=True)
+                final_status.set(msg)
+                self.status.set_status(msg, "warn")
+                return
+            # 角度偏离 90° 只提醒人工核对，不硬拦。
+            hint = ""
+            if abs(abs(angle) - 90.0) > 1e-6:
+                hint = i18n.t("；旋转角偏离 90°，请人工核对装置")
+            if baseline is None:
+                hint += i18n.t("；基线留空，无法自动验证左右是否装反，请人工确认")
+            final_status.set(i18n.t("已核对，正在开始标定…") + hint)
+            # 直接点对话框按钮时，_start_calibrate 会看到本对话框仍开着、于是再次
+            # 委托回 _final_verify —— 造成同一会话两次原子写。这里临时置标志
+            # _device90_finalizing，让委托分支跳过、只标定一次；保留旧值并在
+            # finally 恢复（主窗委托进来时已置 True，不能误清成 False）。
+            _prev_finalizing = getattr(self, "_device90_finalizing", False)
+            self._device90_finalizing = True
+            try:
+                self._start_calibrate(force_save=force_save)
+            finally:
+                self._device90_finalizing = _prev_finalizing
+
+        final_btn.configure(command=_final_verify)
+        # 主窗「开始标定」若同一会话的对话框还开着，委托这里先存当前输入再标定。
+        # 引用在 _on_close 里清掉，避免指向已销毁窗口的闭包。
+        self._device90_final_verify = _final_verify
+        self._device90_session_dir = session_dir
+
+        def _on_close() -> None:
+            # 关窗只清引用：任务仍在跑时 finish 会照常落盘 / 记录，只是不再
+            # 更新已销毁的控件。清引用后下次点入口能正常新建。
+            if getattr(self, "_device90_dlg", None) is dlg:
+                self._device90_dlg = None
+            if getattr(self, "_device90_final_verify", None) is _final_verify:
+                self._device90_final_verify = None
+            if getattr(self, "_device90_session_dir", None) is session_dir:
+                self._device90_session_dir = None
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_close)
+
     def _capture_chain_frames(self) -> None:
         """采集链式标定的图（按当前方法分流程串行跑）。"""
+        if self._method_key() == "device90":
+            self._open_device90_capture_dialog()
+            return
         c = self._chain_common()
         d = new_chain_session(profile=c["prof_name"], mode=self.mode,
                               board=c["board_base"], capture=c["cap_kw"])
@@ -3326,8 +3953,6 @@ class StereoWindow(tk.Toplevel):
         p.set("calib.device90.intrinsics", self.var_d90_intrinsics.get().strip())
         p.set("calib.device90.rot_axis", self.var_d90_axis.get().strip() or "y")
         p.set("calib.device90.rot_angle", self.var_d90_angle.get().strip() or "90")
-        p.set("calib.device90.z_a_mm", self.var_d90_za.get().strip())
-        p.set("calib.device90.z_b_mm", self.var_d90_zb.get().strip())
         p.set("stereo.relaxed", bool(self.var_relaxed.get()))
         p.set("stereo.seconds", self.var_seconds.get().strip())
         p.set("stereo.cap_width", self.var_cap_width.get().strip())

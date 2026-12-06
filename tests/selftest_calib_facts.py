@@ -1880,6 +1880,371 @@ def test_device90_dual_intrinsics_cli_and_args() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_device90_stage_record() -> bool:
+    """中轴 90°：A/B 两段的照片 / 深度 / 状态写入 `session.json`（计划 §3.4）。
+
+    守的是「会话是标定输入的唯一来源」这条链路的数据层：
+    * A、B 各自独立记录，改 B 不动 A，也不动 board/profile；
+    * 同会话校验（照片必须在当前 stage 目录内），跨会话隔离；
+    * 无 Z → `image_pending`，非法输入**不写盘**（文件逐字节不变）；
+    * 旧会话（无 device90 段）安全读空，绝不从 prefs 回落。
+
+    所有会话都建在临时 root 上（`new_chain_session(root=...)`），不碰真实 outputs。
+    """
+    from apps._actions import (
+        new_chain_session,
+        read_device90_stage,
+        read_device90_stages,
+        record_device90_stage,
+    )
+
+    print("----- 中轴 90°：A/B 阶段记录（session.json） -----")
+    checks: list[tuple[str, bool]] = []
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        d = new_chain_session(profile="dev90", mode="device90", root=root)
+        session_dir = Path(d["left"]).parent
+
+        # 造出两段的"照片"（内容无关，路径结构与真实一致即可）。
+        # 新会话只建 session.json，段目录要等采集才建；这里手工建出与落盘一致的结构。
+        (session_dir / "left").mkdir(exist_ok=True)
+        (session_dir / "board_b").mkdir(exist_ok=True)
+        (session_dir / "left" / "a1.png").write_bytes(b"x")
+        (session_dir / "board_b" / "b1.png").write_bytes(b"x")
+
+        # ---- 旧会话缺 device90 段 -> 安全读空 ----
+        empty_a = read_device90_stage(session_dir, "A")
+        checks.append(("旧会话无 device90 段 -> 读 A 得空结构（z_mm None / status ''）",
+                       empty_a["z_mm"] is None and empty_a["status"] == ""
+                       and empty_a["frames"] == [] and empty_a["z_source"] == ""))
+
+        # ---- 写 A（用户填 Z）+ B（留空 -> image_pending） ----
+        # board/profile 先占位，验证写入不覆盖。
+        sp = session_dir / "session.json"
+        before = json.loads(sp.read_text(encoding="utf-8"))
+        before["board"] = {"cols": "8", "rows": "5", "square": "25"}
+        before["profile"] = "dev90-profile"
+        sp.write_text(json.dumps(before, ensure_ascii=False), encoding="utf-8")
+
+        rec_a = record_device90_stage(
+            session_dir, "A", status="done", z_mm=650.0,
+            image="left/a1.png")
+        rec_b = record_device90_stage(
+            session_dir, "B", status="doing", image="board_b/b1.png")
+
+        checks.append(("A：用户 Z=650 -> z_source=user，frames 记录到 left/a1.png",
+                       rec_a["z_mm"] == 650.0 and rec_a["z_source"] == "user"
+                       and rec_a["frames"] == ["left/a1.png"]))
+        checks.append(("B：留空 Z -> z_source=image_pending、z_mm None",
+                       rec_b["z_mm"] is None and rec_b["z_source"] == "image_pending"
+                       and rec_b["frames"] == ["board_b/b1.png"]))
+        checks.append(("A/B 状态各自独立（done / doing）",
+                       rec_a["status"] == "done" and rec_b["status"] == "doing"))
+
+        after = json.loads(sp.read_text(encoding="utf-8"))
+        checks.append(("写入后 board / profile 原样保留（没被覆盖）",
+                       after.get("board") == {"cols": "8", "rows": "5", "square": "25"}
+                       and after.get("profile") == "dev90-profile"))
+
+        # ---- 改 B 不动 A ----
+        record_device90_stage(session_dir, "B", status="done", z_mm=620.0)
+        a2 = read_device90_stage(session_dir, "A")
+        b2 = read_device90_stage(session_dir, "B")
+        checks.append(("改 B（填 Z=620）后 A 的 z_mm/状态/照片都没变",
+                       a2["z_mm"] == 650.0 and a2["status"] == "done"
+                       and a2["frames"] == ["left/a1.png"]
+                       and a2["z_source"] == "user"))
+        checks.append(("B 现在有 Z=620、z_source=user、状态 done",
+                       b2["z_mm"] == 620.0 and b2["z_source"] == "user"
+                       and b2["status"] == "done"))
+        checks.append(("B 原有照片未被 Z 更新冲掉",
+                       b2["frames"] == ["board_b/b1.png"]))
+
+        # ---- 跨会话隔离 ----
+        d2 = new_chain_session(profile="dev90", mode="device90", root=root)
+        session2 = Path(d2["left"]).parent
+        other_a = read_device90_stage(session2, "A")
+        checks.append(("新会话读 A -> 空（不串上一会话的 Z / 照片）",
+                       other_a["z_mm"] is None and other_a["frames"] == []
+                       and other_a["z_source"] == ""))
+
+        # ---- 非法输入不写盘（逐字节比对） ----
+        snap = sp.read_bytes()
+        bad_cases = [
+            ("非法 stage C", lambda: record_device90_stage(session_dir, "C", z_mm=1.0)),
+            ("Z=0", lambda: record_device90_stage(session_dir, "A", z_mm=0.0)),
+            ("Z 负数", lambda: record_device90_stage(session_dir, "A", z_mm=-5.0)),
+            ("Z=NaN", lambda: record_device90_stage(session_dir, "A", z_mm=float("nan"))),
+            ("Z=inf", lambda: record_device90_stage(session_dir, "A", z_mm=float("inf"))),
+            ("Z 非数字", lambda: record_device90_stage(session_dir, "A", z_mm="abc")),
+            ("非法 z_source", lambda: record_device90_stage(
+                session_dir, "A", z_mm=10.0, z_source="guessed")),
+            ("照片越出 stage 目录（A 给 board_b 的图）", lambda: record_device90_stage(
+                session_dir, "A", image="board_b/b1.png")),
+            ("照片含 .. 越界", lambda: record_device90_stage(
+                session_dir, "A", image="left/../session.json")),
+            ("照片是绝对路径", lambda: record_device90_stage(
+                session_dir, "A", image=str(session_dir / "left" / "a1.png"))),
+        ]
+        for label, fn in bad_cases:
+            raised = False
+            try:
+                fn()
+            except ValueError:
+                raised = True
+            same = sp.read_bytes() == snap
+            checks.append((f"拒绝{label}（抛 ValueError 且 session.json 逐字节不变）",
+                           raised and same))
+
+        # ---- 恢复一个正确写，确认前面的拒绝没把记录弄坏 ----
+        ok_rec = record_device90_stage(session_dir, "A", status="done", z_mm=650.0)
+        checks.append(("拒绝一批非法输入后，合法写入仍正常",
+                       ok_rec["z_mm"] == 650.0 and read_device90_stage(
+                           session_dir, "A")["z_mm"] == 650.0))
+
+        # ---- 无会话目录（缺 session.json）明确报错，不新建 ----
+        bogus = Path(td) / "not_a_session"
+        bogus.mkdir()
+        raised = False
+        try:
+            record_device90_stage(bogus, "A", z_mm=1.0)
+        except FileNotFoundError:
+            raised = True
+        checks.append(("目标目录不是会话（缺 session.json）-> FileNotFoundError",
+                       raised and not (bogus / "session.json").exists()))
+
+        # 读不存在的会话：缺 session.json 时安全读空、**不抛**（与写路径不同）。
+        miss = read_device90_stage(bogus, "A")
+        checks.append(("读缺 session.json 的目录 -> 安全空结构（不抛）",
+                       miss["z_mm"] is None and miss["frames"] == []
+                       and miss["z_source"] == ""))
+
+        # ---- read_device90_stages 一次读回两段 ----
+        both = read_device90_stages(session_dir)
+        checks.append(("read_device90_stages 一次读回 A/B 两段",
+                       both["A"]["z_mm"] == 650.0 and both["B"]["z_mm"] == 620.0))
+
+        # ---- 清空旧 Z：显式 z_source=image_pending 且不给 z_mm -> 不保留旧 Z ----
+        cleared = record_device90_stage(session_dir, "A", z_source="image_pending")
+        rel_after = read_device90_stage(session_dir, "A")
+        checks.append(("显式 z_source=image_pending、不给 z_mm -> Z 被清空（不保留旧 650）",
+                       cleared["z_mm"] is None and cleared["z_source"] == "image_pending"
+                       and rel_after["z_mm"] is None
+                       and rel_after["z_source"] == "image_pending"))
+        checks.append(("清空旧 Z 只动 A，B 的 Z=620 原样保留",
+                       read_device90_stage(session_dir, "B")["z_mm"] == 620.0))
+        # 不含旧 Z 的落盘：session.json 里该段的 z_mm 真是 null（不是旧值被写回）
+        on_disk = json.loads(sp.read_text(encoding="utf-8"))
+        disk_a = on_disk["device90"]["stages"]["A"]
+        checks.append(("落盘时 A.z_mm 真的是 null、z_source=image_pending",
+                       disk_a["z_mm"] is None and disk_a["z_source"] == "image_pending"))
+
+        # ---- geometry.rot_angle_deg：允许 -90（有效转向），拒绝 0 / NaN / inf ----
+        geo_neg = record_device90_stage(
+            session_dir, "A", geometry={"rot_axis": "y", "rot_angle_deg": -90.0})
+        g = read_device90_stages(session_dir)["geometry"]
+        checks.append(("geometry.rot_angle_deg=-90 被接受（负角是有效转向）",
+                       geo_neg["z_mm"] is None
+                       and g.get("rot_angle_deg") == -90.0 and g.get("rot_axis") == "y"))
+        snap_geo = sp.read_bytes()
+        for label, bad_angle in (("0", 0.0), ("NaN", float("nan")), ("inf", float("inf"))):
+            raised = False
+            try:
+                record_device90_stage(
+                    session_dir, "A", geometry={"rot_angle_deg": bad_angle})
+            except ValueError:
+                raised = True
+            checks.append((f"geometry.rot_angle_deg={label} 被拒（抛 ValueError 且不写盘）",
+                           raised and sp.read_bytes() == snap_geo))
+        # 负角写盘是真的：落盘里的 geometry 是 -90，不是正 90
+        disk_geo = json.loads(sp.read_text(encoding="utf-8"))["device90"]["geometry"]
+        checks.append(("落盘 geometry.rot_angle_deg 逐字是 -90（没有悄悄取绝对值）",
+                       disk_geo.get("rot_angle_deg") == -90.0))
+
+        # ---- geometry.baseline_mm：给出即覆盖 / 不给即保留 / 给 None 即清除 ----
+        record_device90_stage(
+            session_dir, "A", geometry={"baseline_mm": 65.0})
+        g_set = read_device90_stages(session_dir)["geometry"]
+        checks.append(("geometry.baseline_mm=65 写入会话",
+                       g_set.get("baseline_mm") == 65.0))
+        # 不给 baseline_mm（只给别的键）：旧值必须保留
+        record_device90_stage(
+            session_dir, "A", geometry={"rot_axis": "x"})
+        g_keep = read_device90_stages(session_dir)["geometry"]
+        checks.append(("只改 rot_axis、不给 baseline_mm -> 旧基线 65 保留",
+                       g_keep.get("baseline_mm") == 65.0
+                       and g_keep.get("rot_axis") == "x"))
+        # baseline_mm=None：显式清除旧键（用户清空卷尺基线）
+        record_device90_stage(
+            session_dir, "A", geometry={"baseline_mm": None})
+        g_clear = read_device90_stages(session_dir)["geometry"]
+        on_disk_geo = json.loads(sp.read_text(encoding="utf-8"))["device90"]["geometry"]
+        checks.append(("geometry.baseline_mm=None -> 会话里旧基线键被清除",
+                       "baseline_mm" not in g_clear
+                       and "baseline_mm" not in on_disk_geo))
+        checks.append(("清除 baseline_mm 不动 rot_axis（仍是 x）",
+                       g_clear.get("rot_axis") == "x"))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
+def test_device90_final_inputs() -> bool:
+    """中轴 90°：最终核对一次性写 A/B 深度 + 几何（`update_device90_final_inputs`）。
+
+    守的是「拍完改 Z 必须整份落盘」这条原子性：
+    * A/B 两个 Z + 基线清空在同一次写里生效，两段旧 Z 同时被替换；
+    * 任一段 Z 非法 / 某段照片缺失 → `session.json` **逐字节不变**（不会半新半旧）；
+    * 两段 frames / status 与 board / profile 等其它字段原样保留。
+    """
+    from apps._actions import (
+        new_chain_session,
+        read_device90_stages,
+        record_device90_stage,
+        update_device90_final_inputs,
+    )
+
+    print("----- 中轴 90°：最终核对原子写（A/B Z + 几何） -----")
+    checks: list[tuple[str, bool]] = []
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        d = new_chain_session(profile="dev90", mode="device90", root=root)
+        session_dir = Path(d["left"]).parent
+        (session_dir / "left").mkdir(exist_ok=True)
+        (session_dir / "board_b").mkdir(exist_ok=True)
+        (session_dir / "left" / "a1.png").write_bytes(b"x")
+        (session_dir / "board_b" / "b1.png").write_bytes(b"x")
+
+        # board/profile 占位，验证不被覆盖。
+        sp = session_dir / "session.json"
+        base = json.loads(sp.read_text(encoding="utf-8"))
+        base["board"] = {"cols": "8", "rows": "5", "square": "25"}
+        base["profile"] = "dev90-profile"
+        sp.write_text(json.dumps(base, ensure_ascii=False), encoding="utf-8")
+
+        # A/B 都 done 且各自带照片；旧 Z + 旧基线先占位，供"同时替换/清空"验证。
+        record_device90_stage(
+            session_dir, "A", status="done", z_mm=700.0, image="left/a1.png")
+        record_device90_stage(
+            session_dir, "B", status="done", z_mm=710.0, image="board_b/b1.png")
+        record_device90_stage(
+            session_dir, "A", geometry={"baseline_mm": 65.0, "rot_axis": "y",
+                                        "rot_angle_deg": 90.0})
+
+        # ---- 同时改 A/B 两个 Z + 清空基线：一次写全部生效 ----
+        out = update_device90_final_inputs(
+            session_dir, z_a_mm=650.0, z_b_mm=660.0,
+            rot_axis="y", rot_angle_deg=-90.0, baseline_mm=None)
+        checks.append(("一次写：A.z=650 / B.z=660 同时生效，且均为 z_source=user",
+                       out["A"]["z_mm"] == 650.0 and out["A"]["z_source"] == "user"
+                       and out["B"]["z_mm"] == 660.0
+                       and out["B"]["z_source"] == "user"))
+        checks.append(("一次写：两段旧 Z 都被替换（不是只改一段）",
+                       out["A"]["z_mm"] != 700.0 and out["B"]["z_mm"] != 710.0))
+        checks.append(("baseline_mm=None -> geometry 旧基线被清除",
+                       "baseline_mm" not in out["geometry"]))
+        checks.append(("rot_axis / rot_angle_deg 写入（-90 保留负号）",
+                       out["geometry"].get("rot_axis") == "y"
+                       and out["geometry"].get("rot_angle_deg") == -90.0))
+        checks.append(("A/B 的 frames / status 原样保留",
+                       out["A"]["frames"] == ["left/a1.png"]
+                       and out["A"]["status"] == "done"
+                       and out["B"]["frames"] == ["board_b/b1.png"]
+                       and out["B"]["status"] == "done"))
+        on_disk = json.loads(sp.read_text(encoding="utf-8"))
+        checks.append(("其它会话字段 board / profile 原样保留",
+                       on_disk.get("board") == {"cols": "8", "rows": "5", "square": "25"}
+                       and on_disk.get("profile") == "dev90-profile"))
+
+        # ---- None Z -> image_pending（两段都可留空待图像求解） ----
+        out_none = update_device90_final_inputs(
+            session_dir, z_a_mm=None, z_b_mm=None,
+            rot_axis="y", rot_angle_deg=-90.0, baseline_mm=64.0)
+        checks.append(("A/B Z=None -> 两段都 image_pending、z_mm 为 None",
+                       out_none["A"]["z_mm"] is None
+                       and out_none["A"]["z_source"] == "image_pending"
+                       and out_none["B"]["z_mm"] is None
+                       and out_none["B"]["z_source"] == "image_pending"))
+        checks.append(("baseline_mm=64 -> 重新写入基线键",
+                       out_none["geometry"].get("baseline_mm") == 64.0))
+
+        # ---- B Z 非法 -> 整份文件逐字节不变 ----
+        snap = sp.read_bytes()
+        raised = False
+        try:
+            update_device90_final_inputs(
+                session_dir, z_a_mm=600.0, z_b_mm=0.0,
+                rot_axis="y", rot_angle_deg=-90.0, baseline_mm=None)
+        except ValueError:
+            raised = True
+        checks.append(("B Z=0 非法 -> 抛 ValueError 且 session.json 逐字节不变",
+                       raised and sp.read_bytes() == snap))
+        # A Z 合法值也没被写进去（证明是"全有或全无"，不是先写 A 再失败 B）
+        after_bad_b = read_device90_stages(session_dir)
+        checks.append(("B Z 非法时 A 也未被单独写入（A.z 仍是上一步的 None）",
+                       after_bad_b["A"]["z_mm"] is None))
+
+        # ---- A 照片缺失 -> 整份文件逐字节不变 ----
+        (session_dir / "left" / "a1.png").unlink()
+        snap2 = sp.read_bytes()
+        raised = False
+        try:
+            update_device90_final_inputs(
+                session_dir, z_a_mm=600.0, z_b_mm=610.0,
+                rot_axis="y", rot_angle_deg=-90.0, baseline_mm=64.0)
+        except ValueError:
+            raised = True
+        checks.append(("A 照片缺失 -> 抛 ValueError 且 session.json 逐字节不变",
+                       raised and sp.read_bytes() == snap2))
+
+        # ---- 恢复照片后可正常写（缺照片只是前置校验，不是永久锁死） ----
+        (session_dir / "left" / "a1.png").write_bytes(b"x")
+        out_ok = update_device90_final_inputs(
+            session_dir, z_a_mm=600.0, z_b_mm=610.0,
+            rot_axis="y", rot_angle_deg=90.0, baseline_mm=None)
+        checks.append(("照片恢复后合法写入成功（A=600 / B=610）",
+                       out_ok["A"]["z_mm"] == 600.0
+                       and out_ok["B"]["z_mm"] == 610.0))
+
+        # ---- status 不是 done -> 拒绝（不能拿半成品做最终核对） ----
+        record_device90_stage(session_dir, "B", status="doing")
+        snap3 = sp.read_bytes()
+        raised = False
+        try:
+            update_device90_final_inputs(
+                session_dir, z_a_mm=600.0, z_b_mm=610.0,
+                rot_axis="y", rot_angle_deg=90.0, baseline_mm=None)
+        except ValueError:
+            raised = True
+        checks.append(("B.status=doing -> 拒绝最终核对且文件逐字节不变",
+                       raised and sp.read_bytes() == snap3))
+
+        # ---- rot_angle_deg=0 / rot_axis=z 等非法几何同样不写盘 ----
+        record_device90_stage(session_dir, "B", status="done")
+        snap4 = sp.read_bytes()
+        for label, args in (
+            ("rot_axis=z", dict(rot_axis="z", rot_angle_deg=90.0,
+                                baseline_mm=None)),
+            ("rot_angle_deg=0", dict(rot_axis="y", rot_angle_deg=0.0,
+                                     baseline_mm=None)),
+            ("baseline_mm=-3", dict(rot_axis="y", rot_angle_deg=90.0,
+                                    baseline_mm=-3.0)),
+        ):
+            raised = False
+            try:
+                update_device90_final_inputs(
+                    session_dir, z_a_mm=600.0, z_b_mm=610.0, **args)
+            except ValueError:
+                raised = True
+            checks.append((f"非法几何（{label}）-> ValueError 且文件逐字节不变",
+                           raised and sp.read_bytes() == snap4))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
 def main() -> int:
     print("=" * 70)
     print("标定事实自测（真机日志口径 + 质量差旁路保存/不覆盖正式档案 + 基线锚 + 分级判定"
@@ -1904,7 +2269,9 @@ def main() -> int:
                test_chain_cross_path_least_squares,
                test_chain_cross_path_guardrail_rejects_180,
                test_chain_cross_path_real_frames_readonly,
-               test_device90_dual_intrinsics_cli_and_args):
+               test_device90_dual_intrinsics_cli_and_args,
+               test_device90_stage_record,
+               test_device90_final_inputs):
         results.append(fn())
         print()
     ok = all(results)

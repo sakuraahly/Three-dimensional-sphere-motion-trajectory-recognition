@@ -829,6 +829,223 @@ ck('viewer3d_view 用 kind 过滤双目，并保留旧 group 回退',
   probe.state.nav = 'overview';
   probe.state.trajSession = '';
 
+  // ---------------- 场景 10：中轴 90° 离线面板 → daemonCall 真实参数 ----------------
+  // 契约来源：apps/daemon/server.py::_rpc_calib_device90_start。面板必须发送
+  // root / axis / angle_deg / board_cols / board_rows / square_mm / out，
+  // 内参二选一（成对 L/R，或合并 intrinsics），Z 可选正数。这里**真实挂载**
+  // calibration_d90_view.js（不是 regex 猜源码），用一张手摇桥记录每次调用，
+  // 并按用户操作路径触发：input/change 事件 + 点「开始」。
+  const d90ViewSrc = fs.readFileSync(
+    path.join(ROOT, 'electron/src/views/calibration_d90_view.js'), 'utf8');
+  const flushD90 = () => new Promise((resolve) => setImmediate(resolve));
+
+  function makeD90Sandbox(response) {
+    const mount = { innerHTML: '' };
+    const calls = [];
+    const toasts = [];
+    const handlers = { input: [], change: [], click: [] };
+    const docStub = {
+      querySelector(sel) { return sel === '#calib-d90-mount' ? mount : null; },
+      addEventListener(type, fn) { (handlers[type] = handlers[type] || []).push(fn); },
+    };
+    const winStub = {
+      Views: {},
+      shell: {
+        daemonCall: async (method, params) => {
+          calls.push({ method, params });
+          return response || { ok: true, data: { key: 'task-1', title: 'd90' } };
+        },
+        openFile: async () => ({ canceled: true }),
+      },
+    };
+    new Function('window', 'document', d90ViewSrc)(winStub, docStub);
+    const view = winStub.Views.calibrationD90;
+    view.init({ getLang: () => 'zh-CN', toast: (m) => toasts.push(m) });
+    const fireInput = (id, value) => {
+      for (const fn of handlers.input) fn({ target: { id, value } });
+    };
+    const fireChange = (id, value) => {
+      for (const fn of handlers.change) fn({ target: { id, value } });
+    };
+    const fireClick = (sel) => {
+      for (const fn of handlers.click) {
+        fn({ target: { closest: (s) => (s === sel ? { id: sel } : null) } });
+      }
+    };
+    return { view, mount, calls, toasts, fireInput, fireChange, fireClick };
+  }
+
+  // 10.1 合法成对左右内参 + Z_A/Z_B：字段全对、Z 以数字下发
+  {
+    const box = makeD90Sandbox();
+    box.fireInput('d90-root', 'data/calib/d90');
+    box.fireInput('d90-left-intr', 'config/mono_left.json');
+    box.fireInput('d90-right-intr', 'config/mono_right.json');
+    box.fireInput('d90-z-a', '1200');
+    box.fireInput('d90-z-b', '1180');
+    box.fireChange('d90-axis', 'x');
+    box.fireInput('d90-angle', '90');
+    box.fireInput('d90-cols', '9');
+    box.fireInput('d90-rows', '6');
+    box.fireInput('d90-square', '20');
+    box.fireInput('d90-output', 'config/rig90');
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    const call = box.calls[0];
+    const p = (call && call.params) || {};
+    ck('D90 合法表单只发一次 calib.device90.start',
+       box.calls.length === 1 && call.method === 'calib.device90.start',
+       `calls=${box.calls.length}`);
+    ck('D90 发送 root（不再是 capture_dir）',
+       p.root === 'data/calib/d90' && !('capture_dir' in p), JSON.stringify(p));
+    ck('D90 发送 axis / angle_deg（不再是 rot_axis / rot_angle）',
+       p.axis === 'x' && p.angle_deg === 90 && !('rot_axis' in p) && !('rot_angle' in p));
+    ck('D90 发送 board_cols / board_rows（不再是 cols / rows）',
+       p.board_cols === 9 && p.board_rows === 6 && !('cols' in p) && !('rows' in p));
+    ck('D90 发送 out（不再是 output）', p.out === 'config/rig90' && !('output' in p));
+    ck('D90 发送 square_mm', p.square_mm === 20);
+    ck('D90 Z_A/Z_B 以数字下发', p.z_a_mm === 1200 && p.z_b_mm === 1180,
+       `${p.z_a_mm},${p.z_b_mm}`);
+    ck('D90 成对左/右内参下发、不带合并 intrinsics',
+       p.left_intrinsics === 'config/mono_left.json'
+       && p.right_intrinsics === 'config/mono_right.json' && !('intrinsics' in p));
+  }
+
+  // 10.2 非法 Z（0 / 负数 / 非数字）必须在 daemonCall 前拒绝
+  for (const badZ of ['0', '-5', 'abc']) {
+    const box = makeD90Sandbox();
+    box.fireInput('d90-root', 'data/x');
+    box.fireInput('d90-left-intr', 'a.json');
+    box.fireInput('d90-right-intr', 'b.json');
+    box.fireInput('d90-z-a', badZ);
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    ck(`D90 非法 Z=「${badZ}」在 spawn 前被拒绝（不发 daemon）`, box.calls.length === 0,
+       `calls=${box.calls.length}`);
+    ck(`D90 非法 Z=「${badZ}」给出可见错误`, /form-error/.test(box.mount.innerHTML));
+  }
+
+  // 10.3 只填单侧内参 → 成对要求拦下
+  {
+    const box = makeD90Sandbox();
+    box.fireInput('d90-root', 'data/x');
+    box.fireInput('d90-left-intr', 'a.json');
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    ck('D90 只填左内参被拒绝（左右必须成对）', box.calls.length === 0,
+       `calls=${box.calls.length}`);
+    ck('D90 单侧内参给出可见错误', /form-error/.test(box.mount.innerHTML));
+  }
+
+  // 10.4 缺 root → 拒绝
+  {
+    const box = makeD90Sandbox();
+    box.fireInput('d90-left-intr', 'a.json');
+    box.fireInput('d90-right-intr', 'b.json');
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    ck('D90 缺 root 被拒绝', box.calls.length === 0, `calls=${box.calls.length}`);
+  }
+
+  // 10.5 合并内参走真实单字段 intrinsics
+  {
+    const box = makeD90Sandbox();
+    box.fireInput('d90-root', 'data/x');
+    box.fireInput('d90-merged-intr', 'config/merged.npz');
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    const p = (box.calls[0] && box.calls[0].params) || {};
+    ck('D90 合并内参走 intrinsics 单字段（不假称支持）',
+       box.calls.length === 1 && p.intrinsics === 'config/merged.npz'
+       && !('left_intrinsics' in p) && !('right_intrinsics' in p), JSON.stringify(p));
+  }
+
+  // 10.6 留空 Z → 不下发（由图像求解）
+  {
+    const box = makeD90Sandbox();
+    box.fireInput('d90-root', 'data/x');
+    box.fireInput('d90-left-intr', 'a.json');
+    box.fireInput('d90-right-intr', 'b.json');
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    const p = (box.calls[0] && box.calls[0].params) || {};
+    ck('D90 留空 Z 时不下发 z_a_mm/z_b_mm',
+       box.calls.length === 1 && !('z_a_mm' in p) && !('z_b_mm' in p), JSON.stringify(p));
+  }
+
+  // 10.7 预期基线为空时渲染常驻提示，填正基线后提示消失
+  {
+    const box = makeD90Sandbox();
+    box.view.render();
+    const blankHtml = box.mount.innerHTML;
+    ck('D90 空 baseline 时 DOM 有警示提示',
+       blankHtml.includes('id="d90-baseline-hint"')
+       && blankHtml.includes('无法自动校验相机是否装反'), '');
+    box.fireInput('d90-baseline', '707');
+    box.view.render();
+    const filledHtml = box.mount.innerHTML;
+    ck('D90 填正基线后 DOM 无警示提示',
+       !filledHtml.includes('id="d90-baseline-hint"')
+       && !filledHtml.includes('无法自动校验相机是否装反'), '');
+  }
+
+  // 10.8 非整数棋盘 / 角度为 0 在 daemonCall 前拒绝（已有整数与非 0 校验）
+  {
+    const box = makeD90Sandbox();
+    box.fireInput('d90-root', 'data/x');
+    box.fireInput('d90-left-intr', 'a.json');
+    box.fireInput('d90-right-intr', 'b.json');
+    box.fireInput('d90-cols', '8.5');
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    ck('D90 非整数棋盘列在 spawn 前被拒绝', box.calls.length === 0, `calls=${box.calls.length}`);
+    ck('D90 非整数棋盘给出可见错误', /form-error/.test(box.mount.innerHTML));
+  }
+  {
+    const box = makeD90Sandbox();
+    box.fireInput('d90-root', 'data/x');
+    box.fireInput('d90-left-intr', 'a.json');
+    box.fireInput('d90-right-intr', 'b.json');
+    box.fireInput('d90-angle', '0');
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    ck('D90 角度为 0 在 spawn 前被拒绝', box.calls.length === 0, `calls=${box.calls.length}`);
+    ck('D90 角度为 0 给出可见错误', /form-error/.test(box.mount.innerHTML));
+  }
+
+  // 10.9 启动成功后面板显示 log_path（来自 daemon data.log_path）
+  {
+    const box = makeD90Sandbox({
+      ok: true, data: { key: 'task-9', title: 'd90', log_path: 'logs/tasks/x.log' },
+    });
+    box.fireInput('d90-root', 'data/x');
+    box.fireInput('d90-left-intr', 'a.json');
+    box.fireInput('d90-right-intr', 'b.json');
+    box.fireClick('#d90-start');
+    await flushD90(); await flushD90();
+    ck('D90 成功后被记录并展示 log_path',
+       box.mount.innerHTML.includes('logs/tasks/x.log'), '');
+  }
+
+  // 10.10 文案与契约静态对齐
+  ck('D90 说明写明「用已有 A/B 图标定、不负责现场拍图」',
+     d90ViewSrc.includes('用已有 A/B 图') && d90ViewSrc.includes('不负责现场拍图'));
+  ck('D90 视图不再出现旧字段 capture_dir / rot_axis / rot_angle',
+     !d90ViewSrc.includes('capture_dir') && !d90ViewSrc.includes('rot_axis')
+     && !d90ViewSrc.includes('rot_angle'));
+  const dtsSrc = fs.readFileSync(
+    path.join(ROOT, 'electron/src/daemon_types.d.ts'), 'utf8');
+  const dtsBlock = /interface CalibDevice90StartParams \{([\s\S]*?)\}/.exec(dtsSrc);
+  const dtsBody = dtsBlock ? dtsBlock[1] : '';
+  ck('daemon_types CalibDevice90StartParams 用 root 且含 Z_A/Z_B 与 daemon 字段',
+     /\broot\s*:\s*string/.test(dtsBody) && /\baxis\s*\?/.test(dtsBody)
+     && /\bangle_deg\s*\?/.test(dtsBody) && /\bboard_cols\s*\?/.test(dtsBody)
+     && /\bboard_rows\s*\?/.test(dtsBody) && /\bout\s*\?/.test(dtsBody)
+     && /\bz_a_mm\s*\?/.test(dtsBody) && /\bz_b_mm\s*\?/.test(dtsBody)
+     && !/capture_dir/.test(dtsBody) && !/rot_axis/.test(dtsBody)
+     && !/rot_angle/.test(dtsBody),
+     (dtsBody.match(/\w+\s*[?:]/g) || []).join(','));
+
   console.log(`\n共 ${results.length} 项，不达标 ${results.filter(r => !r[1]).length} 项`);
   console.log(`判定结果：${okAll ? '全部通过' : '有不达标项'}`);
   process.exit(okAll ? 0 : 1);

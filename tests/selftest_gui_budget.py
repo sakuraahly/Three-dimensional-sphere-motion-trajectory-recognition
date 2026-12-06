@@ -2774,8 +2774,43 @@ def main() -> int:
             stationary_stage=True,
         )
         tcheck("capture_chain_frames stationary_stage=True 带 --stage ref（供 device90）",
-               _has_seq(d90_cf, ["--stage", "ref"]) and _has_seq(d90_cf, ["--target", "5"]),
+               _has_seq(d90_cf, ["--stage", "ref"]) and _has_seq(d90_cf, ["--target", "5"])
+               and "--auto" in d90_cf,
                " ".join(d90_cf))
+        # ---- manual=True：只去掉 --auto，其余参数逐字不变（device90 手动单张）----
+        for _stage in ("left", "dual_b"):
+            m_cf = _cap_cf(
+                stage=_stage, cols="8", rows="5", square="25", target="1",
+                stationary_stage=True, manual=True,
+            )
+            d_cf = _cap_cf(
+                stage=_stage, cols="8", rows="5", square="25", target="1",
+                stationary_stage=True, manual=False,
+            )
+            tcheck(f"capture_chain_frames {_stage} manual=True：含 --target 1/--stage ref，绝不含 --auto",
+                   _has_seq(m_cf, ["--target", "1"])
+                   and _has_seq(m_cf, ["--stage", "ref"])
+                   and "--auto" not in m_cf,
+                   " ".join(m_cf))
+            tcheck(f"capture_chain_frames {_stage} 默认仍含 --auto（manual 不误伤旧路径）",
+                   "--auto" in d_cf
+                   and _has_seq(d_cf, ["--target", "1"])
+                   and _has_seq(d_cf, ["--stage", "ref"]),
+                   " ".join(d_cf))
+            # 除 --auto 外逐项相等：把手动 flag 只当成「删一个词」的判据
+            _m_wo = [a for a in m_cf if a != "--auto"]
+            _d_wo = [a for a in d_cf if a != "--auto"]
+            tcheck(f"capture_chain_frames {_stage} manual 与默认仅差 --auto（target/相机/路径不动）",
+                   _m_wo == _d_wo,
+                   f"manual={_m_wo} 默认={_d_wo}")
+        # 反向自证：--auto 的存在**必须由 manual 决定**。若有人把手动 flag 误接回
+        # 无条件 ["--auto"]，上面的 "--auto not in m_cf" 立刻红；这里再加一道静态
+        # 断言，钉住「条件表达式真的读 manual」，不让它退化成常量。
+        import inspect as _inspect
+        _src = _inspect.getsource(_cap_cf)
+        tcheck("capture_chain_frames 反向自证：--auto 由 manual 决定（非无条件）",
+               "[] if manual else" in _src and '["--auto"]' in _src,
+               "source 未见 `[] if manual else [\"--auto\"]`")
         cs_ang = _chk_setup(left="left", right="right", stereo_mode="angled")
         vf_cmd = _ver_st(calib="config/calib/demo", samples="6")
         wf_cmd = _cap_wf(out_dir="outputs/world_frame/demo", cols="8", rows="5", square="25",
@@ -2813,6 +2848,209 @@ def main() -> int:
                    f"before={before_n}, after={len(started_tasks)}")
         finally:
             app.tasks.start = orig_start
+
+        # ---------- 中轴90°手动采集：端到端（2026-12-06 增）----------
+        # 在已建的 angled StereoWindow 里切到 device90，把链式会话指到临时目录，
+        # 打开采集对话框，用真实按钮回调走完整业务流程：
+        #   ① A 段成功 → 落盘；
+        #   ② A 已完成后再点同段「开始」并失败(exit 3) → 旧图恢复、新图清理；
+        #   ③ 重开同一会话，改 A/B 深度后点「核对并开始标定」→ 两个 Z 写进会话、
+        #      只起一次标定任务且 argv 带 --z-a/--z-b。
+        # 全程不打开摄像头、不写真实 outputs（会话与回收站都落在临时目录内）。
+        import tempfile
+        import types as _types
+
+        from apps import _actions as _actions_mod
+        from apps import _gui_stereo as _gui_stereo_mod
+        from apps._actions import chain_dirs as _chain_dirs
+
+        sw_d90 = wins["stereo(angled)"]
+        sw_d90.var_method.set(_M_REG["device90"][0])
+        sw_d90._on_method_changed()
+
+        _orig_ccd = _gui_stereo_mod.current_chain_dirs
+        _orig_ncs = _gui_stereo_mod.new_chain_session
+        _orig_start2 = app.tasks.start
+        _tmp = tempfile.TemporaryDirectory(prefix="d90_e2e_")
+        try:
+            _base = Path(_tmp.name) / "chain_frames"
+            _sess = _base / "20261206-000000"
+            _sess.mkdir(parents=True)
+            (_sess / "session.json").write_text("{}", encoding="utf-8")
+            _dirs = _chain_dirs(_sess)
+            for _p in (_dirs["left"], _dirs["board_b"]):
+                _p.mkdir(parents=True, exist_ok=True)
+
+            # current_chain_dirs 恒返回 None → 走 new_chain_session 分支；
+            # new_chain_session 被打桩成**永远返回同一个临时会话**（A/B 两段共用）。
+            _gui_stereo_mod.current_chain_dirs = lambda *a, **k: None
+            _gui_stereo_mod.new_chain_session = lambda **k: dict(_dirs)
+
+            _started: list[dict] = []
+
+            def _cap_start(cmd, title, on_done=None, owner=None):
+                _started.append({"cmd": list(cmd), "title": title,
+                                 "on_done": on_done})
+                return None
+
+            app.tasks.start = _cap_start
+            sw_d90._open_device90_capture_dialog()
+            dlg = sw_d90._device90_dlg
+            tcheck("中轴90°：能打开手动采集对话框",
+                   dlg is not None and bool(dlg.winfo_exists()))
+
+            def _start_btns(w):
+                return [x for x in walk(w) if x.winfo_class() == "TButton"
+                        and str(x.cget("text")) == "开始"]
+
+            def _entries(w):
+                return [x for x in walk(w) if x.winfo_class() == "TEntry"]
+
+            starts = _start_btns(dlg)
+            entries = _entries(dlg)
+            tcheck("中轴90°：对话框有两个「开始」按钮 + 两段 Z 输入",
+                   len(starts) == 2 and len(entries) >= 2,
+                   f"buttons={len(starts)} entries={len(entries)}")
+
+            # ===== 场景一：A 段跑通 =====
+            # 第一个 TEntry 是 A 的 Z（创建顺序：A 行 → A zrow → B 行 → B zrow）。
+            dlg.setvar(str(entries[0].cget("textvariable")), "500")
+            starts[0].invoke()
+            tcheck("A 段「开始」起了一次采集任务", len(_started) == 1,
+                   f"started={len(_started)}")
+            cmd_a = _started[0]["cmd"] if _started else []
+            tcheck("A 段命令含 --target 1 且绝不含 --auto",
+                   _has_seq(cmd_a, ["--target", "1"]) and "--auto" not in cmd_a,
+                   " ".join(cmd_a))
+
+            (_dirs["left"] / "shot_a.jpg").write_bytes(b"")
+            _started[0]["on_done"](_types.SimpleNamespace(exit_code=0))
+            app.update_idletasks()
+
+            st = _actions_mod.read_device90_stages(_sess)
+            tcheck("A 段 on_done(0) 后 session.json 记 A.status=done、A.frames 一张",
+                   st["A"]["status"] == "done" and len(st["A"]["frames"]) == 1,
+                   f"A={st['A']}")
+            tcheck("A 段记录的深度 Z 就是输入的有效值 500",
+                   st["A"]["z_mm"] == 500.0, repr(st["A"]["z_mm"]))
+            tcheck("A 完成后 B 仍未开始（不自动推进）",
+                   st["B"]["status"] == "" and not st["B"]["frames"],
+                   f"B={st['B']}")
+
+            # ===== 场景二：A 已完成后再点同段「开始」并失败(exit 3) =====
+            # start() 先把旧 shot_a.jpg 软移到回收站、重建空目录；随后模拟只拍到
+            # 一半的 partial_new.jpg；回调失败时必须把旧图搬回、清掉新图。
+            starts[0].invoke()
+            tcheck("A 重拍再点「开始」起了第二次采集任务", len(_started) == 2,
+                   f"started={len(_started)}")
+            (_dirs["left"] / "partial_new.jpg").write_bytes(b"")
+            _started[1]["on_done"](_types.SimpleNamespace(exit_code=3))
+            app.update_idletasks()
+
+            st_r = _actions_mod.read_device90_stages(_sess)
+            tcheck("A 重拍失败(exit 3)后：旧 shot_a.jpg 被恢复、partial_new.jpg 不在活动目录",
+                   (_dirs["left"] / "shot_a.jpg").is_file()
+                   and not (_dirs["left"] / "partial_new.jpg").exists(),
+                   f"left={sorted(p.name for p in _dirs['left'].iterdir())}")
+            tcheck("A 重拍失败后记录仍是 status=done / Z=500（恢复旧记录）",
+                   st_r["A"]["status"] == "done" and st_r["A"]["z_mm"] == 500.0,
+                   f"A={st_r['A']}")
+            tcheck("A 重拍失败没有连带启动 B（B 仍未开始）",
+                   st_r["B"]["status"] == "" and not st_r["B"]["frames"],
+                   f"B={st_r['B']}")
+
+            # ===== 场景三（B 段）：成功落盘，验证窗口销毁后回调仍写磁盘 =====
+            starts[1].invoke()
+            tcheck("B 段「开始」起了第三次采集任务", len(_started) == 3,
+                   f"started={len(_started)}")
+            (_dirs["board_b"] / "shot_b.jpg").write_bytes(b"")
+            cb_b = _started[2]["on_done"]
+            dlg.destroy()                      # 直接销毁窗口，不触发 _on_close
+            sw_d90._device90_dlg = None
+            cb_b(_types.SimpleNamespace(exit_code=0))
+            app.update_idletasks()
+            st2 = _actions_mod.read_device90_stages(_sess)
+            tcheck("对话框已关闭，B 段回调仍把结果落盘（status=done、frames 一张）",
+                   st2["B"]["status"] == "done" and len(st2["B"]["frames"]) == 1,
+                   f"B={st2['B']}")
+
+            # ===== 场景四：A/B 均完成后重开同一会话，改 Z 后「核对并开始标定」=====
+            # 重开后 current_chain_dirs 必须指向同一会话（_final_verify 第 1 步）。
+            _gui_stereo_mod.current_chain_dirs = lambda *a, **k: dict(_dirs)
+            _merged = Path(_tmp.name) / "merged_intrinsics.npz"
+            _merged.write_bytes(b"")           # 合并内参文件存在即可
+            sw_d90.var_d90_left_intr.set("")
+            sw_d90.var_d90_right_intr.set("")
+            sw_d90.var_d90_intrinsics.set(str(_merged))
+            _n_before_cal = len(_started)
+            sw_d90._open_device90_capture_dialog()
+            dlg2 = sw_d90._device90_dlg
+            ent2 = [x for x in walk(dlg2) if x.winfo_class() == "TEntry"]
+            # 首两个 TEntry 仍是 A/B 的 Z（之后才是角度/基线）
+            dlg2.setvar(str(ent2[0].cget("textvariable")), "550")
+            dlg2.setvar(str(ent2[1].cget("textvariable")), "650")
+            final_btn = next((x for x in walk(dlg2)
+                              if x.winfo_class() == "TButton"
+                              and str(x.cget("text")) == "核对并开始标定"), None)
+            tcheck("重开对话框能找到「核对并开始标定」按钮", final_btn is not None)
+            if final_btn is not None:
+                final_btn.invoke()
+                app.update_idletasks()
+            st_f = _actions_mod.read_device90_stages(_sess)
+            tcheck("「核对并开始标定」把 A/B 两个新深度同时写进 session.json",
+                   st_f["A"]["z_mm"] == 550.0 and st_f["B"]["z_mm"] == 650.0,
+                   f"A.z={st_f['A']['z_mm']} B.z={st_f['B']['z_mm']}")
+            _cal = [s for s in _started[_n_before_cal:]
+                    if s["title"] == "双目标定"]
+            tcheck("标定任务只起一次（不多不少）", len(_cal) == 1,
+                   f"calib_starts={len(_cal)}")
+            _cal_cmd = _cal[0]["cmd"] if _cal else []
+            tcheck("标定 argv 带 --z-a 550 与 --z-b 650",
+                   _has_seq(_cal_cmd, ["--z-a", "550"])
+                   and _has_seq(_cal_cmd, ["--z-b", "650"]),
+                   " ".join(_cal_cmd))
+
+            # ===== 场景五：对话框仍开着、A/B 完成后再次改 Z，主窗「强制保存」=====
+            # 缺口复现：_start_calibrate 的 device90 委托分支曾含 `and not force_save`，
+            # 于是 force_save=True 会绕过 _final_verify、拿**旧会话 Z** 直接标定。
+            # 修法后无论 force_save 值都委托 _final_verify(force_save=...)：先把当前
+            # Z 写进会话，再带 --force-save 起一次新标定。
+            if final_btn is not None and dlg2 is not None:
+                dlg2.setvar(str(ent2[0].cget("textvariable")), "700")
+                dlg2.setvar(str(ent2[1].cget("textvariable")), "800")
+                _n_before_force = len(_started)
+                sw_d90._start_calibrate(force_save=True)
+                app.update_idletasks()
+                st_force = _actions_mod.read_device90_stages(_sess)
+                tcheck("「强制保存」把改后的 A/B 深度写进 session.json",
+                       st_force["A"]["z_mm"] == 700.0
+                       and st_force["B"]["z_mm"] == 800.0,
+                       f"A.z={st_force['A']['z_mm']} B.z={st_force['B']['z_mm']}")
+                _force_cal = [s for s in _started[_n_before_force:]
+                             if s["title"] == "双目标定"]
+                tcheck("「强制保存」只起一次新标定任务（委托没绕过、没重复）",
+                       len(_force_cal) == 1, f"calib_starts={len(_force_cal)}")
+                _force_cmd = _force_cal[0]["cmd"] if _force_cal else []
+                tcheck("「强制保存」标定 argv 带新 Z（700/800）与 --force-save",
+                       _has_seq(_force_cmd, ["--z-a", "700"])
+                       and _has_seq(_force_cmd, ["--z-b", "800"])
+                       and "--force-save" in _force_cmd,
+                       " ".join(_force_cmd))
+        finally:
+            _gui_stereo_mod.current_chain_dirs = _orig_ccd
+            _gui_stereo_mod.new_chain_session = _orig_ncs
+            app.tasks.start = _orig_start2
+            try:
+                if getattr(sw_d90, "_device90_dlg", None) is not None:
+                    sw_d90._device90_dlg.destroy()
+            except Exception:                               # noqa: BLE001
+                pass
+            sw_d90._device90_dlg = None
+            sw_d90._device90_busy = False
+            sw_d90.var_d90_intrinsics.set("")
+            _tmp.cleanup()
+            sw_d90.var_method.set(_M_REG["joint"][0])
+            sw_d90._on_method_changed()
     finally:
         try:
             app.destroy()
