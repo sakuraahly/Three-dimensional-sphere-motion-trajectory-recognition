@@ -1590,16 +1590,19 @@ def _status_symbol_checks() -> list[tuple[str, bool]]:
 
 
 def _legacy_deprecation_checks() -> list[tuple[str, bool]]:
-    """经典界面必须保持「入口废止」（2026-11-20 用户裁决）。
+    """经典界面入口必须保持废止（2026-11-20 裁决；2026-12-06 删掉门厅死按钮）。
 
     为什么放进本测试：门厅按钮、``gui_main.main()`` 与 ``run.bat`` 是三个
     不同入口，任何一个被顺手接回去，用户就会重新看到旧流程 —— 这件事
     **不会报错**，只会"多一个入口"。旧实现仍保留（多个回归测试按文本与
     导入引用它），所以这里守的是**可达性**，不是"文件存不存在"。
 
-    旧界面的 AVI 录制格式下拉不再可用（新界面录制不传 `--container`，恒录
-    mkv）；raw 视频仍可从「数据管理 → 查看原始视频」进入。要恢复任何一项，
-    必须先在 `docs/决策记录.md` 改 2026-11-20 的决策，而不是只改这里一行。
+    2026-12-06 起门厅不再摆「经典界面（已废止）」按钮：它点了只弹窗、
+    在 980px 窗口还会被卡片边缘切掉，属于困惑入口。本判据从"必须留着"
+    反过来钉"必须不存在"，其余三个入口的正向 + 反向校验照旧保留。
+
+    要恢复任何一项，必须先在 `docs/决策记录.md` 改 2026-11-20 的决策，
+    而不是只改这里一行。
     """
     print("\n----- 经典界面：入口必须保持废止（2026-11-20）-----")
     hub_src = (ROOT / "apps" / "_gui_app.py").read_text(encoding="utf-8")
@@ -1610,34 +1613,42 @@ def _legacy_deprecation_checks() -> list[tuple[str, bool]]:
     bat_body = "\n".join(ln for ln in bat_src.splitlines()
                          if not ln.strip().lower().startswith("rem"))
 
+    import ast as _ast
+
     def hub_ok(src: str) -> bool:
-        """看**真实调用**，不看文本 —— docstring 里解释「不调 tasks.start」
-        不该把自己判红（第一版就这么误报过一次）。"""
-        import ast as _ast
+        """门厅不许再有经典界面入口：解析 AST，不靠注释里出现过的词。
 
+        拦三类回退，各自都有反向自证：
+          - 定义 `def _open_legacy(...)`；
+          - 任何 `_open_legacy` 引用（按钮回调 / 事件绑定）；
+          - 控件创建调用里含「经典界面」的按钮文案。
+        """
         tree = _ast.parse(src)
-        fn = next(n for n in _ast.walk(tree)
-                  if isinstance(n, _ast.FunctionDef) and n.name == "_open_legacy")
-
-        def dotted(call: _ast.Call) -> str:
-            parts: list[str] = []
-            cur = call.func
-            while isinstance(cur, _ast.Attribute):
-                parts.append(cur.attr)
-                cur = cur.value
-            if isinstance(cur, _ast.Name):
-                parts.append(cur.id)
-            return ".".join(reversed(parts))
-
-        names = [dotted(n) for n in _ast.walk(fn) if isinstance(n, _ast.Call)]
-        # 钉**真正创建按钮的那一行**，不是"源码里出现过这个词"：
-        # 注释与弹窗标题里也有「已废止」，那样写反向自证会失效。
-        button = ('self.surface.secondary(row2, "经典界面（已废止）", '
-                  'self._open_legacy)')
-        return (button in src
-                and any(n.endswith("showinfo") for n in names)
-                and not any(n.endswith("tasks.start") for n in names)
-                and not any("legacy_gui" in n for n in names))
+        for node in _ast.walk(tree):
+            if (isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                    and node.name == "_open_legacy"):
+                return False
+            if isinstance(node, _ast.Attribute) and node.attr == "_open_legacy":
+                return False
+            if isinstance(node, _ast.Name) and node.id == "_open_legacy":
+                return False
+            if not isinstance(node, _ast.Call):
+                continue
+            fn = node.func
+            # surface.primary/secondary/button/danger 这类创建按钮的调用。
+            if not (isinstance(fn, _ast.Attribute)
+                    and fn.attr in ("primary", "secondary", "button", "danger")):
+                continue
+            # 文案通常是第二个位置参（第一个是父容器 row2），逐个查字面量。
+            literals = [a for a in node.args
+                        if isinstance(a, _ast.Constant) and isinstance(a.value, str)]
+            literals += [kw.value for kw in node.keywords
+                         if kw.arg in ("text", "title")
+                         and isinstance(kw.value, _ast.Constant)
+                         and isinstance(kw.value.value, str)]
+            if any("经典界面" in lit.value for lit in literals):
+                return False
+        return True
 
     def main_ok(src: str) -> bool:
         body = src[src.index("def main("):]
@@ -1648,72 +1659,85 @@ def _legacy_deprecation_checks() -> list[tuple[str, bool]]:
     def bat_ok(src: str) -> bool:
         start = src.index(":ui_legacy")
         body = src[start:src.index("\n:ui_cli", start)]
-        return "已废止" in body and "gui_main.py --legacy" not in body
+        return ("已废止" in body
+                and "gui_main.py --legacy" not in body
+                # 2026-12-01（B-244）：4 = 明确拒绝，0 会让批处理分不清
+                # "正常启动成功"与"点的是废止入口"，必须把退出码一起钉住。
+                and re.search(r"exit\s+/b\s+4\b", body) is not None)
 
     actions_src = (ROOT / "apps" / "_actions.py").read_text(encoding="utf-8")
     # 封存后入口壳不许把 legacy 重新 import 回来（只守「不可达」，不测旧窗口本体）。
-    import ast as _ast2
-
     def imports_legacy(src: str) -> bool:
-        for node in _ast2.walk(_ast2.parse(src)):
-            if isinstance(node, _ast2.Import):
+        for node in _ast.walk(_ast.parse(src)):
+            if isinstance(node, _ast.Import):
                 if any(a.name.startswith("legacy") for a in node.names):
                     return True
-            elif isinstance(node, _ast2.ImportFrom):
+            elif isinstance(node, _ast.ImportFrom):
                 if (node.module or "").startswith("legacy"):
                     return True
         return False
 
+    def actions_ok(src: str) -> bool:
+        return "def legacy_gui" not in src
+
     results = [
-        ("门厅按钮写明「经典界面（已废止）」", "经典界面（已废止）" in hub_src),
-        ("点击「经典界面」只弹提示、不起任务", hub_ok(hub_src)),
+        ("门厅不存在 `_open_legacy` 或「经典界面」入口按钮", hub_ok(hub_src)),
         ("`--legacy` 被 main() 明确拒绝（不启动 Launcher）", main_ok(main_src)),
-        ("`run.bat legacy` 只打印提示、不再起旧界面", bat_ok(bat_body)),
+        ("`run.bat legacy` 只打印提示、以 4 退出、不再起旧界面", bat_ok(bat_body)),
         ("入口壳 apps/gui_main.py 不 import legacy（封存后不可达）",
          not imports_legacy(main_src)),
-        ("`_actions` 里没有 legacy_gui 第二入口",
-         "def legacy_gui" not in actions_src),
+        ("`_actions` 里没有 legacy_gui 第二入口", actions_ok(actions_src)),
     ]
 
-    # ---- 反向自证：三个入口各接回一处，判据必须红（不是空转）----
-    hub_start = hub_src.index("def _open_legacy(")
-    hub_end = hub_src.index("\n    def ", hub_start + 1)
-    broken_hub = (hub_src[:hub_start]
-                  + hub_src[hub_start:hub_end].replace(
-                      "        from tkinter import messagebox\n",
-                      "        self.app.tasks.start([], \"x\")\n"
-                      "        from tkinter import messagebox\n", 1)
-                  + hub_src[hub_end:])
+    # ---- 反向自证：四条判据各接回一处，必须红（不是空转）----
+    # ① 门厅：把 _open_legacy 方法接回来
+    anchor = "    # ---------- 刷新就绪度 ----------"
+    broken_hub = hub_src.replace(
+        anchor,
+        '    def _open_legacy(self) -> None:\n'
+        '        pass\n'
+        '\n' + anchor, 1)
+    results.append(("反向：把 _open_legacy 接回门厅 → 判据会红",
+                    not hub_ok(broken_hub)))
+    # ② 门厅：只把按钮文案接回来（不定义方法也要判红）
+    broken_button = hub_src.replace(
+        'self.surface.secondary(row2, "重新读取标定", self._reload_state)',
+        'self.surface.secondary(row2, "经典界面（已废止）", self._reload_state)', 1)
+    results.append(("反向：把经典界面按钮接回门厅 → 判据会红",
+                    not hub_ok(broken_button)))
+    # ③ --legacy 重新 mainloop
     main_at = main_src.index("def main(")
     broken_main = (main_src[:main_at]
                    + main_src[main_at:].replace(
                        "        return 2\n", "        Launcher().mainloop()\n", 1))
+    results.append(("反向：让 --legacy 重新 mainloop → 判据会红",
+                    not main_ok(broken_main)))
+    # ④ run.bat 退出码改回 0 → 判据会红
     bat_start = bat_body.index(":ui_legacy")
     bat_end = bat_body.index("\n:ui_cli", bat_start)
     legacy_block = bat_body[bat_start:bat_end]
-    # ⚠ 不要写死 `exit /b 0`：2026-12-01（B-244）把 legacy 的退出码改成 4
-    # （0 让脚本分不清"成功"与"已废止"），写死 0 会让替换落空、反向自证失效。
-    # 用正则抓那一行，不管现在是几。
+    broken_code = bat_body[:bat_start] + legacy_block.replace(
+        "exit /b 4", "exit /b 0", 1) + bat_body[bat_end:]
+    results.append(("反向：把 legacy 退出码改成 0 → 判据会红",
+                    not bat_ok(broken_code)))
+    # ⑤ run.bat 把旧界面启动命令接回来
     # ⚠ 替换串里含 `%PY%`，`re.sub` 会把它当组引用（`missing <`）——
     # 用函数式替换，不做模板解析。
     mutated = re.sub(r"exit /b \d+",
                      lambda _m: '"%PY%" apps\\gui_main.py --legacy',
                      legacy_block, count=1)
     broken_bat = bat_body[:bat_start] + mutated + bat_body[bat_end:]
-    results += [
-        ("反向：把 tasks.start 加回 _open_legacy → 判据会红",
-         not hub_ok(broken_hub)),
-        ("反向：让 --legacy 重新 mainloop → 判据会红",
-         not main_ok(broken_main)),
-        ("反向：让 run.bat legacy 重新起旧界面 → 判据会红",
-         not bat_ok(broken_bat)),
-        ("反向：按钮名称改回「过渡」→ 判据会红",
-         not hub_ok(hub_src.replace(
-             'self.surface.secondary(row2, "经典界面（已废止）", '
-             'self._open_legacy)',
-             'self.surface.secondary(row2, "经典界面（过渡）", '
-             'self._open_legacy)', 1))),
-    ]
+    results.append(("反向：让 run.bat legacy 重新起旧界面 → 判据会红",
+                    not bat_ok(broken_bat)))
+    # ⑥ _actions 把 legacy_gui 接回来
+    broken_actions = actions_src.replace(
+        "def camera_modes(", "def legacy_gui():\n    pass\n\ndef camera_modes(", 1)
+    results.append(("反向：把 legacy_gui 接回 _actions → 判据会红",
+                    not actions_ok(broken_actions)))
+    # ⑦ gui_main 重新 import legacy
+    broken_import = main_src + "\nimport legacy\n"
+    results.append(("反向：让 gui_main.py 重新 import legacy → 判据会红",
+                    imports_legacy(broken_import)))
     for name, ok in results:
         print(f"  [{'通过' if ok else '不达标'}] {name}")
     return results
@@ -2849,208 +2873,22 @@ def main() -> int:
         finally:
             app.tasks.start = orig_start
 
-        # ---------- 中轴90°手动采集：端到端（2026-12-06 增）----------
-        # 在已建的 angled StereoWindow 里切到 device90，把链式会话指到临时目录，
-        # 打开采集对话框，用真实按钮回调走完整业务流程：
-        #   ① A 段成功 → 落盘；
-        #   ② A 已完成后再点同段「开始」并失败(exit 3) → 旧图恢复、新图清理；
-        #   ③ 重开同一会话，改 A/B 深度后点「核对并开始标定」→ 两个 Z 写进会话、
-        #      只起一次标定任务且 argv 带 --z-a/--z-b。
-        # 全程不打开摄像头、不写真实 outputs（会话与回收站都落在临时目录内）。
-        import tempfile
-        import types as _types
+        # ---------- 中轴90°独立手动采集：结构反假通过（2026-12-06）----------
+        gui_src = (ROOT / "apps" / "_gui_stereo.py").read_text(encoding="utf-8")
+        actions_src = (ROOT / "apps" / "_actions.py").read_text(encoding="utf-8")
+        tcheck("Device90入口直接打开独立 Device90CaptureDialog",
+               "from apps._gui_device90_capture import Device90CaptureDialog" in gui_src
+               and "capture_board.py" not in gui_src.split("def _open_device90_capture_dialog", 1)[1].split("def _capture_chain_frames", 1)[0])
+        tcheck("Device90入口没有旧 --auto / target=5 / Z_A-Z_B 流程",
+               "target=\"1\"" not in gui_src.split("def _open_device90_capture_dialog", 1)[1].split("def _capture_chain_frames", 1)[0]
+               and "Z_A" not in gui_src.split("def _open_device90_capture_dialog", 1)[1].split("def _capture_chain_frames", 1)[0]
+               and "Z_B" not in gui_src.split("def _open_device90_capture_dialog", 1)[1].split("def _capture_chain_frames", 1)[0])
+        tcheck("Device90标定 Action 支持 --session 且不拼 --z-a/--z-b",
+               "session_json" in actions_src and '"--z-a"' not in actions_src[actions_src.index("def calibrate_device90_args"):
+                  actions_src.index("def offline_stereo")]
+               and '"--z-b"' not in actions_src[actions_src.index("def calibrate_device90_args"):
+                  actions_src.index("def offline_stereo")])
 
-        from apps import _actions as _actions_mod
-        from apps import _gui_stereo as _gui_stereo_mod
-        from apps._actions import chain_dirs as _chain_dirs
-
-        sw_d90 = wins["stereo(angled)"]
-        sw_d90.var_method.set(_M_REG["device90"][0])
-        sw_d90._on_method_changed()
-
-        _orig_ccd = _gui_stereo_mod.current_chain_dirs
-        _orig_ncs = _gui_stereo_mod.new_chain_session
-        _orig_start2 = app.tasks.start
-        _tmp = tempfile.TemporaryDirectory(prefix="d90_e2e_")
-        try:
-            _base = Path(_tmp.name) / "chain_frames"
-            _sess = _base / "20261206-000000"
-            _sess.mkdir(parents=True)
-            (_sess / "session.json").write_text("{}", encoding="utf-8")
-            _dirs = _chain_dirs(_sess)
-            for _p in (_dirs["left"], _dirs["board_b"]):
-                _p.mkdir(parents=True, exist_ok=True)
-
-            # current_chain_dirs 恒返回 None → 走 new_chain_session 分支；
-            # new_chain_session 被打桩成**永远返回同一个临时会话**（A/B 两段共用）。
-            _gui_stereo_mod.current_chain_dirs = lambda *a, **k: None
-            _gui_stereo_mod.new_chain_session = lambda **k: dict(_dirs)
-
-            _started: list[dict] = []
-
-            def _cap_start(cmd, title, on_done=None, owner=None):
-                _started.append({"cmd": list(cmd), "title": title,
-                                 "on_done": on_done})
-                return None
-
-            app.tasks.start = _cap_start
-            sw_d90._open_device90_capture_dialog()
-            dlg = sw_d90._device90_dlg
-            tcheck("中轴90°：能打开手动采集对话框",
-                   dlg is not None and bool(dlg.winfo_exists()))
-
-            def _start_btns(w):
-                return [x for x in walk(w) if x.winfo_class() == "TButton"
-                        and str(x.cget("text")) == "开始"]
-
-            def _entries(w):
-                return [x for x in walk(w) if x.winfo_class() == "TEntry"]
-
-            starts = _start_btns(dlg)
-            entries = _entries(dlg)
-            tcheck("中轴90°：对话框有两个「开始」按钮 + 两段 Z 输入",
-                   len(starts) == 2 and len(entries) >= 2,
-                   f"buttons={len(starts)} entries={len(entries)}")
-
-            # ===== 场景一：A 段跑通 =====
-            # 第一个 TEntry 是 A 的 Z（创建顺序：A 行 → A zrow → B 行 → B zrow）。
-            dlg.setvar(str(entries[0].cget("textvariable")), "500")
-            starts[0].invoke()
-            tcheck("A 段「开始」起了一次采集任务", len(_started) == 1,
-                   f"started={len(_started)}")
-            cmd_a = _started[0]["cmd"] if _started else []
-            tcheck("A 段命令含 --target 1 且绝不含 --auto",
-                   _has_seq(cmd_a, ["--target", "1"]) and "--auto" not in cmd_a,
-                   " ".join(cmd_a))
-
-            (_dirs["left"] / "shot_a.jpg").write_bytes(b"")
-            _started[0]["on_done"](_types.SimpleNamespace(exit_code=0))
-            app.update_idletasks()
-
-            st = _actions_mod.read_device90_stages(_sess)
-            tcheck("A 段 on_done(0) 后 session.json 记 A.status=done、A.frames 一张",
-                   st["A"]["status"] == "done" and len(st["A"]["frames"]) == 1,
-                   f"A={st['A']}")
-            tcheck("A 段记录的深度 Z 就是输入的有效值 500",
-                   st["A"]["z_mm"] == 500.0, repr(st["A"]["z_mm"]))
-            tcheck("A 完成后 B 仍未开始（不自动推进）",
-                   st["B"]["status"] == "" and not st["B"]["frames"],
-                   f"B={st['B']}")
-
-            # ===== 场景二：A 已完成后再点同段「开始」并失败(exit 3) =====
-            # start() 先把旧 shot_a.jpg 软移到回收站、重建空目录；随后模拟只拍到
-            # 一半的 partial_new.jpg；回调失败时必须把旧图搬回、清掉新图。
-            starts[0].invoke()
-            tcheck("A 重拍再点「开始」起了第二次采集任务", len(_started) == 2,
-                   f"started={len(_started)}")
-            (_dirs["left"] / "partial_new.jpg").write_bytes(b"")
-            _started[1]["on_done"](_types.SimpleNamespace(exit_code=3))
-            app.update_idletasks()
-
-            st_r = _actions_mod.read_device90_stages(_sess)
-            tcheck("A 重拍失败(exit 3)后：旧 shot_a.jpg 被恢复、partial_new.jpg 不在活动目录",
-                   (_dirs["left"] / "shot_a.jpg").is_file()
-                   and not (_dirs["left"] / "partial_new.jpg").exists(),
-                   f"left={sorted(p.name for p in _dirs['left'].iterdir())}")
-            tcheck("A 重拍失败后记录仍是 status=done / Z=500（恢复旧记录）",
-                   st_r["A"]["status"] == "done" and st_r["A"]["z_mm"] == 500.0,
-                   f"A={st_r['A']}")
-            tcheck("A 重拍失败没有连带启动 B（B 仍未开始）",
-                   st_r["B"]["status"] == "" and not st_r["B"]["frames"],
-                   f"B={st_r['B']}")
-
-            # ===== 场景三（B 段）：成功落盘，验证窗口销毁后回调仍写磁盘 =====
-            starts[1].invoke()
-            tcheck("B 段「开始」起了第三次采集任务", len(_started) == 3,
-                   f"started={len(_started)}")
-            (_dirs["board_b"] / "shot_b.jpg").write_bytes(b"")
-            cb_b = _started[2]["on_done"]
-            dlg.destroy()                      # 直接销毁窗口，不触发 _on_close
-            sw_d90._device90_dlg = None
-            cb_b(_types.SimpleNamespace(exit_code=0))
-            app.update_idletasks()
-            st2 = _actions_mod.read_device90_stages(_sess)
-            tcheck("对话框已关闭，B 段回调仍把结果落盘（status=done、frames 一张）",
-                   st2["B"]["status"] == "done" and len(st2["B"]["frames"]) == 1,
-                   f"B={st2['B']}")
-
-            # ===== 场景四：A/B 均完成后重开同一会话，改 Z 后「核对并开始标定」=====
-            # 重开后 current_chain_dirs 必须指向同一会话（_final_verify 第 1 步）。
-            _gui_stereo_mod.current_chain_dirs = lambda *a, **k: dict(_dirs)
-            _merged = Path(_tmp.name) / "merged_intrinsics.npz"
-            _merged.write_bytes(b"")           # 合并内参文件存在即可
-            sw_d90.var_d90_left_intr.set("")
-            sw_d90.var_d90_right_intr.set("")
-            sw_d90.var_d90_intrinsics.set(str(_merged))
-            _n_before_cal = len(_started)
-            sw_d90._open_device90_capture_dialog()
-            dlg2 = sw_d90._device90_dlg
-            ent2 = [x for x in walk(dlg2) if x.winfo_class() == "TEntry"]
-            # 首两个 TEntry 仍是 A/B 的 Z（之后才是角度/基线）
-            dlg2.setvar(str(ent2[0].cget("textvariable")), "550")
-            dlg2.setvar(str(ent2[1].cget("textvariable")), "650")
-            final_btn = next((x for x in walk(dlg2)
-                              if x.winfo_class() == "TButton"
-                              and str(x.cget("text")) == "核对并开始标定"), None)
-            tcheck("重开对话框能找到「核对并开始标定」按钮", final_btn is not None)
-            if final_btn is not None:
-                final_btn.invoke()
-                app.update_idletasks()
-            st_f = _actions_mod.read_device90_stages(_sess)
-            tcheck("「核对并开始标定」把 A/B 两个新深度同时写进 session.json",
-                   st_f["A"]["z_mm"] == 550.0 and st_f["B"]["z_mm"] == 650.0,
-                   f"A.z={st_f['A']['z_mm']} B.z={st_f['B']['z_mm']}")
-            _cal = [s for s in _started[_n_before_cal:]
-                    if s["title"] == "双目标定"]
-            tcheck("标定任务只起一次（不多不少）", len(_cal) == 1,
-                   f"calib_starts={len(_cal)}")
-            _cal_cmd = _cal[0]["cmd"] if _cal else []
-            tcheck("标定 argv 带 --z-a 550 与 --z-b 650",
-                   _has_seq(_cal_cmd, ["--z-a", "550"])
-                   and _has_seq(_cal_cmd, ["--z-b", "650"]),
-                   " ".join(_cal_cmd))
-
-            # ===== 场景五：对话框仍开着、A/B 完成后再次改 Z，主窗「强制保存」=====
-            # 缺口复现：_start_calibrate 的 device90 委托分支曾含 `and not force_save`，
-            # 于是 force_save=True 会绕过 _final_verify、拿**旧会话 Z** 直接标定。
-            # 修法后无论 force_save 值都委托 _final_verify(force_save=...)：先把当前
-            # Z 写进会话，再带 --force-save 起一次新标定。
-            if final_btn is not None and dlg2 is not None:
-                dlg2.setvar(str(ent2[0].cget("textvariable")), "700")
-                dlg2.setvar(str(ent2[1].cget("textvariable")), "800")
-                _n_before_force = len(_started)
-                sw_d90._start_calibrate(force_save=True)
-                app.update_idletasks()
-                st_force = _actions_mod.read_device90_stages(_sess)
-                tcheck("「强制保存」把改后的 A/B 深度写进 session.json",
-                       st_force["A"]["z_mm"] == 700.0
-                       and st_force["B"]["z_mm"] == 800.0,
-                       f"A.z={st_force['A']['z_mm']} B.z={st_force['B']['z_mm']}")
-                _force_cal = [s for s in _started[_n_before_force:]
-                             if s["title"] == "双目标定"]
-                tcheck("「强制保存」只起一次新标定任务（委托没绕过、没重复）",
-                       len(_force_cal) == 1, f"calib_starts={len(_force_cal)}")
-                _force_cmd = _force_cal[0]["cmd"] if _force_cal else []
-                tcheck("「强制保存」标定 argv 带新 Z（700/800）与 --force-save",
-                       _has_seq(_force_cmd, ["--z-a", "700"])
-                       and _has_seq(_force_cmd, ["--z-b", "800"])
-                       and "--force-save" in _force_cmd,
-                       " ".join(_force_cmd))
-        finally:
-            _gui_stereo_mod.current_chain_dirs = _orig_ccd
-            _gui_stereo_mod.new_chain_session = _orig_ncs
-            app.tasks.start = _orig_start2
-            try:
-                if getattr(sw_d90, "_device90_dlg", None) is not None:
-                    sw_d90._device90_dlg.destroy()
-            except Exception:                               # noqa: BLE001
-                pass
-            sw_d90._device90_dlg = None
-            sw_d90._device90_busy = False
-            sw_d90.var_d90_intrinsics.set("")
-            _tmp.cleanup()
-            sw_d90.var_method.set(_M_REG["joint"][0])
-            sw_d90._on_method_changed()
     finally:
         try:
             app.destroy()

@@ -196,7 +196,13 @@ def main() -> int:
     # 窗口管理器**要在打印提示之前就建好** —— 提示语里要用它的按键说明。
     # （第一版把它建在下面 `pipe = ...` 旁边，于是这行提示引用了还没赋值的
     #  `wins`，`UnboundLocalError`。冒烟跑一遍才发现，静态检查看不出来。）
-    wins = WindowManager()
+    # 全链路审计：src 已打开但主 try 还在下面。这段窗口里 WindowManager /
+    # SpherePipeline 构造失败会绕过 finally、把相机占住（2026-12-06）。
+    try:
+        wins = WindowManager()
+    except BaseException:                                   # noqa: BLE001
+        src.release()
+        raise
     print(
         f"摄像头 {index} 已打开：{info.width}x{info.height} @ {info.fps:.1f} fps（后端 {info.backend}）"
     )
@@ -206,7 +212,15 @@ def main() -> int:
     print("提示：按 c 切换检测方法，按 m 看掩膜，按 s 存快照，"
           f"{wins.fullscreen_hint()}，按 q 退出。")
 
-    pipe = SpherePipeline(cfg)
+    try:
+        # 与离线 `run_video` 同一套算法：亚像素半径细化 + 帧层半径门在
+        # `SpherePipeline.process()` 内部用同一张 gray 完成，HUD 显示过门
+        # 半径，不再拿粗糙检测框半径误算深度（2026-12-06 实时/离线统一）。
+        pipe = SpherePipeline(cfg, enable_subpixel_refine=True)
+    except BaseException:                                   # noqa: BLE001
+        src.release()
+        cv2.destroyAllWindows()
+        raise
     if args.detect_width:
         pipe.set_detect_width(args.detect_width)
         print(f"检测跑在 {args.detect_width}px 宽的图上（坐标会自动换算回原图）。"

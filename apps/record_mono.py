@@ -39,6 +39,13 @@ ROOT = Path(__file__).resolve().parent
 while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent                      # 按标记上溯（不写死 parents[N]）
 sys.path.insert(0, str(ROOT))
+# myenv 里可能以 editable 方式装着**旧工作区**的 calib/sphere_tracker。
+# 直接 `python apps/record_mono.py` 时若只插 ROOT，导入的会是 site-packages 里
+# 那份旧代码 —— 行为看起来正常，实际跑的根本不是本仓库（2026-12-06 实测）。
+# 源码目录必须排在 sys.path 最前，且在 import calib/sphere_tracker 之前完成。
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from apps._window import WindowManager                            # noqa: E402
 from sphere_tracker import camera_registry as cr                  # noqa: E402
@@ -63,13 +70,27 @@ def _backend_const(name: str) -> int:
 
 
 def _resolve_camera(want: str | None) -> int | None:
-    """角色名/索引 → 相机索引。``None`` 表示让 open_source 自动挑。"""
+    """角色名/索引 → 相机索引。``None`` 表示让 open_source 自动挑最优相机。
+
+    显式指定却解析不出来时**必须抛错**，绝不静默回退到"自动选一台" —— 那会让
+    ``--camera left`` 离线时悄悄录到笔记本内置摄像头，元数据还写着 requested=left，
+    事后无从归因（2026-12-06 实测 Bug）。只有**没传** ``--camera`` 才允许自动选。
+
+    GenTL 工业相机角色没有 OpenCV 采集索引，交给 :func:`open_camera_arg` 按 serial
+    打开；这里不拦，否则会把能用的工业相机误判成"找不到"。
+    """
     if not want:
         return None
+    raw = str(want).strip()
     try:
-        return cr.resolve_camera_arg(want, interactive=False)
+        reg = cr.load_registry()
     except Exception:                                       # noqa: BLE001
+        reg = None                         # 注册表读不动时仍让 resolve 自己报错
+    role = reg.roles.get(raw) if reg is not None else None
+    if role is not None and getattr(role, "backend", "opencv") == "gentl":
         return None
+    # 不吞异常：让 main 明确报错、退出非 0
+    return cr.resolve_camera_arg(raw, interactive=False)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,6 +126,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[编码] {codec_desc}")
 
     # ---- 打开相机 ----
+    # 显式 --camera 先做一次硬预检：角色离线/拼错就在这里明确退出非 0，
+    # 不进 open_camera_arg 的自动选择分支（绝不静默切到别的相机）。
+    try:
+        _resolve_camera(args.camera)
+    except Exception as exc:                                # noqa: BLE001
+        print(f"[错误] 指定的相机 {args.camera!r} 不可用：{exc}")
+        print("       先跑 python apps/tools/cameras.py list 看哪台能出图")
+        return 1
+
     from sphere_tracker.sources import open_camera_arg
     try:
         src = open_camera_arg(
@@ -144,33 +174,32 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"[录制] 按 q 停止；倒计时 {args.countdown:g} 秒后开始")
 
-    # ---- 倒计时（"开始"那一刻要能被听见/看见，闪光同步才准）----
-    t_end = time.monotonic() + args.countdown
-    while time.monotonic() < t_end:
-        ok, frame, _ts = src.read()
-        if not ok or frame is None:
-            continue
-        if preview:
-            left = t_end - time.monotonic()
-            cv2.putText(frame, f"starting in {left:.1f}s", (24, 48),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
-            wins.show(WINDOW, frame)
-            key = cv2.waitKey(1) & 0xFF
-            if wins.handle_key(WINDOW, key, frame):
-                continue
-            if key in (ord("q"), 27):
-                print("[取消] 倒计时里退出")
-                writer.release()
-                src.release()
-                cv2.destroyAllWindows()
-                return 1
-
-    # ---- 正式录制 ----
+    # ---- 倒计时 + 正式录制：共用同一个 finally 保证任何退出路径都 release ----
+    # 倒计时里相机 read 抛错 / 窗口回调出错以前会绕过 writer/src 的 release()，
+    # 把设备占住并留下半截视频（2026-12-06 全链路审计）。
     frames = 0
-    t0 = time.monotonic()
-    stop_at = t0 + args.duration if args.duration > 0 else None
-    print("[录制] 开始")
+    t_end = time.monotonic() + args.countdown
     try:
+        while time.monotonic() < t_end:
+            ok, frame, _ts = src.read()
+            if not ok or frame is None:
+                continue
+            if preview:
+                left = t_end - time.monotonic()
+                cv2.putText(frame, f"starting in {left:.1f}s", (24, 48),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
+                wins.show(WINDOW, frame)
+                key = cv2.waitKey(1) & 0xFF
+                if wins.handle_key(WINDOW, key, frame):
+                    continue
+                if key in (ord("q"), 27):
+                    print("[取消] 倒计时里退出")
+                    return 1
+
+        # ---- 正式录制 ----
+        t0 = time.monotonic()
+        stop_at = t0 + args.duration if args.duration > 0 else None
+        print("[录制] 开始")
         while True:
             ok, frame, ts = src.read()
             if not ok or frame is None:

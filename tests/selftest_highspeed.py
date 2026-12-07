@@ -764,7 +764,7 @@ def test_rust_native_core() -> bool:
     avail = _native_core.available()
     ver = _native_core.version()
     _ck(checks, "_native_core.available() 为 True", avail, str(_native_core.dll_path()))
-    _ck(checks, "_native_core.version() >= 2", ver >= 2, repr(ver))
+    _ck(checks, "_native_core.version() >= 5", ver >= 5, repr(ver))
     if not avail:
         return False
 
@@ -882,8 +882,8 @@ def test_rust_core_v2_color_and_batch_triangulate() -> bool:
 
     avail = _native_core.available()
     ver = _native_core.version()
-    _ck(checks, "_native_core.version() == 2", avail and ver == 2, repr(ver))
-    if not avail or ver < 2:
+    _ck(checks, "_native_core.version() >= 5", avail and ver >= 5, repr(ver))
+    if not avail or ver < 5:
         return False
 
     # (a) 720x540 合成红球 (r=28)：精度 + 双色相区间 + 延迟基准 (< 2 ms)

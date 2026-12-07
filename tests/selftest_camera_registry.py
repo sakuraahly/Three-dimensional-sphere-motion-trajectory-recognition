@@ -502,6 +502,35 @@ def test_resolve_camera_arg() -> bool:
                    "#2 left cam" in vals
                    and not any(v.startswith("#0") or v.startswith("#1") for v in vals)))
 
+    # 拔掉的相机不能污染单目下拉：身份/端口对不上在线设备的角色一律不列。
+    # left/right 还占着历史 capture_index（0/1），main 也是 0 —— 必须让
+    # main 拿走 #0，不能出现 "#0 aoni ... left"。
+    real_like_state = SimpleNamespace(camera_roles=lambda: {
+        "left": {"name": "aoni webcam A25 left",
+                 "identity": "USB\\VID_1BCF&PID_2A25&L",
+                 "port": "Port_#0002", "capture_index": 0},
+        "right": {"name": "aoni webcam A25 right",
+                  "identity": "USB\\VID_1BCF&PID_2A25&R",
+                  "port": "Port_#0003", "capture_index": 1},
+        "main": {"name": "Integrated Camera",
+                 "identity": "USB\\VID_174F&PID_244C",
+                 "port": "Port_#0001", "capture_index": 0},
+    })
+    online_dev = DeviceEntry(0, "Integrated Camera",
+                             "USB\\VID_174F&PID_244C", "Port_#0001")
+    vals_online = MonoWindow._camera_values(
+        SimpleNamespace(app=SimpleNamespace(state=real_like_state),
+                        _devices=[online_dev]))
+    checks.append(("拔掉的相机不污染下拉（只剩 main + #0 内置）",
+                   vals_online == ["main", "#0 Integrated Camera"]))
+    vals_cold = MonoWindow._camera_values(
+        SimpleNamespace(app=SimpleNamespace(state=real_like_state),
+                        _devices=[]))
+    checks.append(("设备未枚举完时 main 先占 #0，不出现 aoni 的 #0",
+                   "#0 Integrated Camera" in vals_cold
+                   and not any("aoni" in v and v.startswith("#0")
+                               for v in vals_cold)))
+
     # 生产入口的 is_avoided 必须传 settings；否则用户配置的 avoid_names 被忽略。
     # 2026-12-04：经典界面已封存，`apps/gui_main.py` 只剩入口薄壳（不再做相机设置），
     # 从候选里去掉；现用入口保留 CLI。
@@ -3514,6 +3543,640 @@ def test_autobind_pure(tmp: Path) -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_capability_driven_mode_selection() -> bool:
+    """Stage 5：能力参数驱动打开 —— 确定性选档 + 反盲搜 + MF 只读查询。
+
+    ## 守三个真缺陷
+
+    1. **选档玄学化**：同一分辨率下 `MJPG@30` 与 `YUY2@5` 必须选前者；
+       `dual_usb` 时高帧率可用也必须严格优先压缩格式；不存在的分辨率要选
+       最近且达标的真实档，空列表返回 `None`；
+    2. **盲搜复活**：`optimize_mode()` 拿到硬件能力表后，只准试表里的真实档，
+       绝不遍历 `CANDIDATE_MODES` 那串硬件根本不支持的档（每档 MSMF 6–24 s）；
+    3. **只读查询破坏相机状态**：`list_native_modes` 走 `GetNativeMediaType`
+       而非 `SetCurrentMediaType`/`ReadSample`，无设备时抛 `MFError` 不崩溃。
+
+    ## 判据全注入
+
+    monkeypatch `camera_capabilities.query_usb_capabilities` 与 `cv2.VideoCapture`，
+    用计数型 `_raw_open` 子类替身。索引 997 不存在，全程不碰真设备。
+    `config/camera_modes.json` 已被本文件开头改指到进程私有临时文件。
+    """
+    print("----- Stage 5. 能力参数驱动选档（确定性 + 反盲搜 + MF 只读） -----")
+    import time as _time
+
+    import cv2 as _cv2
+    import numpy as _np
+
+    import sphere_tracker.camera_capabilities as cc
+    import sphere_tracker.mf_camera as mf
+    from sphere_tracker import sources as src
+
+    checks: list[tuple[str, bool]] = []
+
+    # ---- ① choose_best_mode 确定性 ----
+    m_mjpg30 = cc.NativeMode(1920, 1080, 30.0, "MJPG", True)
+    m_yuy2_5 = cc.NativeMode(1920, 1080, 5.0, "YUY2", False)
+    picked = cc.choose_best_mode([m_yuy2_5, m_mjpg30], 1920, 1080, 30.0)
+    checks.append(("同分辨率 MJPG@30 胜过 YUY2@5", picked is m_mjpg30))
+
+    y720 = cc.NativeMode(1280, 720, 30.0, "YUY2", False)
+    m720 = cc.NativeMode(1280, 720, 30.0, "MJPG", True)
+    checks.append(("dual_usb + 高帧率可用 -> 严格优先压缩格式",
+                   cc.choose_best_mode([y720, m720], 1280, 720, 30.0,
+                                       dual_usb=True) is m720))
+    checks.append(("不要求压缩时按帧率选（31 > 30）",
+                   cc.choose_best_mode(
+                       [m720, cc.NativeMode(1280, 720, 31.0, "YUY2", False)],
+                       1280, 720, 30.0, prefer_compressed=False).fps == 31.0))
+    near = cc.NativeMode(1280, 720, 30.0, "MJPG", True)
+    far = cc.NativeMode(640, 480, 30.0, "MJPG", True)
+    checks.append(("不存在的分辨率 -> 选最近且达标的真实档",
+                   cc.choose_best_mode([far, near], 999, 999, 30.0) is near))
+    checks.append(("空列表 -> None（不猜档）",
+                   cc.choose_best_mode([], 1920, 1080, 30.0) is None))
+    checks.append(("NativeMode.label 格式统一",
+                   m_mjpg30.label() == "1920x1080@30 MJPG"))
+
+    # ---- ② 反盲搜：注入假能力表 + 计数型 _raw_open ----
+    capabilities = cc.CameraCapabilities(
+        device_id=r"USB\TEST", name="test cam", backend="MSMF",
+        modes=(cc.NativeMode(1280, 720, 30.0, "MJPG", True),
+               cc.NativeMode(640, 480, 30.0, "MJPG", True)),
+        source="mf")
+    orig_query = cc.query_usb_capabilities
+    orig_vc = src.cv2.VideoCapture
+    cache_path = src._MODE_CACHE
+    cache_backup = cache_path.read_bytes() if cache_path.exists() else None
+    idx = 997
+
+    class _FakeRateCap:
+        """有画面但帧率虚低（~10 fps），逼 optimize_mode 走搜索。"""
+
+        def __init__(self, args, wh=None) -> None:
+            self._wh = tuple(wh or (0, 0))
+            self._idx = args[0] if args else idx
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, prop, val=None):
+            if prop == _cv2.CAP_PROP_FRAME_WIDTH:
+                self._wh = (int(val), self._wh[1] or 480)
+            elif prop == _cv2.CAP_PROP_FRAME_HEIGHT:
+                self._wh = (self._wh[0] or 640, int(val))
+            return True
+
+        def get(self, prop):
+            if prop == _cv2.CAP_PROP_FRAME_WIDTH:
+                return self._wh[0] or 640
+            if prop == _cv2.CAP_PROP_FRAME_HEIGHT:
+                return self._wh[1] or 480
+            return 30.0
+
+        def read(self):
+            _time.sleep(0.08)                    # 30 fps 目标下必然"不达标"
+            w, h = self._wh[0] or 640, self._wh[1] or 480
+            frame = _np.full((h, w, 3), 128, _np.uint8)
+            frame[::8] = 255                     # 有噪声，不算全黑
+            return True, frame
+
+        def release(self) -> None:
+            pass
+
+    class _CountingSource(src.CameraSource):
+        def __init__(self, *a, **k):
+            self.raw_calls: list[tuple[int, int]] = []
+            super().__init__(*a, **k)
+
+        def _raw_open(self, api, width, height):
+            self.raw_calls.append((int(width), int(height)))
+            return _FakeRateCap((idx, api), (width, height))
+
+    try:
+        cc.query_usb_capabilities = (lambda **_k: capabilities)  # type: ignore[assignment]
+        src.cv2.VideoCapture = (  # type: ignore[assignment]
+            lambda *a, **k: _FakeRateCap(a))
+        cache_path.unlink(missing_ok=True)
+        source = _CountingSource(index=idx, width=1280, height=720,
+                                 fps=30.0, optimize=True)
+
+        calls = list(source.raw_calls)
+        print(f"  硬件档 = {[m.label() for m in capabilities.modes]}")
+        print(f"  _raw_open 实际尝试 = {calls}")
+        checks.append(("构造时选中硬件原生档 1280x720@30 MJPG",
+                       source._hw_caps is capabilities
+                       and source._hw_chosen == m720))
+        checks.append(("optimize_mode 只试能力表里的真实档（640x480）",
+                       bool(calls) and all(c in {(640, 480), (1280, 720)}
+                                           for c in calls)))
+        checks.append(("绝不遍历 CANDIDATE_MODES 的无效档",
+                       (1920, 1080) not in calls and (3840, 2160) not in calls))
+        checks.append(("重开次数受控（<= 2 次，不是逐档几十次）",
+                       len(calls) <= 2))
+
+        saved = (json.loads(cache_path.read_text(encoding="utf-8"))
+                 if cache_path.exists() else {})
+        entry = saved.get(str(idx), {})
+        checks.append(("模式缓存写入 device_id 元数据用于身份校验",
+                       entry.get("device_id") == r"USB\TEST"))
+    except Exception as exc:                                  # noqa: BLE001
+        checks.append((f"反盲搜替身跑通（{type(exc).__name__}: {exc}）", False))
+    finally:
+        cc.query_usb_capabilities = orig_query               # type: ignore[assignment]
+        src.cv2.VideoCapture = orig_vc                        # type: ignore[assignment]
+        if cache_backup is None:
+            cache_path.unlink(missing_ok=True)
+        else:
+            cache_path.write_bytes(cache_backup)
+
+    # ---- ③ MF 只读查询：无匹配抛 MFError；MediaType 新属性；可选真机冒烟 ----
+    mt = mf.MediaType(subtype=mf.SUBTYPE_MJPG, width=640, height=480,
+                      fps_num=30, fps_den=1)
+    checks.append(("MediaType.fourcc / is_compressed",
+                   mt.fourcc == "MJPG" and mt.is_compressed))
+    mt2 = mf.MediaType(subtype=mf.SUBTYPE_YUY2, width=640, height=480,
+                       fps_num=30, fps_den=1)
+    checks.append(("未压缩格式 is_compressed=False",
+                   mt2.fourcc == "YUY2" and not mt2.is_compressed))
+    checks.append(("list_native_modes 无匹配设备 -> MFError（不崩溃）",
+                   _raises(
+                       lambda: mf.list_native_modes(
+                           identity=r"USB\NO_SUCH_DEVICE_STAGE5"),
+                       mf.MFError)))
+    if "--probe" in sys.argv and sys.platform.startswith("win"):
+        try:
+            devices = mf.list_devices()
+            if devices:
+                t0 = _time.perf_counter()
+                native = mf.list_native_modes(
+                    symbolic_link=devices[0].symbolic_link)
+                took = _time.perf_counter() - t0
+                checks.append(("真机只读查询 < 2s 且 >= 1 档",
+                               took < 2.0 and len(native) >= 1))
+            else:
+                print("  （--probe 但本机无 MF 设备，跳过真机断言）")
+        except Exception as exc:                              # noqa: BLE001
+            print(f"  （真机查询不可用，跳过：{type(exc).__name__}: {exc}）")
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
+def test_optimize_false_and_probe_modes_use_capabilities() -> bool:
+    """Stage 6 反盲搜：`optimize=False` 也走能力选档 + `probe_modes` 优先硬件档。
+
+    ## 守的真缺陷
+
+    改前 `sources.py` 的能力直读被 `if optimize and not strict_mode:` 卡住，
+    而 `PairSource` / `preview_host` / `probe_index` / `cameras.py` 全传
+    `optimize=False` —— 于是统统绕过毫秒级能力直读、退回
+    `for 后端 × for probe_order` 逐档盲试（MSMF 每档 6–24 s，绝大多数档
+    硬件根本不支持）。`camera_registry.probe_modes(modes=None)` 同样直接拿
+    `probe_order(None)` 当候选清单。
+
+    ## 判据全注入
+
+    假能力表 + 假 `cv2.VideoCapture` + 计数型 `opener`，索引 996 不存在，
+    全程不碰真设备。断言：
+      - `optimize=False` 首选真实档 1280x720，不盲试 4K/1920x1080；
+      - `probe_modes(modes=None)` 只探硬件真实存在的档（像素降序）；
+      - 能力查询失败时两者都平滑回退原 `probe_order`。
+    """
+    print("----- Stage 6. optimize=False 也走能力选档 + probe_modes 优先硬件档 -----")
+    import cv2 as _cv2
+    import numpy as _np
+
+    import sphere_tracker.camera_capabilities as cc
+    import sphere_tracker.camera_registry as cr
+    from sphere_tracker import sources as src
+
+    checks: list[tuple[str, bool]] = []
+    orig_query = cc.query_usb_capabilities
+    orig_vc = src.cv2.VideoCapture
+    cache_path = src._MODE_CACHE
+    cache_backup = cache_path.read_bytes() if cache_path.exists() else None
+    idx = 996
+
+    modes = (
+        cc.NativeMode(1280, 720, 30.0, "MJPG", True),
+        cc.NativeMode(640, 480, 30.0, "MJPG", True),
+    )
+    capabilities = cc.CameraCapabilities(device_id=r"USB\STAGE6", name="s6",
+                                         backend="MSMF", modes=modes, source="mf")
+
+    class _FakeCap:
+        def __init__(self, args, wh=None) -> None:             # noqa: ANN001
+            self._wh = tuple(wh or (0, 0))
+            self.seen: list[tuple[int, int]] = []
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, prop, val=None):                         # noqa: ANN001
+            if prop == _cv2.CAP_PROP_FRAME_WIDTH:
+                self._wh = (int(val), self._wh[1] or 480)
+            elif prop == _cv2.CAP_PROP_FRAME_HEIGHT:
+                self._wh = (self._wh[0] or 640, int(val))
+                self.seen.append(self._wh)
+            return True
+
+        def get(self, prop):                                   # noqa: ANN001
+            if prop == _cv2.CAP_PROP_FRAME_WIDTH:
+                return self._wh[0] or 640
+            if prop == _cv2.CAP_PROP_FRAME_HEIGHT:
+                return self._wh[1] or 480
+            return 30.0
+
+        def read(self):
+            w, h = self._wh[0] or 640, self._wh[1] or 480
+            frame = _np.full((h, w, 3), 128, _np.uint8)
+            frame[::8] = 255                                   # 有噪声，不是全黑
+            return True, frame                                 # cv2.VideoCapture 语义
+
+        def release(self) -> None:
+            pass
+
+    class _ProbeCap(_FakeCap):
+        """`probe_mode` 直接把 opener 返回值当 src，read() 是 3 元组。"""
+
+        def read(self):
+            ok, frame = super().read()
+            return ok, frame, 0.0
+
+    made: list[_FakeCap] = []
+
+    def vc_factory(*a, **k):                                   # noqa: ANN002, ANN003
+        cap = _FakeCap(a)
+        made.append(cap)
+        return cap
+
+    try:
+        cc.query_usb_capabilities = (lambda **_k: capabilities)  # type: ignore[assignment]
+        src.cv2.VideoCapture = vc_factory                        # type: ignore[assignment]
+        cache_path.unlink(missing_ok=True)
+
+        # ---- ① optimize=False 仍走能力选档 ----
+        made.clear()
+        s = src.CameraSource(index=idx, width=1920, height=1080, fps=30.0,
+                             backend=_cv2.CAP_MSMF, optimize=False,
+                             first_frame_timeout_s=0.5)
+        tries = [wh for cap in made for wh in cap.seen]
+        hw_caps = s._hw_caps
+        s.release()
+        print(f"  optimize=False 实际请求分辨率序列：{tries}")
+        checks.append(("optimize=False 也拿到硬件能力表（_hw_caps 非空）",
+                       hw_caps is capabilities))
+        checks.append(("optimize=False 首选真实档 1280x720，不盲试 4K/1920x1080",
+                       bool(tries) and tries[0] == (1280, 720)
+                       and (3840, 2160) not in tries and (1920, 1080) not in tries))
+
+        # ---- ② probe_modes(modes=None) 优先硬件真实档 ----
+        seen: list[tuple[int, int]] = []
+
+        def opener(index, w, h, fps):                           # noqa: ANN001
+            seen.append((int(w), int(h)))
+            return _ProbeCap((index,), (int(w), int(h)))
+
+        cr.probe_modes(idx, modes=None, sample_s=0.0,
+                       first_frame_timeout_s=0.5, opener=opener)
+        print(f"  probe_modes 实际探的档：{seen}")
+        checks.append(("probe_modes 只探硬件真实存在的档（按像素降序 1280x720, 640x480）",
+                       seen == [(1280, 720), (640, 480)]))
+    except Exception as exc:                                    # noqa: BLE001
+        checks.append((f"替身跑通（{type(exc).__name__}: {exc}）", False))
+    finally:
+        cc.query_usb_capabilities = orig_query                  # type: ignore[assignment]
+        src.cv2.VideoCapture = orig_vc                          # type: ignore[assignment]
+        if cache_backup is None:
+            cache_path.unlink(missing_ok=True)
+        else:
+            cache_path.write_bytes(cache_backup)
+
+    # ---- ③ 能力查询失败 -> probe_modes 回退 probe_order(None)（去原生档） ----
+    seen2: list[tuple[int, int]] = []
+
+    def opener2(index, w, h, fps):                              # noqa: ANN001
+        seen2.append((int(w), int(h)))
+        return _ProbeCap((index,), (int(w), int(h)))
+
+    cc.query_usb_capabilities = (lambda **_k: None)             # type: ignore[assignment]
+    try:
+        cr.probe_modes(idx, modes=None, sample_s=0.0,
+                       first_frame_timeout_s=0.5, opener=opener2)
+    finally:
+        cc.query_usb_capabilities = orig_query                  # type: ignore[assignment]
+
+    from sphere_tracker.video_profiles import NATIVE, probe_order
+    expected_fallback = [m for m in probe_order(None) if tuple(m) != tuple(NATIVE)]
+    checks.append(("能力查询失败 -> probe_modes 回退 probe_order(None)（去原生档）",
+                   seen2 == expected_fallback))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
+def test_stage9_unified_control_report() -> bool:
+    """Stage 9：统一 9 键控制报告 + UVC 曝光如实上报 + 纯参数校验。"""
+    print("----- Stage 9. 统一控制报告 / UVC 曝光 / 参数校验 -----")
+    import cv2 as _cv2
+    import numpy as _np
+
+    from apps._gui_param_validation import (
+        format_mode_choices,
+        parse_capture_params,
+        validate_against_capabilities,
+    )
+    import sphere_tracker.harvester_camera as hc
+    import sphere_tracker.mf_camera as mf
+    from sphere_tracker.camera_capabilities import CameraCapabilities, NativeMode
+
+    keys = {"width", "height", "fps", "pixel_format", "exposure_us",
+            "backend", "capability_source", "applied", "rejected"}
+    checks: list[tuple[str, bool]] = []
+
+    class _FakeCap:
+        """够 CameraSource 走完整个打开路径的最小替身（不碰真设备）。"""
+
+        def __init__(self, exposure_mode: str = "ok",
+                     fourcc_raw: float = 0.0) -> None:
+            self._wh = (0, 0)
+            self._fps = 0.0
+            self._exposure = -1.0
+            self._exposure_mode = exposure_mode
+            self._fourcc_raw = float(fourcc_raw)
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, prop, val=None):                       # noqa: ANN001
+            if prop == _cv2.CAP_PROP_FRAME_WIDTH:
+                self._wh = (int(val), self._wh[1])
+            elif prop == _cv2.CAP_PROP_FRAME_HEIGHT:
+                self._wh = (self._wh[0], int(val))
+            elif prop == _cv2.CAP_PROP_FPS:
+                self._fps = float(val)
+            elif prop == _cv2.CAP_PROP_EXPOSURE:
+                self._exposure = float(val)
+            return True
+
+        def get(self, prop):                                 # noqa: ANN001
+            if prop == _cv2.CAP_PROP_FRAME_WIDTH:
+                return float(self._wh[0] or 640)
+            if prop == _cv2.CAP_PROP_FRAME_HEIGHT:
+                return float(self._wh[1] or 480)
+            if prop == _cv2.CAP_PROP_FPS:
+                return self._fps or 30.0
+            if prop == _cv2.CAP_PROP_FOURCC:
+                return self._fourcc_raw
+            if prop == _cv2.CAP_PROP_EXPOSURE:
+                if self._exposure_mode == "nan":
+                    return float("nan")
+                if self._exposure_mode == "sentinel":
+                    return -1.0
+                return self._exposure
+            return 0.0
+
+        def read(self):
+            h = self._wh[1] or 480
+            w = self._wh[0] or 640
+            frame = _np.zeros((h, w, 3), _np.uint8)
+            frame[:, :, 0] = _np.arange(h, dtype=_np.uint8)[:, None]
+            return True, frame
+
+        def release(self) -> None:
+            pass
+
+    def _open_fake(exposure_mode: str, fourcc_raw: float = 0.0):
+        real_vc = _sources_mod.cv2.VideoCapture
+        made: list[_FakeCap] = []
+
+        def _factory(*a, **k):                               # noqa: ANN002, ANN003
+            cap = _FakeCap(exposure_mode, fourcc_raw)
+            made.append(cap)
+            return cap
+
+        _sources_mod.cv2.VideoCapture = _factory             # type: ignore[assignment]
+        try:
+            with redirect_stdout(io.StringIO()):
+                src = _sources_mod.CameraSource(
+                    index=991, width=800, height=600, fps=30.0,
+                    fourcc="MJPG", backend=_cv2.CAP_DSHOW,
+                    optimize=False, strict_mode=True,
+                    exposure_us=1000.0)
+        finally:
+            _sources_mod.cv2.VideoCapture = real_vc           # type: ignore[assignment]
+        return src, made
+
+    src, made = _open_fake("ok")
+    rpt = src.control_report()
+    checks.append(("CameraSource.control_report 返回 9 个键",
+                   set(rpt) == keys and len(rpt) == 9))
+    checks.append(("字段如实：宽高/fps/像素格式/曝光",
+                   rpt["width"] == 800 and rpt["height"] == 600
+                   and rpt["fps"] == 30.0 and rpt["pixel_format"] == "MJPG"
+                   and rpt["exposure_us"] == 1000.0))
+    checks.append(("backend / capability_source 不空",
+                   bool(rpt["backend"]) and rpt["capability_source"] == "probe"))
+    checks.append(("applied 记下 Width/Height/FPS/FOURCC/ExposureTime",
+                   all(k in rpt["applied"] for k in
+                       ("Width", "Height", "FPS", "FOURCC", "ExposureTime"))))
+    checks.append(("曝光生效时 rejected 为空", not rpt["rejected"]))
+    checks.append(("替身确实被用上（只碰索引 991）", len(made) == 1))
+
+    bad_src, _made_bad = _open_fake("nan")
+    bad_rpt = bad_src.control_report()
+    checks.append(("读回 NaN 时 ExposureTime 进 rejected，不假装生效",
+                   "ExposureTime" not in bad_rpt["applied"]
+                   and "ExposureTime" in bad_rpt["rejected"]))
+    sentinel_src, _made_sentinel = _open_fake("sentinel")
+    sentinel_rpt = sentinel_src.control_report()
+    checks.append(("读回无效哨兵 -1 时也进 rejected",
+                   "ExposureTime" not in sentinel_rpt["applied"]
+                   and "ExposureTime" in sentinel_rpt["rejected"]))
+
+    # MF / GenTL 只验证接口形状，不构造真设备（构造期会枚举/打开相机）。
+    real_find = mf.find_device
+    mf.find_device = lambda **kw: mf.MFDevice(               # type: ignore[assignment]
+        0, "fake", "link", r"USB\FAKE", "port")
+    try:
+        mf_src = mf.MFCameraSource(identity=r"USB\FAKE",
+                                   width=640, height=480, fps=30.0)
+    finally:
+        mf.find_device = real_find                           # type: ignore[assignment]
+    mf_rpt = mf_src.control_report()
+
+    real_open = hc.HarvesterSource._open
+
+    def _fake_open(self, **kw):                              # noqa: ANN003
+        self.info = _sources_mod.SourceInfo(
+            "camera", 800, 600, 30.0, hc.BACKEND_NAME, self.serial)
+
+    hc.HarvesterSource._open = _fake_open                    # type: ignore[assignment]
+    try:
+        hv_src = hc.HarvesterSource("FAKE-SERIAL", width=800, height=600,
+                                    fps=30.0, exposure_us=1000.0)
+    finally:
+        hc.HarvesterSource._open = real_open                 # type: ignore[assignment]
+    hv_rpt = hv_src.control_report()
+
+    checks.append(("MFCameraSource.control_report 同构 9 键",
+                   set(mf_rpt) == keys and len(mf_rpt) == 9))
+    checks.append(("HarvesterSource.control_report 同构 9 键",
+                   set(hv_rpt) == keys and len(hv_rpt) == 9))
+    checks.append(("三种后端键集合完全一致",
+                   set(rpt) == set(mf_rpt) == set(hv_rpt)))
+    checks.append(("MF 的 backend/capability_source/exposure_us",
+                   mf_rpt["backend"] == "MF"
+                   and mf_rpt["capability_source"] == "mf_native"
+                   and mf_rpt["exposure_us"] == 0.0))
+    checks.append(("GenTL 的 backend/capability_source/exposure_us",
+                   hv_rpt["backend"] == hc.BACKEND_NAME
+                   and hv_rpt["capability_source"] == "gentl"
+                   and hv_rpt["exposure_us"] == 1000.0))
+
+    # 纯参数校验模块
+    params, err = parse_capture_params("1920", "1080", "30", "1000")
+    checks.append(("parse_capture_params 正常解析",
+                   not err and params == {"width": 1920, "height": 1080,
+                                          "fps": 30.0, "exposure_us": 1000.0}))
+    checks.append(("宽高填一半 -> 报错",
+                   bool(parse_capture_params("1920", "")[1])))
+    checks.append(("曝光负数 -> 报错",
+                   bool(parse_capture_params("", "", "", "-1")[1])))
+    checks.append(("fps 非数字 -> 报错",
+                   bool(parse_capture_params("", "", "abc")[1])))
+
+    caps = CameraCapabilities(
+        device_id="x", name="n", backend="MSMF", source="mf",
+        modes=(NativeMode(1920, 1080, 30.0, "MJPG", True),
+               NativeMode(1280, 720, 30.0, "MJPG", True),
+               NativeMode(1920, 1080, 30.0, "MJPG", True)))
+    choices = format_mode_choices(caps)
+    checks.append(("format_mode_choices 去重降序",
+                   len(choices) == 2
+                   and choices[0] == "1920x1080 @ 30.0 fps (MJPG)"))
+    ok, msg, best = validate_against_capabilities(1920, 1080, 30.0, caps)
+    checks.append(("精确命中 -> (True, '', best)",
+                   ok and msg == "" and best is not None
+                   and (best.width, best.height) == (1920, 1080)))
+    ok2, msg2, rec = validate_against_capabilities(9999, 9999, None, caps)
+    checks.append(("未命中 -> 给确定性建议",
+                   not ok2 and "硬件未声明 9999x9999" in msg2 and rec is not None))
+    ok3, msg3, rec3 = validate_against_capabilities(None, None, None, caps)
+    checks.append(("没填宽高 -> 放行", ok3 and msg3 == "" and rec3 is None))
+
+    # ---- Stage 12 真机问题清零：FourCC / 0x0 自动档 / 首帧 STREAMTICK --------
+    mt_nv12 = mf.MediaType(subtype=mf.SUBTYPE_NV12, width=1920, height=1080,
+                           fps_num=30, fps_den=1)
+    checks.append(("MediaType NV12 的 label 显示 FourCC 而非原始十六进制",
+                   mt_nv12.fourcc == "NV12"
+                   and mt_nv12.label == "1920x1080@30 NV12"))
+
+    real_nv12 = float(_cv2.VideoWriter.fourcc(*"NV12"))
+    nv12_src, _nv12_made = _open_fake("ok", fourcc_raw=real_nv12)
+    nv12_rpt = nv12_src.control_report()
+    checks.append(("CAP_PROP_FOURCC 读到真实 NV12 -> pixel_format/applied.FOURCC 都是 NV12",
+                   nv12_rpt["pixel_format"] == "NV12"
+                   and nv12_rpt["applied"].get("FOURCC") == "NV12"))
+    fake_fourcc_src, _fake_made = _open_fake("ok", fourcc_raw=30.0)
+    fake_rpt = fake_fourcc_src.control_report()
+    checks.append(("CAP_PROP_FOURCC 是假值 30.0（含控制字符）-> 安全回落请求 MJPG",
+                   fake_rpt["pixel_format"] == "MJPG"
+                   and fake_rpt["applied"].get("FOURCC") == "MJPG"))
+
+    import ctypes as _ctypes
+
+    fake_dev = mf.MFDevice(0, "fake", "link", r"USB\FAKE", "port")
+    raw_buf = (_ctypes.c_ubyte * 4)(1, 2, 3, 4)
+    state = {"reads": 0, "buf_addr": _ctypes.addressof(raw_buf)}
+
+    def _fake_vt(ptr, index, restype, *argtypes):              # noqa: ANN001, ANN002
+        # 注意：_call 的第一个形参是 COM 实例指针（this），args 从 vtable
+        # 方法的第一个**业务**参数开始计数。
+        def _call(this, *args):                                # noqa: ANN002
+            if index == 33:            # IMFActivate::ActivateObject
+                args[1]._obj.value = 0x11
+                return 0
+            if index == 21:            # SetUINT32
+                return 0
+            if index == 5:             # GetNativeMediaType
+                if int(args[1]) != 0:
+                    return -1
+                args[2]._obj.value = 0x22
+                return 0
+            if index == 7:             # SetCurrentMediaType
+                return 0
+            if index == 9:             # ReadSample：第一次 tick，第二次真帧
+                state["reads"] += 1
+                if state["reads"] == 1:
+                    args[3]._obj.value = mf.MF_SOURCE_READERF_STREAMTICK
+                    args[5]._obj.value = 0x33
+                else:
+                    args[3]._obj.value = 0
+                    args[5]._obj.value = 0x44
+                return 0
+            if index == 41:            # ConvertToContiguousBuffer
+                args[0]._obj.value = 0x55
+                return 0
+            if index == 3:             # IMFMediaBuffer::Lock
+                # data 是 POINTER(c_ubyte)：在 3.14 上给 .value 赋值不会改
+                # 底层 C 指针，必须 memmove 真正的指针宽度进它的存储。
+                _ctypes.memmove(
+                    _ctypes.byref(args[0]._obj),
+                    _ctypes.byref(_ctypes.c_void_p(state["buf_addr"])),
+                    _ctypes.sizeof(_ctypes.c_void_p))
+                args[2]._obj.value = 4
+                return 0
+            if index in (2, 4):        # Release / Unlock
+                return 0
+            return 0
+        return _call
+
+    saved_mf = {name: getattr(mf, name) for name in (
+        "find_device", "_vt", "_enumerate", "_co_init_thread",
+        "_mfplat", "_mfreadwrite", "_attr_u64", "_attr_guid",
+        "_release", "decode_frame")}
+    try:
+        mf.find_device = lambda **kw: fake_dev                  # type: ignore[assignment]
+        mf._vt = _fake_vt                                       # type: ignore[assignment]
+        mf._enumerate = lambda: [(fake_dev, _ctypes.c_void_p(0xAA))]  # type: ignore[assignment]
+        mf._co_init_thread = lambda: None                       # type: ignore[assignment]
+        mf._mfplat = SimpleNamespace(                           # type: ignore[assignment]
+            MFCreateAttributes=lambda out, n: (
+                setattr(out._obj, "value", 0x66) or 0))
+        mf._mfreadwrite = SimpleNamespace(                      # type: ignore[assignment]
+            MFCreateSourceReaderFromMediaSource=lambda _s, _a, o: (
+                setattr(o._obj, "value", 0x77) or 0))
+        mf._attr_u64 = lambda ptr, key: (                       # type: ignore[assignment]
+            (1920 << 32) | 1080) if key == mf.G_FRAME_SIZE else ((30 << 32) | 1)
+        mf._attr_guid = lambda ptr, key: mf.SUBTYPE_NV12        # type: ignore[assignment]
+        mf._release = lambda ptr: None                          # type: ignore[assignment]
+        mf.decode_frame = (                                     # type: ignore[assignment]
+            lambda raw, subtype, w, h: _np.zeros((h, w, 3), _np.uint8))
+        with redirect_stdout(io.StringIO()):
+            auto_src = mf.MFCameraSource(identity=r"USB\FAKE",
+                                         width=0, height=0, fps=30.0)
+            ok_auto, frame_auto, _ts_auto = auto_src.read()
+        checks.append(("MFCameraSource(width=0,height=0) 自动档不误报回退"
+                       "（resolution_fallback=False 且 rejected={}）",
+                       auto_src.resolution_fallback is False
+                       and auto_src.rejected == {}))
+        checks.append(("read() 跳过一次 STREAMTICK 后首调即成功并出 1080p 图",
+                       ok_auto and frame_auto is not None
+                       and frame_auto.shape == (1080, 1920, 3)
+                       and state["reads"] == 2))
+    finally:
+        for name, value in saved_mf.items():
+            setattr(mf, name, value)
+
+    for name, ok_check in checks:
+        print(f"  [{'通过' if ok_check else '不达标'}] {name}")
+    return all(ok_check for _n, ok_check in checks)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="摄像头设备管理自测")
     ap.add_argument("--probe", action="store_true",
@@ -3558,8 +4221,11 @@ def main() -> int:
             test_preview_stage_not_stale(),
             test_modes_and_fps_settings(),
             test_mf_camera_pure(),
+            test_capability_driven_mode_selection(),
+            test_optimize_false_and_probe_modes_use_capabilities(),
             test_autobind_pure(tmp),
             test_role_binding_covers_gentl(),
+            test_stage9_unified_control_report(),
         ]
         print()
         privacy, privacy_text = cr.camera_privacy_status()

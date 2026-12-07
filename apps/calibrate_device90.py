@@ -28,7 +28,11 @@ from pathlib import Path
 # --- 让脚本在任意目录深度都能找到项目根 ---
 for _parent in Path(__file__).resolve().parents:
     if (_parent / "src" / "sphere_tracker").is_dir():
-        sys.path.insert(0, str(_parent))
+        if str(_parent) not in sys.path:
+            sys.path.insert(0, str(_parent))
+        _src = str(_parent / "src")
+        if _src not in sys.path:
+            sys.path.insert(0, _src)
         break
 
 import cv2
@@ -44,7 +48,8 @@ from apps.calibrate_axial import (          # 复用同一份只读 helper（不
     _write_report,
 )
 from calib import BoardSpec, CalibConfig, StereoRig, detect_board
-from calib.device90_calib import solve_device90
+from calib.device90_calib import solve_device90, solve_device90_sequence_from_session
+from calib.device90_session import Device90SessionError, load_device90_session
 from calib.params import optical_axis_angle_deg
 from calib.stereo_calib import calibrate_mono_points
 from stereo.profiles import get_active
@@ -284,13 +289,186 @@ def _intrinsics_sanity_reasons(K1, D1, K2, D2, width=None) -> list[str]:
     return reasons
 
 
+def _resolve_intrinsics(left_intr: str, right_intr: str, comb_intr: str, spec: BoardSpec):
+    """读内参（双路单目 or 合并），返回 ``((K1,D1,K2,D2), source, reason)``。
+
+    ``reason`` 非空表示失败，此时返回 ``(None, None, reason)``。旧单张模式与
+    schema 2 模式共用这一份，避免两处各写一遍。
+    """
+    if left_intr or right_intr:
+        if not (left_intr and right_intr):
+            return None, None, "--left-intrinsics 与 --right-intrinsics 必须成对同时提供"
+        loaded, reason = _load_dual_intrinsics(left_intr, right_intr)
+        if loaded is None:
+            return None, None, reason
+        return loaded, {"left": str(Path(left_intr)), "right": str(Path(right_intr))}, ""
+    if comb_intr:
+        loaded, reason = _load_intrinsics(comb_intr, spec)
+        if loaded is None:
+            return None, None, reason
+        return loaded, str(comb_intr), ""
+    return None, None, ("缺少内参输入：请成对提供 --left-intrinsics 与 --right-intrinsics，"
+                        "或提供合并内参 --intrinsics")
+
+
+def _intrinsics_image_size(left_intr: str, right_intr: str, comb_intr: str):
+    """内参标定时记录的图像尺寸（``(w,h)`` 或 ``None``），用于与会话分辨率对账。"""
+    if left_intr and right_intr:
+        rl = _load_single_intrinsics(Path(left_intr), "left")
+        rr = _load_single_intrinsics(Path(right_intr), "right")
+        if rl[0] is not None and rr[0] is not None:
+            sl, sr = rl[0][2], rr[0][2]
+            if sl is not None and sr is not None and sl == sr:
+                return tuple(sl)
+        return None
+    if comb_intr:
+        try:
+            rig = StereoRig.load(comb_intr)
+        except Exception:                                  # noqa: BLE001
+            return None
+        if rig.image_size and tuple(rig.image_size) != (0, 0):
+            return tuple(rig.image_size)
+    return None
+
+
+def _main_session(args) -> int:
+    """schema 2 会话路径：逐站读图检测 + `solve_device90_sequence()`。"""
+    if args.z_a is not None or args.z_b is not None:
+        print("\n[错误] schema 2 会话不接受 --z-a/--z-b 覆盖深度"
+              "（步距 step_mm 已由会话记录；绝对深度不是采集输入）")
+        return 2
+    try:
+        session = load_device90_session(args.session)
+    except Device90SessionError as exc:
+        print(f"\n[错误] 会话校验失败：{exc}")
+        return 2
+
+    spec = session.board_spec
+
+    loaded, intrinsics_source, reason = _resolve_intrinsics(
+        str(args.left_intrinsics or "").strip(),
+        str(args.right_intrinsics or "").strip(),
+        str(args.intrinsics or "").strip(), spec)
+    if loaded is None:
+        print(f"\n[错误] {reason}")
+        return 2
+    K1, D1, K2, D2 = loaded
+    hard = _check_intrinsics_hard(K1, D1, K2, D2)
+    if hard:
+        print(f"\n[错误] 内参非法：{hard}")
+        return 2
+
+    print(f"[会话] {args.session}")
+    print(f"  步距 step_mm={session.step_mm:g}  motion_axis={session.motion_axis_device!r}  "
+          f"axis={session.rotation_axis} angle={session.rotation_angle_deg:g}°  "
+          f"站位 {session.position_indices}")
+
+    cfg = CalibConfig(expected_baseline_mm=args.expected_baseline_mm,
+                      baseline_tolerance=float(args.baseline_tolerance))
+    intr_img_size = _intrinsics_image_size(
+        str(args.left_intrinsics or "").strip(),
+        str(args.right_intrinsics or "").strip(),
+        str(args.intrinsics or "").strip())
+    try:
+        res = solve_device90_sequence_from_session(
+            session, K1, D1, K2, D2, spec, cfg=cfg,
+            intrinsics_image_size=intr_img_size)
+    except Device90SessionError as exc:
+        print(f"\n[错误] 会话校验失败：{exc}")
+        return 2
+    except Exception as exc:                               # noqa: BLE001 - 输入/数值错误
+        print(f"\n[错误] 中轴 90° 逐站求解失败（{type(exc).__name__}: {exc}）")
+        return 2
+
+    # 内参软告警：附加到 res.warnings（**不改 ok**）
+    reso = session.stages["A"].resolution or session.stages["B"].resolution
+    width = reso[0] if reso else None
+    intr_reasons = _intrinsics_sanity_reasons(K1, D1, K2, D2, width=width)
+    if intr_reasons:
+        res.warnings = list(res.warnings) + intr_reasons
+
+    print(f"\n[中轴90°逐站] 站位 {len(session.position_indices)} 个  基线={res.baseline_mm:.2f} mm  "
+          f"判定={res.grade}  rectification={res.rectification}")
+    for w in res.warnings:
+        print(f"  [注意] {w}")
+
+    out = args.out or str(current_calibration(need_existing=False)[0])
+    meta = {
+        "profile": _active_profile_name(),
+        "method": "device90_sequence",
+        "calibration_mode": "device90_midaxis_sequence",
+        "stereo_mode": "angled",
+        "rectification": res.rectification,
+        "angle_deg": round(float(optical_axis_angle_deg(res.R)), 2),
+        "image_size": [int(res.image_size[0]), int(res.image_size[1])],
+        "capture_size": [int(res.image_size[0]), int(res.image_size[1])],
+        "board": spec.describe(),
+        "board_spec": {"cols": int(spec.cols), "rows": int(spec.rows),
+                       "square_mm": float(spec.square_mm)},
+        "capture_schema": 2,
+        "step_mm": float(session.step_mm),
+        "motion_axis_device": session.motion_axis_device,
+        "origin_marker": session.origin_marker,
+        "rot_axis": session.rotation_axis,
+        "rot_angle_deg": float(session.rotation_angle_deg),
+        "session_file": str(args.session),
+        "expected_baseline_mm": (None if args.expected_baseline_mm is None
+                                 else float(args.expected_baseline_mm)),
+        "baseline_tolerance": float(args.baseline_tolerance),
+        "baseline_mm": float(res.baseline_mm),
+        "intrinsics_source": intrinsics_source,
+        "intrinsics_suspect": bool(intr_reasons),
+        "intrinsics_suspect_reason": "；".join(intr_reasons),
+        "partial_board_origin_uncertainty": bool(
+            res.consistency.get("partial_board_origin_uncertainty", False)),
+    }
+    saved = _save_res(res, meta, out, bool(args.force_save))
+    if saved is None:
+        return 2
+    npz, js, bypassed = saved
+    print(f"[保存] {npz}\n[保存] {js}")
+
+    if args.report:
+        report = {
+            "method": "device90_sequence",
+            "calibration_mode": "device90_midaxis_sequence",
+            "baseline_mm": float(res.baseline_mm),
+            "grade": res.grade,
+            "ok": bool(res.ok),
+            "verdict": res.verdict,
+            "rectification": res.rectification,
+            "rot_axis": session.rotation_axis,
+            "rot_angle_deg": float(session.rotation_angle_deg),
+            "step_mm": float(session.step_mm),
+            "capture_schema": 2,
+            "expected_baseline_mm": meta["expected_baseline_mm"],
+            "baseline_tolerance": float(args.baseline_tolerance),
+            "intrinsics_suspect": bool(intr_reasons),
+            "intrinsics_suspect_reason": "；".join(intr_reasons),
+            "consistency": res.consistency,
+            "warnings": list(res.warnings),
+            "bypassed": bool(bypassed),
+            "saved_npz": str(npz),
+            "saved_json": str(js),
+        }
+        _write_report(args.report, report)
+        print(f"[报告] {args.report}")
+
+    if (not res.ok) and (not args.force_save):
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="中轴 90° 装置标定（模式 B）：A/B 板正对图 + 已知内参，不共视、无同框图")
-    ap.add_argument("--left-dir", required=True,
-                    help="A 板图目录（相机 1 拍，板正对相机 1）")
-    ap.add_argument("--right-dir", required=True,
-                    help="B 板图目录（相机 2 拍，板正对相机 2）")
+    ap.add_argument("--session", default=None,
+                    help="schema 2 会话文件（session.json）：逐站读取并 solve_device90_sequence；"
+                         "此时不接受 --z-a/--z-b")
+    ap.add_argument("--left-dir", default=None,
+                    help="A 板图目录（相机 1 拍，板正对相机 1；旧单张模式用）")
+    ap.add_argument("--right-dir", default=None,
+                    help="B 板图目录（相机 2 拍，板正对相机 2；旧单张模式用）")
     ap.add_argument("--intrinsics", default="",
                     help="合并内参来源（StereoRig 基名，含 K1/D1/K2/D2，或含 left/+board_b/ 的多姿态目录）")
     ap.add_argument("--left-intrinsics", default="",
@@ -323,6 +501,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
 
+    # schema 2 会话路径：与旧单张路径分离，语义完全不同。
+    if args.session:
+        return _main_session(args)
+
     try:
         spec = BoardSpec(cols=args.cols, rows=args.rows, square_mm=args.square)
     except ValueError as exc:
@@ -330,32 +512,12 @@ def main(argv=None) -> int:
         return 2
 
     # ---- 1. 读内参 ----
-    left_intr = str(args.left_intrinsics or "").strip()
-    right_intr = str(args.right_intrinsics or "").strip()
-    comb_intr = str(args.intrinsics or "").strip()
-    if left_intr or right_intr:
-        if not (left_intr and right_intr):
-            print("\n[错误] --left-intrinsics 与 --right-intrinsics 必须成对同时提供")
-            return 2
-        loaded, reason = _load_dual_intrinsics(left_intr, right_intr)
-        if loaded is None:
-            print(f"\n[错误] {reason}")
-            return 2
-        intrinsics_source: str | dict[str, str] = {
-            "left": str(Path(left_intr)),
-            "right": str(Path(right_intr)),
-        }
-    elif comb_intr:
-        loaded, reason = _load_intrinsics(comb_intr, spec)
-        if loaded is None:
-            print(f"\n[错误] {reason}")
-            return 2
-        intrinsics_source = str(comb_intr)
-    else:
-        print(
-            "\n[错误] 缺少内参输入：请成对提供 --left-intrinsics 与 --right-intrinsics，"
-            "或提供合并内参 --intrinsics"
-        )
+    loaded, intrinsics_source, reason = _resolve_intrinsics(
+        str(args.left_intrinsics or "").strip(),
+        str(args.right_intrinsics or "").strip(),
+        str(args.intrinsics or "").strip(), spec)
+    if loaded is None:
+        print(f"\n[错误] {reason}")
         return 2
     K1, D1, K2, D2 = loaded
     hard = _check_intrinsics_hard(K1, D1, K2, D2)
@@ -364,6 +526,9 @@ def main(argv=None) -> int:
         return 2
 
     # ---- 2. 读 A/B 目录各取最佳帧 ----
+    if not args.left_dir or not args.right_dir:
+        print("\n[错误] 旧单张模式需要 --left-dir 与 --right-dir（或改用 --session）")
+        return 2
     a_paths = _list_images(Path(args.left_dir))
     b_paths = _list_images(Path(args.right_dir))
     if not a_paths:

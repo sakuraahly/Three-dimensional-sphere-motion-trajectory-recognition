@@ -40,6 +40,7 @@ import math
 import numpy as np
 
 from .base import BaseDetector
+from .. import _native_core
 from ..config import AUTO_PRESET, ColorConfig, DetectorConfig
 from ..geometry import (
     contour_circularity,
@@ -604,6 +605,89 @@ class ColorBlobDetector(BaseDetector):
         return out, mask
 
     # ------------------------------------------------------------------
+    # 原生单遍快速路径（v4）：sm_color_mask_centroid
+    # ------------------------------------------------------------------
+    def _native_fast_eligible(self, hsv_ranges, need_mask: bool) -> bool:
+        """能否安全走 `sm_color_mask_centroid` 单遍路径（缺一不可）。
+
+        原生算子只支持 ``S >= s_min, V >= v_min``，**没有上界**；因此
+        ``white_ball``（上界 ``S <= 80``）绝不能放进来 —— 否则会把整片低饱和
+        背景当成球。双区间还要求两段的 ``s_min / v_min`` 一致，因为 C-ABI
+        只有一组 S/V 下界参数。auto 帧在本机锁定区间之前不该抄近路。
+        """
+        if need_mask:
+            return False
+        if self.cfg.color.mode == "auto":
+            return False
+        if not _native_core.available():
+            return False
+        if not hsv_ranges or len(hsv_ranges) not in (1, 2):
+            return False
+        for lower, upper in hsv_ranges:
+            if int(upper[1]) != 255 or int(upper[2]) != 255:
+                return False
+        if len(hsv_ranges) == 2:
+            a, b = hsv_ranges
+            if int(a[0][1]) != int(b[0][1]) or int(a[0][2]) != int(b[0][2]):
+                return False
+        return True
+
+    def _detect_native_fast(
+        self, frame: np.ndarray, hsv_ranges, gray: np.ndarray,
+    ) -> Detection | None:
+        """单遍原生检测；任何一道门不过都返回 ``None``，由调用方无缝回退。"""
+        lo1, hi1 = hsv_ranges[0]
+        if len(hsv_ranges) == 2:
+            lo2, hi2 = hsv_ranges[1]
+        else:
+            lo2 = hi2 = np.zeros(3, dtype=np.uint8)
+        res = _native_core.color_mask_centroid(
+            frame,
+            int(lo1[0]), int(hi1[0]),
+            int(lo2[0]), int(hi2[0]),
+            int(lo1[1]), int(lo1[2]),
+            float(self.cfg.min_radius), float(self.cfg.max_radius),
+        )
+        if res is None:
+            return None
+        cx, cy, r, _area, circ = res
+        if not (self.cfg.min_radius <= r <= self.cfg.max_radius):
+            return None
+        if circ < self.cfg.min_circularity:
+            return None
+        # 原生半径是由面积反推的等效半径，`area/(pi*r²) ≡ 1`；这里的 fill
+        # 仅用于让 `_score_candidate` 的口径与 OpenCV 路径可比，真正区分
+        # 形状的是原生 Cauchy-Crofton 圆度。
+        score = self._score_candidate(r, circ, 1.0, 0.0)
+        if score <= 0.0 or score < self.cfg.min_score:
+            return None
+        c = self.cfg.color
+        if self._seed is not None:
+            sr = self._seed[2]
+            if not (sr * c.seed_radius_lo <= r <= sr * c.seed_radius_hi):
+                return None
+            if self._frame_idx == self._seed_frame:
+                sx, sy = self._seed[0], self._seed[1]
+                gate = max(c.seed_gate_min_px, c.seed_gate_ratio * sr)
+                if math.hypot(cx - sx, cy - sy) > gate:
+                    return None
+
+        parts = {"circularity": circ, "fill": 1.0, "radial": 0.0}
+        refined = False
+        if self.cfg.subpixel_refine:
+            rx, ry, rr = refine_circle_subpixel(
+                gray, cx, cy, r, n_rays=self.cfg.subpixel_rays)
+            if not (self.cfg.min_radius <= rr <= self.cfg.max_radius):
+                return None
+            cx, cy, r = float(rx), float(ry), float(rr)
+            refined = True
+        parts["subpixel"] = 1.0 if refined else 0.0
+        return Detection(
+            x=float(cx), y=float(cy), radius=float(r), score=score,
+            method=self.name, parts=parts, extra={"native_fast": True},
+        )
+
+    # ------------------------------------------------------------------
     def _anchor_detection(self, note: str = "") -> Detection:
         """种子帧的兜底：用户点过的地方直接作为检测输出。
 
@@ -722,14 +806,16 @@ class ColorBlobDetector(BaseDetector):
         return ("掩膜非空但 0 个候选过形状门（面积/圆度/填充率/径向一致性）："
                 "球可能太小、出画超过 25%、或被同色表面粘住")
 
-    def _diagnose(self, mask: np.ndarray, dets: list[Detection]) -> None:
+    def _diagnose(self, mask: np.ndarray | None, dets: list[Detection]) -> None:
         """把"静默 0 检出"变成一句能照着排查的话（B-177）。
 
         `last_error` 只在**没有候选**时写（调用方可以据此打印"这一帧为什么没球"）；
         `last_warning` 记"有候选但结果可疑"（掩膜把背景吃进来）。两者分开，
-        避免把"有结果的警告"当成"失败"去处理。
+        避免把"有结果的警告"当成"失败"去处理。原生快速路径不产出掩膜，
+        此时 `mask is None`，覆盖率按 0 记（该路径已有面积/圆度形状门）。
         """
-        cover = cv2.countNonZero(mask) / float(max(1, mask.size))
+        cover = (cv2.countNonZero(mask) / float(max(1, mask.size))
+                 if mask is not None else 0.0)
         self.last_warning = ""
         if not dets:
             if (cover <= 0.0 and self.cfg.color.mode == "auto"
@@ -795,8 +881,23 @@ class ColorBlobDetector(BaseDetector):
         gray = getattr(ctx, "gray", None) if ctx is not None else None
         if gray is None or gray.shape[:2] != frame.shape[:2]:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        dets, mask = self._detect_from_ranges(frame, ranges, do_subpixel=True,
-                                              gray=gray)
+
+        # 单目标跟踪中且不需要掩膜时，先试原生单遍路径；它不产出掩膜，
+        # 任何一道门不过就无缝落回下面的 OpenCV 轮廓流水线。
+        need_mask = bool(getattr(ctx, "want_mask", False))
+        dets: list[Detection]
+        mask: np.ndarray | None
+        native_det = None
+        if (self._native_fast_eligible(ranges, need_mask)
+                and self._prev_center is not None
+                and self._prev_radius is not None
+                and self.cfg.min_radius <= self._prev_radius <= self.cfg.max_radius):
+            native_det = self._detect_native_fast(frame, ranges, gray)
+        if native_det is not None:
+            dets, mask = [native_det], None
+        else:
+            dets, mask = self._detect_from_ranges(frame, ranges, do_subpixel=True,
+                                                  gray=gray)
 
         dets = self._rank(dets, self._frame_idx)
 

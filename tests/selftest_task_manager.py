@@ -692,6 +692,101 @@ def main() -> int:
                 end_rows.append(row)
         ck("⑧ 同一 key 连续两次 register_end 只留一条 end（账本不膨胀）",
            len(end_rows) == 1, f"实际 {len(end_rows)} 条 end")
+
+        # ⑨ PID 复用守卫：started 是账面启动时间，进程创建时间晚太多说明
+        # 这个 PID 已经被 OS 回收给了别的进程（幽灵任务就是这么留下的）。
+        started_now = _time.time()
+        ck("⑨ pid_alive(started=now) 认活；started=now-86400 在 Windows 上判复用",
+           reg.pid_alive(os.getpid(), started=started_now) is True
+           and (os.name != "nt"
+                or reg.pid_alive(os.getpid(),
+                                 started=_time.time() - 86400.0) is False))
+
+        # ⑩ external_history 把"进程没了但没写 end"的 start 补成 end。
+        # register_start 写死 time.time()，所以"旧 started"只能直接追加一行。
+        reg.register_start(_fake_task(999999, 1006, "幽灵查看器",
+                                      "data_manager"), source="data_manager")
+        stale_key = f"{os.getpid()}-1007"
+        stale_row = {
+            "key": stale_key, "op": "start", "pid": os.getpid(), "tid": 1007,
+            "title": "PID 复用", "owner": "data_manager",
+            "started": _time.time() - 86400.0, "ended": None,
+            "exit_code": None, "stop_reason": None, "source": "data_manager",
+        }
+        with reg.REGISTRY_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(_json.dumps(stale_row) + "\n")
+        hist_by_key = {r.get("key"): r for r in reg.external_history()}
+
+        def _ghost_end(row) -> bool:
+            return (row is not None and row.get("op") == "end"
+                    and row.get("alive") is False
+                    and row.get("ended") is None
+                    and row.get("stop_reason") == "exited_unrecorded")
+
+        ck("⑩ external_history 把死 PID / PID 复用且没写 end 的 start 当 end",
+           _ghost_end(hist_by_key.get("999999-1006"))
+           and (os.name != "nt" or _ghost_end(hist_by_key.get(stale_key))))
+
+        # ⑪ 数据管理查看器：按 viewer.pid 记账，退出/关窗都写回 end。
+        # 用轻量 dummy 跑方法体，不造真 Tk 窗口（CI 也能跑）。
+        from apps.data_manager import DataManager
+
+        ck("⑪a _registry_task(pid=...) 用传入 PID 而非数据管理自己的 PID",
+           DataManager._registry_task(SimpleNamespace(), 1005, "x",
+                                      pid=42424).proc.pid == 42424
+           and 42424 != os.getpid())
+
+        def _rows_for(key: str) -> list[dict]:
+            rows = []
+            for line in reg.REGISTRY_PATH.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    row = _json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("key") == key:
+                    rows.append(row)
+            return rows
+
+        def _fake_proc(pid: int, first_rc, then_rc):
+            state = {"calls": 0, "terminated": False}
+
+            def poll():
+                state["calls"] += 1
+                return first_rc if state["calls"] == 1 else then_rc
+
+            def terminate():
+                state["terminated"] = True
+
+            return SimpleNamespace(pid=pid, poll=poll, terminate=terminate,
+                                   _state=state)
+
+        p1 = _fake_proc(54321, None, 0)
+        t1 = _fake_task(54321, 1008, "查看器A", "data_manager")
+        reg.register_start(t1, source="data_manager")
+        dm1 = SimpleNamespace(_viewer_procs=[p1], _viewer_tasks={id(p1): t1})
+        DataManager._reap_viewers(dm1)
+        reap_running = (len(dm1._viewer_procs) == 1
+                        and not any(r.get("op") == "end"
+                                    for r in _rows_for("54321-1008")))
+        DataManager._reap_viewers(dm1)
+        ends1 = [r for r in _rows_for("54321-1008") if r.get("op") == "end"]
+        reap_done = (not dm1._viewer_procs and len(ends1) == 1
+                     and ends1[0].get("exit_code") == 0)
+        ck("⑪b _reap_viewers：活着时留着，退出后移除并写 end",
+           reap_running and reap_done)
+
+        p2 = _fake_proc(54322, None, None)
+        t2 = _fake_task(54322, 1009, "查看器B", "data_manager")
+        reg.register_start(t2, source="data_manager")
+        dm2 = SimpleNamespace(_viewer_procs=[p2], _viewer_tasks={id(p2): t2})
+        DataManager._terminate_viewers(dm2)
+        ends2 = [r for r in _rows_for("54322-1009") if r.get("op") == "end"]
+        ck("⑪c _terminate_viewers：terminate 活进程并写 data_manager_closed",
+           p2._state["terminated"] and not dm2._viewer_procs
+           and len(ends2) == 1
+           and ends2[0].get("stop_reason") == "data_manager_closed")
     finally:
         reg.REGISTRY_PATH = real_registry_path
         shutil.rmtree(td12, ignore_errors=True)

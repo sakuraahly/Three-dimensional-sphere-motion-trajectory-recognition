@@ -124,6 +124,25 @@ def _configure_lib(lib: ctypes.CDLL) -> None:
         ]
         lib.sm_triangulate_rays_batch.restype = ctypes.c_int32
 
+    if hasattr(lib, "sm_lattice_bfs_grow"):
+        lib.sm_lattice_bfs_grow.argtypes = [
+            ctypes.c_int32,
+            _C_F64_PTR,
+            _C_F64_PTR,
+            ctypes.c_int32,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            _C_I32_PTR,
+            _C_I32_PTR,
+            _C_I32_PTR,
+            ctypes.c_int32,
+        ]
+        lib.sm_lattice_bfs_grow.restype = ctypes.c_int32
+
     if hasattr(lib, "sm_color_mask_centroid"):
         lib.sm_color_mask_centroid.argtypes = [
             _C_U8_PTR,
@@ -145,6 +164,38 @@ def _configure_lib(lib: ctypes.CDLL) -> None:
             _C_F64_PTR,
         ]
         lib.sm_color_mask_centroid.restype = ctypes.c_int32
+
+    if hasattr(lib, "sm_saddle_hessian_peaks"):
+        lib.sm_saddle_hessian_peaks.argtypes = [
+            _C_U8_PTR,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_double,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_double,
+            ctypes.c_double,
+            _C_I32_PTR,
+            _C_I32_PTR,
+            ctypes.c_int32,
+        ]
+        lib.sm_saddle_hessian_peaks.restype = ctypes.c_int32
+
+    if hasattr(lib, "sm_saddle_nms_peaks"):
+        lib.sm_saddle_nms_peaks.argtypes = [
+            _C_F64_PTR,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_double,
+            ctypes.c_double,
+            _C_I32_PTR,
+            _C_I32_PTR,
+            ctypes.c_int32,
+        ]
+        lib.sm_saddle_nms_peaks.restype = ctypes.c_int32
 
 
 def _ensure_loaded() -> ctypes.CDLL | None:
@@ -477,3 +528,164 @@ def color_mask_centroid(
         int(out_area.value),
         float(out_circ.value),
     )
+
+
+def lattice_bfs_grow(
+    pts_x: np.ndarray,
+    pts_y: np.ndarray,
+    seed_idx: int,
+    vx: np.ndarray | tuple[float, float],
+    vy: np.ndarray | tuple[float, float],
+    est_p: float,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Native 4-neighbour lattice BFS (v3).
+
+    Mirrors ``calib.subgrid_axial`` stage 5 exactly: same seed, neighbour order,
+    reverse-neighbour adaptive step and ``dist < tol`` test. Returns
+    ``(out_i, out_j, out_pt_idx)`` in BFS insertion order (int32 arrays), or
+    ``None`` when the DLL / symbol is unavailable or arguments are invalid —
+    callers must then transparently fall back to the pure-Python loop.
+    """
+    lib = _ensure_loaded()
+    if lib is None or not hasattr(lib, "sm_lattice_bfs_grow"):
+        return None
+    a_x = np.ascontiguousarray(pts_x, dtype=np.float64)
+    a_y = np.ascontiguousarray(pts_y, dtype=np.float64)
+    if a_x.ndim != 1 or a_y.shape != a_x.shape or a_x.size == 0:
+        return None
+    n = int(a_x.size)
+    seed = int(seed_idx)
+    if seed < 0 or seed >= n:
+        return None
+    a_vx = np.asarray(vx, dtype=np.float64).reshape(2)
+    a_vy = np.asarray(vy, dtype=np.float64).reshape(2)
+    if not (np.isfinite(est_p) and est_p > 0.0 and np.isfinite(tol) and tol > 0.0):
+        return None
+
+    out_i = np.empty(n, dtype=np.int32)
+    out_j = np.empty(n, dtype=np.int32)
+    out_pt = np.empty(n, dtype=np.int32)
+    written = lib.sm_lattice_bfs_grow(
+        n,
+        a_x.ctypes.data_as(_C_F64_PTR),
+        a_y.ctypes.data_as(_C_F64_PTR),
+        seed,
+        float(a_vx[0]), float(a_vx[1]),
+        float(a_vy[0]), float(a_vy[1]),
+        float(est_p), float(tol),
+        out_i.ctypes.data_as(_C_I32_PTR),
+        out_j.ctypes.data_as(_C_I32_PTR),
+        out_pt.ctypes.data_as(_C_I32_PTR),
+        n,
+    )
+    if written <= 0:
+        return None
+    return out_i[:written], out_j[:written], out_pt[:written]
+
+
+def saddle_hessian_peaks(
+    gray: np.ndarray,
+    sigma: float,
+    margin: int,
+    nms_r: int,
+    pct_q: float = 0.85,
+    thresh_scale: float = 0.25,
+) -> np.ndarray | None:
+    """Native fused Hessian saddle peaks (v4).
+
+    Returns ``(N, 2) float32`` of ``(x, y)`` in ``np.where(mask)`` order
+    (y ascending, x ascending), or ``None`` when the DLL/symbol is
+    unavailable, the image is not a ``uint8`` 2-D array, the arguments are
+    invalid, or no positive saddle response exists (callers must then
+    transparently fall back to the OpenCV path).
+    """
+    lib = _ensure_loaded()
+    if lib is None or not hasattr(lib, "sm_saddle_hessian_peaks"):
+        return None
+    view = _as_u8_view(gray)
+    if view is None:
+        return None
+    buf, w, h, stride = view
+    if not (
+        np.isfinite(sigma) and sigma > 0.0
+        and int(margin) >= 0
+        and int(nms_r) >= 0
+        and np.isfinite(pct_q) and 0.0 <= pct_q <= 1.0
+        and np.isfinite(thresh_scale)
+    ):
+        return None
+
+    capacity = min(w * h, 8192)
+    while True:
+        out_x = np.empty(capacity, dtype=np.int32)
+        out_y = np.empty(capacity, dtype=np.int32)
+        written = lib.sm_saddle_hessian_peaks(
+            buf.ctypes.data_as(_C_U8_PTR),
+            w, h, stride,
+            float(sigma), int(margin), int(nms_r),
+            float(pct_q), float(thresh_scale),
+            out_x.ctypes.data_as(_C_I32_PTR),
+            out_y.ctypes.data_as(_C_I32_PTR),
+            capacity,
+        )
+        if written == -2:
+            capacity *= 2
+            if capacity > w * h:
+                return None
+            continue
+        if written <= 0:
+            return None
+        return np.stack([out_x[:written], out_y[:written]], axis=1).astype(np.float32)
+
+
+def saddle_nms_peaks(
+    saddle: np.ndarray,
+    margin: int,
+    nms_r: int,
+    pct_q: float = 0.85,
+    thresh_scale: float = 0.25,
+) -> np.ndarray | None:
+    """v5 混合分流：对已算好的 Hessian 鞍点响应做 O(N) 分位阈值 + NMS + 峰收集。
+
+    输入必须是 2-D ``float64``（内部保证 C 连续，不修改原缓冲）。对外契约与
+    :func:`saddle_hessian_peaks` 相同：返回 ``(N, 2) float32`` 的 ``(x, y)``
+    （y 升序、x 升序），DLL/符号缺失、参数非法、无正响应时返回 ``None``，
+    调用方据此透明回退纯 OpenCV 路径。
+    """
+    lib = _ensure_loaded()
+    if lib is None or not hasattr(lib, "sm_saddle_nms_peaks"):
+        return None
+    if (not isinstance(saddle, np.ndarray) or saddle.ndim != 2
+            or saddle.dtype != np.float64 or saddle.size == 0):
+        return None
+    if not (
+        int(margin) >= 0
+        and int(nms_r) >= 0
+        and np.isfinite(pct_q) and 0.0 <= pct_q <= 1.0
+        and np.isfinite(thresh_scale)
+    ):
+        return None
+
+    buf = np.ascontiguousarray(saddle, dtype=np.float64)
+    h, w = int(buf.shape[0]), int(buf.shape[1])
+    capacity = min(w * h, 8192)
+    while True:
+        out_x = np.empty(capacity, dtype=np.int32)
+        out_y = np.empty(capacity, dtype=np.int32)
+        written = lib.sm_saddle_nms_peaks(
+            buf.ctypes.data_as(_C_F64_PTR),
+            w, h, int(margin), int(nms_r),
+            float(pct_q), float(thresh_scale),
+            out_x.ctypes.data_as(_C_I32_PTR),
+            out_y.ctypes.data_as(_C_I32_PTR),
+            capacity,
+        )
+        if written == -2:
+            capacity *= 2
+            if capacity > w * h:
+                return None
+            continue
+        if written <= 0:
+            return None
+        return np.stack([out_x[:written], out_y[:written]], axis=1).astype(np.float32)

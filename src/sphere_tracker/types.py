@@ -22,6 +22,9 @@ class FrameContext:
     gray: np.ndarray | None = None
     motion: Any = None            # camera_motion.MotionEstimate
     camera_moving: bool = False
+    # 上层是否需要检测回传二值掩膜（掩膜预览/诊断图）。检测器可据此放弃
+    # 不产出掩膜的原生单遍快速路径，避免悄悄丢掉可视化能力。
+    want_mask: bool = False
 
 
 @dataclass
@@ -144,3 +147,8 @@ class FrameResult:
     # 球太小/出画…… 由检测器写 `last_error`，pipeline 原样带出来。
     # 存在的理由：这些失败以前是**静默**的（0 候选 + 屏幕上什么都不说）。
     detector_note: str = ""
+    # 亚像素半径细化 + 帧层半径门的结果（仅 `enable_subpixel_refine=True` 时填）。
+    # 实时与离线两端共用同一份口径：CSV 的 `radius_refined_px` / `gate` 与
+    # HUD 的细化半径都直接读这里，不再各自重算一次灰度图。
+    radius_refined_px: float | None = None
+    gate: str = ""

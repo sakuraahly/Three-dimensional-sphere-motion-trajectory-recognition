@@ -561,6 +561,84 @@ def test_subgrid_axial() -> list[tuple[str, bool]]:
     far = _render_edge_to_edge(SUB_ZF_MM)
 
     ij, uv = detect_saddle_lattice(near)
+    # Stage 11：v4 融合鞍点峰值 + v3 格网 BFS 必须与"同时禁用两条原生路径"
+    # 的纯 Python/OpenCV 兜底一致；无 DLL 的机器走透明回退，本项跳过但
+    # 不影响其余判据。
+    from sphere_tracker import _native_core as _nc
+    if _nc.available():
+        checks.append(("_native_core.version() >= 5（v5 混合分流 + v3 格网 BFS 已加载）",
+                       _nc.version() >= 5))
+        _orig_peaks = _nc.saddle_hessian_peaks
+        _orig_nms = _nc.saddle_nms_peaks
+        _orig_bfs = _nc.lattice_bfs_grow
+        try:
+            _nc.saddle_hessian_peaks = lambda *_a, **_k: None
+            _nc.saddle_nms_peaks = lambda *_a, **_k: None
+            _nc.lattice_bfs_grow = lambda *_a, **_k: None
+            ij_fb, uv_fb = detect_saddle_lattice(near)
+        finally:
+            _nc.saddle_hessian_peaks = _orig_peaks
+            _nc.saddle_nms_peaks = _orig_nms
+            _nc.lattice_bfs_grow = _orig_bfs
+        checks.append(("v5 原生峰值（融合/NMS）+ v3 BFS 与全 Python/OpenCV 兜底："
+                       "角点与格网逐位一致",
+                       bool(np.array_equal(ij, ij_fb) and np.array_equal(uv, uv_fb))))
+
+        # v4 单算子本身：正响应全无（纯平图）必须返回 -3 而不是崩溃或乱报。
+        flat = np.full((64, 64), 128, dtype=np.uint8)
+        rc_flat = _nc.saddle_hessian_peaks(flat, 2.0, 8, 3)
+        checks.append(("v4 saddle_hessian_peaks 对全平图返回 None（-3）", rc_flat is None))
+
+        # ---- Stage 12：v5 saddle_nms_peaks 与纯 OpenCV NMS 逐位一致 ----------
+        def _saddle_response(gray_img: np.ndarray, sigma: float) -> np.ndarray:
+            gf = gray_img.astype(np.float64)
+            gf = (gf - gf.mean()) / (gf.std() + 1e-6)
+            sm = cv2.GaussianBlur(gf, (0, 0), sigma)
+            ixx = cv2.Sobel(sm, cv2.CV_64F, 2, 0, ksize=3)
+            iyy = cv2.Sobel(sm, cv2.CV_64F, 0, 2, ksize=3)
+            ixy = cv2.Sobel(sm, cv2.CV_64F, 1, 1, ksize=3)
+            return ixy * ixy - ixx * iyy
+
+        def _opencv_nms(saddle: np.ndarray, margin: int,
+                        nms_r: int) -> np.ndarray | None:
+            s = saddle.copy()
+            s[:margin, :] = 0
+            s[-margin:, :] = 0
+            s[:, :margin] = 0
+            s[:, -margin:] = 0
+            dil = cv2.dilate(s, np.ones((2 * nms_r + 1, 2 * nms_r + 1), np.uint8))
+            positive = s[s > 0]
+            if positive.size == 0:
+                return None
+            thresh = float(np.percentile(positive, 85)) * 0.25
+            ys, xs = np.where((s == dil) & (s > thresh))
+            return np.stack([xs, ys], axis=1).astype(np.float32)
+
+        # 720×540 小核：Rust O(N) NMS 与 OpenCV dilate+percentile 一致。
+        s_small = _saddle_response(near, 3.0)
+        nms_native_small = _nc.saddle_nms_peaks(s_small, 16, 12)
+        nms_cv_small = _opencv_nms(s_small, 16, 12)
+        checks.append(("v5 saddle_nms_peaks 与纯 OpenCV NMS 一致（720×540 小核）",
+                       nms_native_small is not None and nms_cv_small is not None
+                       and np.array_equal(nms_native_small, nms_cv_small)))
+
+        # 1280×720 大画幅 / 大核（sigma=5.5、margin=24、nms_r=18）：
+        # 这是 detect_saddle_lattice 走"OpenCV SIMD Hessian + Rust O(N) NMS"
+        # 混合分流的那一段，必须逐位一致，否则大分辨率会静默改角点。
+        yy, xx = np.mgrid[0:720, 0:1280]
+        big = (((xx // 40) + (yy // 40)) % 2).astype(np.uint8) * 255
+        s_big = _saddle_response(big, 5.5)
+        nms_native_big = _nc.saddle_nms_peaks(s_big, 24, 18)
+        nms_cv_big = _opencv_nms(s_big, 24, 18)
+        checks.append(("v5 混合路径 1280×720 大核：Rust NMS 与 OpenCV NMS 逐位一致",
+                       nms_native_big is not None and nms_cv_big is not None
+                       and len(nms_native_big) > 25
+                       and np.array_equal(nms_native_big, nms_cv_big)))
+
+        # 无正响应 -> -3（Python 桥接返回 None）。
+        flat_saddle = np.zeros((64, 64), dtype=np.float64)
+        checks.append(("v5 saddle_nms_peaks 对全零响应返回 None（-3）",
+                       _nc.saddle_nms_peaks(flat_saddle, 8, 3) is None))
     cols = int(ij[:, 0].max() - ij[:, 0].min() + 1)
     rows = int(ij[:, 1].max() - ij[:, 1].min() + 1)
     print(f"  近图检出 {len(uv)} 个角点，格网 {cols}x{rows}"
@@ -676,6 +754,353 @@ def test_intrinsics_only_and_custom_mono_loader(tmp: Path) -> list[tuple[str, bo
     return checks
 
 
+# --------------------------------------------------------------------------- #
+# Stage 2：相机硬失败 / 局部降级 / 混合留一 / 损坏视频 / RPC 契约
+# --------------------------------------------------------------------------- #
+# 局部降级用一套独立的真值：960×540，fx=fy=831.5，k1=-0.06，方格 50 mm。
+# 为什么不用 1920×1080 / 25 mm：同样的格数下 960 图更快（单测 15 s vs 50 s），
+# 但必须把方格从 25 放大到 50 mm，保证**像素节距仍是 ~48 px** —— 实测 25 mm
+# 时节距只有 24 px，cornerSubPix 精度崩掉、RMS 14 px（2026-12-06）。
+PART_W, PART_H = 960, 540
+PART_F = 831.5
+PART_K = np.array([[PART_F, 0.0, PART_W / 2], [0.0, PART_F, PART_H / 2],
+                   [0.0, 0.0, 1.0]], np.float64)
+PART_D = np.array([-0.06, 0.0, 0.0, 0.0, 0.0], np.float64)
+PART_L = 50.0
+PART_SPEC = BoardSpec(cols=COLS, rows=ROWS, square_mm=PART_L)
+PART_SS = 3
+PART_Z = 850.0
+# 局部降级单测用 1920×1080 / 25 mm：实测这个组合下 SB 对铺满画幅的板确实拒检，
+# 而 960×540 / 50 mm 时 SB 会在部分图上"找到"一个错误尺度的 8×5 子格（物体点
+# 配错 → RMS 16 px）。所以两套配置各司其职：PART_* 供混合测试快速跑，EDGE_*
+# 供"SB 必须拒检"这条反向自证 + 精度回收。
+EDGE_W, EDGE_H = 1920, 1080
+EDGE_F = 1663.0
+EDGE_K = np.array([[EDGE_F, 0.0, EDGE_W / 2], [0.0, EDGE_F, EDGE_H / 2],
+                   [0.0, 0.0, 1.0]], np.float64)
+EDGE_D = np.array([-0.06, 0.0, 0.0, 0.0, 0.0], np.float64)
+EDGE_L = 25.0
+EDGE_SPEC = BoardSpec(cols=COLS, rows=ROWS, square_mm=EDGE_L)
+EDGE_SS = 3
+EDGE_Z = 850.0
+PART_TARGETS = [(0.30, 0.30), (0.70, 0.30), (0.30, 0.70), (0.70, 0.70),
+                (0.50, 0.50), (0.50, 0.30), (0.50, 0.70), (0.30, 0.50),
+                (0.70, 0.50), (0.42, 0.42), (0.58, 0.58), (0.50, 0.38)]
+PART_TILTS = [(28, 0), (-28, 0), (0, 28), (0, -28), (0, 0),
+              (22, 22), (-22, -22), (22, -22), (-22, 22),
+              (28, 10), (-20, 24), (15, -28)]
+
+
+def _outer_3d_l(l_mm: float) -> np.ndarray:
+    return np.array([[-l_mm, -l_mm, 0],
+                     [COLS * l_mm, -l_mm, 0],
+                     [COLS * l_mm, ROWS * l_mm, 0],
+                     [-l_mm, ROWS * l_mm, 0]], np.float32)
+
+
+def _part_pose(i: int) -> tuple[np.ndarray, float, float, float]:
+    """第 i 个姿态：小角度倾斜 + 目标像素位置（不随机，保证可复现）。"""
+    u, v = PART_TARGETS[i % len(PART_TARGETS)]
+    tilt = PART_TILTS[i % len(PART_TILTS)]
+    rvec = np.array([np.deg2rad(tilt[0]), np.deg2rad(tilt[1]), 0.0], np.float64)
+    return rvec, PART_Z, u * PART_W, v * PART_H
+
+
+def _render_edge_pose(rvec: np.ndarray, z_mm: float,
+                      u_target: float, v_target: float, *,
+                      W: int = PART_W, H: int = PART_H,
+                      K: np.ndarray = PART_K, D: np.ndarray = PART_D,
+                      L: float = PART_L, ss: int = PART_SS) -> np.ndarray:
+    """铺满画幅、四边无白边的棋盘。
+
+    对每个超采样像素先 ``undistortPoints`` 得到归一化射线，再用相机外参算出它
+    与物平面 z=0 的交点，按 ``floor(X/L)+floor(Y/L)`` 上色 —— 画面里每个格子
+    都完整，SB 靠外圈背景定位角点序列，对这种图必然拒检。
+    """
+    R, _ = cv2.Rodrigues(rvec)
+    t = np.array([(u_target - W / 2) * z_mm / K[0, 0],
+                  (v_target - H / 2) * z_mm / K[1, 1], z_mm], np.float64)
+    ys, xs = np.mgrid[0:H * ss, 0:W * ss]
+    pix = np.empty((xs.size, 1, 2), np.float32)
+    pix[:, 0, 0] = ((xs + 0.5) / ss - 0.5).ravel()
+    pix[:, 0, 1] = ((ys + 0.5) / ss - 0.5).ravel()
+    und = cv2.undistortPoints(pix, K, D).reshape(-1, 2)
+    xd, yd = und[:, 0], und[:, 1]
+    a11 = R[0, 0] - xd * R[2, 0]
+    a12 = R[0, 1] - xd * R[2, 1]
+    a21 = R[1, 0] - yd * R[2, 0]
+    a22 = R[1, 1] - yd * R[2, 1]
+    b1 = xd * t[2] - t[0]
+    b2 = yd * t[2] - t[1]
+    det = a11 * a22 - a12 * a21
+    X = (b1 * a22 - a12 * b2) / det
+    Y = (a11 * b2 - b1 * a21) / det
+    idx = (np.floor(X / L).astype(np.int64)
+           + np.floor(Y / L).astype(np.int64))
+    board = ((idx & 1).astype(np.uint8) * 255).reshape(H * ss, W * ss)
+    return cv2.resize(board, (W, H), interpolation=cv2.INTER_AREA)
+
+
+def _write_edge_images(out_dir: Path, n: int, *, prefix: str = "edge",
+                       W: int = PART_W, H: int = PART_H,
+                       K: np.ndarray = PART_K, D: np.ndarray = PART_D,
+                       L: float = PART_L, ss: int = PART_SS,
+                       z_mm: float = PART_Z) -> list[Path]:
+    paths: list[Path] = []
+    for i in range(n):
+        rvec, _z, u, v = _part_pose(i)
+        u, v = u * W / PART_W, v * H / PART_H   # 目标像素按当前画幅缩放
+        img = _render_edge_pose(rvec, z_mm, u, v,
+                                W=W, H=H, K=K, D=D, L=L, ss=ss)
+        p = out_dir / f"{prefix}_{i:02d}.png"
+        cv2.imwrite(str(p), img)
+        paths.append(p)
+    return paths
+
+
+def _write_full_images(out_dir: Path, n: int, *,
+                       W: int = PART_W, H: int = PART_H,
+                       K: np.ndarray = PART_K, D: np.ndarray = PART_D,
+                       L: float = PART_L) -> list[Path]:
+    """同一套真值下的**有白边整板**图（SB 能正常检出），供混合标定用。"""
+    board = _board_image()                       # (ROWS+1)×(COLS+1) 格
+    obj = _outer_3d_l(L)
+    src = np.array([[0, 0], [board.shape[1], 0],
+                    [board.shape[1], board.shape[0]], [0, board.shape[0]]],
+                   np.float32)
+    center_mm = np.array([(COLS - 1) * L / 2.0, (ROWS - 1) * L / 2.0, 0.0])
+    paths: list[Path] = []
+    for i in range(n):
+        rvec, _z, u0, v0 = _part_pose(i)
+        u, v = u0 * W / PART_W, v0 * H / PART_H
+        R, _ = cv2.Rodrigues(rvec)
+        for zz in (700.0, 780.0, 860.0, 950.0, 1050.0, 1160.0):
+            cand = np.array([(u - K[0, 2]) * zz / K[0, 0],
+                             (v - K[1, 2]) * zz / K[1, 1], zz]) - R @ center_mm
+            pts = cv2.projectPoints(obj, rvec, cand, K, D)[0].reshape(4, 2)
+            if (pts[:, 0].min() >= 12 and pts[:, 1].min() >= 12
+                    and pts[:, 0].max() <= W - 12
+                    and pts[:, 1].max() <= H - 12):
+                break
+        img_pts, _ = cv2.projectPoints(obj, rvec, cand, K, D)
+        m = cv2.getPerspectiveTransform(src, img_pts.reshape(4, 2).astype(np.float32))
+        canvas = np.full((H, W), 210, np.uint8)
+        out = cv2.warpPerspective(board, m, (W, H), dst=canvas,
+                                  borderMode=cv2.BORDER_TRANSPARENT)
+        p = out_dir / f"full_{i:02d}.png"
+        cv2.imwrite(str(p), out)
+        paths.append(p)
+    return paths
+
+
+def test_missing_camera_role() -> list[tuple[str, bool]]:
+    """10. ``record_mono.py --camera <不存在的角色>`` 必须硬失败，不静默切相机。"""
+    print("\n----- 10. 显式相机不存在必须硬失败 -----")
+    import contextlib
+    import io
+    from apps import record_mono
+
+    checks: list[tuple[str, bool]] = []
+    missing = "__selftest_missing_camera__"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = record_mono.main(["--camera", missing, "--no-preview",
+                               "--duration", "0", "--countdown", "0"])
+    msg = buf.getvalue()
+    first = msg.strip().splitlines()[0] if msg.strip() else "(空)"
+    print(f"  rc={rc}  首行={first[:90]}")
+    checks.append(("缺失角色退出码非 0", rc != 0))
+    checks.append(("报错点名角色且说明不可用",
+                   missing in msg and "不可用" in msg))
+    checks.append(("没有静默开始录制（没切到别的相机）", "[录制] 开始" not in msg))
+    return checks
+
+
+def test_partial_subgrid_degrade(tmp: Path) -> list[tuple[str, bool]]:
+    """11. 满屏无白边多姿态 → 自动降级 partial_subgrid，回收 fx/fy/k1。"""
+    print("\n----- 11. 满屏无白边多姿态 → 自动降级 partial_subgrid -----")
+    from calib.board import detect_board
+
+    checks: list[tuple[str, bool]] = []
+    d = tmp / "partial"
+    d.mkdir(exist_ok=True)
+    paths = _write_edge_images(d, 10, prefix="big",
+                               W=EDGE_W, H=EDGE_H, K=EDGE_K, D=EDGE_D,
+                               L=EDGE_L, ss=EDGE_SS, z_mm=EDGE_Z)
+
+    # 反向自证：SB 对这张图必须拒检 —— 否则"降级"根本没被触发，测了个寂寞
+    g = cv2.imread(str(paths[0]), cv2.IMREAD_GRAYSCALE)
+    obs = detect_board(g, EDGE_SPEC)
+    checks.append(("对照：SB 对满屏无白边棋盘拒检", not obs.found))
+
+    try:
+        c = calibrate_mono(paths, EDGE_SPEC, min_regions=1)
+    except MonoCalibError as exc:
+        print(f"  [不达标] 标定失败：{str(exc)[:260]}")
+        return checks + [("降级后能标定成功", False)]
+
+    rel_fx = abs(c.fx - EDGE_F) / EDGE_F
+    rel_fy = abs(c.fy - EDGE_F) / EDGE_F
+    err_k1 = abs(c.k1 - EDGE_D[0])
+    print(f"  fx={c.fx:.2f} fy={c.fy:.2f} k1={c.k1:+.5f} "
+          f"rms={c.rms_px:.3f} views={c.views}")
+    print(f"  detectors={c.detectors}")
+    print(f"  note={c.detector_note}")
+    checks.append(("自动降级标记为 partial_subgrid",
+                   c.detectors.get("partial_subgrid", 0) > 0))
+    checks.append(("报告写明降级提示", "partial_subgrid" in c.detector_note))
+    checks.append(("fx 相对误差 ≤ 1%", rel_fx <= 0.01))
+    checks.append(("fy 相对误差 ≤ 1%", rel_fy <= 0.01))
+    checks.append(("k1 绝对误差 ≤ 0.01", err_k1 <= 0.01))
+    checks.append(("RMS ≤ 0.5 px", c.rms_px <= 0.5))
+    checks.append(("有效视角 ≥ 8", c.views >= QUALITY["min_views"]))
+    return checks
+
+
+def test_mixed_board_and_loo(tmp: Path) -> list[tuple[str, bool]]:
+    """12. 混合整板 + 局部单目标定，留一法稳定，存读往返保留 detectors。"""
+    print("\n----- 12. 混合整板+局部 + 留一法稳定性 -----")
+    checks: list[tuple[str, bool]] = []
+    d = tmp / "mixed"
+    d.mkdir(exist_ok=True)
+    # 与降级测试同一套 1920 真值：960/50 那套 SB 会间歇性误检 8×5 子格，
+    # 混合时一旦误检就配错物体点（RMS 4~16 px），测的是渲染噪声不是降级逻辑。
+    paths = (_write_full_images(d, 6, W=EDGE_W, H=EDGE_H, K=EDGE_K,
+                                D=EDGE_D, L=EDGE_L)
+             + _write_edge_images(d, 6, W=EDGE_W, H=EDGE_H, K=EDGE_K,
+                                  D=EDGE_D, L=EDGE_L, ss=EDGE_SS, z_mm=EDGE_Z))
+    try:
+        c = calibrate_mono(paths, EDGE_SPEC, min_regions=1)
+    except MonoCalibError as exc:
+        print(f"  [不达标] 混合标定失败：{str(exc)[:260]}")
+        return [("混合标定成功", False)]
+
+    print(f"  detectors={c.detectors}  fx={c.fx:.2f} fy={c.fy:.2f} "
+          f"k1={c.k1:+.5f} spread={c.fx_spread:.3%}")
+    has_full = any(k != "partial_subgrid" for k in c.detectors)
+    has_partial = c.detectors.get("partial_subgrid", 0) > 0
+    checks.append(("整板与局部都被记录", has_full and has_partial))
+    checks.append(("fx 相对误差 ≤ 1.5%", abs(c.fx - EDGE_F) / EDGE_F <= 0.015))
+    checks.append(("fy 相对误差 ≤ 1.5%", abs(c.fy - EDGE_F) / EDGE_F <= 0.015))
+    checks.append(("k1 绝对误差 ≤ 0.02", abs(c.k1 - EDGE_D[0]) <= 0.02))
+    checks.append(("留一法 fx 极差在否决档内",
+                   0.0 <= c.fx_spread <= QUALITY["fx_spread_max"]))
+    f = d / "mixed.json"
+    save_mono(c, f)
+    back = load_mono(f)
+    checks.append(("存读往返保留 detectors 与降级提示",
+                   back is not None and back.detectors == c.detectors
+                   and back.detector_note == c.detector_note))
+    return checks
+
+
+def test_damaged_video_release(tmp: Path) -> list[tuple[str, bool]]:
+    """13. VideoWriter 打不开 / 相机读抛异常 → 两者都 release，报错清晰。"""
+    print("\n----- 13. 损坏视频 / 异常路径资源释放 -----")
+    import contextlib
+    import io
+
+    import sphere_tracker.sources as sources
+    from apps import record_mono
+
+    class _Info:
+        width, height, fps, backend = 640, 480, 30.0, "selftest"
+
+    class _Src:
+        def __init__(self, raise_on_read: bool = False):
+            self.info = _Info()
+            self.index = "selftest"
+            self.released = False
+            self._raise = raise_on_read
+
+        def read(self):
+            if self._raise:
+                raise RuntimeError("模拟相机读失败")
+            return True, np.zeros((480, 640, 3), np.uint8), 0.0
+
+        def release(self):
+            self.released = True
+
+    class _Writer:
+        def __init__(self, opened: bool = True):
+            self._opened = opened
+            self.released = False
+
+        def isOpened(self):
+            return self._opened
+
+        def write(self, frame):
+            pass
+
+        def release(self):
+            self.released = True
+
+    checks: list[tuple[str, bool]] = []
+    orig_open = sources.open_camera_arg
+    orig_vw = cv2.VideoWriter
+    orig_wm = record_mono.WindowManager
+    try:
+        # ① VideoWriter 打不开：src 必须被 release，且明确报错
+        src, bad = _Src(), _Writer(False)
+        sources.open_camera_arg = lambda *a, **k: src
+        cv2.VideoWriter = lambda *a, **k: bad
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = record_mono.main(["--no-preview", "--out", str(tmp / "bad.mp4")])
+        msg = buf.getvalue()
+        print(f"  ① writer 打不开：rc={rc} src.release={src.released}")
+        checks.append(("编码器打不开返回非 0", rc != 0))
+        checks.append(("编码器打不开仍释放相机", src.released))
+        checks.append(("编码器打不开报错清晰",
+                       "编码器" in msg and "打不开" in msg))
+
+        # ② 相机读抛异常：finally 仍释放 writer 与 src（异常再往外抛）
+        src2, good = _Src(True), _Writer(True)
+        sources.open_camera_arg = lambda *a, **k: src2
+        cv2.VideoWriter = lambda *a, **k: good
+        record_mono.WindowManager = lambda: object()
+        raised = False
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                record_mono.main(["--no-preview", "--out", str(tmp / "crash.mp4"),
+                                  "--countdown", "0.1"])
+        except RuntimeError:
+            raised = True
+        print(f"  ② 读帧异常：异常外抛={raised} writer.release={good.released} "
+              f"src.release={src2.released}")
+        checks.append(("读帧异常仍释放 writer", good.released))
+        checks.append(("读帧异常仍释放相机", src2.released))
+    finally:
+        sources.open_camera_arg = orig_open
+        cv2.VideoWriter = orig_vw
+        record_mono.WindowManager = orig_wm
+    return checks
+
+
+def test_daemon_rpc_contract() -> list[tuple[str, bool]]:
+    """14. Electron ↔ daemon 单目 RPC 字段一致（diameter_mm / image_dir）。"""
+    print("\n----- 14. Electron ↔ daemon 单目 RPC 契约 -----")
+    checks: list[tuple[str, bool]] = []
+    from apps.bridge.daemon_v1 import RPC_METHODS
+    from apps.daemon.server import _rpc_mono_error_budget
+
+    r = _rpc_mono_error_budget({"diameter_mm": 40.0, "fx_px": 1000.0,
+                                "distance_m": 1.5})
+    checks.append(("mono.error_budget 接受 Electron 的 diameter_mm",
+                   isinstance(r.get("sigma_z_total_mm"), float)
+                   and r["sigma_z_total_mm"] > 0))
+    old = _rpc_mono_error_budget({"ball_diameter_mm": 40.0, "fx_px": 1000.0,
+                                  "distance_m": 1.5})
+    checks.append(("旧别名 ball_diameter_mm 仍兼容",
+                   abs(r["sigma_z_total_mm"] - old["sigma_z_total_mm"]) < 1e-9))
+    p = RPC_METHODS["calib.mono.start"]["params"]
+    checks.append(("calib.mono.start 声明 image_dir/role/cols/rows",
+                   all(k in p for k in ("image_dir", "role", "cols", "rows"))))
+    p2 = RPC_METHODS["mono.error_budget"]["params"]
+    checks.append(("mono.error_budget 声明 diameter_mm", "diameter_mm" in p2))
+    return checks
+
+
 def main() -> int:
     print("=" * 74)
     print("单目内参标定自测（合成棋盘，不需要相机）")
@@ -693,10 +1118,17 @@ def main() -> int:
         results += test_fx_gate(tmp)
         results += test_session_guard(tmp)
         results += test_intrinsics_only_and_custom_mono_loader(tmp)
+        # 11–13 需要落盘（合成 PNG / 临时 mp4）；14 不需要。
+        results += test_partial_subgrid_degrade(tmp)
+        results += test_mixed_board_and_loo(tmp)
+        results += test_damaged_video_release(tmp)
 
     # 7 / 8 不落盘、不需要临时目录（合成图在内存里渲染）。
     results += test_crop_intrinsics_roi()
     results += test_subgrid_axial()
+    # 10 / 14 不落盘（纯函数调用）。
+    results += test_missing_camera_role()
+    results += test_daemon_rpc_contract()
 
     print()
     ok = 0

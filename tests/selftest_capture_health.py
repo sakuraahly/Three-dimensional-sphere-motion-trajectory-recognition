@@ -63,7 +63,9 @@ while not self._stop:
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -72,13 +74,43 @@ while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-for _p in (ROOT / "src",):
+for _p in (ROOT / "src", ROOT / "apps" / "tools"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import cv2
 import numpy as np
 
 from sphere_tracker.sources import LatestFrameCamera
+
+# capture_board 自己会把 ROOT/src 顶到 sys.path[0]；这里只是拿到模块对象。
+import capture_board as cb  # noqa: E402
+
+
+def _edge_to_edge() -> np.ndarray:
+    """满屏无白边棋盘（抗锯齿），`findChessboardCornersSB` 必拒检。
+
+    与 `selftest_mono_calib._render_edge_to_edge` 同一套渲染：超采样后
+    `INTER_AREA` 缩小。硬边的 0/255 棋盘的 Hessian 鞍点响应会连成一片，
+    NMS 后最近邻只剩 1 px，连 local 格网也长不出来 —— 那不是产品缺陷，
+    是合成图不真实；真实相机/抗锯齿渲染走的是这条路径。
+    """
+    k = np.array([[610.0, 0, 360.0], [0, 610.0, 270.0], [0, 0, 1]])
+    d = np.array([-0.1, 0.0, 0.0, 0.0, 0.0])
+    ss, h, w, l_mm, z_mm = 3, 540, 720, 15.0, 300.0
+    ys, xs = np.mgrid[0:h * ss, 0:w * ss]
+    pts = np.empty((xs.size, 1, 2), np.float32)
+    pts[:, 0, 0] = ((xs + 0.5) / ss - 0.5).ravel()
+    pts[:, 0, 1] = ((ys + 0.5) / ss - 0.5).ravel()
+    und = cv2.undistortPoints(pts, k, d).reshape(-1, 2)
+    idx = (np.floor(und[:, 0] * z_mm / l_mm).astype(np.int64)
+           + np.floor(und[:, 1] * z_mm / l_mm).astype(np.int64))
+    return cv2.resize(((idx & 1).astype(np.uint8) * 255).reshape(h * ss, w * ss),
+                      (w, h), interpolation=cv2.INTER_AREA)
+
+
+def _spec() -> object:
+    return cb.BoardSpec(cols=8, rows=5, square_mm=15.0)
 
 FRAME = np.zeros((8, 8, 3), np.uint8)
 
@@ -311,9 +343,176 @@ def test_frame_time_travels_with_frame() -> bool:
     return all(ok for _n, ok in checks)
 
 
+# --------------------------------------------------------------------------
+def test_partial_board_downgrade() -> bool:
+    """第 7 节：整板 SB 拒检 → partial_subgrid 降级，`judge_capture` 不再硬锁。"""
+    print("----- 7. 满屏无白边：SB 拒检 → 局部格网降级，judge_capture 放行 -----")
+    spec = _spec()
+    gray = _edge_to_edge()
+    sb = cb.detect_board(gray, spec, work_width=cb.GATE_WORK_WIDTH, exhaustive=False)
+    p = cb._detect_partial_board(gray, spec)
+    prev = None
+    for _ in range(3):                       # 首帧无基准，后两帧才可能判"停稳"
+        obs, still, can, reason, prev = cb.gate_frame(gray, spec, prev, 3.0, 0.0)
+    ok, why = cb.judge_capture(obs.found, still, obs.focus, 3.0, 0.0)
+    blank = np.zeros_like(gray)
+    bobs, _bs, bcan, breason, _ = cb.gate_frame(blank, spec, None, 3.0, 0.0)
+    n_p = 0 if p.corners is None else len(p.corners)
+    print(f"  SB={sb.found}；局部 detector={p.detector!r}，{n_p} 点，"
+          f"focus={p.focus:.0f}，面积={p.area_ratio:.1%}")
+    print(f"  第三帧 gate：detector={obs.detector!r}，位移={still:.1f}px，can={can}（{reason}）")
+    checks = [
+        ("满屏无白边让 SB 拒检（降级路径的前提）", not sb.found),
+        ("局部观测 detector=partial_subgrid", p.found and p.detector == "partial_subgrid"),
+        ("角点 ≥25", n_p >= 25),
+        ("area_ratio / focus 不虚报 0", p.area_ratio > 0 and p.focus > 0),
+        ("检测入口自动降级", obs.detector == "partial_subgrid"),
+        ("judge_capture 放行", ok and can),
+        ("两级都失败时保留原整板失败原因",
+         not bobs.found and not bcan and "没检出" in breason),
+    ]
+    for name, good in checks:
+        print(f"  [{'通过' if good else '不达标'}] {name}")
+    return all(good for _n, good in checks)
+
+
+def test_paint_lane_partial_never_crashes() -> bool:
+    """第 8 节：角点数 != cols*rows 时预览绘制绝不触发 OpenCV 断言。"""
+    print("----- 8. 局部观测绘制：点数不等也不调用 drawChessboardCorners -----")
+    spec = _spec()
+    frame = cv2.cvtColor(_edge_to_edge(), cv2.COLOR_GRAY2BGR)
+    p = cb._detect_partial_board(_edge_to_edge(), spec)
+    fake = cb.BoardObservation()             # 非 partial 分支，但点数也不等
+    fake.found = True
+    fake.detector = ""
+    fake.corners = np.zeros((25, 1, 2), np.float32)
+    full = cb.BoardObservation()             # 整板分支仍走 drawChessboardCorners
+    full.found = True
+    full.detector = "sb"
+    full.corners = np.zeros((spec.n_points, 1, 2), np.float32)
+    err = ""
+    try:
+        for obs in (p, fake, full):
+            canvas = np.zeros((480, 640, 3), np.uint8)
+            cb._paint_lane(canvas, 0, 0, 640, 400, frame, spec, obs,
+                           ok=True, reason="", title="左")
+    except cv2.error as exc:
+        err = str(exc)
+    src = Path(cb.__file__).read_text(encoding="utf-8")
+    paint = src[src.index("def _paint_lane("):src.index("def _compose(")]
+    guarded = ("is_partial" in paint
+               and paint.index("is_partial") < paint.index("drawChessboardCorners"))
+    print(f"  三种观测绘制完毕；OpenCV 异常={err!r}；源码守卫={guarded}")
+    checks = [
+        ("partial_subgrid 观测不崩", err == "" and p.found),
+        ("点数 != n_points 的普通观测也不崩", err == "" and len(p.corners) != spec.n_points),
+        ("源码里 drawChessboardCorners 在 is_partial 守卫之后", guarded),
+    ]
+    for name, good in checks:
+        print(f"  [{'通过' if good else '不达标'}] {name}")
+    return all(good for _n, good in checks)
+
+
+def test_sidecar_shots_and_source_e2e() -> bool:
+    """第 9 节：逐张溯源写进 sidecar（纯函数 + 离线 `--source` 端到端）。"""
+    print("----- 9. 边车 shots / detector_summary + 离线 --source 端到端 -----")
+    spec = _spec()
+    checks: list[tuple[str, bool]] = []
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        out = root / "sidecar"; out.mkdir()
+        cb.write_capture_sidecar(
+            out, spec, camera="left", width=720, height=540, fps=30.0,
+            backend="file", count=3,
+            shots=[
+                {"file": "a.png", "detector": "sb", "n_corners": 40, "focus": 1000.0},
+                {"file": "b.png", "detector": "partial_subgrid", "n_corners": 30, "focus": 2000.0},
+                {"file": "c.png", "detector": "manual_raw", "n_corners": 0, "focus": 0.0},
+            ])
+        data = json.loads((out / cb.SIDECAR_NAME).read_text(encoding="utf-8"))
+        summary = data.get("detector_summary") or {}
+        print(f"  纯函数：shots={len(data.get('shots') or [])}，summary={summary}")
+        checks.extend([
+            ("原有字段仍在（向后兼容）",
+             data.get("schema") == cb.SIDECAR_SCHEMA and data.get("count") == 3),
+            ("shots 逐张落盘（含 manual_raw 零角点）",
+             len(data.get("shots") or []) == 3
+             and data["shots"][2]["detector"] == "manual_raw"
+             and data["shots"][2]["n_corners"] == 0),
+            ("detector_summary 三态齐全",
+             all(summary.get(k) == 1 for k in ("sb", "partial_subgrid", "manual_raw"))),
+        ])
+
+        # 离线源端到端：局部降级帧自动存下来 → shots/summary 真写进文件。
+        src_dir = root / "src"; src_dir.mkdir()
+        frame = cv2.cvtColor(_edge_to_edge(), cv2.COLOR_GRAY2BGR)
+        for i in range(3):
+            cv2.imwrite(str(src_dir / f"f{i}.png"), frame)
+        out2 = root / "e2e"
+        old_argv, old_gate = sys.argv, cb.GATE_EVERY_S
+        try:
+            sys.argv = ["capture_board.py", "--out", str(out2),
+                        "--source", str(src_dir), "--target", "1", "--auto",
+                        "--auto-hold", "1", "--min-sharpness", "0",
+                        "--stationary-px", "3", "--cols", "8", "--rows", "5",
+                        "--square", "15"]
+            cb.GATE_EVERY_S = 0.0      # 图片源帧间隔 <0.2s，关节流让每帧都重算
+            rc = cb.main()
+        finally:
+            sys.argv, cb.GATE_EVERY_S = old_argv, old_gate
+        sidecar = out2 / cb.SIDECAR_NAME
+        data2 = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.is_file() else {}
+        shots2 = data2.get("shots") or []
+        print(f"  端到端 rc={rc}，count={data2.get('count')}，shots={shots2}")
+        checks.extend([
+            ("离线 --source 端到端存下 1 张", rc == 0 and data2.get("count") == 1),
+            ("端到端 shots 带 detector",
+             bool(shots2) and shots2[0].get("detector") == "partial_subgrid"),
+            ("端到端 detector_summary 落盘",
+             (data2.get("detector_summary") or {}).get("partial_subgrid") == 1),
+        ])
+    for name, good in checks:
+        print(f"  [{'通过' if good else '不达标'}] {name}")
+    return all(good for _n, good in checks)
+
+
+def test_manual_space_and_shift_guards() -> bool:
+    """第 10 节：Space 先于 `if not can` / `not both_ok`，点数增减不误判静止。"""
+    print("----- 10. 空格先于门禁 + manual_raw + 局部点数增减 -----")
+    src = Path(cb.__file__).read_text(encoding="utf-8")
+    single = src[src.index("def _run_single("):src.index("def _run_both(")]
+    both = src[src.index("def _run_both("):src.index("def main(")]
+    marker = "manual = show and pressed == 32"
+    checks = [
+        ("单路 Space 在 if not can 之前",
+         single.count(marker) == 1
+         and single.index(marker) < single.index("if not can and not manual:")),
+        ("双路 Space 在 if not both_ok 之前",
+         both.count(marker) == 1
+         and both.index(marker) < both.index("if not both_ok and not manual:")),
+        ("三态溯源齐全（含 manual_raw）", src.count("manual_raw") >= 4),
+        ("手动存原图日志存在",
+         "[手动存原图] 未检出完整/局部棋盘，已直接保存原图" in src),
+    ]
+    a = np.array([[0, 0], [10, 0], [0, 10], [10, 10], [5, 5]], np.float32)
+    b = np.vstack([a, [[6, 6]]]).astype(np.float32)   # 边缘增减 1 个点
+    v = cb.corner_shift_px(a, b)
+    moved = b.copy()
+    moved[:, 0] += 50.0
+    vm = cb.corner_shift_px(a, moved)
+    print(f"  角点 5→6 的位移={v:.1f}px；整体平移 50px 的位移={vm:.1f}px")
+    checks.extend([
+        ("点数不等不再返回 inf（局部自动拍不卡死）", np.isfinite(v)),
+        ("板真在动时仍报大位移", vm > 40.0),
+    ])
+    for name, good in checks:
+        print(f"  [{'通过' if good else '不达标'}] {name}")
+    return all(good for _n, good in checks)
+
+
 def main() -> int:
     print("=" * 70)
-    print("采集健康度自测（相机没了 ≠ 球没动）")
+    print("采集健康度自测（相机没了 ≠ 球没动；局部/遮挡棋盘可降级采集）")
     print("=" * 70)
     results = []
     for fn in (test_healthy_capture_has_no_errors,
@@ -321,7 +520,11 @@ def main() -> int:
                test_empty_frames_are_counted_too,
                test_success_resets_the_counter,
                test_stalled_reports_true_after_timeout,
-               test_frame_time_travels_with_frame):
+               test_frame_time_travels_with_frame,
+               test_partial_board_downgrade,
+               test_paint_lane_partial_never_crashes,
+               test_sidecar_shots_and_source_e2e,
+               test_manual_space_and_shift_guards):
         results.append(fn())
         print()
     ok = all(results)

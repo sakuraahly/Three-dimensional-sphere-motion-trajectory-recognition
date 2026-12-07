@@ -235,7 +235,7 @@ TPL_VIRTUAL_ROLE = ("#{index}「{name}」是虚拟摄像头，不能设成 {role
 #: 状态句里一律用 serial 称呼它，**不许**拼 `#-1`。`{id}` 由
 #: `_device_label()` 填（`GenTL · <serial>` / `#编号 名字`）。
 TPL_OPENING_GENTL = (
-    "正在打开 {id}（工业相机按 serial 介入，不走逐档试分辨率）。")
+    "正在打开 {id}（工业相机按 serial 介入，能力参数直选）。")
 TPL_ALREADY_PREVIEW_GENTL = "{id} 已经在预览了；要重开先点卡片上的「重试这一路」"
 TPL_FRAME_OK_GENTL = "{id} 出图了（{w}×{h} @ {fps:.1f} fps）"
 TPL_GENTL_REJECTED = "⚠ {id} 有设置没生效：{items}（点「重试这一路」可再看一次）"
@@ -441,7 +441,7 @@ class _PreviewPane:
         #: 打开阶段"设置没生效"的条目（GenTL 的 `rejected`），出图后仍要能看见。
         self.rejected: dict[str, str] = {}
         #: 当前阶段文案（"正在连接…" / "排队等…"），`_pump` 会在后面追加"已等 N 秒"。
-        self.stage = "正在连接（逐档试分辨率）…"
+        self.stage = "正在读取相机能力并连接…"
         self.shown_secs = -1
         #: **每路一个**帧槽（maxsize=1）。2026-11-07 修：原来全局共用一个，
         #: 两路同时推帧时后到的会把先到的顶掉 —— 表现就是某一路永远是黑的。
@@ -1632,6 +1632,25 @@ class CamerasDialog(tk.Toplevel):
         for i in (int(wanted),):
             try:
                 cap = cv2.VideoCapture(i, INDEX_BACKEND)
+                # 能力参数驱动：按硬件真实档 + 压缩格式打开（与
+                # `sources.CameraSource` 同口径），不再用默认 YUY2/未知档
+                # 盲开。查询失败就保持原样（只 `isOpened`，不读帧）。
+                if cap.isOpened():
+                    try:
+                        from sphere_tracker import camera_capabilities as _caps
+
+                        caps = _caps.query_usb_capabilities(index=i)
+                        rec = (_caps.choose_best_mode(caps.modes, 0, 0)
+                               if caps is not None and caps.modes else None)
+                        if rec is not None:
+                            if rec.pixel_format in {"MJPG", "YUY2"}:
+                                cap.set(cv2.CAP_PROP_FOURCC,
+                                        cv2.VideoWriter.fourcc(
+                                            *rec.pixel_format))
+                            cap.set(cv2.CAP_PROP_FRAME_WIDTH, rec.width)
+                            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, rec.height)
+                    except BaseException:                    # noqa: BLE001
+                        pass
                 ok = bool(cap.isOpened())
                 cap.release()
             except BaseException as exc:                     # noqa: BLE001
@@ -1715,7 +1734,7 @@ class CamerasDialog(tk.Toplevel):
                     return
                 if attempt == 1:
                     self._events.put(("pstatus", index,
-                                      i18n.t("正在连接（逐档试分辨率）…")))
+                                      i18n.t("正在读取相机能力并连接…")))
                 else:
                     self._events.put((
                         "pstatus", index,
@@ -1724,12 +1743,12 @@ class CamerasDialog(tk.Toplevel):
                 held = self._wait_open_slot(stop, index)
                 # 拿到槽位（或决定并行试）之后**必须把阶段文案改写一次**。
                 # `_wait_open_slot` 会把状态改成"排队等前一路打开（最多 3 秒）…"，
-                # 而它一返回，我们就已经在 `CameraSource(...)` 里逐档试了
-                # （慢相机要 20 秒以上）。不重写，卡片会一直显示
+                # 而它一返回，我们就已经在 `CameraSource(...)` 里按能力搜索档位
+                # 试开（慢相机可能要 20 秒以上）。不重写，卡片会一直显示
                 # "排队等…（最多 3 秒）… 已等 25 秒" —— 自相矛盾，像卡死
                 # （2026-11-16 用户截图：#1 早就出图了，#3 还在"排队"）。
                 self._events.put(("pstatus", index, (
-                    "正在连接（逐档试分辨率）…" if attempt == 1
+                    "正在读取相机能力并连接…" if attempt == 1
                     else f"正在连接（第 {attempt}/4 次）…")))
                 if stop.is_set():
                     if held:
@@ -1773,7 +1792,7 @@ class CamerasDialog(tk.Toplevel):
 
             self._events.put(("pstatus", index, "已连接，等第一帧…"))
             self._stream(lambda: src.read()[:2], pane, stop, None,
-                         tag="逐档 MSMF")
+                         tag="MF 能力直选")
         except BaseException as exc:                          # noqa: BLE001
             self._events.put(("perror", index, _short_reason(exc), str(exc),
                               _camera_hogs_text()))

@@ -1,0 +1,277 @@
+"""双目会话/方法清单的纯逻辑（**不依赖 Tkinter**）。
+
+为什么单独成模块（Stage 10，高内聚低耦合）
+------------------------------------------
+这些函数原来住在 ``_gui_stereo.py`` 里，和 Tk 布局混在一份近 3500 行的文件中。
+它们只读 JSON / 目录 / 注册表，不碰任何控件 —— 判据可以直接调用，窗口只负责
+把结果显示出来。迁出后 ``_gui_stereo`` 从这份模块**原名重导出**，所有既有
+``from apps._gui_stereo import scan_sessions, METHODS, ...`` 的调用方零断裂。
+
+唯一依赖例外：``candidate_session_dirs`` / ``effective_mode`` / ``layout_mode_of`` /
+``is_legacy_flat`` 来自 ``apps._stereo_layout`` —— 那份模块同样是纯 Python，
+不引入 Tkinter，因此本模块保持"可在无界面环境 import"的性质。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from apps._stereo_layout import (
+    candidate_session_dirs,
+    effective_mode,
+    is_legacy_flat,
+    layout_mode_of,
+)
+from sphere_tracker.config import ColorConfig
+from sphere_tracker.paths import STEREO_ROOT, stereo_mode_root
+from sphere_tracker.plugins import names as plugin_names
+
+__all__ = [
+    "METHODS",
+    "PICKER_METHODS",
+    "detector_methods",
+    "preset_choices",
+    "picker_methods_for",
+    "record_out_dir",
+    "session_name_of",
+    "realtime_session_blocker",
+    "scan_sessions",
+    "_row_of",
+]
+
+
+def detector_methods() -> tuple[str, ...]:
+    """双目/工作台的检测方法候选：**注册表里的全部实现**，一个不多一个不少。
+
+    为什么不在界面里写一份名字清单（R7）：这份清单以前在手抄的四份里漂过
+    （GUI 7 项 / ``run_stereo_video`` 5 项 / ``run_all`` 4 项）。判据
+    （``tests/selftest_gui_budget.py``）断言的就是"下拉项 == 注册表"，
+    所以这里**只准**转发，不许过滤、不许补字面量。
+
+    不带单目那个 ``smart``：它是单目窗自己的"0 检出换 hough 重跑"行为，
+    ``run_stereo_video --method`` 的 choices 里没有它。
+    """
+    return tuple(plugin_names("detector"))
+
+
+def preset_choices() -> tuple[str, ...]:
+    """取色候选：唯一来源 ``ColorConfig.preset_choices()``（含 auto）。"""
+    return tuple(ColorConfig.preset_choices())
+
+
+#: 方法在界面上的说法。键与 `calibrate_stereo.py --method` 一致（chain_dual 是
+#: 界面专用键，底层仍是 chain，只是双板模式：--board-b-dir + --pair-frame）。
+#:
+#: **每条文案必须说清"需要多少共视"**。三条路的差别就在这一点上，而它决定
+#: 用户该选哪条、以及他在自己的装置上到底能不能拍出来：
+#:
+#:   joint      每个姿态都要共视          -> 需要**大**共视区（近平行/充分重叠）
+#:   chain 单板  仅参考图那一处要共视      -> 需要**小**共视区（两路都能看到整块板）
+#:   chain 双板  零共视（同框图单相机拍）   -> 真 90° 装置唯一可行的路
+#:
+#: 历史上 `chain` 的说明写成"90 度这类几乎看不到同一区域的装置用它"——**是错的**。
+#: 它的参考段要求两路各自完整检出整块棋盘（`_ref_board_poses` 检不出就抛错），
+#: 光轴垂直时一块平板从侧向只能看到边缘，那个位置根本不存在。
+METHODS = {
+    "joint": ("两路共视（joint）",
+              "两路在**每个姿态**都要同时看到同一块板。只有两路重叠区足够大时才成立"
+              "（近平行、或夹角不大）。"),
+    # 仅保留给既有调用方/CLI：大角度窗的 mode 本来就是 angled，它把
+    # --stereo-mode 再写死一遍，产出的 argv 与 joint **逐字相同**；平行窗又
+    # 没有方法下拉。也就是说它在任何窗口都是空操作，已从下拉里移除。
+    "joint_skip_fov": ("两路共视，跳过视场裁剪（joint + no FOV）",
+                       "（已并入「两路共视」：angled 模式本来就跳过 FOV 对齐，"
+                       "这一项与它产出的命令完全相同。）"),
+    "chain": ("单板链式（chain）",
+              "各拍一组内参图，再在**一处两路都能看到整块板**的位置拍参考图。"
+              "仍需一小块共视区——真 90° 装置通常没有这样的位置，"
+              "那种情况请用下面的双板。"),
+    "chain_dual": ("双板链式（两板固定在同一支架）",
+                   "① 左相机拍 A 板 ② 右相机拍 B 板（板随便挪）③ 支架摆好别动、"
+                   "两路同时各拍 3 张 ④ 一台相机同时拍到两板。"
+                   "**全程不需要两路看到同一块板**；第 ③ 步不能省。"),
+    "axial": ("轴向大板（前后推）",
+              "板正对相机、只沿光轴推进已知距离。把图按深度分目录："
+              "<根目录>/z000mm/{left,right}/、<根目录>/z010mm/{left,right}/…，"
+              "标定时自动从目录名解析推进量（也支持 z000/z010mm/0mm/10 等写法）。"
+              "采集端不用改：现有怎么拍就怎么拍，拍完按深度归档即可。"),
+    "device90": ("中轴90°装置（每相机各一次）",
+                 "板 A 正对相机 1 拍一组（①），绕板的中轴转 90° 后正对相机 2 拍一组（②）。"
+                 "不需要同框图（③④跳过）。需要已知内参（轴向标定产物或既有标定）和预期基线；"
+                 "预期基线务必填机械实测值，装反检测只靠它。"),
+}
+
+#: 下拉里**真正列出来**的键（顺序即展示顺序）。
+#: `joint_skip_fov` 不在这里：它是空操作，列出来只会让人以为两种选法有区别。
+PICKER_METHODS = ("joint", "chain", "chain_dual")
+
+
+def picker_methods_for(mode: str) -> tuple[str, ...]:
+    """按窗口模式给方法下拉项：**轴向只进平行窗，中轴90°与链式只进大角度窗**。
+
+    平行窗（parallel）可选 ``joint`` / ``axial``；
+    大角度窗（angled）可选 ``joint``（30–60° 部分共视）/ ``chain`` / ``chain_dual`` / ``device90``。
+    """
+    if mode == "parallel":
+        return ("joint", "axial")
+    return ("joint", "chain", "chain_dual", "device90")
+
+
+def record_out_dir(mode: str | None = None, root: Path | None = None) -> Path:
+    """录制的 ``--out``：**该装置几何的分区根**（时间戳子目录由录制程序建）。
+
+    为什么是根、不是 ``<根>/<时间戳>``（2026-10-31 修，缺陷 #3）
+    ----------------------------------------------------------
+    ``record_stereo.py`` 的 ``--out`` 是**根**：它自己调
+    ``stereo.sessions.create_session(root)``，在 root 下新建
+    ``YYYYMMDD-HHMMSS``（同名已存在则加 ``-01`` 后缀）。传具体会话目录
+    反而会再套一层 —— 除非在这里另写一份命名与去重逻辑，那就成了
+    "目录名有两处来源"。
+
+    为什么要按 mode 分区（2026-11-04，用户报"两种装置的会话没隔离"）
+    ------------------------------------------------------------
+    以前所有会话都落 ``data/stereo/<时间戳>``，平行和 90° 装置物理混在一起，
+    只能靠 ``session.json`` 的 ``stereo_mode`` 在列表里过滤 —— 而 29/43 段
+    老会话没有这个字段，于是两个窗口都列得出来。现在按窗口的装置几何落到
+    ``data/stereo/<mode>/<时间戳>``：**哪段属于哪套装置成了目录结构本身**。
+
+    ``mode`` 不传（或非法）= 落旧扁平根 ``data/stereo``。这条兜底只给测试和
+    老调用方用；界面一律传本窗的 mode（``parallel``/``angled``）。
+    """
+    if root is not None:
+        return root
+    try:
+        return stereo_mode_root(str(mode or ""))
+    except ValueError:
+        return STEREO_ROOT
+
+
+def session_name_of(visualization: Path | str) -> str:
+    """一份 ``visualization.json`` 属于**哪一段会话**。
+
+    为什么不能直接 ``path.parent.name``（2026-10-31 走查缺陷 #6/#7）：
+    离线重建把结果写在 ``<会话>/derived/visualization.json``，于是
+    ``parent.name`` 永远是 ``derived`` —— 状态条说"正在打开 3D 查看器：derived"，
+    用户看不出打开的是哪一段。``derived`` 是会话里的**子目录**，不是会话。
+    """
+    p = Path(visualization).parent
+    return p.parent.name if p.name == "derived" else p.name
+
+
+def realtime_session_blocker(session_dir) -> str:
+    """这段会话能不能跑第④步「跑离线三维」：非空 = 不能（人话原因），空 = 能跑。
+
+    实时双目（``apps/run_realtime_stereo.py``）退出时会把这段实时跑出来的东西
+    落成一段**普通会话目录**（``session.json`` + ``derived/traj3d.json`` 等），
+    用户因此能在数据管理里看到它、在 3D 查看器里打开它 —— 那正是要的效果。
+    但它**没有原始左右录像**（``left.mkv`` / ``right.mkv``），而「跑离线三维」
+    的入口是 ``run_stereo_video.main``：它会先 ``validate_session`` 再看视频，
+    于是用户点了按钮、等一次进程启动，才收到一条"缺原始视频"的报错。
+    能在这里说清就不要让人白等 —— 这就是本函数的唯一职责。
+
+    判据只读 ``<session_dir>/session.json`` 的 ``source`` 字段：
+    - ``"realtime"`` → 拦；
+    - 没有这个键 / 读不到 / 不是 JSON 对象 → 当普通会话放行（返回空串）。
+      这里**不能**用 ``session.json`` 缺失来推断"实时" —— 坏目录也是缺文件的，
+      放行后 ``run_stereo_video`` 自己会报得更具体（"缺 session.json"）。
+
+    为什么不走 ``stereo.sessions.load_session``：它的 ``Session`` dataclass 没有
+    ``source`` 字段，未知键会被静默丢掉 —— 从那里读永远是空串。
+    """
+    try:
+        raw = json.loads((Path(session_dir) / "session.json").read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(raw, dict) or raw.get("source") != "realtime":
+        return ""
+    return ("这是实时采集的会话（没有原始左右录像），不能重跑三维。"
+            "要能重跑请在第③步用「开始录制」录一段。")
+
+
+# --------------------------------------------------------------------------- #
+# 会话选择：三态过滤（匹配 / 不匹配 / 未记录）
+# --------------------------------------------------------------------------- #
+def scan_sessions(base: Path | tuple[Path, ...] | None = None, *,
+                  mode: str | None = None) -> list[dict]:
+    """读双目会话的摘要：凡是 ``session.json`` 所在的目录都算一段，**层级不限**。
+
+    实际会遇到的三种摆法：``data/stereo/parallel/<时间戳>``（按装置分区）、
+    ``data/stereo/<时间戳>`` / ``data/sessions/<时间戳>``（2026-11-04 分区改造
+    之前的扁平布局）、以及用户自己建的 ``data/stereo/实验1/梨子/<时间戳>``。
+    最后一种在 2026-11-09 之前是**看不见**的（枚举只认两层），现在统一由
+    ``sphere_tracker.discovery.discover_session_dirs`` 递归发现。
+
+    只读 JSON、**不构造 ``Session`` 对象**：几十个会话也能瞬间列完，
+    而且不会因为某一份坏文件把整个列表打断。
+
+    ``base`` 不传 = 扫 ``stereo_roots()``，迁移前后都列得全；
+    传一个目录/tuple 只扫那些（测试要造临时会话，不能依赖这台机器录过什么）。
+    去重按**resolved 路径**（上游 ``candidate_session_dirs`` 已做，同一个物理
+    目录只出现一次），**不按目录名** —— ``parallel/<时间戳>`` 与
+    ``angled/<同一时间戳>`` 是两段不同的会话，按名字去重会静默丢掉一段。
+
+    ``mode`` 传了就**只留这一种装置的会话**（`None` = 跨装置，工作台用）。
+    这里做过滤而不是留给调用方：调用方（会话列表 / 状态卡）各有各的用法，
+    过滤规则写两遍必然分叉 —— 2026-11-04 的隔离问题就是这么来的。
+
+    ``mode`` 字段可能是 ``None`` —— 那表示**这份会话没有记录装置模式**。
+    老会话都缺这个字段（``record_stereo`` 写入 ``stereo_mode`` 是
+    ``a137766`` 才加的），所以**不能默认成 parallel**。
+
+    每行除了原有字段，还带 ``layout``（按目录推断的模式，旧扁平层为 None）
+    与 ``legacy``（是否躺在旧扁平层——会话管理器据此提示"可整理到分区"）。
+    """
+    if base is None:
+        dirs = candidate_session_dirs()
+    else:
+        roots = ((Path(base),) if isinstance(base, (str, Path))
+                 else tuple(Path(b) for b in base))
+        dirs = candidate_session_dirs(roots)
+
+    rows: list[dict] = []
+    # **不按目录名去重**（2026-11-09 删掉原 `seen: set[str]` 那几行）：
+    # `candidate_session_dirs` 已经按 resolved 路径跨根去过一次重，这里是冗余；
+    # 更关键的是按 `d.name` 去重是**错的** —— 目录名是时间戳，
+    # `parallel/20261021-120000` 与 `angled/20261021-120000` 是**两段不同**的
+    # 会话，按名字去重会把后一段静默丢掉（审计清单第 4 条）。同一个物理目录
+    # 重复出现才该去重，而那件事上游已经做了。
+    # 这里**不再自己过滤**"是不是会话"（2026-11-09 删掉原
+    # `if not looks_like_session(d): continue`）：`candidate_session_dirs`
+    # 现在**保证**返回的都是有 `session.json` 的目录，再写一遍同一个判据
+    # 就是 AGENTS.md §3 明令禁止的"调用方各写一遍过滤" —— 那种写法漏一个
+    # 就看不见一段会话。要哪档判据就传 `strict=`，判据只在
+    # `sphere_tracker/discovery.py` 一处定义。
+    for d in dirs:
+        row = _row_of(d)
+        # 过滤用 `effective_mode`：分区目录里的会话即便没写字段，也知道自己是谁
+        # （摆在哪就是哪）。旧扁平层里没字段的会话返回 None，——只在
+        # `mode is None`（跨装置）时才留下，这正是"未记录"该有的行为。
+        if mode is not None and effective_mode(d) != mode:
+            continue
+        rows.append(row)
+    rows.sort(key=lambda r: r["id"], reverse=True)
+    return rows
+
+
+def _row_of(d: Path) -> dict:
+    """一份会话的列表行（解析失败也不抛：坏目录要能被列出来给人处理）。"""
+    try:
+        raw = json.loads((d / "session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    left = raw.get("left") if isinstance(raw.get("left"), dict) else {}
+    return {
+        "path": d,
+        "id": d.name,
+        "label": str(raw.get("label") or ""),
+        "created": str(raw.get("created") or ""),
+        "mode": raw.get("stereo_mode"),
+        # 会话里帧数叫 frame_count（实测 20261024-173619: 301 帧），不是 frames
+        "frames": left.get("frame_count") or "",
+        "layout": layout_mode_of(d),
+        "legacy": is_legacy_flat(d),
+    }

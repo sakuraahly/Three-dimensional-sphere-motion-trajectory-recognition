@@ -99,6 +99,7 @@ from stereo.sessions import (  # noqa: E402
 from stereo.angled_geometry import (  # noqa: E402
     MIN_TRIANGULATION_ANGLE_DEG,   # 几何核数值下限，CLI 文案要说它
 )
+from stereo.pipeline_setup import make_stereo_pipeline  # noqa: E402
 
 
 def _as_detection(res) -> Detection | None:
@@ -242,19 +243,14 @@ def _joint_refine_summary(stats: dict, keep_floor: float | None = None) -> str:
 
 
 def _make_pipeline(cfg: AppConfig, rig: StereoRig, side: str) -> SpherePipeline:
-    pipe = SpherePipeline(cfg)
-    K = rig.K1 if side == "left" else rig.K2
-    # 球径**没有默认值**（2026-11-03 改）：双目的 Z 来自视差，本来就不需要它；
-    # 而写死一个 21.6 mm 会让"单目读数"随入口漂移 —— 换成不同大小的塑料球之后，
-    # 那个数更是纯属编造。只在用户真的给了球径时才建 CameraModel，
-    # 否则保持 `pipe.camera = None`（`_rebuild_3d` 会直接跳过，不影响三角化）。
-    if cfg.camera.ball_diameter_m:
-        pipe.camera = CameraModel(
-            width=int(rig.image_size[0]), height=int(rig.image_size[1]),
-            fx=float(K[0, 0]), fy=float(K[1, 1]), cx=float(K[0, 2]), cy=float(K[1, 2]),
-            ball_diameter_m=float(cfg.camera.ball_diameter_m),
-        )
-    return pipe
+    """装配一路 pipeline（薄包装，装配点收在 `stereo.pipeline_setup`）。
+
+    球径**没有默认值**（2026-11-03 改）：双目的 Z 来自视差，本来就不需要它；
+    而写死一个 21.6 mm 会让"单目读数"随入口漂移。内参口径（按 side 取 K1/K2、
+    有球径才建 CameraModel）与实时 `run_realtime_stereo.make_pipeline` 共用同一处，
+    离线回放同一段双目视频时逐字同构，不再各写一遍。
+    """
+    return make_stereo_pipeline(cfg, rig, side)
 
 
 def _mode_guard(mode: str, rectification: str) -> tuple[str, bool]:

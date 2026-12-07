@@ -91,6 +91,7 @@
 !/native/
 /native/**
 !/native/launcher/
+!/native/launcher/splash_windows.go
 !/native/launcher/main.go
 !/native/launcher/go.mod
 !/native/launcher/build.bat

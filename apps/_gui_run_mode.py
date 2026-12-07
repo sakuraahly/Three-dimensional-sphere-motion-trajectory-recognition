@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -36,6 +37,36 @@ MODE_LABELS = {
     DEVELOPER: "开发者模式",
     USER: "用户模式",
 }
+
+#: 启动器把启动动画窗的命名事件名放在这个环境变量里。
+SPLASH_EVENT_VAR = "SM_SPLASH_READY_EVENT"
+
+
+def signal_splash_ready() -> None:
+    """通知原生启动器：第一个窗口已显示，可以关闭启动动画窗。
+
+    仅在 Windows、且环境变量给出事件名时生效；用 ctypes 直接 Win32 调用，
+    零外部依赖。**幂等**（重复调用安全），任何异常静默忽略，绝不挡住启动。
+    """
+    if sys.platform != "win32":
+        return
+    name = os.environ.get(SPLASH_EVENT_VAR, "").strip()
+    if not name:
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        event_modify_state = 0x0002
+        handle = kernel32.OpenEventW(event_modify_state, False, name)
+        if not handle:
+            return
+        try:
+            kernel32.SetEvent(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001  握手失败不该影响 GUI 启动
+        pass
 
 
 def current() -> str:
@@ -143,6 +174,11 @@ def choose(parent: tk.Misc | None = None) -> str:
         dlg.geometry(f"+{x}+{y}")
         dlg.lift()
         dlg.focus_force()
+        # 这是用户看到的第一个窗口：强制完成首绘后立即通知启动器关动画窗。
+        # 同时绑 <Map> 兜底（update 已处理正常路径，重复调用幂等）。
+        dlg.bind("<Map>", lambda _e: signal_splash_ready(), add="+")
+        dlg.update()
+        signal_splash_ready()
         dlg.wait_window(dlg)
         result = chosen.get()
         return result if result in MODES else default
@@ -176,5 +212,6 @@ def show_findings(parent: tk.Misc, findings, limit: int = 30) -> tk.Toplevel:
 
 
 __all__ = ["DEVELOPER", "USER", "MODES", "DEFAULT_MODE", "MODE_FILE",
+           "SPLASH_EVENT_VAR", "signal_splash_ready",
            "current", "save", "is_forced", "is_developer", "choose",
            "show_findings"]

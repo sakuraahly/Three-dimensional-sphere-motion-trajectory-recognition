@@ -72,6 +72,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from sphere_tracker.camera_capabilities import (
+    AUTO_MIN_PAIR_FPS,
+    shared_hardware_modes,
+)
 from sphere_tracker.camera_registry import (
     AUTO_TOKEN,
     RoleSpec,
@@ -86,7 +90,7 @@ from sphere_tracker.sources import (
     infer_source_kind,
     open_camera_source,
 )
-from sphere_tracker.video_profiles import DEFAULT_FPS, probe_order
+from sphere_tracker.video_profiles import probe_order
 
 from .timestamp_pair import (
     canary_safe,
@@ -131,7 +135,8 @@ AUTO_PAIR_DEADLINE_S = 90.0
 #: 成对帧率的**下限**：低于它就降档。= `DEFAULT_FPS * 0.6`（当前 14.4）。
 #: 为什么必须有（范式审计 A2）：4K 也能"出帧"，只是每秒 2 帧 —— 只判"能不能出图"
 #: 会把一个"清晰但卡成幻灯片"的档当成好档。
-AUTO_MIN_PAIR_FPS = DEFAULT_FPS * 0.6
+#: 数值的**唯一产地**是 `sphere_tracker.camera_capabilities.AUTO_MIN_PAIR_FPS`
+#: （本模块上面 import 进来），共享能力交集函数也用同一个下限判"达标"。
 
 
 def resolve_min_pair_fps(value: float | None = None,
@@ -846,7 +851,8 @@ class CameraPairReader(FrameReader):
         """auto：逐档协商，第一个满足「两路一致 + 帧率下限」的档即定案。
 
         控制流一句话：外层**成对挑后端**（同一后端同时开两路），内层按
-        `video_profiles.probe_order(None)` **从高到低**逐档试，每档两道守卫
+        **硬件共同支持的真实档位**（拿不到能力表才回 `probe_order(None)`）
+        **从高到低**逐档试，每档两道守卫
         —— A3 比对两路分辨率（**先**比 `cap.get()` 上报值、**再**比真帧尺寸，
         任一不等就降档；只比上报值会让"上报一致、真帧不一致"被静默接受）、
         A2 短测**成对**帧率（低于 `AUTO_MIN_PAIR_FPS` 就降档；刚打开测不到
@@ -858,8 +864,36 @@ class CameraPairReader(FrameReader):
         min_fps = float(getattr(self, "min_pair_fps", AUTO_MIN_PAIR_FPS))
         attempts: list[str] = []
         detail: list[str] = []
+
+        # ---- 能力交集选档：不再逐档盲试硬件根本不支持的分辨率 ----
+        # 左右两路各问一次（只读、毫秒级；拿不到就 None）。任一路查不到能力表
+        # （非 Windows / 测试替身 / 掉线）→ 平滑回退原 probe_order(None)，
+        # 老语义一分不变。
+        mode_queue: list[tuple[int, int]] = list(probe_order(None))
+        try:
+            from sphere_tracker import camera_capabilities as _caps
+
+            li = getattr(self, "_left_index", None)
+            ri = getattr(self, "_right_index", None)
+            if li is not None and ri is not None:
+                lc = _caps.query_usb_capabilities(index=int(li))
+                rc = _caps.query_usb_capabilities(index=int(ri))
+                if lc is not None and rc is not None and lc.modes and rc.modes:
+                    shared = shared_hardware_modes(
+                        lc.modes, rc.modes, target_fps=min_fps)
+                    if shared:
+                        mode_queue = shared
+                        labels = "、".join(f"{w}x{h}" for w, h in shared)
+                        print(f"[成对自适应] 硬件共同支持档：{labels}"
+                              f"（只读查询，不开流）", flush=True)
+                    else:
+                        print("[成对自适应] 两路硬件没有共同档位，"
+                              "回退逐档探测（可能较慢）", flush=True)
+        except Exception:                                    # noqa: BLE001
+            mode_queue = list(probe_order(None))
+
         for name, api in backends:
-            for (rw, rh) in probe_order(None):
+            for (rw, rh) in mode_queue:
                 if time.perf_counter() >= deadline:
                     attempts.append(f"总预算 {AUTO_PAIR_DEADLINE_S:.0f}s 用尽")
                     self._finish_negotiate_failure(errors, attempts, detail, min_fps)

@@ -516,9 +516,6 @@ class AppState:
             return False, i18n.t(
                 "当前标定文件仅含内参（外参为占位值），不能直接录制或三维重建；"
                 "请先完成双目外参标定")
-        conflict = self.mode_conflict()
-        if conflict:
-            return False, conflict
         mode = self.stereo_mode()
         angle = self.angle_deg()
         if mode == "angled":
@@ -556,9 +553,6 @@ class AppState:
             return False, i18n.t(
                 "当前标定文件仅含内参（外参为占位值），不能直接录制或三维重建；"
                 "请先完成双目外参标定")
-        conflict = self.mode_conflict()
-        if conflict:
-            return False, conflict
         mode = self.stereo_mode()
         angle = self.angle_deg()
         base = self.baseline_mm()
@@ -1012,6 +1006,18 @@ class HubWindow(tk.Toplevel):
                                 extra=self.brand.winfo_reqheight())
         self.minsize(min(820, w), min(520, height))
 
+        # SM_RUN_MODE 跳过模式选择窗（或兜底进入主界面）时，门厅就是用户看到的
+        # 第一个窗口：首次 Map 后通知启动器关动画窗。after 兜底 + 幂等，重复无害。
+        def _signal_ready(_event=None) -> None:
+            try:
+                from apps import _gui_run_mode
+                _gui_run_mode.signal_splash_ready()
+            except Exception:  # noqa: BLE001
+                pass
+
+        self.bind("<Map>", _signal_ready, add="+")
+        self.after(150, _signal_ready)
+
     # ---------- 品牌条 ----------
     def _build_brand(self) -> tk.Frame:
         head = tk.Frame(self, bg=ACCENT)
@@ -1128,10 +1134,10 @@ class HubWindow(tk.Toplevel):
             parent, "工具",
             "这些是跨模式的东西：会话与数据、三维查看、磁盘清理、标定与训练工具。"
             "它们不属于某一种装置，所以放门厅；任务与日志在右下角状态条。")
-        # 2026-11-06：拆成两行。加「操作说明」之后这一行变成 9 个按钮，
-        # 980 px 窗口里最右边的「经典界面（已废止）」被卡片边缘切掉一截
-        # （走查截图 01_hub.png 可见）。action_row 是 shrink-to-fit 的 pack
-        # 容器，不会自动换行 —— 不拆就只能删按钮或缩字号，那两条都更差。
+        # 2026-11-06 拆成两行，2026-12-06 又删掉只在门厅解释去向的废止按钮：
+        # action_row 是 shrink-to-fit 的 pack 容器，不会自动换行，按钮一多
+        # 最右边那个就被卡片边缘切掉（走查截图 01_hub.png 可见）。
+        # 与其缩字号，不如保证这里的入口每一个都真能做事。
         row = self.surface.action_row(box)
         # 相机设备放第一个：没有相机身份，标定/录制都没有起点，它比"数据管理"更靠前
         # 「操作说明」放第一个：它是**学习入口**，第一次用的人先看它，
@@ -1160,14 +1166,12 @@ class HubWindow(tk.Toplevel):
         # 在命令行敲 run.bat electron，没有可点的地方。只在仓库里带 electron/
         # 时出现：安装包 / 纯净包不带它，按钮不会变成点了没反应的死入口。
         # 叫「Electron 工作台」而不是「新界面」：本项目里"新界面"已经特指新 Tk
-        # 界面（与已废止的经典界面相对），再复用会让用户以为是当前这个窗口。
+        # 界面（与旧的经典单窗口界面相对），再复用会让用户以为是当前这个窗口。
         if (ROOT / "electron" / "src" / "main.js").is_file():
             self.surface.secondary(row2, i18n.t("Electron 工作台（实验）"),
                                    self._open_electron)
-        # 废止入口（2026-11-20）：旧界面的实现还在（多个回归测试按文本/导入引用它），
-        # 但**不再能从这里启动**。按钮保留，只弹一句说明 —— 直接删按钮会让老用户
-        # 以为"功能没了"，留一个只解释"去哪了"的入口更诚实。
-        self.surface.secondary(row2, "经典界面（已废止）", self._open_legacy)
+        # 旧界面的门厅入口已于 2026-12-06 删除：`--legacy` 与 `run.bat legacy`
+        # 仍只打印废止说明（退出码 4 / 2），这里不再摆一个点了只弹窗的死按钮。
         # 开发者专属入口：用户模式**不创建这个按钮**，工具条与以前完全一致。
         # 2026-11-28 起文案走词典（此前是 ASCII 的 DEV diagnostics，
         # 中文用户看到一屏英文技术标签 —— 用户明确报了这个问题）。
@@ -1408,26 +1412,6 @@ class HubWindow(tk.Toplevel):
         self.status.set_status(
             i18n.tf("正在打开 3D 查看器：{name}（窗口内「数据源」可换任意会话）",
                     name=session_name_of(src)), "info")
-
-    def _open_legacy(self) -> None:
-        """经典界面已废止：只说明去向，**不启动任何进程**。
-
-        2026-11-20 用户裁决：新界面已覆盖完整流程，经典单窗口界面废止。
-        实现保留在 `apps/gui_main.py`（入口一致性 / 启动器参数 / 任务管理器 /
-        变异自证等测试仍按文本与导入引用它），但 `--legacy` 已关闭，
-        `run.bat legacy` 也只打印提示。这里不调 `tasks.start(...)`：
-        按钮存在的唯一意义是告诉用户功能搬去哪了，不是留一条后门。
-        """
-        from tkinter import messagebox
-        # 弹窗文案属运行期（点按钮才出现），写入点现场翻译。
-        messagebox.showinfo(
-            i18n.t("经典界面（已废止）"),
-            i18n.t("经典界面已废止，不再启动。\n\n"
-                   "所有功能都在新界面里：门厅 → 单目 / 平行双目 / 大角度双目；\n"
-                   "数据管理、3D 查看器、相机设备在门厅下方工具条；\n"
-                   "标定板、取色、世界系、导出与训练在「标定与训练…」里。\n\n"
-                   "命令行 `run.bat legacy` 与 `--legacy` 也已关闭，只会打印这条说明。"),
-            parent=self)
 
     # ---------- 刷新就绪度 ----------
     def _refresh(self) -> tuple[str, str]:

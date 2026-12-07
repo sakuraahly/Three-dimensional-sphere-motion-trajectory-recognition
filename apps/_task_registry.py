@@ -191,22 +191,13 @@ def register_end(task: Any, *, source: str = "") -> None:
     })
 
 
-def external_history(limit: int = 80) -> list[dict]:
-    """所有外部任务的**最后一条**记录（含已结束），按开始时间倒序。
-
-    为什么需要它（2026-11-28 用户报"很多新任务没有注册到管理器"）：
-    ``external_running`` 只返回"PID 还活着"的，任务一结束就从面板消失 ——
-    数据管理导出、Electron 的录制/标定/重建跑完就再也查不到，看起来就像
-    "根本没注册"。本函数把账本里每个 key 的最终状态原样交出去。
-
-    ``source == "runner"`` 的记录不返回：那些任务在本进程里有 ``Task`` 对象，
-    主表已经有一行，重复显示等于同一个任务出现两次。
-    """
+def _read_latest_records() -> dict[str, dict]:
+    """按 ``key`` 取账本里每个任务的最后一条记录；坏行一律跳过。"""
     try:
         lines = REGISTRY_PATH.read_text(encoding="utf-8",
                                         errors="replace").splitlines()
     except (OSError, ValueError):
-        return []
+        return {}
     latest: dict[str, dict] = {}
     for line in lines:
         line = line.strip()
@@ -221,8 +212,49 @@ def external_history(limit: int = 80) -> list[dict]:
         key = rec.get("key")
         if isinstance(key, str) and key:
             latest[key] = rec
-    out = [rec for rec in latest.values()
-           if rec.get("source") != "runner"]
+    return latest
+
+
+def external_history(limit: int = 80) -> list[dict]:
+    """所有外部任务的**最后一条**记录（含已结束），按开始时间倒序。
+
+    为什么需要它（2026-11-28 用户报"很多新任务没有注册到管理器"）：
+    ``external_running`` 只返回"PID 还活着"的，任务一结束就从面板消失 ——
+    数据管理导出、Electron 的录制/标定/重建跑完就再也查不到，看起来就像
+    "根本没注册"。本函数把账本里每个 key 的最终状态原样交出去。
+
+    ``source == "runner"`` 的记录不返回：那些任务在本进程里有 ``Task`` 对象，
+    主表已经有一行，重复显示等于同一个任务出现两次。
+    """
+    out: list[dict] = []
+    for rec in _read_latest_records().values():
+        if rec.get("source") == "runner":
+            continue
+        item = dict(rec)                       # 抄一份，不改账本原记录
+        if item.get("op") == "start":
+            try:
+                pid = int(item.get("pid", 0))
+            except (TypeError, ValueError):
+                pid = 0
+            try:
+                started = float(item.get("started") or 0.0)
+            except (TypeError, ValueError):
+                started = 0.0
+            alive = pid > 0 and pid_alive(
+                pid, started=(started if started > 0 else None))
+            if alive:
+                item["alive"] = True
+            else:
+                # 进程早没了却没人写 end（崩溃 / fire-and-forget）：补一份
+                # 结束语义给读侧，别让它永远挂在"正在运行"里。
+                item["alive"] = False
+                item["op"] = "end"
+                item["ended"] = None
+                item["stop_reason"] = (item.get("stop_reason")
+                                       or "exited_unrecorded")
+        else:
+            item["alive"] = False
+        out.append(item)
 
     def _started(rec: dict) -> float:
         try:
@@ -234,7 +266,7 @@ def external_history(limit: int = 80) -> list[dict]:
     return out[:limit]
 
 
-def pid_alive(pid: int) -> bool:
+def pid_alive(pid: int, *, started: float | None = None) -> bool:
     """这个 PID 还活着吗？**判不出来一律算活着**（宁可多显示，不可漏显示）。
 
     Windows 用 ``OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`` +
@@ -254,6 +286,12 @@ def pid_alive(pid: int) -> bool:
         try:
             import ctypes
 
+            class _FILETIME(ctypes.Structure):
+                _fields_ = [
+                    ("dwLowDateTime", ctypes.c_ulong),
+                    ("dwHighDateTime", ctypes.c_ulong),
+                ]
+
             k = ctypes.windll.kernel32
             k.OpenProcess.restype = ctypes.c_void_p
             k.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int,
@@ -262,13 +300,35 @@ def pid_alive(pid: int) -> bool:
             k.GetExitCodeProcess.argtypes = [ctypes.c_void_p,
                                              ctypes.POINTER(ctypes.c_ulong)]
             k.CloseHandle.argtypes = [ctypes.c_void_p]
+            k.GetProcessTimes.restype = ctypes.c_int
+            k.GetProcessTimes.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(_FILETIME),
+                ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME),
+                ctypes.POINTER(_FILETIME),
+            ]
             handle = k.OpenProcess(0x1000, False, pid)
             if not handle:
                 return False
             try:
                 code = ctypes.c_ulong()
                 if k.GetExitCodeProcess(handle, ctypes.byref(code)):
-                    return code.value == 259          # STILL_ACTIVE
+                    if code.value != 259:              # STILL_ACTIVE
+                        return False
+                    if started is not None and started > 0:
+                        ct, et, kt, ut = (_FILETIME(), _FILETIME(),
+                                          _FILETIME(), _FILETIME())
+                        if k.GetProcessTimes(
+                                handle, ctypes.byref(ct), ctypes.byref(et),
+                                ctypes.byref(kt), ctypes.byref(ut)):
+                            # Windows FILETIME = 1601-01-01 起算的 100ns 滴答。
+                            proc_started = (
+                                (((ct.dwHighDateTime << 32)
+                                  | ct.dwLowDateTime) / 10_000_000.0)
+                                - 11644473600.0
+                            )
+                            if proc_started > float(started) + 120.0:
+                                return False           # PID 已被 OS 回收再用
+                    return True
                 return True                            # 查不到 → 算活着
             finally:
                 k.CloseHandle(handle)
@@ -289,34 +349,19 @@ def external_running() -> list[dict]:
     顺序读所有行 → 按 ``key`` 取**最后一条** → 筛出仍 start 且 PID 活着。
     单行坏 JSON / 非 dict / 缺字段一律跳过，绝不因为一条脏记录让面板炸掉。
     """
-    try:
-        lines = REGISTRY_PATH.read_text(encoding="utf-8",
-                                        errors="replace").splitlines()
-    except (OSError, ValueError):
-        return []
-    latest: dict[str, dict] = {}
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(rec, dict):
-            continue
-        key = rec.get("key")
-        if isinstance(key, str) and key:
-            latest[key] = rec
     out: list[dict] = []
-    for rec in latest.values():
+    for rec in _read_latest_records().values():
         if rec.get("op") != "start":
             continue
         try:
             pid = int(rec.get("pid", 0))
         except (TypeError, ValueError):
             continue
-        if not pid_alive(pid):
+        try:
+            started = float(rec.get("started") or 0.0)
+        except (TypeError, ValueError):
+            started = 0.0
+        if not pid_alive(pid, started=(started if started > 0 else None)):
             continue
         out.append(rec)
     return out

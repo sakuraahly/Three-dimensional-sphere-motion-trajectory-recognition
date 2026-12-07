@@ -361,6 +361,12 @@ def hud_lines(
     lines.append(f"method {cfg.detector.method}" + (f"  |  {det.method}" if det else "  |  no target"))
     if det is not None:
         lines.append(f"score {det.score:0.2f}   r = {det.radius:6.1f} px   d = {2 * det.radius:6.1f} px")
+    # 亚像素细化 + 帧层门的结果（实时/离线同一套）。没有细化时这一行不出现，
+    # HUD 布局与老行为逐字一致。
+    refined = getattr(result, "radius_refined_px", None)
+    if refined is not None:
+        verdict = str(getattr(result, "gate", "") or "")
+        lines.append(f"radius refined {refined:6.1f} px   gate {verdict}")
     if trk is not None:
         coast = "  COASTING" if trk.coasting else ""
         lines.append(f"track #{trk.track_id}  hits {trk.hits}  age {trk.age}{coast}")

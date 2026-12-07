@@ -99,16 +99,21 @@ def find_clip(session_dir: str | Path) -> Path | None:
     return clips[0] if clips else None
 
 
-def _take_sidecar(session_dir: Path) -> tuple[Path | None, dict]:
+def _take_sidecar(session_dir: Path,
+                  clip: Path | None = None) -> tuple[Path | None, dict]:
     """``record_mono`` 写的自证文件 → ``(路径, 内容)``；没有则 ``(None, {})``。
 
     先按视频名找（``clip.mkv.json``，约定），找不到再扫顶层 ``*.json`` 认
     ``schema`` —— 视频被改名/挪走时，"这段本来录成什么样"仍然读得回来。
     坏 JSON 静默跳过：扫描不能因为一个坏文件中断。
+
+    ``clip`` 由 :func:`_summarize` 找到后传进来：同一个会话目录扫一遍就够，
+    不必为了拼 sidecar 文件名再 ``find_clip`` 一次（2026-12-06 性能优化）。
     """
     d = Path(session_dir)
     candidates: list[Path] = []
-    clip = find_clip(d)
+    if clip is None:
+        clip = find_clip(d)
     if clip is not None:
         candidates.append(clip.with_suffix(clip.suffix + ".json"))
     try:
@@ -252,9 +257,12 @@ def _summarize(session_dir: Path) -> MonoSession:
     error = ""
     note = ""
     take: dict = {}
+    # 一个目录只 find_clip 一次：下面 _take_sidecar 要用它拼 sidecar 文件名，
+    # 返回摘要也要用它填 video 字段（2026-12-06 性能优化）。
+    clip = find_clip(session_dir)
     session_file = session_dir / SESSION_FILE
     if not session_file.is_file():
-        _side, take = _take_sidecar(session_dir)
+        _side, take = _take_sidecar(session_dir, clip)
         if not take:
             error = "没有 session.json（不是单目会话目录，或文件被删了）"
         else:
@@ -272,9 +280,8 @@ def _summarize(session_dir: Path) -> MonoSession:
                          f"（期望 {SCHEMA}）")
             else:
                 raw = loaded
-                _side, take = _take_sidecar(session_dir)
+                _side, take = _take_sidecar(session_dir, clip)
 
-    clip = find_clip(session_dir)
     facts = _facts_from_take(take) if take else {}
     # B-114：球径缺值必须保持 None（JSON null），**不许兜成 0** ——
     # 0 会被下游当成「量过的有效球径」，静默把 Z 算错。

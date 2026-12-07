@@ -82,8 +82,15 @@ import numpy as np
 from sphere_tracker.config import AppConfig, ColorConfig, TrackerConfig, load_config
 from sphere_tracker.detectors import registry  # noqa: F401  （import 即注册：R1）
 from sphere_tracker.detectors.neural import mark_conf_explicit
-from sphere_tracker.geometry import refine_circle_subpixel
-from sphere_tracker.pipeline import SpherePipeline
+from sphere_tracker.pipeline import (
+    REFINE_SEARCH_PX,
+    RADIUS_EVIDENCE_MIN_DELTA,
+    RADIUS_EVIDENCE_MIN_SUPPORT,
+    RADIUS_EVIDENCE_NEIGHBOR,
+    SpherePipeline,
+    radius_evidence as _radius_evidence_shared,
+    radius_evidence_lines as _radius_evidence_lines_shared,
+)
 from sphere_tracker.sources import open_source
 # 帧层半径一致性门在**库层**（`sphere_tracker.track`），门限单点在 `TrackerConfig`。
 # 这里不再自带一份实现 —— 两份实现必然漂移。
@@ -102,11 +109,9 @@ MONO_VIS_VERSION = 1
 #: 检出率低于它就说"结果多半不可用"（但不判失败，见模块 docstring）。
 LOW_HIT_RATE = 0.10
 
-#: 亚像素半径细化的搜索半宽（像素）。与 `apps/tools/mono_vs_stereo.py` 的
-#: ``_REFINE_SEARCH`` 同值同理由：35 fps 下球的像素半径逐帧只变 <1.5%，
-#: 细化只需要在上一帧半径附近 ±3 px 找边缘。**不能放宽** —— 镜面球的边缘
-#: 与书架纹理只隔几个像素，窗口一宽，射线会先抓到背景边缘。
-REFINE_SEARCH_PX = 3.0
+#: 亚像素半径细化的搜索半宽、半径证据三阈值 —— 全部从 `sphere_tracker.pipeline`
+#: 统一 import（一个事实只写一处）。下面同名常量保留是为了老单测能 monkeypatch
+#: `apps.run_video.RADIUS_EVIDENCE_MIN_SUPPORT` 做反向自证。
 
 #: 帧层半径门的五个门限（跳变护栏 / 半径带 / 窗口）现在**单点**在 `TrackerConfig`：
 #: `radius_max_jump` / `radius_band` / `radius_window` / `radius_seed_band_lo` /
@@ -455,46 +460,21 @@ RADIUS_EVIDENCE_NEIGHBOR = 0.15
 
 def radius_evidence(gray: np.ndarray, cx: float, cy: float,
                     r: float) -> tuple[float, str]:
-    """返回 ``(轮廓支持度, 判定)``，判定 ∈ ``{"ok", "weak"}``。
+    """薄封装：实现已归位到 `sphere_tracker.pipeline.radius_evidence`。
 
-    判定"这个半径有没有边缘证据"的办法是**对照**，不是绝对值：
-    在 r 和它的 ±15% 两圈上各算一次"沿半径方向梯度占比"，
-    - 支持度 ≥ 0.5（球轮廓至少有半圈有边），且
-    - 与两圈的差 ≥ 0.05（说明 r 这一圈确实比里外更像边缘）
-    才算 ok。只比绝对值的坑：满画面纹理时每一圈都是 0.5，那不代表找到了轮廓。
-
-    纯函数：不读视频、不看全局状态，可以直接喂合成图断言。
+    本模块仍保留同名常量，是为了让老单测能 monkeypatch 门限做反向自证；
+    调库函数时把**当前值**显式传下去，保证 patch 真的生效。
     """
-    from sphere_tracker.geometry import circle_radial_gradient_stats
-
-    if gray is None or r is None or r < 3.0:
-        return 0.0, "weak"
-    support = float(circle_radial_gradient_stats(gray, float(cx), float(cy), float(r))[0])
-    lo = float(circle_radial_gradient_stats(
-        gray, float(cx), float(cy), float(r) * (1.0 - RADIUS_EVIDENCE_NEIGHBOR))[0])
-    hi = float(circle_radial_gradient_stats(
-        gray, float(cx), float(cy), float(r) * (1.0 + RADIUS_EVIDENCE_NEIGHBOR))[0])
-    delta = max(abs(support - lo), abs(support - hi))
-    verdict = "ok" if (support >= RADIUS_EVIDENCE_MIN_SUPPORT
-                       and delta >= RADIUS_EVIDENCE_MIN_DELTA) else "weak"
-    return support, verdict
+    return _radius_evidence_shared(
+        gray, cx, cy, r,
+        min_support=RADIUS_EVIDENCE_MIN_SUPPORT,
+        min_delta=RADIUS_EVIDENCE_MIN_DELTA,
+        neighbor=RADIUS_EVIDENCE_NEIGHBOR)
 
 
 def radius_evidence_lines(radius: float, support: float, verdict: str) -> list[str]:
-    """把判定翻成人话。抽成纯函数是为了能断言"weak 必须说未经验证"。
-
-    不拒绝出结果：有中心、有近似半径，比 0 帧有用；但必须说清它是**未验证**的，
-    否则下一个人会把 1.8 倍的深度当成测量值。有种子时**不打印**（用户点的半径就是基准）。
-    """
-    if verdict == "ok":
-        return [f"[半径] {radius:.1f} px（来自检测器框半宽；轮廓 {support * 100:.0f}% 有梯度，"
-                "边缘验证通过）"]
-    return [
-        f"[半径] {radius:.1f} px（来自检测器框半宽，**未经边缘验证**："
-        f"球轮廓只有 {support * 100:.0f}% 有梯度）",
-        "  · 影响：Z = f·D/(2r)，半径偏 15% 就是深度偏 15%",
-        "  · 要准确深度：点一次「点选球心」，或换背景更干净的一段",
-    ]
+    """薄封装：实现已归位到 `sphere_tracker.pipeline.radius_evidence_lines`。"""
+    return _radius_evidence_lines_shared(radius, support, verdict)
 
 
 def parse_classes(text: str) -> list[int]:
@@ -632,7 +612,11 @@ def main() -> int:
     src = open_source(args.path)
     src_fps = float(src.info.fps or 0.0)
     print(f"输入：{src.info.kind} {src.info.width}x{src.info.height} @ {src.info.fps:.1f} fps")
-    pipe = SpherePipeline(cfg)
+    # 帧层半径门：门限单点在 cfg.tracker，门本身在库层。先造门、再注入 pipeline，
+    # 让"细化 + 过门 + apply_depth"成为 `SpherePipeline.process()` 的一步。
+    # 有 `--seed` 时把种子半径作为尺度基准传进去（与旧 app 层口径一致）。
+    gate = RadiusGate(seed[2] if seed is not None else None, cfg=cfg.tracker)
+    pipe = SpherePipeline(cfg, radius_gate=gate, enable_subpixel_refine=True)
     if seed is not None:
         if hasattr(pipe.detector, "seed"):
             print(f"[种子] 球心 ({seed[0]:g},{seed[1]:g}) 半径 {seed[2]:g} px —— "
@@ -673,8 +657,6 @@ def main() -> int:
         frames_dir.mkdir(parents=True, exist_ok=True)
 
     rows: list[dict] = []
-    # 门限单点在 cfg.tracker（`TrackerConfig` 的帧层五个字段），门本身在库层。
-    gate = RadiusGate(seed[2] if seed is not None else None, cfg=cfg.tracker)
     hits = 0          # 有效帧：过了半径一致性门的帧
     total = 0
     coast = 0
@@ -704,22 +686,18 @@ def main() -> int:
             verdict = "no_detection"
             det = result.detection
             if det is not None:
-                # pipeline 内部也算过灰度图，但那是它的局部变量；不碰
-                # sphere_tracker/* 的前提下只能在这里再算一次（开销主要在 Sobel）
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                # 判一次"这个半径有没有边缘证据"。只在无种子、且半径来自**检测框**
-                # 时做：有种子时用户点的半径就是基准；color/hough 的半径本来就
-                # 来自轮廓，不需要再问一遍"它是不是轮廓"。
+                # `SpherePipeline.process()` 已用**自己算好的那一张** gray
+                # 做完「边缘亚像素细化 + RadiusGate.accept」，这里只读结果：
+                # 不再 cvtColor、不再调 refine/gate —— 实时入口也走同一条路。
+                # （离线端原来每帧多转一遍灰度图的技术债到此为止。）
+                accepted_r = result.radius_refined_px
+                verdict = result.gate or "no_detection"
+                # 一次性诊断：这个半径有没有边缘证据。只在无种子、且半径来自
+                # **检测框**时说一次；有种子时用户点的半径就是基准，不必问。
                 if not radius_note_done and seed is None and det.extra.get("box") is not None:
-                    support, evidence = radius_evidence(gray, det.x, det.y, det.radius)
-                    for line in radius_evidence_lines(det.radius, support, evidence):
+                    for line in pipe.explain_radius_evidence(det):
                         print(line)
                     radius_note_done = True
-                r_anchor = gate.r_prev if gate.r_prev is not None else float(det.radius)
-                _rx, _ry, r_ref = refine_circle_subpixel(
-                    gray, float(det.x), float(det.y), float(r_anchor),
-                    n_rays=int(cfg.detector.subpixel_rays), search=REFINE_SEARCH_PX)
-                accepted_r, verdict = gate.accept(float(r_ref))
 
             if accepted_r is not None:
                 hits += 1
@@ -746,9 +724,10 @@ def main() -> int:
                 "coasting": int(result.track.coasting) if result.track else "",
             }
             # ---- 三维点：一个产物里只允许有一个深度 ----
-            # 唯一的"哪个半径进 Z"的决定点就是这里：过门的细化半径 accepted_r。
-            # 它**同时**决定 CSV 行（X_m/Y_m/Z_m）与 `result.position_3d`
-            # （视频 HUD / 3D 面板读的就是它），两者必然是同一个数。
+            # 唯一的"哪个半径进 Z"的决定点在 `SpherePipeline.process()`：
+            # 过门的细化半径 accepted_r。它**同时**决定 CSV 行（X_m/Y_m/Z_m）
+            # 与 `result.position_3d`（视频 HUD / 3D 面板读的就是它），
+            # 两者必然是同一个数。
             #
             # 为什么过门的半径才是权威：帧层门（`RadiusGate`）的 accepted_r 是
             # "这一帧真的从边缘量到、且过门"的半径；而 pipeline 默认用的
@@ -760,15 +739,9 @@ def main() -> int:
             # 70.8 px / Z 0.212 m（差 29%）。一个产物里只允许有一个深度，
             # 否则下一个人会拿错的那个去做结论。
             #
-            # "半径 → 深度"的算法只此一处（`pipe.apply_depth`），不在 app 里另写。
-            # 没过门的帧**没有可信深度**：连 `position_3d` 一起清掉 —— 别让深度
-            # 只从 CSV 里消失、却还挂在视频画面上（那正是"两个深度"的来源）。
-            if accepted_r is not None and pipe.camera is not None and result.track is not None:
-                if not pipe.apply_depth(result, float(accepted_r),
-                                        float(result.track.x), float(result.track.y)):
-                    result.position_3d = None
-            else:
-                result.position_3d = None
+            # "半径 → 深度"的算法只此一处（`SpherePipeline.apply_depth`）。
+            # 现在 `process()` 已用同一个过门半径算好唯一深度，app 不再二次
+            # apply_depth；没过门的帧 `position_3d` 已是 None，CSV/HUD 同源。
             if result.position_3d is not None:
                 # 行与 HUD 取**同一个**三元组（CSV 的 5 位精度就是画面上显示的数）
                 p = np.round(np.asarray(result.position_3d, dtype=np.float64), 5)

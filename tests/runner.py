@@ -97,8 +97,9 @@ TEST_TIERS: dict[str, str] = {
     "selftest_session_index.py": "unit",
     "selftest_taskbar_icon.py": "unit",
     "selftest_viz_scale.py": "unit",
-    # ---- pipeline (8) ----
+    # ---- pipeline (9) ----
     "selftest_calib_facts.py": "pipeline",
+    "selftest_device90_sequence.py": "pipeline",
     "selftest_mono_calib.py": "pipeline",
     "selftest_pair_source.py": "pipeline",
     "selftest_plugins.py": "pipeline",

@@ -28,6 +28,7 @@ for _p in (ROOT / "src",):
         sys.path.insert(0, str(_p))
 
 from apps import i18n  # noqa: E402
+from apps._gui_param_validation import parse_capture_params  # noqa: E402
 from apps._gui_widgets import BG, MUTED, ACCENT  # noqa: E402
 from stereo import profiles  # noqa: E402
 
@@ -311,9 +312,10 @@ class ProfileDialog(tk.Toplevel):
         """新建 / 编辑表单（``name`` 为空 = 新建）。
 
         **采集档**（宽×高@fps）在这里填。它是拍标定图与录制**共用的那一档**：
-        `capture_board.py` 默认 2560x1440，而本机实测双路同时开 2560 会让一路的
-        MSMF 会话失效（2026-11-05；1920x1080 两台 15/15 稳定）。不填这一档，
-        拍图会照默认走 2560，标定的 capture_size 记成 2560，之后录制必然失败。
+        本机实测双路同时开 2560 会让一路的 MSMF 会话失效（2026-11-05；
+        1920x1080 两台 15/15 稳定）。不填宽高时按 `capture_size_from_profile`
+        显式回落到 1920x1080 安全档，**不再**从标定 json 读取采集档 ——
+        旧写法会让未标定的新装置照 `capture_board.py` 的 2560 默认档去拍图。
         """
         editing = name is not None
         cur = profiles.get_profile(name) if editing else None
@@ -368,8 +370,9 @@ class ProfileDialog(tk.Toplevel):
         ttk.Label(cap_row, text="@").pack(side="left", padx=3)
         ttk.Entry(cap_row, textvariable=fps_var, width=5).pack(side="left")
         ttk.Label(cap_row, text="fps", foreground=MUTED).pack(side="left", padx=(4, 0))
-        ttk.Label(body, text="宽高要一起填；都留空 = 按标定记录的采集档。"
-                             "双路建议 1920×1080（2560 双开会让一路掉线）",
+        ttk.Label(body, text=i18n.t(
+            "宽高要一起填；都留空 = 按硬件能力自动选共用档"
+            "（无能力表时回落安全档；双路避免过高带宽）"),
                   foreground=MUTED, wraplength=430).pack(anchor="w", pady=(0, 8))
 
         # --- 标定路径（可编辑 + 浏览 + 默认） ---
@@ -479,31 +482,21 @@ class ProfileDialog(tk.Toplevel):
                 return
             mode = "angled" if "angled" in mode_var.get() else "parallel"
 
-            # 采集档：宽高必须成对 —— 只填一个会得到"宽 × 相机默认高"这种组合
+            # 采集档复用 `_gui_param_validation.parse_capture_params` 这一处口径：
+            # 宽高/fps 的 int() / >0 判据不再在这里手写第二遍。
             w_txt, h_txt = w_var.get().strip(), h_var.get().strip()
-            f_txt = fps_var.get().strip()
-            width = height = fps = None
-            if w_txt or h_txt:
-                if not (w_txt and h_txt):
-                    err.configure(text="采集档的宽和高要一起填（或都留空）")
-                    return
-                try:
-                    width, height = int(w_txt), int(h_txt)
-                except ValueError:
-                    err.configure(text="采集档的宽/高要填整数")
-                    return
-                if width <= 0 or height <= 0:
-                    err.configure(text="采集档的宽/高要是正数")
-                    return
-            if f_txt:
-                try:
-                    fps = int(f_txt)
-                except ValueError:
-                    err.configure(text="fps 要填整数（或留空）")
-                    return
-                if fps <= 0:
-                    err.configure(text="fps 要是正数")
-                    return
+            params, why = parse_capture_params(w_txt, h_txt, fps_var.get().strip())
+            if why:
+                err.configure(text=why)
+                return
+            width, height = params["width"], params["height"]
+            # 档案的 fps 存整数（RigProfile 明确拒浮点）：只收解析出的整值，
+            # 小数档位仍按原来的口径拦下，不静默截断。
+            fp = params["fps"]
+            if fp is not None and fp != int(fp):
+                err.configure(text=i18n.t("fps 要填整数（或留空）"))
+                return
+            fps = int(fp) if fp is not None else None
 
             calib_txt = calib_var.get().strip()
             calib_path = calib_txt if calib_txt else (None if editing else f"config/calib/{nm}")

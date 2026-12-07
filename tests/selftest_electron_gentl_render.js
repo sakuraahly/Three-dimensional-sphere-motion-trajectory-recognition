@@ -875,7 +875,7 @@ ck('viewer3d_view 用 kind 过滤双目，并保留旧 group 回退',
     return { view, mount, calls, toasts, fireInput, fireChange, fireClick };
   }
 
-  // 10.1 合法成对左右内参 + Z_A/Z_B：字段全对、Z 以数字下发
+  // 10.1 合法成对左右内参：schema 2 不发送 Z_A/Z_B
   {
     const box = makeD90Sandbox();
     box.fireInput('d90-root', 'data/calib/d90');
@@ -904,25 +904,11 @@ ck('viewer3d_view 用 kind 过滤双目，并保留旧 group 回退',
        p.board_cols === 9 && p.board_rows === 6 && !('cols' in p) && !('rows' in p));
     ck('D90 发送 out（不再是 output）', p.out === 'config/rig90' && !('output' in p));
     ck('D90 发送 square_mm', p.square_mm === 20);
-    ck('D90 Z_A/Z_B 以数字下发', p.z_a_mm === 1200 && p.z_b_mm === 1180,
-       `${p.z_a_mm},${p.z_b_mm}`);
+    ck('D90 不下发 Z_A/Z_B（schema 2 只用 step_mm）',
+       !('z_a_mm' in p) && !('z_b_mm' in p), JSON.stringify(p));
     ck('D90 成对左/右内参下发、不带合并 intrinsics',
        p.left_intrinsics === 'config/mono_left.json'
        && p.right_intrinsics === 'config/mono_right.json' && !('intrinsics' in p));
-  }
-
-  // 10.2 非法 Z（0 / 负数 / 非数字）必须在 daemonCall 前拒绝
-  for (const badZ of ['0', '-5', 'abc']) {
-    const box = makeD90Sandbox();
-    box.fireInput('d90-root', 'data/x');
-    box.fireInput('d90-left-intr', 'a.json');
-    box.fireInput('d90-right-intr', 'b.json');
-    box.fireInput('d90-z-a', badZ);
-    box.fireClick('#d90-start');
-    await flushD90(); await flushD90();
-    ck(`D90 非法 Z=「${badZ}」在 spawn 前被拒绝（不发 daemon）`, box.calls.length === 0,
-       `calls=${box.calls.length}`);
-    ck(`D90 非法 Z=「${badZ}」给出可见错误`, /form-error/.test(box.mount.innerHTML));
   }
 
   // 10.3 只填单侧内参 → 成对要求拦下
@@ -1037,11 +1023,11 @@ ck('viewer3d_view 用 kind 过滤双目，并保留旧 group 回退',
     path.join(ROOT, 'electron/src/daemon_types.d.ts'), 'utf8');
   const dtsBlock = /interface CalibDevice90StartParams \{([\s\S]*?)\}/.exec(dtsSrc);
   const dtsBody = dtsBlock ? dtsBlock[1] : '';
-  ck('daemon_types CalibDevice90StartParams 用 root 且含 Z_A/Z_B 与 daemon 字段',
+  ck('daemon_types CalibDevice90StartParams 用 root 且不含 Z_A/Z_B，并含 daemon 字段',
      /\broot\s*:\s*string/.test(dtsBody) && /\baxis\s*\?/.test(dtsBody)
      && /\bangle_deg\s*\?/.test(dtsBody) && /\bboard_cols\s*\?/.test(dtsBody)
      && /\bboard_rows\s*\?/.test(dtsBody) && /\bout\s*\?/.test(dtsBody)
-     && /\bz_a_mm\s*\?/.test(dtsBody) && /\bz_b_mm\s*\?/.test(dtsBody)
+     && !/\bz_a_mm\b/.test(dtsBody) && !/\bz_b_mm\b/.test(dtsBody)
      && !/capture_dir/.test(dtsBody) && !/rot_axis/.test(dtsBody)
      && !/rot_angle/.test(dtsBody),
      (dtsBody.match(/\w+\s*[?:]/g) || []).join(','));

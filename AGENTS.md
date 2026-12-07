@@ -343,13 +343,13 @@ Tk 用的 `--preview/--wait-key`；离线标定是唯一例外（`_actions` 没�
 run.bat / install.bat / uninstall.bat         ← 根目录：运行 / 安装 / 卸载入口（全英文）
 apps/gui_main.py / apps/cli_main.py          ← 入口壳：`apps/gui_main.py` 只做两件事 —— 默认启动新 GUI + 拒绝 `--legacy`（经典界面已废止并封存，2026-12-04；旧 `Launcher` 存档于 `legacy/gui_main_classic.py`，任何入口都不 import）/ CLI 主程序（已搬出根目录）
 launcher.exe                                ← 编译产物（不是脚本），双击静默起 GUI
-native/launcher/  Go 源码 + 图标 + build.bat ← 重建 launcher.exe 的唯一来源
+native/launcher/  Go 源码（main.go 启动编排 + splash_windows.go 原生 Win32 双缓冲启动动画窗）+ 图标 + build.bat ← 重建 launcher.exe 的唯一来源
 sphere_tracker/   单目核心库（检测 → 跟踪 → 预测）；discovery.py = 会话目录枚举（全仓库唯一口径，纯 stdlib，不拉 cv2/scipy）；video_files.py = 原始左右录像文件名唯一产地；api/ = **新内核契约面**（结构化结果，与现有实现并存）
 calib/            双目标定（离线一次）
 stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（46 个，改动后必跑）
+tests/            回归测试（47 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物 / 旧实现存档（`legacy/gui_main_classic.py` = 已封存的经典 Launcher，只存档、不可 import）
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -359,7 +359,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 46 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 47 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -707,11 +707,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：46 个回归测试
+## 7. 质量底线：47 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 46 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 47 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -747,6 +747,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_config_wiring.py` | 配置接线（每个配置项都必须真的被读） |
 | `selftest_board_corner_order.py` | SB/经典检测器的角点顺序（= `rot180`）+ 标定守卫该盯物理量而非 RMS |
 | `selftest_calib_facts.py` | 真机标定日志口径（拒收分布 / 基线 199.67 mm）+ 不可用不得保存 |
+| `selftest_device90_sequence.py` | **中轴 90° 固定步距逐张采集（schema 2）端到端**：真实渲染棋盘像素图 + 真 OpenCV 检测（SB 整板 / `detect_saddle_lattice` 局部降级）闭环保 `solve_device90_sequence()` 与 `apps/calibrate_device90.py --session`。守「不同机械站位**绝不**被 `average_T` 当同一位姿平均」这条静默错误：整板闭环恢复旋转/基线/步距残差/导向轴方向；局部满屏无白边自动降级并标 `partial_subgrid` 与面内原点歧义；混合模式整板锚定 + 局部联合求解；负向（负步距 / A/B 不配对 / 错步距 / 错轴角 / 错内参尺寸 / 旧 schema 1 `z_mm` 拒转 / 纯退化拒收） |
 | `selftest_session_index.py` | 数据管理的**数据层**（**69 个检查点**；其中 45 条是 2026-11-09 枚举收归那一轮的，D/E 追加第 13/14/15 节 +24 条）：集合树（三层嵌套 / 中文名 UTF-8 不转义 / 空目录不消失 / 坏 JSON 不回写成空配置）；**枚举口径 5 条**：① `candidate_session_dirs` == `discover_session_dirs(strict=True)` ② `list_sessions` 同一集合 ③ `recursive=False` 是 `recursive=True` 的**真**子集（临时树 `平行/<ts>` + `实验1/梨子/<ts>`）④ `candidate` 也看得到第 3 层 ⑤ `strict=True` 是 `strict=False` 的真子集；索引可重建（除 `built` 外逐键相同、`root` 不匹配返回 `None`）、sid 稳定（搬进 `parallel/` 不变）与撞车确定性（`same-id` / `same-id~2`）。**第 13 节**：22 份不可再生交付物逐一判「不能删」、`clean_junk` 第三道边界即使被勾推荐档也拒删、普通调试产物仍可删（保护未扩大化）、13 份走查自动产物未误列；**第 14 节**：5/3 两套保留份数、备份格式串只有 `apps/_common.py` 一份、逐字节备份与同秒撞车 `-2/-3`、`save_collections` 的 `.bak-*` 清理仍生效；**第 15 节**：冲突行提示「大角度 ⚠ 目录=parallel，记录=angled」、非冲突行不误报、与 `build_index` 的 `mode_conflict` 同源、真实数据唯一 1 处冲突且 `group` 未变。**反向自证**：枚举侧把 `candidate` 的 `recursive=True` 改回 `False` 只红第 ④ 条（真实数据没有第 3 层，靠临时树）；护栏侧「22 份伪装成可删 → 仍被拒删」「调用方再留第二份备份格式串 → 红」；没有新建 `selftest_*.py` |
 | `selftest_doc_facts.py` | 测试清单与登记不退化；并跑一遍 `check_standards.py`（引用 / 来源 / 计数）；SBOM 生成器结构 / 过期检测 |
 | `selftest_health_stats.py` | 运行健康度指标：采集 / 主循环 / 检测三个帧率分得开，`dropped` / `frame_age_ms` 语义 |
@@ -764,7 +765,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_electron_gentl_render.js` | **Electron 相机页必须渲染工业相机**（12 项，用 `node` 跑）：`renderCameras()` 以前只读 `data.devices`（Windows PnP 枚举），而 GenTL 设备不属于 Camera 设备类、也没有 OpenCV 编号 → **插着 Hikrobot 也一片空白**，用户只能回 Tk 相机管理找。判据用最小 DOM stub 加载**真实的** `electron/src/app.js`（不启动 Electron —— GUI 在无人值守环境起不来，但渲染逻辑可以单独验）：有 GenTL 设备时渲染出行、显示型号与 serial、身份是 `gentl:<serial>`（不伪造编号）、已绑定角色 pill 亮起、下拉框含工业相机、「开始预览」不被 `devices.length` 卡住、后端不可用时说出原因、老后端缺 `gentl` 键不崩 |
 | `selftest_board_limits.py` | **标定板规格不设无依据的上限 + 大板不拖死界面**（14 项；2026-12-02 用户那块 37×30 内角点 / 15 mm 的板）：`BoardSpec._RANGES` 的上限从 30 提到 60 —— 30 只是当初"常见板不超过 30"的猜测，真正的物理约束只有"每方向 ≥3 才成格"，角点多的代价是**耗时**，该提示而不该替用户判定他的板非法（`cost_note()` 会说明并用 `--gate-width` 给出口）。**实测卡顿不是 Python 慢**：同为 1920 宽、`work_width=960`，8×5 是 28 ms/帧、37×30 是 81 ms/帧，每帧都检测就把循环拖到 12 fps；`capture_board` 改成按 `GATE_EVERY_S=0.2` 节流后 37×30 到 258 fps（**20.9x**），而按键/连稳/状态翻转仍立刻重算。反向自证：61 仍被拒、37×30 真能检出 1110 点、节流耗时必须比每帧检测小一个数量级。同一次变更还扫出 `gui_main.py` 三处硬编码 `3, 30`（AGENTS.md 自己警告过的"范围抄多份"），改成从 `BoardSpec._RANGES` 读 |
 | `selftest_doc_claims.py` | **文档声称的值 = 代码实际的值**（63 项；B-25）。A–D 类查的是结构（文件在不在 / 计数对不对 / 待办登记没登记），查不出「`API.md` 说默认 `fusion`、代码是 `color`」这类**语义**漂移 —— 那种漂移每条单独看都"文档写得很清楚"，读者照着写就会用错，症状是"结果看着还行但不对"。做法：把 `docs/API.md` 里**本来就要维护的两张表**（插件成员/默认、配置默认值）与 `AGENTS.md §7` 的判据清单当可执行事实，真跑 `plugins.names/default()` 与 `dataclass()` 逐项比对；**散文不解析**（没有稳定形态，硬解只会写出爱误报的东西）。落地第一天抓到两处真漂移：`detector` 成员表少 `metal`/`generic`（文档 7 个、代码 9 个）、`CameraConfig.ball_diameter_m` 文档写 `0.04` 而代码是 `None`（后者**有意**不给默认数，写死会让单目深度按 1:1 错掉）。**反向自证是重点**：插件成员漂移 / 插件默认漂移 / 配置默认漂移 / 文档写了不存在的字段，四种都必须变红且**点名正确对象**；还原后必须重新变绿且文件逐字相同（`finally` + 断言） |
-| `selftest_launcher_env.py` | **Python 探测只有一份产地**（20 项；B-244）：`run.bat env` 输出机器可读的 `PY=`/`SOURCE=`/`VERSION=`/`OPENCV=`；`run.bat` 候选表**无重复行**且含 `ProgramData\anaconda3`（以前只有 Go 侧有）、bat 有 `python3` 而 Go 没有 —— 两边不一致会导致「exe 说没环境、bat 却启动成功」；**`main.go` 的 `pythonCandidates`/`probe` 已删除**（否则又是一份产地），`findPython` 改成读 `run.bat env` 的 `PY=` 行。另守失败语义：`legacy` 返回 **4**（以前恒 0，分不清成功与已废止）、`gui` 的 rc=2（单实例冲突）与 rc=3（提权被拒）各有专门说明 ——以前一律报「启动器异常退出」，用户看不出真实原因；登记环境失效时给警告与下一步（以前静默跳过）；主 GUI 路径提示日志位置 |
+| `selftest_launcher_env.py` | **Python 探测只有一份产地 + 启动动画握手**（36 项；B-244）：`run.bat env` 输出机器可读的 `PY=`/`SOURCE=`/`VERSION=`/`OPENCV=`；`run.bat` 候选表**无重复行**且含 `ProgramData\anaconda3`（以前只有 Go 侧有）、bat 有 `python3` 而 Go 没有 —— 两边不一致会导致「exe 说没环境、bat 却启动成功」；**`main.go` 的 `pythonCandidates`/`probe` 已删除**（否则又是一份产地），`findPython` 改成读 `run.bat env` 的 `PY=` 行。另守失败语义：`legacy` 返回 **4**（以前恒 0，分不清成功与已废止）、`gui` 的 rc=2（单实例冲突）与 rc=3（提权被拒）各有专门说明 ——以前一律报「启动器异常退出」，用户看不出真实原因；登记环境失效时给警告与下一步（以前静默跳过）；主 GUI 路径提示日志位置。**Stage 3 新增**：用真实 Named Event 验证 `signal_splash_ready()` 真能把事件置为 signaled（含幂等/不存在事件名/无事件名静默），并构建无 manifest 的 asInvoker 测试 exe 跑真实启动链路 —— 静态守动画只在无参路径、`LockOSThread`、`CREATE_NO_WINDOW`，实测动画窗显现、握手后 launcher 退出码 0 且无残留进程、结束清理 GUI |
 | `selftest_elevation.py` | **统一提权关口**（15 项；2026-12-01 用户裁决「提权是设计需要」）：`run.bat` 的模式按「**会不会开相机**」分两类 —— `gui/guiw/run/setup/check/precheck/calibrate/verify/diag/doctor` 必须申请提权，`install/test/standards/gate/i18n-guard/cli/legacy` 一律不提（`install` 尤其不能提：提权装出来的 conda 环境归 Administrators，普通账户之后反而用不了）；关口必须在 **Python 探测之前**；`--elevated` 幂等、`--no-elevate` 逃生门（排障时确认「是不是权限导致的」）；**与 electron 分支不重叠**（后者在关口之前就 `goto :do_electron`，否则会两次 UAC）。**验的是真实输出**：会提权的模式打印「本程序需要管理员权限」、不提权的打印「普通权限」提示 —— 比替换脚本片段可靠（那种探针两次都没插对位置）。**不验**「提权后真的是管理员」（那要 UAC 交互） |
 | `selftest_single_instance.py` | **GUI 单实例锁真的挡得住**（10 项；B-147）：起三个进程实测「首个拿到锁 / 第二个被挡 / 前一个退出后能重拿」——只验实现存在是不够的，锁要真能互斥才有意义；并断言 `_claim_single_instance` 里**没有** `bind`/`socket`（**必须剥掉注释再查**：那段注释本身在解释「为什么不用端口」，全文匹配会命中它）；被挡住时 `run()` 必须返回 2 而不是 0（返 0 会让 `run.bat` 以为启动成功直接收工，用户只看到「打不开、自动退出」） |
 | `selftest_gui_highspeed.py` | **GUI 能进高速双目档**（21 项；B-217）：`_actions.record_args` / `stereo_realtime_args` 接受 `high_speed` / `exposure_us`，且**只传开关、不抄数字**（预设唯一定义在 `stereo/pair_source.py`）；**默认 argv 逐字不变**（加功能不许悄悄改旧路径）；`--high-speed` / `--exposure-us` 是在**共享参数块** `_common.add_stereo_source_args()` 里声明的，判据必须查那里 + 确认入口调了它（只 grep 脚本正文会得到假红）；**反向自证** `calibrate_stereo.py` 是离线读图、从不读 `args.high_speed`，`_actions.calibrate_args` 也不许传它 —— 防止有人照待办描述给离线工具加无意义开关 |

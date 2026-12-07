@@ -328,14 +328,18 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
     "mono.error_budget": {
         "summary": "Compute analytical monocular depth error budget (radius, diameter, focal, and RSS total).",
         "params": {
-            "ball_diameter_mm": {"type": "number", "description": "Physical sphere diameter in mm (> 0)."},
+            # 规范名与 electron/src/daemon_types.d.ts::MonoErrorBudgetParams 一致；
+            # ball_diameter_mm 是旧桥接测试/客户端的别名，daemon 仍接受。
+            "diameter_mm": {"type": "number", "description": "Physical sphere diameter in mm (> 0)."},
+            "ball_diameter_mm": {"type": "number", "description": "Legacy alias of diameter_mm."},
             "fx_px": {"type": "number", "description": "Camera horizontal focal length in pixels (> 0)."},
             "distance_m": {"type": "number", "description": "Target distance in meters (> 0)."},
             "radius_noise_px": {"type": "number", "default": 0.2},
             "diameter_err_mm": {"type": "number", "default": 0.2},
             "focal_err_pct": {"type": "number", "default": 1.0},
         },
-        "required": ["ball_diameter_mm", "fx_px", "distance_m"],
+        # diameter_mm 与 ball_diameter_mm 二选一（daemon 侧强制），这里只列公共必填。
+        "required": ["fx_px", "distance_m"],
         "returns": {
             "type": "object",
             "properties": [
@@ -379,14 +383,21 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
     "calib.mono.start": {
         "summary": "Validate inputs and start a detached monocular intrinsics calibration task.",
         "params": {
-            "dir": {"type": "string", "description": "Directory containing chessboard calibration images."},
-            "camera": {"type": "string", "default": ""},
-            "out": {"type": "string", "default": ""},
-            "board_cols": {"type": "integer", "default": 8},
-            "board_rows": {"type": "integer", "default": 5},
+            # 规范名必须与 electron/src/daemon_types.d.ts 的
+            # CalibMonoStartParams 一致；旧名是客户端兼容别名，仍被 daemon 接受。
+            "image_dir": {"type": "string", "description": "Directory containing chessboard calibration images."},
+            "dir": {"type": "string", "description": "Legacy alias of image_dir."},
+            "role": {"type": "string", "default": ""},
+            "camera": {"type": "string", "default": "", "description": "Legacy alias of role."},
+            "cols": {"type": "integer", "default": 8},
+            "rows": {"type": "integer", "default": 5},
+            "board_cols": {"type": "integer", "default": 8, "description": "Legacy alias of cols."},
+            "board_rows": {"type": "integer", "default": 5, "description": "Legacy alias of rows."},
             "square_mm": {"type": "number", "default": 25.0},
+            "output": {"type": "string", "default": ""},
+            "out": {"type": "string", "default": "", "description": "Legacy alias of output."},
         },
-        "required": ["dir"],
+        "required": ["image_dir"],
         "returns": {"type": "object", "properties": ["key", "pid", "log_path", "argv"]},
     },
     "viewer.trajectory": {

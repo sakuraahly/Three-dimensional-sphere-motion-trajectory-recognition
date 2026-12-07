@@ -35,6 +35,11 @@ ROOT = Path(__file__).resolve().parent
 while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent                      # 按标记上溯（不写死 parents[N]）
 sys.path.insert(0, str(ROOT))
+# 与 record_mono / run_realtime 同口径：myenv 里 editable 安装的旧工作区会抢先
+# 提供 calib / sphere_tracker，必须让本仓库的 src 排在 sys.path 最前（2026-12-06）。
+for _p in (ROOT / "src",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import numpy as np                                          # noqa: E402
 

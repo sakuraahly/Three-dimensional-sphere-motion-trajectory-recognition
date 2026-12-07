@@ -62,9 +62,9 @@ SEED: dict[str, str] = {
     "相机": "Camera", "相机设备": "Camera devices",
     "相机设备管理": "Camera devices", "相机设置": "Camera setup",
     "相机检查": "Camera check", "左目": "Left camera", "右目": "Right camera",
-    "Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，不需要「实际模式」再逐档探测":
+    "Harvester/GenTL 相机会自动使用自身最高分辨率/帧率，不需要「实际模式」再选档":
         "Harvester/GenTL cameras use their maximum resolution and frame rate automatically; "
-        "the actual-mode probe is not needed.",
+        "no need to pick a mode with Actual mode.",
     "Harvester/GenTL 相机按 serial 绑定，不使用 capture_index；请直接点「设为左 / 设为右」。":
         "Harvester/GenTL cameras are bound by serial and do not use capture_index; "
         "use Set as left/right directly.",
@@ -78,7 +78,7 @@ SEED: dict[str, str] = {
         "accepts only roles or verified indices.",
     "正在连接（Harvester/GenTL）…": "Connecting (Harvester/GenTL)…",
     "已连接，等第一帧…": "Connected, waiting for the first frame…",
-    "正在连接（逐档试分辨率）…": "Connecting (probing resolutions)…",
+    "正在读取相机能力并连接…": "Reading camera capabilities and connecting…",
     "还没拿到实时画面，不能确认采集索引；等画面出来后再点":
         "No live frame yet, so the capture index cannot be confirmed. "
         "Try again after a frame appears.",
@@ -159,20 +159,7 @@ SEED: dict[str, str] = {
     "离线视频分析": "Offline video analysis", "实时检测": "Live detection",
     "开始识别": "Start detection", "双目工作台": "Stereo workbench",
     "回归测试": "Regression tests", "规范自查": "Standards check",
-    "一键启动": "One-click launch", "经典界面（已废止）": "Classic UI (retired)",
-    "经典界面已废止，不再启动。\n\n"
-    "所有功能都在新界面里：门厅 → 单目 / 平行双目 / 大角度双目；\n"
-    "数据管理、3D 查看器、相机设备在门厅下方工具条；\n"
-    "标定板、取色、世界系、导出与训练在「标定与训练…」里。\n\n"
-    "命令行 `run.bat legacy` 与 `--legacy` 也已关闭，只会打印这条说明。":
-        "The classic UI is retired and will not start.\n\n"
-        "Everything lives in the new UI: lobby → monocular / parallel stereo / "
-        "angled stereo;\n"
-        "Data manager, 3D viewer and Camera devices are in the lobby toolbar;\n"
-        "Calibration board, color picking, world frame, export and training are "
-        "under Calibration & Training...\n\n"
-        "The `run.bat legacy` and `--legacy` commands are closed too and only "
-        "print this notice.",
+    "一键启动": "One-click launch",
 
     # ---- 门厅 / 帮助 ----
     "球形物体三维运动轨迹识别": "3D Sphere Motion Trajectory Recognition",
@@ -1517,8 +1504,8 @@ SEED: dict[str, str] = {
         "(must recalibrate at this mode)",
     "（高速档优先：界面填的宽/高/fps 本次不采用）":
         " (high-speed preset takes precedence; manual width/height/fps ignored)",
-    "正在打开 {id}（工业相机按 serial 介入，不走逐档试分辨率）。":
-        "Opening {id} (industrial camera opens by serial, skipping resolution ladder).",
+    "正在打开 {id}（工业相机按 serial 介入，能力参数直选）。":
+        "Opening {id} (industrial camera opens by serial, capabilities read directly).",
     "{id} 已经在预览了；要重开先点卡片上的「重试这一路」":
         "{id} is already previewing; click Retry this feed on the card to reopen",
     "{id} 出图了（{w}×{h} @ {fps:.1f} fps）":
@@ -1637,6 +1624,13 @@ SEED: dict[str, str] = {
     "拍完但记录失败，已恢复旧图":
         "Captured but failed to record; old images restored",
     "拍完但记录失败；{why}": "Captured but failed to record; {why}",
+    # Stage 10：装置档案采集档提示改为"按硬件能力自动选共用档"（旧的写死
+    # 1920×1080 / 2560 说法已被能力直读取代）；以及能力查询失败时的状态提示。
+    "宽高要一起填；都留空 = 按硬件能力自动选共用档（无能力表时回落安全档；双路避免过高带宽）":
+        "Fill width and height together; leave both blank = pick a shared profile from hardware capabilities "
+        "(fall back to the safe profile when no capability table is available; avoid excessive bandwidth for two feeds)",
+    "硬件能力查询不可用（可加 --probe 逐档真开实测）":
+        "Hardware capability query unavailable (add --probe to measure each profile with a real stream)",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

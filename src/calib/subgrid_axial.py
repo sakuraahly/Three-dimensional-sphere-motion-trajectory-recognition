@@ -43,6 +43,8 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
+from sphere_tracker import _native_core
+
 __all__ = [
     "AxialSubgridResult",
     "crop_intrinsics_roi",
@@ -155,6 +157,79 @@ def crop_intrinsics_roi(
     return K_new, D_new, (ox, oy)
 
 
+def _estimate_pitch_1d(sig: np.ndarray) -> float:
+    """从一维边缘响应估棋盘节距（像素）。
+
+    加 Hanning 窗抑制端点泄漏，在 ``[min_k, max_k)`` 频带里取**最低频率的
+    合格局部极大**（≥ 0.45·峰值），而不是直接取全带最大 —— 谐波（2 倍频）
+    常常比基频还高，取最大会得到**一半**的节距，格网立刻漏格。找不到合格
+    局部极大就退回带内 argmax；最后用三点抛物线细化频率序号。
+    """
+    s = np.asarray(sig, dtype=np.float64)
+    s = (s - s.mean()) * np.hanning(len(s))
+    mag = np.abs(np.fft.rfft(s))
+    min_k = 3
+    max_k = max(min_k + 1, len(s) // 4)
+    band = mag[min_k:max_k]
+    peak = float(band.max())
+    if peak <= 0:
+        raise ValueError("一维频谱全零：无法估计棋盘节距")
+
+    k = None
+    for kk in range(min_k, min(max_k, len(mag))):
+        if mag[kk] < 0.45 * peak:
+            continue
+        if mag[kk] >= mag[kk - 1] and (kk + 1 >= len(mag) or mag[kk] >= mag[kk + 1]):
+            k = kk
+            break
+    if k is None:
+        k = min_k + int(np.argmax(band))
+
+    denom = mag[k - 1] - 2.0 * mag[k] + mag[k + 1]
+    if abs(denom) > 1e-12:
+        delta = 0.5 * (mag[k - 1] - mag[k + 1]) / denom
+        delta = float(np.clip(delta, -0.5, 0.5))
+    else:
+        delta = 0.0
+    k_refined = k + delta
+    return float(len(s)) / float(k_refined)
+
+
+def _grow_lattice_python(
+    pts_sub: np.ndarray, seed_idx: int,
+    vx: np.ndarray, vy: np.ndarray, est_p: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """阶段 5 的原纯 Python/NumPy BFS（无 DLL 时的透明兜底，逐字保留）。"""
+    tree = cKDTree(pts_sub)
+    tol = est_p * 0.25
+    grid: dict[tuple[int, int], np.ndarray] = {(0, 0): pts_sub[seed_idx]}
+    visited: set[int] = {seed_idx}
+    queue: deque[tuple[int, int]] = deque([(0, 0)])
+    while queue:
+        ci, cj = queue.popleft()
+        p0 = grid[(ci, cj)]
+        for di, dj, base_v in ((1, 0, vx), (-1, 0, -vx), (0, 1, vy), (0, -1, -vy)):
+            ni, nj = ci + di, cj + dj
+            if (ni, nj) in grid:
+                continue
+            # 反向邻居在就在用它的实际位移当步长 —— 畸变下的节距变化因此被
+            # 逐格跟上，而不是拿中心节距硬套到画幅边缘。
+            if (ci - di, cj - dj) in grid:
+                step = p0 - grid[(ci - di, cj - dj)]
+            else:
+                step = base_v
+            dist, idx = tree.query(p0 + step)
+            idx_i = int(idx)
+            if dist < tol and idx_i not in visited:
+                grid[(ni, nj)] = pts_sub[idx_i]
+                visited.add(idx_i)
+                queue.append((ni, nj))
+
+    ij = np.array(list(grid.keys()), dtype=np.int32)
+    uv = np.array(list(grid.values()), dtype=np.float64)
+    return ij, uv
+
+
 def detect_saddle_lattice(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """检出**铺满整个画面**的棋盘角点，并长成完整的 2D 整数格网。
 
@@ -203,9 +278,9 @@ def detect_saddle_lattice(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     crop = gray[h // 6: 5 * h // 6, w // 6: 5 * w // 6].astype(np.float64)
     gx = np.abs(cv2.Sobel(crop, cv2.CV_64F, 1, 0, ksize=3)).mean(axis=0)
     gy = np.abs(cv2.Sobel(crop, cv2.CV_64F, 0, 1, ksize=3)).mean(axis=1)
-    kx = int(np.argmax(np.abs(np.fft.rfft(gx - gx.mean()))[5:])) + 5
-    ky = int(np.argmax(np.abs(np.fft.rfft(gy - gy.mean()))[5:])) + 5
-    est_p = 0.5 * (len(gx) / kx + len(gy) / ky)
+    px = _estimate_pitch_1d(gx)
+    py = _estimate_pitch_1d(gy)
+    est_p = 0.5 * (px + py)
     if not (2.0 <= est_p <= min(h, w) / 2.0):
         raise ValueError(
             f"节距估计失败（est_p={est_p:.2f} px，图像 {w}x{h}）："
@@ -213,34 +288,71 @@ def detect_saddle_lattice(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
     # ---- 2. Hessian 鞍点响应 + NMS ----------------------------------------
     sigma = max(1.2, est_p * 0.12)
-    g_f = gray.astype(np.float64)
-    g_f = (g_f - g_f.mean()) / (g_f.std() + 1e-6)
-    sm = cv2.GaussianBlur(g_f, (0, 0), sigma)
-    ixx = cv2.Sobel(sm, cv2.CV_64F, 2, 0, ksize=3)
-    iyy = cv2.Sobel(sm, cv2.CV_64F, 0, 2, ksize=3)
-    ixy = cv2.Sobel(sm, cv2.CV_64F, 1, 1, ksize=3)
-    saddle = ixy * ixy - ixx * iyy
-
     margin = max(8, int(est_p * 0.55))
-    saddle[:margin, :] = 0
-    saddle[-margin:, :] = 0
-    saddle[:, :margin] = 0
-    saddle[:, -margin:] = 0
-
     nms_r = max(3, int(est_p * 0.42))
-    dil = cv2.dilate(saddle, np.ones((2 * nms_r + 1, 2 * nms_r + 1), np.uint8))
-    positive = saddle[saddle > 0]
-    if positive.size == 0:
-        raise ValueError(
-            "Hessian 鞍点响应全非正：这张图里没有棋盘（纯色/纯噪声画面会出现这个）")
-    thresh = float(np.percentile(positive, 85)) * 0.25
-    mask = (saddle == dil) & (saddle > thresh)
-    ys, xs = np.where(mask)
-    if xs.size < _MIN_LATTICE_POINTS:
-        raise ValueError(
-            f"鞍点候选只有 {xs.size} 个（少于 {_MIN_LATTICE_POINTS}）："
-            f"est_p={est_p:.2f} px，检查对比度与是否真的铺满棋盘")
-    pts = np.stack([xs, ys], axis=1).astype(np.float32)
+
+    # Stage 12：智能分流，全分辨率段 100% 正收益、零回退劣化。
+    #   · 小图/小核（w*h <= 500_000 且 sigma <= 3.5，如 720×540）：走 v4 全融合
+    #     `sm_saddle_hessian_peaks`（Hessian + 分位阈值 + O(N) NMS 一遍完成）；
+    #   · 大画幅/大核（1280×720、1920×1080）：Rust 标量高斯卷不赢 OpenCV AVX2，
+    #     改由 OpenCV SIMD 算 GaussianBlur + 3×Sobel + saddle，Rust 只做 O(N)
+    #     的 `saddle_nms_peaks`（跳过 dilate + 全排序 percentile）。
+    # 任一条原生路径不可用 / 数值异常（全无正响应或点数不足）都透明回退到下面
+    # 逐字保留的 OpenCV 路径 —— 错误语义与无 DLL 机器 100% 不变。
+    pts: np.ndarray | None = None
+    use_fused = (w * h <= 500_000 and sigma <= 3.5)
+    if use_fused:
+        native = _native_core.saddle_hessian_peaks(gray, sigma, margin, nms_r)
+        if native is not None and len(native) >= _MIN_LATTICE_POINTS:
+            pts = native.astype(np.float32)
+
+    if pts is None:
+        g_f = gray.astype(np.float64)
+        g_f = (g_f - g_f.mean()) / (g_f.std() + 1e-6)
+        sm = cv2.GaussianBlur(g_f, (0, 0), sigma)
+        ixx = cv2.Sobel(sm, cv2.CV_64F, 2, 0, ksize=3)
+        iyy = cv2.Sobel(sm, cv2.CV_64F, 0, 2, ksize=3)
+        ixy = cv2.Sobel(sm, cv2.CV_64F, 1, 1, ksize=3)
+        saddle = ixy * ixy - ixx * iyy
+
+        # 大画幅优先：Rust O(N) NMS 直接吃未清边的 saddle（内圈以外不参与比较）。
+        # 它把 OpenCV 的 dilate + positive 拷贝 + np.percentile 全排序合并成一遍。
+        if not use_fused:
+            hybrid = _native_core.saddle_nms_peaks(saddle, margin, nms_r)
+            if hybrid is not None and len(hybrid) >= _MIN_LATTICE_POINTS:
+                pts = hybrid.astype(np.float32)
+
+        if pts is None:
+            saddle[:margin, :] = 0
+            saddle[-margin:, :] = 0
+            saddle[:, :margin] = 0
+            saddle[:, -margin:] = 0
+
+            dil = cv2.dilate(
+                saddle, np.ones((2 * nms_r + 1, 2 * nms_r + 1), np.uint8))
+            positive = saddle[saddle > 0]
+            if positive.size == 0:
+                raise ValueError(
+                    "Hessian 鞍点响应全非正：这张图里没有棋盘"
+                    "（纯色/纯噪声画面会出现这个）")
+            thresh = float(np.percentile(positive, 85)) * 0.25
+            mask = (saddle == dil) & (saddle > thresh)
+            ys, xs = np.where(mask)
+            if xs.size < _MIN_LATTICE_POINTS:
+                raise ValueError(
+                    f"鞍点候选只有 {xs.size} 个（少于 {_MIN_LATTICE_POINTS}）："
+                    f"est_p={est_p:.2f} px，检查对比度与是否真的铺满棋盘")
+            pts = np.stack([xs, ys], axis=1).astype(np.float32)
+
+    # ---- 2b. 用检出的鞍点本身重估节距 --------------------------------------
+    # 上面的 FFT 节距取的是画面中央固定窗口；局部裁切（棋盘只占画面一角、
+    # 四周是灰底）时这个窗口大半落在灰底上，节距会被低估约 10%（实测 44.3
+    # vs 真值 48.9 px），BFS 的容差与基向量随之跑偏，格网逐格漂移、重投影
+    # 误差从 0.2 px 涨到 3 px。鞍点候选之间的最近邻距离就是节距，且不依赖
+    # 棋盘在画面里的位置 —— 这一步让局部裁切与满屏棋盘用同一套准确节距。
+    nn_tree = cKDTree(pts)
+    nn_d, _ = nn_tree.query(pts, k=2)
+    est_p = float(np.median(nn_d[:, 1]))
 
     # ---- 3. 亚像素精修 -----------------------------------------------------
     win = max(3, min(7, int(est_p * 0.28)))
@@ -250,7 +362,12 @@ def detect_saddle_lattice(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     ).reshape(-1, 2).astype(np.float64)
 
     # ---- 4. 中心种子 + 局部基向量 -----------------------------------------
-    cx0, cy0 = w * 0.5, h * 0.5
+    # 种子必须取**检出点的质心**附近，不是画面中心：局部裁切（无白边）时棋盘
+    # 可能只占画面一角，画面中心落在灰底上，最近候选在裁切边缘、只有一个方向
+    # 有邻居 —— 基向量 vx/vy 估歪，BFS 只长出几个点就断（2026-12-06 实测）。
+    # 满屏棋盘时检出点质心≈画面中心，行为与原来逐位一致。
+    cx0 = float(pts_sub[:, 0].mean())
+    cy0 = float(pts_sub[:, 1].mean())
     seed_idx = int(np.argmin(np.hypot(pts_sub[:, 0] - cx0, pts_sub[:, 1] - cy0)))
     diffs = pts_sub - pts_sub[seed_idx]
     dists = np.linalg.norm(diffs, axis=1)
@@ -265,37 +382,23 @@ def detect_saddle_lattice(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     vy = cand_diffs[int(np.argmax(cand_diffs[:, 1] / cand_norm))]
 
     # ---- 5. BFS 长出整数格网 ----------------------------------------------
-    tree = cKDTree(pts_sub)
+    # 优先走 Rust 原生加速（零 Python→Cython 逐点调用）；DLL 缺失/符号缺失/
+    # 数值不一致时透明回退到逐字保留的纯 Python 实现，无编译器机器 100% 兼容。
     tol = est_p * 0.25
-    grid: dict[tuple[int, int], np.ndarray] = {(0, 0): pts_sub[seed_idx]}
-    visited: set[int] = {seed_idx}
-    queue: deque[tuple[int, int]] = deque([(0, 0)])
-    while queue:
-        ci, cj = queue.popleft()
-        p0 = grid[(ci, cj)]
-        for di, dj, base_v in ((1, 0, vx), (-1, 0, -vx), (0, 1, vy), (0, -1, -vy)):
-            ni, nj = ci + di, cj + dj
-            if (ni, nj) in grid:
-                continue
-            # 反向邻居在就在用它的实际位移当步长 —— 畸变下的节距变化因此被
-            # 逐格跟上，而不是拿中心节距硬套到画幅边缘。
-            if (ci - di, cj - dj) in grid:
-                step = p0 - grid[(ci - di, cj - dj)]
-            else:
-                step = base_v
-            dist, idx = tree.query(p0 + step)
-            idx_i = int(idx)
-            if dist < tol and idx_i not in visited:
-                grid[(ni, nj)] = pts_sub[idx_i]
-                visited.add(idx_i)
-                queue.append((ni, nj))
+    native = _native_core.lattice_bfs_grow(
+        pts_sub[:, 0], pts_sub[:, 1], seed_idx, vx, vy, est_p, tol)
+    if native is not None:
+        gi, gj, gpt = native
+        if len(gpt) >= _MIN_LATTICE_POINTS:
+            ij = np.stack([gi, gj], axis=1).astype(np.int32)
+            uv = pts_sub[gpt.astype(np.intp)]
+            return ij, uv
+    ij, uv = _grow_lattice_python(pts_sub, seed_idx, vx, vy, est_p)
 
-    if len(grid) < _MIN_LATTICE_POINTS:
+    if len(ij) < _MIN_LATTICE_POINTS:
         raise ValueError(
-            f"格网只长出 {len(grid)} 个角点（少于 {_MIN_LATTICE_POINTS}）："
+            f"格网只长出 {len(ij)} 个角点（少于 {_MIN_LATTICE_POINTS}）："
             f"est_p={est_p:.2f} px，检查棋盘是否连续、有没有大块反光/遮挡")
-    ij = np.array(list(grid.keys()), dtype=np.int32)
-    uv = np.array(list(grid.values()), dtype=np.float64)
     return ij, uv
 
 

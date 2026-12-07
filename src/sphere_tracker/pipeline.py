@@ -27,9 +27,14 @@ from . import track as _track_plugins  # noqa: F401  import 只为触发 tracker
 from .camera_motion import GlobalMotionEstimator
 from .config import AppConfig
 from .detectors import build_detector
-from .geometry import CameraModel
+from .geometry import (
+    CameraModel,
+    circle_radial_gradient_stats,
+    refine_circle_subpixel,
+)
 from .plugins import default, resolve
 from .predict import TrajectoryPredictor
+from .track import RadiusGate
 from .types import FrameContext, FrameResult, TrailPoint
 from .viz import (
     draw_3d_panel,
@@ -40,6 +45,64 @@ from .viz import (
     hud_lines,
     paste_mask_preview,
 )
+
+# ---------------------------------------------------------------------------
+# 亚像素半径细化 + 帧层门：实时与离线**唯一**的共享实现
+#
+# 原状：`apps/run_video.py` 在 `pipe.process()` 之外又 `cvtColor` 一次、自己
+# 写 refine + RadiusGate + apply_depth；`run_realtime.py` 只走 `pipe.process()`，
+# 于是两端半径/深度/漂移口径不同，离线还每帧多转一遍灰度图。
+# 现在这些纯函数住在库层，由 `SpherePipeline` 统一调用，两个 app 只接结果。
+# ---------------------------------------------------------------------------
+
+#: 无种子时判断"检测器半径有没有边缘证据"的三个门（2026-10-30）。
+#: 数值从 `apps/run_video.py` 搬来，**单点**在这里；app 侧薄封装读自己的
+#: 同名全局（老单测会 monkeypatch 它），但实现只有下面这一份。
+RADIUS_EVIDENCE_MIN_SUPPORT = 0.5
+RADIUS_EVIDENCE_MIN_DELTA = 0.05
+RADIUS_EVIDENCE_NEIGHBOR = 0.15
+#: 亚像素细化只在 ±3 px 内找边缘（宽搜会挑到球内部反射亮斑）。
+REFINE_SEARCH_PX = 3.0
+
+
+def radius_evidence(
+    gray: np.ndarray,
+    cx: float,
+    cy: float,
+    r: float,
+    *,
+    min_support: float = RADIUS_EVIDENCE_MIN_SUPPORT,
+    min_delta: float = RADIUS_EVIDENCE_MIN_DELTA,
+    neighbor: float = RADIUS_EVIDENCE_NEIGHBOR,
+) -> tuple[float, str]:
+    """返回 ``(轮廓支持度, 判定)``，判定 ∈ ``{"ok", "weak"}``。
+
+    纯函数：在 r 与 r±15% 两圈上各算一次"沿半径方向梯度占比"，对照着判断
+    r 这一圈是不是真的比里外更像边缘。只读 gray，不碰全局状态。
+    """
+    if gray is None or r is None or r < 3.0:
+        return 0.0, "weak"
+    support = float(circle_radial_gradient_stats(gray, float(cx), float(cy), float(r))[0])
+    lo = float(circle_radial_gradient_stats(
+        gray, float(cx), float(cy), float(r) * (1.0 - neighbor))[0])
+    hi = float(circle_radial_gradient_stats(
+        gray, float(cx), float(cy), float(r) * (1.0 + neighbor))[0])
+    delta = max(abs(support - lo), abs(support - hi))
+    verdict = "ok" if (support >= min_support and delta >= min_delta) else "weak"
+    return support, verdict
+
+
+def radius_evidence_lines(radius: float, support: float, verdict: str) -> list[str]:
+    """把判定翻成人话（纯函数，便于断言 weak 必须说"未经验证"）。"""
+    if verdict == "ok":
+        return [f"[半径] {radius:.1f} px（来自检测器框半宽；轮廓 {support * 100:.0f}% 有梯度，"
+                "边缘验证通过）"]
+    return [
+        f"[半径] {radius:.1f} px（来自检测器框半宽，**未经边缘验证**："
+        f"球轮廓只有 {support * 100:.0f}% 有梯度）",
+        "  · 影响：Z = f·D/(2r)，半径偏 15% 就是深度偏 15%",
+        "  · 要准确深度：点一次「点选球心」，或换背景更干净的一段",
+    ]
 
 
 class SpherePipeline:
@@ -69,8 +132,17 @@ class SpherePipeline:
         detector: object | None = None,
         tracker: object | None = None,
         predictor: object | None = None,
+        radius_gate: RadiusGate | None = None,
+        enable_subpixel_refine: bool = False,
     ) -> None:
         self.cfg = cfg or AppConfig()
+        # 亚像素细化 + 帧层半径门：**默认关**，老单测/老调用方（不期望门控
+        # 拒帧）行为一分不变。实时/离线两端显式打开，走同一套步骤。
+        self.enable_subpixel_refine = bool(enable_subpixel_refine)
+        self.radius_gate = radius_gate
+        # process() 算过的灰度图留在这里给细化/证据诊断复用，避免 app 端
+        # 再做一次 `cv2.cvtColor(frame, BGR2GRAY)`（离线端原有技术债）。
+        self._last_gray: np.ndarray | None = None
         # 检测器仍走 build_detector：它在 detectors 那层还要做名字别名归一化，
         # 直接 resolve("detector", …) 会绕过那一层（R7 的清单只有一份）。
         self.detector = detector if detector is not None else build_detector(self.cfg.detector)
@@ -112,6 +184,9 @@ class SpherePipeline:
         self.detector.reset()
         self.motion_estimator.reset()
         self._prev_gray = None
+        self._last_gray = None
+        # 半径门不在这里重建：它记的是"上一帧接受的半径"与种子尺度，
+        # 换轨迹不改尺度基准（与旧 run_video 的 reset 语义一致）。
         self._frame_index = 0
         self._prev_t = None
         self._notes_seen.clear()
@@ -163,6 +238,7 @@ class SpherePipeline:
         # 灰度图给 color/hough/亚像素细化共用；相机自运动用来区分
         # "画面在动"到底是因为相机在动，还是因为球在动。
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        self._last_gray = gray          # 给细化/证据诊断复用（全帧只转一次）
         motion = self.motion_estimator.estimate(self._prev_gray, gray)
         camera_moving = self.motion_estimator.is_moving(motion)
         self._prev_gray = gray
@@ -178,7 +254,8 @@ class SpherePipeline:
             # 容差要能容忍"亚像素位移被取整"造成的 1 px 跳动，
             # 又要能把真正的抖动/加减速区分出来
             steady = (hi - lo) <= max(1.0, 0.5 * hi)
-        ctx = FrameContext(t=t, gray=gray, motion=motion, camera_moving=camera_moving)
+        ctx = FrameContext(t=t, gray=gray, motion=motion, camera_moving=camera_moving,
+                           want_mask=bool(self.cfg.viz.show_mask))
 
         t_det = time.perf_counter()
         # ---- 检测可以在**更小的图**上跑（2026-10-14 加）----
@@ -302,10 +379,18 @@ class SpherePipeline:
         )
         self._frame_index += 1
 
+        # ---- 半径权威：亚像素细化 + 帧层门（实时/离线同一套）---------
+        # 默认关：老调用方仍用检测器半径，行为逐字不变。打开后，这一帧的
+        # "哪个半径进 Z"在这里一次定死，不再由 app 层二次覆写。
+        authoritative_r = best.radius if best is not None else None
+        if self.enable_subpixel_refine and best is not None:
+            accepted_r, verdict = self._refine_and_gate(best, gray)
+            result.radius_refined_px = accepted_r
+            result.gate = verdict
+            authoritative_r = accepted_r
+
         # ---- 三维：像素 + 由球半径反推的深度 -------------------------
-        # `apply_depth` 是"半径 → 深度"的**唯一**出口（见该方法的文档）：这里先按
-        # 检测器给的半径算一次；若调用方（如 `run_video`）另有"过帧层门"的细化半径，
-        # 它会再调一次覆盖 —— 最终进产物的深度只有一个。
+        # `apply_depth` 是"半径 → 深度"的**唯一**出口（见该方法的文档）。
         #
         # 用"原始观测"的圆心与半径做三维重建：半径直接决定深度，用滤波后的半径
         # 会引入滞后，深度就会跟着飘。**必须带上圆心坐标**：有畸变模型时要按该位置
@@ -317,7 +402,12 @@ class SpherePipeline:
             and state is not None
             and best is not None
         ):
-            self.apply_depth(result, best.radius, best.x, best.y)
+            if authoritative_r is not None:
+                self.apply_depth(result, float(authoritative_r), best.x, best.y)
+            else:
+                # 没过门的帧没有可信深度：连 position_3d 一起清掉，
+                # 别让深度只从 CSV 消失、却还挂在画面上。
+                result.position_3d = None
 
         # ---- 轨迹拖尾（画图用） -------------------------------------
         result.trail = list(track.trail) if track is not None else []
@@ -361,6 +451,38 @@ class SpherePipeline:
         return result
 
     # ------------------------------------------------------------------
+    def _refine_and_gate(self, det, gray: np.ndarray) -> tuple[float | None, str]:
+        """边缘亚像素细化 + 帧层半径门（**唯一的调用点**在 `process()`）。
+
+        灰度图是 `process()` 已经算好的 `gray`，这里绝不自己再 `cvtColor`。
+        门限来自 `self.cfg.tracker` / `self.cfg.detector.subpixel_rays`；
+        外部可注入 `radius_gate`（例如离线端 `--seed` 给的尺度基准）。
+        """
+        gate = self.radius_gate
+        if gate is None:
+            gate = RadiusGate(cfg=self.cfg.tracker)
+            self.radius_gate = gate
+        r_anchor = gate.r_prev if gate.r_prev is not None else float(det.radius)
+        _rx, _ry, r_ref = refine_circle_subpixel(
+            gray, float(det.x), float(det.y), float(r_anchor),
+            n_rays=int(self.cfg.detector.subpixel_rays),
+            search=REFINE_SEARCH_PX)
+        return gate.accept(float(r_ref))
+
+    def explain_radius_evidence(self, det) -> list[str]:
+        """用 `process()` 算好的灰度图解释"这个半径有没有边缘证据"。
+
+        app 只在**一次性诊断**时调（例如 `run_video` 的无种子首帧告警），
+        不逐帧调 —— 那三次 `circle_radial_gradient_stats` 没必要每帧都做。
+        """
+        gray = self._last_gray
+        if gray is None:
+            return []
+        support, evidence = radius_evidence(
+            gray, float(det.x), float(det.y), float(det.radius))
+        return radius_evidence_lines(float(det.radius), support, evidence)
+
+    # ------------------------------------------------------------------
     def apply_depth(self, result: FrameResult, radius: float,
                     x: float | None = None, y: float | None = None) -> bool:
         """用**给定的像素半径**重建这一帧的三维，写入 ``state.z`` / ``history3d`` / ``position_3d``。
@@ -371,12 +493,14 @@ class SpherePipeline:
 
         - `process()` 默认用**检测器给的**半径（``best.radius``）。在 specular 下
           它就是 CSRT 框的 ``max(w,h)/2`` —— 回答"框多大"，不是"球多大"；
-        - `run_video` 用**过帧层门**（`RadiusGate.accept`）的细化半径 —— 回答
-          "这一帧真的从边缘量到、且过门"的半径。
+        - `enable_subpixel_refine=True` 时用**过帧层门**
+          （`RadiusGate.accept`）的细化半径 —— 回答"这一帧真的从边缘量到、
+          且过门"的半径。实时/离线两端都走这条路径。
 
         两个来源若各自算一次，**同一趟就会有两个深度**（2026-10-30 实测差 29%：
         视频 HUD 报框半径的 Z、CSV/可视化文件报细化半径的 Z）。所以这里把
-        "半径 → 深度"收敛成**只有一处实现**：谁决定半径，谁就调这里一次。
+        "半径 → 深度"收敛成**只有一处实现**：`process()` 一次定死半径，
+        只调这里一次；app 端只读结果，不再二次覆写。
 
         重复调用同一帧时**替换**那一点（而不是追加），``history3d`` 不会多出
         一个点，``vz`` 仍基于真正的上一帧。

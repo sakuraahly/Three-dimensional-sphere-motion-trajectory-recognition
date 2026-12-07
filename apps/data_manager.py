@@ -278,6 +278,8 @@ class DataManager(tk.Tk):
         # 开出去的查看器：原来是 fire-and-forget，关数据管理后成了真孤儿
         # （占着资源、用户不知道）—— 这里留句柄，关窗时一并收掉。
         self._viewer_procs: list[subprocess.Popen] = []
+        # 每个 Popen 句柄对应的账本任务：查看器退出/关窗时用它写 register_end。
+        self._viewer_tasks: dict[int, SimpleNamespace] = {}
         self._closing = False
         self._cancel = threading.Event()
         self._cat_vars: dict[str, tk.BooleanVar] = {}
@@ -319,25 +321,62 @@ class DataManager(tk.Tk):
         没人知道它在占资源。这里只 terminate **还活着**的那些（已退出的
         ``poll()`` 非 None，跳过），重复调用安全。
         """
+        tasks_map = getattr(self, "_viewer_tasks", None)
         for proc in getattr(self, "_viewer_procs", []):
             # 测试里 `subprocess.Popen` 会被打桩成 None；真实路径不会，
             # 但空句柄不该让关窗回调抛 AttributeError。
-            if proc is not None and proc.poll() is None:
+            if proc is None:
+                continue
+            reg_task = (tasks_map.pop(id(proc), None)
+                        if isinstance(tasks_map, dict) else None)
+            rc = proc.poll()
+            if rc is None:
                 try:
                     proc.terminate()
                 except OSError:
                     pass
+                if reg_task is not None:
+                    reg_task.stop_reason = "data_manager_closed"
+            elif reg_task is not None:
+                reg_task.exit_code = rc
+            if reg_task is not None:
+                register_end(reg_task, source="data_manager")
+        # 没有对应 Popen 句柄的残留任务也要收尾（例如句柄已被清掉的旧路径）。
+        if isinstance(tasks_map, dict) and tasks_map:
+            for reg_task in list(tasks_map.values()):
+                register_end(reg_task, source="data_manager")
+            tasks_map.clear()
         self._viewer_procs = []
+
+    def _reap_viewers(self) -> None:
+        """查看器已自己退出：把它的 start 行补成 end（不靠跨进程回调）。"""
+        if not getattr(self, "_viewer_procs", None):
+            return
+        alive: list[subprocess.Popen] = []
+        for proc in self._viewer_procs:
+            if proc is None:
+                continue
+            rc = proc.poll()
+            if rc is None:
+                alive.append(proc)
+                continue
+            reg_task = getattr(self, "_viewer_tasks", {}).pop(id(proc), None)
+            if reg_task is not None:
+                reg_task.exit_code = rc
+                register_end(reg_task, source="data_manager")
+        self._viewer_procs = alive
 
     def _next_ext_tid(self) -> int:
         """本进程私有的任务号（1001 起）；配合 PID 才是全局唯一 key。"""
         self._ext_tid += 1
         return self._ext_tid
 
-    def _registry_task(self, tid: int, title: str) -> SimpleNamespace:
+    def _registry_task(self, tid: int, title: str, *,
+                       pid: int | None = None) -> SimpleNamespace:
         """账本要的最小任务视图 —— 不为了它去造一个假的 ``Task``。"""
+        proc_pid = int(pid) if pid is not None else os.getpid()
         return SimpleNamespace(
-            proc=SimpleNamespace(pid=os.getpid()), tid=tid, title=title,
+            proc=SimpleNamespace(pid=proc_pid), tid=tid, title=title,
             owner="data_manager", started=_time.time(), ended=None,
             exit_code=None, stop_reason="")
 
@@ -1457,11 +1496,15 @@ class DataManager(tk.Tk):
             return
         # 留句柄：关数据管理时 terminate()，不再留真孤儿进程。
         self._viewer_procs.append(viewer)
-        # 只写 start、不写 end：查看器什么时候关是它自己的事。账本靠 PID
-        # 探活自动把它从"正在运行"里摘掉（崩了也一样），不需要跨进程回调。
+        # 记的是 **viewer.pid**（查看器进程），不是数据管理自己的 PID：
+        # 账本 key 才指向真正占资源的那个进程。自退出由 _reap_viewers()、
+        # 关窗由 _terminate_viewers() 写回 register_end，不再只写 start。
+        viewer_pid = getattr(viewer, "pid", None) or os.getpid()
         task = self._registry_task(
-            self._next_ext_tid(), "3D 查看器（数据管理打开）")
+            self._next_ext_tid(), "3D 查看器（数据管理打开）", pid=viewer_pid)
         register_start(task, source="data_manager")
+        if viewer is not None:
+            self._viewer_tasks[id(viewer)] = task
         self._log_line(f"打开 3D + 视频：{it.id}")
 
     def _open_session_in_explorer(self) -> None:
@@ -1802,6 +1845,7 @@ class DataManager(tk.Tk):
                 self._on_error(msg[1])
             elif kind == "done":
                 self._on_done(msg[1])
+        self._reap_viewers()
         try:
             self._poll_after_id = self.after(100, self._poll_ui)
         except tk.TclError:

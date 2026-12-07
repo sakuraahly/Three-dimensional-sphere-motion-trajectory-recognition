@@ -1,0 +1,7 @@
+# 本机 Git Bash 的 /usr/bin/link.exe 会挡住 MSVC 的 link.exe，默认 msvc target
+# 因此链接失败（`link: missing operand after '\377\376'`）。本机与既有 DLL 都装的是
+# x86_64-pc-windows-gnu 工具链，固定这个 target 后裸 `cargo test` / `cargo build --release`
+# 可直接通过；产物路径为 target/x86_64-pc-windows-gnu/release/sphere_core.dll，
+# 仍在 `_native_core.py` 的两个候选 DLL 路径之内。
+[build]
+target = "x86_64-pc-windows-gnu"

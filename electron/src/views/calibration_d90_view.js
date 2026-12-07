@@ -4,9 +4,8 @@
 // 挂载到 window.Views.calibrationD90，由标定页的 #calib-d90-mount 容器托管。
 //
 // 本面板只做**离线标定**：读取已有 A/B 两段图像 + 外部内参，不在现场拍图。
-// 发送字段必须与 apps/daemon/server.py::_rpc_calib_device90_start 逐项一致
-// （root / axis / angle_deg / board_cols / board_rows / square_mm / out /
-//   left_intrinsics+right_intrinsics 或 intrinsics / z_a_mm / z_b_mm / expected_baseline_mm）。
+// 发送字段与 apps/daemon/server.py::_rpc_calib_device90_start 的 schema 2 分支一致；
+// 不发送 Z_A/Z_B；已采集序列由 session.json 提供 step_mm 与逐站帧。
 // 参数在 daemonCall 之前校验；不合格直接拦下，不发子进程。
 
 (function () {
@@ -28,19 +27,14 @@
       fieldRoot: '采集根目录（含 a_board / b_board 或 left / right）',
       fieldAxis: '旋转中轴',
       fieldAngle: '旋转角度 (°)',
-      fieldZA: 'Z_A：左相机光心到板中心深度 (mm，可留空)',
-      fieldZB: 'Z_B：右相机光心到板中心深度 (mm，可留空)',
       fieldBaseline: '预期基线 (mm，可选)',
       fieldCols: '棋盘列数（内角点）',
       fieldRows: '棋盘行数（内角点）',
       fieldSquare: '方格边长 (mm)',
       fieldOutput: '输出路径基名',
-      hintZ: '留空将由图像求解；填写时须为正数（mm），不是板的移动量。',
       phIntr: '例如 config/mono_left.json 或 config/intrinsics.npz',
       phMerged: '例如 config/intrinsics.npz',
       phDir: '选择采集图像根目录…',
-      phZA: '留空由图像求解，例如 1200',
-      phZB: '留空由图像求解，例如 1180',
       phBaseline: '卷尺实测镜头中心距，例如 707',
       phOutput: '默认跟随当前档案标定路径',
       btnBrowseFile: '浏览…',
@@ -55,7 +49,6 @@
       errIntrConflict: '请只用一种内参方式：成对左右内参，或合并 .npz',
       errBoardInvalid: '棋盘列数、行数必须是大于等于 2 的整数；方格边长必须是正数',
       errAngleInvalid: '旋转角度必须是有限数值且不能为 0（中轴 90° 模型）',
-      errZInvalid: 'Z_A / Z_B 必须是正数（留空表示由图像求解）',
       errBaselineInvalid: '预期基线必须是正数（留空表示不提供）',
       hintBaselineBlank: '未填预期基线：面板无法自动校验相机是否装反（左右对调），需另做人工确认。',
       statusStarted: '任务已提交',
@@ -77,19 +70,14 @@
       fieldRoot: 'Capture root directory',
       fieldAxis: 'Rotation axis',
       fieldAngle: 'Rotation angle (°)',
-      fieldZA: 'Z_A: left camera to board center depth (mm, optional)',
-      fieldZB: 'Z_B: right camera to board center depth (mm, optional)',
       fieldBaseline: 'Expected baseline (mm, optional)',
       fieldCols: 'Board cols (inner corners)',
       fieldRows: 'Board rows (inner corners)',
       fieldSquare: 'Square size (mm)',
       fieldOutput: 'Output stem',
-      hintZ: 'Leave blank to solve from images; if filled it must be a positive number (mm), not board displacement.',
       phIntr: 'e.g. config/mono_left.json or config/intrinsics.npz',
       phMerged: 'e.g. config/intrinsics.npz',
       phDir: 'Select capture root folder…',
-      phZA: 'Blank = solve from images, e.g. 1200',
-      phZB: 'Blank = solve from images, e.g. 1180',
       phBaseline: 'Tape-measured lens spacing, e.g. 707',
       phOutput: 'Defaults to active profile calibration_path',
       btnBrowseFile: 'Browse…',
@@ -104,7 +92,6 @@
       errIntrConflict: 'Use one intrinsics mode only: paired L/R, or merged .npz',
       errBoardInvalid: 'Board cols and rows must be integers >= 2; square size must be a positive number',
       errAngleInvalid: 'Rotation angle must be a finite number and must not be 0 (axial 90° model)',
-      errZInvalid: 'Z_A / Z_B must be positive numbers (blank means solve from images)',
       errBaselineInvalid: 'Expected baseline must be a positive number (blank means not provided)',
       hintBaselineBlank: 'No expected baseline given: the panel cannot auto-verify whether the cameras are swapped (L/R reversed); confirm manually.',
       statusStarted: 'Task submitted',
@@ -130,8 +117,6 @@
       axis: 'y',
       angle_deg: '90',
       expected_baseline_mm: '',
-      z_a_mm: '',
-      z_b_mm: '',
       board_cols: '8',
       board_rows: '5',
       square_mm: '25',
@@ -321,21 +306,6 @@
       render();
       return;
     }
-
-    const za = parsePositive(f.z_a_mm);
-    const zb = parsePositive(f.z_b_mm);
-    if (za.state === 'invalid' || zb.state === 'invalid') {
-      viewState.error = tr('errZInvalid');
-      render();
-      return;
-    }
-    const baseline = parsePositive(f.expected_baseline_mm);
-    if (baseline.state === 'invalid') {
-      viewState.error = tr('errBaselineInvalid');
-      render();
-      return;
-    }
-
     const params = {
       root,
       axis: f.axis === 'x' ? 'x' : 'y',
@@ -349,8 +319,13 @@
       params.left_intrinsics = leftIntr;
       params.right_intrinsics = rightIntr;
     }
-    if (za.state === 'ok') params.z_a_mm = za.value;
-    if (zb.state === 'ok') params.z_b_mm = zb.value;
+    // schema 2 sessions do not expose absolute Z_A/Z_B; step_mm is read from session.json.
+    const baseline = parsePositive(f.expected_baseline_mm);
+    if (baseline.state === 'invalid') {
+      viewState.error = tr('errBaselineInvalid');
+      render();
+      return;
+    }
     if (baseline.state === 'ok') params.expected_baseline_mm = baseline.value;
     const out = trim(f.out);
     if (out) params.out = out;
@@ -416,6 +391,7 @@
 
       ${viewState.error ? `<div class="form-error"><svg><use href="#i-warn"/></svg><span>${esc(viewState.error)}</span></div>` : ''}
 
+      <div class="form-hint">使用已采集序列进行标定；现场逐张采集请使用桌面端中轴采集器。界面按相邻站的位移 Δd (step_mm) 计算，不使用绝对 Z 坐标。</div>
       <div class="form-grid d90-form-grid">
         <label class="span-2-field">${esc(tr('fieldLeftIntr'))}
           <div class="input-browse-row">
@@ -456,14 +432,6 @@
           <input id="d90-angle" type="number" step="1" value="${esc(f.angle_deg)}">
         </label>
 
-        <label>${esc(tr('fieldZA'))}
-          <input id="d90-z-a" type="number" min="0" step="1" value="${esc(f.z_a_mm)}" placeholder="${esc(tr('phZA'))}">
-        </label>
-
-        <label>${esc(tr('fieldZB'))}
-          <input id="d90-z-b" type="number" min="0" step="1" value="${esc(f.z_b_mm)}" placeholder="${esc(tr('phZB'))}">
-        </label>
-
         <label>${esc(tr('fieldBaseline'))}
           <input id="d90-baseline" type="number" min="0" step="0.1" value="${esc(f.expected_baseline_mm)}" placeholder="${esc(tr('phBaseline'))}">
           ${trim(f.expected_baseline_mm) ? '' : `<small class="form-hint" id="d90-baseline-hint">${esc(tr('hintBaselineBlank'))}</small>`}
@@ -486,8 +454,6 @@
         </label>
       </div>
 
-      <p class="form-hint">${esc(tr('hintZ'))}</p>
-
       <div class="task-bar">
         <button class="btn primary" id="d90-start" ${viewState.starting ? 'disabled' : ''}>
           <svg><use href="#i-play"/></svg><span>${esc(viewState.starting ? tr('btnStarting') : tr('btnStart'))}</span>
@@ -509,8 +475,6 @@
       'd90-root': 'root',
       'd90-axis': 'axis',
       'd90-angle': 'angle_deg',
-      'd90-z-a': 'z_a_mm',
-      'd90-z-b': 'z_b_mm',
       'd90-baseline': 'expected_baseline_mm',
       'd90-cols': 'board_cols',
       'd90-rows': 'board_rows',

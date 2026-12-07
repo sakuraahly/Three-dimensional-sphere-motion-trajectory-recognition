@@ -208,8 +208,6 @@ export interface CalibDevice90StartParams {
   intrinsics?: string;
   axis?: 'x' | 'y' | 'z' | '-x' | '-y' | '-z';
   angle_deg?: number;
-  z_a_mm?: number;
-  z_b_mm?: number;
   expected_baseline_mm?: number | null;
   board_cols?: number;
   board_rows?: number;

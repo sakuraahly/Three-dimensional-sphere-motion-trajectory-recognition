@@ -16,7 +16,8 @@
     python apps/tools/cameras.py check               # 重插相机后比对：有没有漂移/被别的设备占用
     python apps/tools/cameras.py probe               # 逐后端 × 逐编号：能不能出图
     python apps/tools/cameras.py bench               # 逐台单独打开计时（谁慢）
-    python apps/tools/cameras.py modes               # 逐档真开：实际分辨率/实测帧率（只报告）
+    python apps/tools/cameras.py modes               # 只读硬件能力，秒级报原生档/推荐档（默认）
+    python apps/tools/cameras.py modes --probe       # 显式逐档真开：实际分辨率/实测帧率（慢）
     python apps/tools/cameras.py doctor              # 真开体检：现在能不能跑双目（只报告）
     python apps/tools/cameras.py autobind            # serial 锚点 + 排除法 + 画面指纹，自动绑定左右
 
@@ -1148,12 +1149,108 @@ def _parse_fps_list(text: str | None) -> tuple[float, ...]:
     return tuple(out)
 
 
+def _cmd_modes_capabilities(args, targets: list[dict], reg, errors: list[str],
+                            notes: list[str]) -> int:
+    """默认快速模式：只读硬件能力，秒级列出原生档与推荐档，**不开流**。
+
+    与 `--probe` 的分工：这里回答"硬件声称支持什么"（MF `GetNativeMediaType`
+    / GenTL `NodeMap`，毫秒级）；`--probe` 回答"逐档真开实测给什么"
+    （旧行为，慢相机每档 6–24 s）。不写配置、不写缓存，JSON 仍是一行。
+    """
+    from sphere_tracker import camera_capabilities as cc
+
+    dual_usb = len(targets) > 1
+    if not args.json:
+        print("=" * 72)
+        print("相机原生能力（只读查询，不开流、不等首帧；秒级）")
+        print("=" * 72)
+        print("要逐档真开测实际帧率，请显式加 --probe（旧行为，较慢）。")
+        print()
+
+    roles_payload: list[dict] = []
+    for target in targets:
+        idx = target["capture_index"]
+        caps = cc.query_usb_capabilities(index=idx)
+        rec = (cc.choose_best_mode(caps.modes, 0, 0, target_fps=30.0,
+                                   dual_usb=dual_usb)
+               if caps is not None else None)
+        if not args.json:
+            print(f"[{target['role']}] 采集 #{idx}  {target['name'] or '(无名字)'}")
+            if caps is None:
+                print("    （硬件能力查询不可用：非 Windows / 无设备 / 查询失败；"
+                      "加 --probe 逐档真开实测）")
+            else:
+                for mode in caps.modes:
+                    print(f"    {mode.label()}"
+                          + ("   ← 推荐" if rec is not None and mode == rec else ""))
+                if rec is None:
+                    print("    （没有可用档）")
+            print()
+        roles_payload.append({
+            **target,
+            "source": caps.source if caps is not None else None,
+            "device_id": caps.device_id if caps is not None else "",
+            "modes": [asdict(m) for m in caps.modes] if caps is not None else [],
+            "recommended": asdict(rec) if rec is not None else None,
+        })
+
+    # GenTL 角色不在 OpenCV targets 里（它们不接受分辨率档），但能力查询
+    # 对它们同样有意义：按 serial 只读 NodeMap，不调用 start() 取流。
+    for role_name, spec in sorted(reg.roles.items()):
+        if getattr(spec, "backend", "opencv") != "gentl":
+            continue
+        serial = str(getattr(spec, "serial", "") or "")
+        if not serial:
+            continue
+        caps = cc.query_gentl_capabilities(serial)
+        rec = (cc.choose_best_mode(caps.modes, 0, 0, target_fps=30.0)
+               if caps is not None else None)
+        if not args.json:
+            print(f"[{role_name}] GenTL  {serial}")
+            if caps is None:
+                print("    （GenTL 能力查询不可用：缺 Harvesters/MVS 或相机未连；"
+                      "接上相机后重试）")
+            else:
+                for mode in caps.modes:
+                    print(f"    {mode.label()}"
+                          + ("   ← 推荐" if rec is not None and mode == rec else ""))
+                if caps.exposure_range:
+                    print(f"    曝光范围：{caps.exposure_range}")
+                if caps.gain_range:
+                    print(f"    增益范围：{caps.gain_range}")
+            print()
+        roles_payload.append({
+            "role": role_name, "capture_index": None, "name": serial,
+            "location": getattr(spec, "location", ""), "pnp_index": None,
+            "source": caps.source if caps is not None else None,
+            "device_id": caps.device_id if caps is not None else f"gentl:{serial}",
+            "modes": [asdict(m) for m in caps.modes] if caps is not None else [],
+            "recommended": asdict(rec) if rec is not None else None,
+        })
+
+    payload = {"backend": args.backend, "mode": "capabilities",
+               "roles": roles_payload, "errors": errors, "notes": notes}
+    if args.json:
+        # 必须是最后一行：TaskRunner 只保留 tail，界面按最后一行 JSON 解析。
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        for note in notes:
+            print(f"[不适用] {note}")
+        for err in errors:
+            print(f"[错误] {err}")
+        print("完成。本命令只读硬件能力，不改配置、不写 camera_modes.json；"
+              "要逐档真开实测请加 --probe。")
+    return 0
+
+
 def cmd_modes(args) -> int:
-    """逐档**真开**相机，报实际分辨率 / 实测帧率（只报告，不写配置与缓存）。
+    """`modes` 子命令入口：默认能力直读（快），显式 `--probe` 逐档真开（慢）。
 
     与 `probe` 的分工：`probe` 回答"这个编号能不能出图"；本命令回答
-    "这个编号在**哪些档**下实际给什么尺寸/帧率"，供界面「使用相机实际模式」。
-    整场只用一个后端（默认 MSMF），不按索引换后端，也不自动按名字找回。
+    "这个编号支持/实际给哪些档"。默认走 `camera_capabilities` 只读查询；
+    `--probe`（或显式 `--modes`）保留旧行为：逐档真开、报实际尺寸/实测帧率，
+    供界面「使用相机实际模式」。整场只用一个后端（默认 MSMF），不按索引换后端，
+    也不自动按名字找回。只报告，不写配置与缓存。
     """
     import cv2
 
@@ -1223,6 +1320,10 @@ def cmd_modes(args) -> int:
         # 退出码 0：gentl 的「不适用」不是错误（其余 errors 的退出码本次不动，
         # 保持既有行为 —— 见交接说明，免得改变 GUI 任务的成功/失败判定）。
         return 0
+
+    # 默认：能力直读快速模式。只有显式 --probe 或显式 --modes 才逐档真开。
+    if not getattr(args, "probe", False) and not args.modes:
+        return _cmd_modes_capabilities(args, targets, reg, errors, notes)
 
     try:
         modes = _parse_mode_list(args.modes)
@@ -3029,8 +3130,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     pm = sub.add_parser(
         "modes",
-        help="逐档真开：报每档**实际**分辨率/实测帧率/是否黑帧"
-             "（只报告，不写 config 与 camera_modes.json）")
+        help="默认只读硬件原生能力（秒级）；--probe 才逐档真开实测帧率"
+             "（都只报告，不写 config 与 camera_modes.json）")
+    pm.add_argument("--probe", action="store_true",
+                    help="显式逐档真开测实际分辨率/帧率（旧行为，慢相机每档 6-24s）")
     pm.add_argument("--left", default="left",
                     help="左角色名（默认 left；按 capture_index 打开，未实测会拒绝）")
     pm.add_argument("--right", default="right",

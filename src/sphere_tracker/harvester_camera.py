@@ -917,6 +917,20 @@ class HarvesterSource(VideoSource):
         if had_h:
             _release_harvester()
 
+    def control_report(self) -> dict[str, Any]:
+        """与 CameraSource / MFCameraSource 完全同构的 9 键控制报告。"""
+        return {
+            "width": int(self.info.width),
+            "height": int(self.info.height),
+            "fps": float(self.info.fps),
+            "pixel_format": str(self.applied.get("PixelFormat") or ""),
+            "exposure_us": float(self._exposure_us or 0.0),
+            "backend": BACKEND_NAME,
+            "capability_source": "gentl",
+            "applied": dict(self.applied),
+            "rejected": dict(self.rejected),
+        }
+
     @property
     def is_live(self) -> bool:
         return True

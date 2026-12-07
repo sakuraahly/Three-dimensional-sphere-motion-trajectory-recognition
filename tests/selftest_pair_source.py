@@ -1042,6 +1042,94 @@ def test_auto_negotiate_guards() -> bool:
     return ok_all
 
 
+# --------------------------------------------------------------------------
+def test_auto_negotiate_hardware_intersection() -> bool:
+    """能力交集选档：**只试两路硬件共同支持的档，不盲试不支持的分辨率**。
+
+    证伪点：改前 `_negotiate` 直接 `for (rw,rh) in probe_order(None)`，从 4K 一路
+    降到原生档、每档都真开两次流（MSMF 实测 6–24 s/次），而绝大多数候选是硬件
+    根本不支持的档。改后先只读查两路能力表、取交集当候选队列。这里把"打开两路"
+    替身掉（记录每档传给 `_try_open_pair` 的 `(w,h)`），能力查询用假表替换，
+    A2/A3 守卫本身照走产品代码 —— 判据就是那条候选队列。
+    """
+    print("----- 自适应成对协商：硬件共同能力交集（不盲试不支持分辨率） -----")
+    from unittest.mock import patch
+
+    from sphere_tracker.camera_capabilities import (
+        CameraCapabilities,
+        NativeMode,
+        shared_hardware_modes,
+    )
+    from stereo.pair_source import CameraPairReader
+
+    def _mode(w: int, h: int) -> NativeMode:
+        return NativeMode(width=w, height=h, fps=30.0,
+                          pixel_format="MJPG", compressed=True)
+
+    def _caps(*modes) -> CameraCapabilities:
+        return CameraCapabilities(device_id="test", name="test", backend="MSMF",
+                                  modes=tuple(modes), source="mf")
+
+    # 左：1920x1080 / 1280x720 / 640x480；右：1920x1080 / 1280x720。
+    # 交集 = [(1920,1080), (1280,720)]；640x480 只在左路存在，不该被试。
+    left = (_mode(1920, 1080), _mode(1280, 720), _mode(640, 480))
+    right = (_mode(1920, 1080), _mode(1280, 720))
+    expected = shared_hardware_modes(left, right)
+    checks: list[tuple[str, bool]] = []
+
+    class _RecorderReader(CameraPairReader):
+        """只替身 `_try_open_pair`（记录候选档）；`_negotiate` 照走产品代码。"""
+
+        def __init__(self) -> None:
+            # 不调 super().__init__（那会真开相机）；只补 `_negotiate` 需要的状态。
+            self._left_index, self._right_index = 0, 1
+            self._auto = True
+            self.requested_size = "auto"
+            self.resolved_size = None
+            self.actual_sizes = []
+            self.pair_fps = None
+            self._fps = 30
+            self._backup_camera = None
+            self.cams = []
+            self.attempted: list[tuple[int, int]] = []
+
+        def _try_open_pair(self, name, api, rw, rh, errors, deadline=None):
+            self.attempted.append((rw, rh))
+            return None                      # 每档都"打不开" -> 走完整条候选队列
+
+    def _fake_query(*, index=None, **_kw):
+        return _caps(*(left if int(index) == 0 else right))
+
+    errs: list[str] = []
+    reader = _RecorderReader()
+    with patch("sphere_tracker.camera_capabilities.query_usb_capabilities",
+               side_effect=_fake_query):
+        reader._negotiate([("指定", None)], errs)
+
+    got = reader.attempted
+    checks.append((f"只试两路共同档 {expected}（实测 {got}）", got == expected))
+    checks.append(("没有盲试 4K 等不支持分辨率（3840x2160 不在队列里）",
+                   (3840, 2160) not in got))
+    checks.append(("没有试只在一路存在的 640x480", (640, 480) not in got))
+
+    # 反向：任一路查不到能力表 -> 平滑回退原 probe_order(None)（不炸、不空）。
+    r2 = _RecorderReader()
+    errs2: list[str] = []
+    with patch("sphere_tracker.camera_capabilities.query_usb_capabilities",
+               side_effect=lambda *a, **kw: None):
+        r2._negotiate([("指定", None)], errs2)
+
+    from sphere_tracker.video_profiles import probe_order
+    checks.append(("能力查询失败 -> 回退 probe_order(None)（仍试 4K 起点）",
+                   r2.attempted == list(probe_order(None))))
+
+    ok_all = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok_all = ok_all and passed
+    return ok_all
+
+
 def test_gentl_from_args() -> bool:
     """GenTL 角色必须走 serial，不经过 OpenCV 索引解析。"""
     print("----- GenTL/Harvesters 角色映射 -----")
@@ -1170,6 +1258,7 @@ def main() -> int:
             test_open_join_timeout(),
             test_auto_negotiate_helpers(),
             test_auto_negotiate_guards(),
+            test_auto_negotiate_hardware_intersection(),
         ]
         print()
         results.append(test_live_camera_skipped())

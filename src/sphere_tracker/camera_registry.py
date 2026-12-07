@@ -1177,10 +1177,31 @@ def probe_modes(
     opener=None,
     progress=None,
 ) -> list[ModeResult]:
-    """逐档调 `probe_mode`。默认候选来自 `video_profiles.probe_order(None)`。"""
+    """逐档调 `probe_mode`。默认候选**优先来自硬件能力表**，拿不到才回退
+    `video_profiles.probe_order(None)`。
+
+    为什么改（2026-12-06）：`modes=None` 的调用方本来会按 4K→2560→1920…
+    逐档真开，可绝大多数档这台相机根本不支持 —— 每档 MSMF 6–24 s，白等。
+    硬件能力查询是只读的毫秒级操作，先问一次，只试真实存在的档。
+    """
     if modes is None:
         from .video_profiles import NATIVE, probe_order
-        modes = [m for m in probe_order(None) if tuple(m) != NATIVE]
+        hw_modes: list[tuple[int, int]] | None = None
+        try:
+            from . import camera_capabilities as _caps
+
+            caps = _caps.query_usb_capabilities(index=index)
+            if caps is not None and caps.modes:
+                hw_modes = sorted(
+                    {(int(m.width), int(m.height)) for m in caps.modes
+                     if (int(m.width), int(m.height)) != tuple(NATIVE)},
+                    key=lambda wh: (-(wh[0] * wh[1]), wh[0], wh[1]))
+        except Exception:                                    # noqa: BLE001
+            hw_modes = None
+        if hw_modes:
+            modes = hw_modes
+        else:
+            modes = [m for m in probe_order(None) if tuple(m) != NATIVE]
     results: list[ModeResult] = []
     for w, h in modes:
         for fps in (fps_list or (0.0,)):

@@ -344,6 +344,54 @@ def role_online(role: str, devices=None) -> bool | None:
         return False if devices else None
 
 
+def _role_info_online(info: object, devices: list | None) -> bool | None:
+    """角色指向的那台相机**现在**在不在（纯函数，不枚举、不开相机）。
+
+    ``True`` = 身份/端口命中在线设备；``False`` = 明明带硬件身份却一台都对
+    不上（相机被拔了）；``None`` = 判断不了（没给设备表，或角色只有名字没有
+    身份/端口），这时**不能**把它当离线删掉。
+    """
+    if not isinstance(info, dict) or not devices:
+        return None
+    present_devs = [d for d in devices if getattr(d, "present", True)]
+
+    def _is_gentl(d) -> bool:
+        return (str(getattr(d, "source", "") or "") == "gentl"
+                or str(getattr(d, "identity", "") or "").lower().startswith("gentl:"))
+
+    if str(info.get("backend") or "").strip().lower() == "gentl":
+        gentl_present = [d for d in present_devs if _is_gentl(d)]
+        if not gentl_present:
+            gentl_all = [d for d in devices if _is_gentl(d)]
+            if not gentl_all:
+                return None                     # GenTL 还没枚举到，别装作知道
+            ident = str(info.get("identity") or "").strip().casefold()
+            serial = str(info.get("serial") or "").strip().casefold()
+            for d in gentl_all:
+                d_ident = str(getattr(d, "identity", "") or "").strip().casefold()
+                d_port = str(getattr(d, "port", "") or "").strip().casefold()
+                d_name = str(getattr(d, "name", "") or "").strip().casefold()
+                if ((ident and ident == d_ident)
+                        or (serial and (serial == d_ident
+                                        or serial == d_port
+                                        or serial == d_name))):
+                    return True
+            return False
+        present_devs = gentl_present
+
+    ident = str(info.get("identity") or "").strip().casefold()
+    port = str(info.get("port") or "").strip().casefold()
+    if not ident and not port:
+        return None                             # 只有名字：旧测试桩/旧配置的情形
+    for d in present_devs:
+        d_ident = str(getattr(d, "identity", "") or "").strip().casefold()
+        d_port = str(getattr(d, "port", "") or "").strip().casefold()
+        if ((ident and d_ident and ident == d_ident)
+                or (port and d_port and port == d_port)):
+            return True
+    return False                                # 有硬件身份却没一个在线设备对上
+
+
 def diameter_problem(text: str) -> str:
     """这个输入会不会让单目拿不到三维？会的话返回要写进状态条的一句，否则空串。"""
     raw = (text or "").strip()
@@ -1681,9 +1729,12 @@ class MonoWindow(tk.Toplevel):
             self.lbl_devices.configure(text=camera_hint_text(note))
         except tk.TclError:
             return
-        if self._autopick and values:
+        cur = self.var_camera.get().strip()
+        if values and (self._autopick or (cur and cur not in values)):
             # 进窗时设备还没枚举到，默认值是按角色挑的（可能开不出画面）；
-            # 现在知道哪台在线了，替用户换上更靠谱的那个。
+            # 现在知道哪台在线了，替用户换上更靠谱的那个。上次存的值已经被
+            # 过滤掉（相机拔了）也要纠正 —— `"main"` 总在 values 里，用户
+            # 明确选过 main 时不会被误改。
             self.var_camera.set(self._default_camera(values))
         self._refresh_state()
         online = sum(1 for d in self._devices if getattr(d, "present", True))
@@ -1720,19 +1771,34 @@ class MonoWindow(tk.Toplevel):
         只读下拉里插不了分隔行，而"值本身就能直接传给 ``--camera``"更重要。
         """
         values: list[str] = ["main"]
-        for role in self.app.state.camera_roles().keys():
+        roles = self.app.state.camera_roles()
+        devices = getattr(self, "_devices", None)
+        for role, info in roles.items():
             name = str(role)
-            if name and name not in values:
-                values.append(name)
+            if not name or name in values:
+                continue
+            if _role_info_online(info, devices) is False:
+                continue                        # 拔掉的相机别留在角色列表里
+            values.append(name)
         # 只列**实测过采集索引**的角色。`dev.order` 是 PnP 位次，不能当
         # `--camera N` 用；原来把 `#order 名字` 塞进下拉，选中就等于拿位次
         # 开相机（"显示的相机 ≠ 真实相机"的入口之一）。
-        for role, info in self.app.state.camera_roles().items():
+        # main 先处理：两个角色都声称 cap=0 时（拔掉的 left + 在线的 main），
+        # 即使设备表还没枚举回来，也让 main 先拿走 #0，不重复出现 #0。
+        pairs = list(roles.items())
+        pairs.sort(key=lambda kv: 0 if str(kv[0]) == "main" else 1)
+        seen_caps: set[int] = set()
+        for role, info in pairs:
             if not isinstance(info, dict):
                 continue
             cap = info.get("capture_index")
-            if not isinstance(cap, int):
+            if isinstance(cap, bool) or not isinstance(cap, int):
                 continue
+            if _role_info_online(info, devices) is False:
+                continue                        # 离线相机绝不出现在 #N 里
+            if cap in seen_caps:
+                continue
+            seen_caps.add(cap)
             label = f"#{cap} {info.get('name') or role}"
             if label not in values:
                 values.append(label)

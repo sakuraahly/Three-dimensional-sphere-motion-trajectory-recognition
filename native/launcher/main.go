@@ -24,6 +24,8 @@
 //
 // 注意：Go 会忽略以 `_` 或 `.` 开头的 .go 文件，源码别用下划线开头命名。
 
+//go:build windows
+
 package main
 
 import (
@@ -31,6 +33,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -81,16 +84,43 @@ func showConsole(c *exec.Cmd) {
 // 2026-11-29 审计发现这里漏了：`batCommand()` / `markLauncher()` 都注了，
 // 唯独主路径没注 → 所有从 launcher.exe 起的进程在日志里都记成 `direct`，
 // 而那正是这套日志存在的理由。
-func launchRunBat(root string) error {
+//
+// readyEvent 非空时（启动动画路径）再注入 SM_SPLASH_READY_EVENT，
+// 让 Python 首窗显示后 SetEvent 通知 launcher 关动画窗。
+//
+// 自动化逃生门：父进程设置 SM_NO_ELEVATE=1 时，给 run.bat 追加 --no-elevate，
+// 让它跳过自提权（与命令行 --no-elevate 同义）。只用于无 UAC 的冒烟测试，
+// 生产双击路径（launcher.exe 已是管理员）从不设置它。
+func launchRunBat(root string, readyEvent string) error {
 	bat := filepath.Join(root, "run.bat")
-	c := exec.Command("cmd", "/c", bat, "guiw")
+	batArgs := []string{"/c", bat, "guiw"}
+	if noElevateRequested() {
+		batArgs = append(batArgs, "--no-elevate")
+	}
+	c := exec.Command("cmd", batArgs...)
 	c.Dir = root
-	c.Env = append(os.Environ(), "SPHERE_LAUNCHED_BY=launcher")
+	env := append(os.Environ(), "SPHERE_LAUNCHED_BY=launcher")
+	if readyEvent != "" {
+		env = append(env, "SM_SPLASH_READY_EVENT="+readyEvent)
+	}
+	c.Env = env
 	c.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 	}
 	return c.Start()
+}
+
+// noElevateRequested 读自动化逃生门 SM_NO_ELEVATE：为真时让 run.bat 跳过
+// 自提权（等价命令行 --no-elevate）。仅用于无 UAC 的自动化冒烟测试，
+// 生产双击路径从不设置它。
+func noElevateRequested() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SM_NO_ELEVATE"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 // fileExists 不是目录且存在。
@@ -254,6 +284,10 @@ func markLauncher(c *exec.Cmd) *exec.Cmd {
 }
 
 func main() {
+	// Win32 窗口的消息队列绑定在创建它的线程上；锁住主 goroutine，保证
+	// 建窗与消息循环始终在同一线程，避免跨线程后 WM_CLOSE 投递不到。
+	runtime.LockOSThread()
+
 	root := rootDir()
 	args := os.Args[1:]
 
@@ -293,6 +327,15 @@ func main() {
 		return
 	}
 
+	// 无参数正常启动 GUI：先显示原生启动动画窗（<50ms 显现），后台 goroutine
+	// 探测/启动，再由 Python 首窗 SetEvent 握手关闭动画窗、launcher 干净退出。
+	launchWithSplash(root)
+}
+
+// launchGuiPlain 不带启动动画的旧版无参 GUI 逻辑。两个用途：
+//  1. 启动动画窗建不出来时的退路（绝不能因此启动不了）；
+//  2. 动画路径发现没 Python，关窗后在这里走 ask/install/launch 交互。
+func launchGuiPlain(root string) {
 	py, _ := findPython(root)
 	if py == "" {
 		if !ask("还没有检测到可用的运行环境。\n\n" +
@@ -317,7 +360,7 @@ func main() {
 	// 不弹终端，但不是 pythonw：隐藏控制台 + python.exe + 原样 run.bat。
 	// 用户实测 run.bat 能开相机、launcher 不能，先把这个环境差异消掉。
 	if bat := filepath.Join(root, "run.bat"); fileExists(bat) {
-		if err := launchRunBat(root); err != nil {
+		if err := launchRunBat(root, ""); err != nil {
 			alert("启动 run.bat 失败：\n" + err.Error())
 		}
 		return
@@ -340,4 +383,46 @@ func main() {
 		return
 	}
 	// 故意不 Wait：exe 立刻退出，GUI 作为独立进程继续运行。
+}
+
+// guiWorker 在后台 goroutine 里跑环境探测与子进程启动，通过 PostMessage
+// 切换动画窗的阶段文案。它**不直接弹窗**：需要交互/报错时先设置原因并关窗，
+// 由主线程在窗口销毁后再 ask/alert，保证系统对话框不被启动窗遮挡。
+func guiWorker(root string, s *splash) {
+	s.postStage(stageDetect)
+	py, _ := findPython(root)
+	if py == "" {
+		s.setReason(reasonNoPython, "")
+		s.shutdown()
+		return
+	}
+	s.postStage(stageLaunch)
+
+	if bat := filepath.Join(root, "run.bat"); fileExists(bat) {
+		if err := launchRunBat(root, s.eventName); err != nil {
+			s.setReason(reasonLaunchFail, "启动 run.bat 失败：\n"+err.Error())
+			s.shutdown()
+		}
+		// 启动成功：不主动关窗，等 Python SetEvent 或 25s 超时。
+		return
+	}
+
+	script := findGuiScript(root)
+	if script == "" {
+		s.setReason(reasonLaunchFail,
+			"在 "+root+" 里找不到图形界面脚本（apps/gui_main.py）。")
+		s.shutdown()
+		return
+	}
+
+	// 没有 run.bat 时的退路：无控制台 GUI，并注入事件名。
+	c := exec.Command(guiPython(py), script)
+	c.Dir = root
+	markLauncher(c)
+	hideWindow(c)
+	c.Env = append(c.Env, "SM_SPLASH_READY_EVENT="+s.eventName)
+	if err := c.Start(); err != nil {
+		s.setReason(reasonLaunchFail, "启动图形界面失败：\n"+err.Error())
+		s.shutdown()
+	}
 }

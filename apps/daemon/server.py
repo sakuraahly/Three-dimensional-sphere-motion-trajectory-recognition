@@ -410,7 +410,14 @@ def _launch_detached_task(
 def _rpc_mono_error_budget(params: dict[str, Any]) -> dict[str, Any]:
     import math
 
-    d_mm = _float_param(params, "ball_diameter_mm", required=True, positive=True)
+    # 规范名是 diameter_mm（electron/src/views/mono_view.js 与
+    # electron/src/daemon_types.d.ts::MonoErrorBudgetParams 都用它）。早期桥接
+    # 测试与旧客户端用 ball_diameter_mm —— 继续接受为兼容别名，否则界面点
+    # 「计算」只会拿到 Missing required parameter 再静默回退到本地估算。
+    normalized = dict(params)
+    if normalized.get("diameter_mm") is None and "ball_diameter_mm" in normalized:
+        normalized["diameter_mm"] = normalized["ball_diameter_mm"]
+    d_mm = _float_param(normalized, "diameter_mm", required=True, positive=True)
     fx_px = _float_param(params, "fx_px", required=True, positive=True)
     dist_m = _float_param(params, "distance_m", required=True, positive=True)
     radius_noise_px = _float_param(params, "radius_noise_px", default=0.2, non_negative=True)
@@ -429,7 +436,8 @@ def _rpc_mono_error_budget(params: dict[str, Any]) -> dict[str, Any]:
     )
     rel_error_pct = 100.0 * sigma_z_total_mm / z_mm
     return {
-        "ball_diameter_mm": d_mm,
+        "diameter_mm": d_mm,
+        "ball_diameter_mm": d_mm,  # 旧客户端别名，保留兼容
         "fx_px": fx_px,
         "distance_m": dist_m,
         "distance_mm": z_mm,
@@ -454,6 +462,33 @@ def _rpc_calib_device90_start(params: dict[str, Any]) -> dict[str, Any]:
     root_path = _resolve_repo_path(raw_root)
     if not root_path.is_dir():
         raise FileNotFoundError(f"Calibration root directory not found: {raw_root}")
+
+    session_file = root_path / "session.json"
+    if session_file.is_file():
+        try:
+            session_doc = json.loads(session_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Invalid device90 session.json: {exc}")
+        dev = session_doc.get("device90") if isinstance(session_doc, dict) else None
+        if isinstance(dev, dict) and dev.get("capture_schema") == 2:
+            if "z_a_mm" in params or "z_b_mm" in params:
+                raise ValueError("schema 2 device90 session rejects z_a_mm/z_b_mm; use --session with step_mm only")
+            left_intr = str(params.get("left_intrinsics") or "").strip()
+            right_intr = str(params.get("right_intrinsics") or "").strip()
+            merged_intr = str(params.get("intrinsics") or "").strip()
+            argv = _actions.calibrate_device90_args(
+                session_json=str(session_file), intrinsics=merged_intr,
+                left_intrinsics=left_intr, right_intrinsics=right_intr,
+                board={"cols": str(params.get("board_cols") or 8),
+                       "rows": str(params.get("board_rows") or 5),
+                       "square": str(params.get("square_mm") or 25)},
+                out=str(params.get("out") or ""),
+                rot_axis=str(params.get("axis") or dev.get("rotation_axis") or "y"),
+                rot_angle=params.get("angle_deg", dev.get("rotation_angle_deg", 90)),
+                expected_baseline_mm=params.get("expected_baseline_mm", ""),
+                force_save=bool(params.get("force_save", False)),
+            )
+            return _launch_detached_task(argv, f"calibrate-device90 · {root_path.name}")
 
     left_dir = next(
         (cand for cand in (root_path / "left", root_path / "a_board") if cand.is_dir()),
@@ -518,19 +553,24 @@ def _rpc_calib_device90_start(params: dict[str, Any]) -> dict[str, Any]:
 def _rpc_calib_mono_start(params: dict[str, Any]) -> dict[str, Any]:
     from apps import _actions
 
-    raw_dir = str(params.get("dir") or "").strip()
+    # 字段必须与 electron/src/daemon_types.d.ts 的 CalibMonoStartParams 以及
+    # electron/src/views/mono_view.js 发出的一一对应（2026-12-06 审计）：
+    # 界面发的是 image_dir / role / output；早期 daemon 只认 dir / camera / out，
+    # 于是点"开始标定"必然报 "Missing required parameter 'dir'" —— 字段不一致
+    # 不能靠"两边都写了"掩盖，这里以声明的契约为准，旧名仅作兼容别名保留。
+    raw_dir = str(params.get("image_dir") or params.get("dir") or "").strip()
     if not raw_dir:
-        raise ValueError("Missing required parameter 'dir'")
+        raise ValueError("Missing required parameter 'image_dir'")
     dir_path = _resolve_repo_path(raw_dir)
     if not dir_path.is_dir():
         raise FileNotFoundError(f"Mono calibration directory not found: {raw_dir}")
 
-    board_cols = _opt_int_param(params.get("board_cols", 8), "board_cols")
-    board_rows = _opt_int_param(params.get("board_rows", 5), "board_rows")
+    board_cols = _opt_int_param(params.get("cols", params.get("board_cols", 8)), "cols")
+    board_rows = _opt_int_param(params.get("rows", params.get("board_rows", 5)), "rows")
     if board_cols is None or board_cols < 2:
-        raise ValueError(f"Parameter 'board_cols' must be >= 2, got {board_cols!r}")
+        raise ValueError(f"Parameter 'cols' must be >= 2, got {board_cols!r}")
     if board_rows is None or board_rows < 2:
-        raise ValueError(f"Parameter 'board_rows' must be >= 2, got {board_rows!r}")
+        raise ValueError(f"Parameter 'rows' must be >= 2, got {board_rows!r}")
     square_mm = _float_param(params, "square_mm", default=25.0, positive=True)
 
     argv = _actions.calibrate_mono(
@@ -539,10 +579,10 @@ def _rpc_calib_mono_start(params: dict[str, Any]) -> dict[str, Any]:
         rows=str(board_rows),
         square=f"{square_mm:g}",
     )
-    out_str = str(params.get("out") or "").strip()
+    out_str = str(params.get("output") or params.get("out") or "").strip()
     if out_str:
         argv = [*argv, "--out", out_str]
-    cam_label = str(params.get("camera") or "").strip()
+    cam_label = str(params.get("role") or params.get("camera") or "").strip()
     title = f"calibrate-mono · {cam_label or dir_path.name}"
     return _launch_detached_task(argv, title)
 

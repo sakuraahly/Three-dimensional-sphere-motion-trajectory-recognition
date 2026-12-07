@@ -35,7 +35,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Any, Iterable
 
 import cv2
 import numpy as np
@@ -66,6 +66,15 @@ _SUBTYPE_PRIORITY = {
     SUBTYPE_YUY2: 2,
     SUBTYPE_RGB32: 3,
 }
+
+#: subtype -> FourCC 文本 / 是否压缩。给能力查询用，**不改 MediaType 已有字段**。
+_SUBTYPE_FOURCC = {
+    SUBTYPE_MJPG: "MJPG",
+    SUBTYPE_NV12: "NV12",
+    SUBTYPE_YUY2: "YUY2",
+    SUBTYPE_RGB32: "RGB32",
+}
+_SUBTYPE_COMPRESSED = frozenset({SUBTYPE_MJPG})
 
 
 class MFError(RuntimeError):
@@ -119,7 +128,22 @@ class MediaType:
 
     @property
     def label(self) -> str:
+        # 已知 subtype 直接写真 FourCC（NV12/MJPG/YUY2/RGB32）；
+        # 未知 subtype 才保留原始十六进制，便于查 GUID。
+        fc = self.fourcc
+        if fc:
+            return f"{self.width}x{self.height}@{self.fps:g} {fc}"
         return f"{self.width}x{self.height}@{self.fps:g} subtype=0x{self.subtype:08x}"
+
+    @property
+    def fourcc(self) -> str:
+        """FourCC 文本（MJPG/NV12/YUY2/RGB32）；未知 subtype 返回空串。"""
+        return _SUBTYPE_FOURCC.get(self.subtype, "")
+
+    @property
+    def is_compressed(self) -> bool:
+        """是否压缩格式（当前只有 MJPG 压缩，保护双 USB 带宽靠它）。"""
+        return self.subtype in _SUBTYPE_COMPRESSED
 
 
 # --------------------------------------------------------------------------- #
@@ -224,6 +248,13 @@ def _co_init_thread() -> None:
 def _vt(ptr, index: int, restype, *argtypes):
     table = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
     return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(table[index])
+
+
+def _ptr_value(ptr) -> int:
+    """`MFEnumDeviceSources` 取出的句柄可能是 int（指针值）或 c_void_p。"""
+    if ptr is None:
+        return 0
+    return int(getattr(ptr, "value", ptr) or 0)
 
 
 def _release(ptr) -> None:
@@ -395,6 +426,87 @@ def find_device(*, identity: str = "", port: str = "",
            or "（MF 枚举为空）"))
 
 
+def list_native_modes(
+    *, identity: str = "", port: str = "", symbolic_link: str = ""
+) -> list[MediaType]:
+    """只读列出指定设备原生支持的 media type —— 不开流、不切档、不等首帧。
+
+    ## 与 `MFCameraSource._open()` 的边界
+
+    复用同一套 COM / `MFEnumDeviceSources` / `IMFSourceReader` 基础设施，但只走到
+    ``GetNativeMediaType(FIRST_VIDEO, idx)`` 为止：**绝不**调用
+    ``SetCurrentMediaType`` / ``ReadSample``，所以不会有 6–24 s 的协商/等帧，
+    也不改变相机当前的媒体类型。
+
+    ## 句柄契约
+
+    无论成功还是抛错，`finally` 都释放所有 `mt` / `reader` / `reader_attrs` /
+    `source` / `act` 句柄（含 `_enumerate()` 里没匹配上的其它 activate），
+    不留 COM 引用。匹配不到 / 匹配到多台时 `find_device` 抛 `MFError`，
+    调用方（`camera_capabilities`）据此安全返回 `None`。
+    """
+    _co_init_thread()
+    pairs = _enumerate()
+    act = None
+    act_val = 0
+    released_acts: set[int] = set()
+    # c_void_p() 为 NULL 时 falsy，`_release()` 会跳过，无需额外判空。
+    source = ctypes.c_void_p()
+    reader_attrs = ctypes.c_void_p()
+    reader = ctypes.c_void_p()
+    owned_mts: list[ctypes.c_void_p] = []
+    out: list[MediaType] = []
+    try:
+        target = find_device(
+            identity=identity, port=port, symbolic_link=symbolic_link,
+            devices=[dev for dev, _ in pairs])
+        act = next(a for d, a in pairs if d == target)
+        act_val = _ptr_value(act)
+        for _d, a in pairs:
+            if _ptr_value(a) != act_val:
+                _release(a)
+                released_acts.add(_ptr_value(a))
+        _check(_vt(act, 33, HRESULT, ctypes.POINTER(GUID),
+                   ctypes.POINTER(ctypes.c_void_p))(
+            act, ctypes.byref(G_IID_MEDIASOURCE), ctypes.byref(source)),
+            "ActivateObject")
+        _check(_mfplat.MFCreateAttributes(ctypes.byref(reader_attrs), 1),
+               "MFCreateAttributes(reader)")
+        _set_u32(reader_attrs, G_ENABLE_PROCESSING, 1)
+        _check(_mfreadwrite.MFCreateSourceReaderFromMediaSource(
+            source, reader_attrs, ctypes.byref(reader)),
+            "MFCreateSourceReaderFromMediaSource")
+        idx = 0
+        while True:
+            mt = ctypes.c_void_p()
+            hr = _vt(reader, 5, HRESULT, ctypes.c_uint32, ctypes.c_uint32,
+                     ctypes.POINTER(ctypes.c_void_p))(
+                reader, FIRST_VIDEO, idx, ctypes.byref(mt))
+            if hr < 0 or not mt:
+                break
+            owned_mts.append(mt)
+            size = _attr_u64(mt, G_FRAME_SIZE)
+            rate = _attr_u64(mt, G_FRAME_RATE)
+            out.append(MediaType(
+                subtype=_attr_guid(mt, G_MT_SUBTYPE),
+                width=size >> 32, height=size & 0xFFFFFFFF,
+                fps_num=rate >> 32, fps_den=rate & 0xFFFFFFFF,
+            ))
+            idx += 1
+        return out
+    finally:
+        for mt in owned_mts:
+            _release(mt)
+        for ptr in (reader, reader_attrs, source):
+            _release(ptr)
+        if act is not None:
+            _release(act)
+        for _d, a in pairs:
+            aval = _ptr_value(a)
+            if aval not in released_acts and (act is None or aval != act_val):
+                _release(a)
+
+
 # --------------------------------------------------------------------------- #
 # native type 选择 / 解码（纯函数，可单测）
 # --------------------------------------------------------------------------- #
@@ -492,6 +604,9 @@ class MFCameraSource(VideoSource):
             kind="camera", width=self._req_w, height=self._req_h,
             fps=self._req_fps, backend="MF", path=symbolic_link)
         self.resolution_fallback = False
+        # 与 HarvesterSource / CameraSource 同名字段：真正设上的 / 没设上的。
+        self.applied: dict[str, str] = {}
+        self.rejected: dict[str, str] = {}
         self._opened = False
         self._failed = False
         self._reader = None
@@ -577,12 +692,23 @@ class MFCameraSource(VideoSource):
             self._subtype = chosen.subtype
             self._w, self._h = chosen.width, chosen.height
             self._native_fps = chosen.fps
-            self.resolution_fallback = (
-                (chosen.width, chosen.height) != (self._req_w, self._req_h))
+            # 0x0 = "自动选最优档"，不是"请求了一个具体分辨率然后被拒"。
+            # 旧实现这里恒真，把自动选档误报成 Resolution 回退。
+            self.resolution_fallback = bool(
+                self._req_w > 0 and self._req_h > 0
+                and (chosen.width, chosen.height) != (self._req_w, self._req_h))
             self.info = SourceInfo(
                 kind="camera", width=self._w, height=self._h,
                 fps=self._native_fps, backend="MF",
                 path=target.symbolic_link)
+            self.applied["Width"] = str(self._w)
+            self.applied["Height"] = str(self._h)
+            self.applied["FPS"] = f"{self._native_fps:.2f}"
+            self.applied["PixelFormat"] = str(chosen.fourcc or "")
+            if self.resolution_fallback:
+                self.rejected["Resolution"] = (
+                    f"Resolution: 请求 {self._req_w}x{self._req_h}，"
+                    f"实际 {self._w}x{self._h}")
             self._reader = reader
             self._reader_attrs = reader_attrs
             self._source = source
@@ -600,6 +726,21 @@ class MFCameraSource(VideoSource):
                 _release(ptr)
 
     # ------------------------------------------------------------------
+    def control_report(self) -> dict[str, Any]:
+        """与 CameraSource / HarvesterSource 完全同构的 9 键控制报告。"""
+        return {
+            "width": int(self.info.width),
+            "height": int(self.info.height),
+            "fps": float(self.info.fps),
+            "pixel_format": str(self.applied.get("PixelFormat") or ""),
+            "exposure_us": 0.0,
+            "backend": "MF",
+            "capability_source": "mf_native",
+            "applied": dict(self.applied),
+            "rejected": dict(self.rejected),
+        }
+
+    # ------------------------------------------------------------------
     def read(self) -> tuple[bool, np.ndarray | None, float]:
         _co_init_thread()
         with self._lock:
@@ -612,22 +753,31 @@ class MFCameraSource(VideoSource):
                     self._failed = True
                     print(f"[MF] 打开失败：{exc}", flush=True)
                     return False, None, time.perf_counter()
-        actual = ctypes.c_uint32()
-        flags = ctypes.c_uint32()
-        ts = ctypes.c_longlong()
-        sample = ctypes.c_void_p()
-        hr = _vt(self._reader, 9, HRESULT, ctypes.c_uint32, ctypes.c_uint32,
-                 ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
-                 ctypes.POINTER(ctypes.c_longlong),
-                 ctypes.POINTER(ctypes.c_void_p))(
-            self._reader, FIRST_VIDEO, 0, ctypes.byref(actual), ctypes.byref(flags),
-            ctypes.byref(ts), ctypes.byref(sample))
-        if hr < 0:
-            return False, None, time.perf_counter()
-        if not sample:
-            return False, None, time.perf_counter()
-        if int(flags.value) & MF_SOURCE_READERF_STREAMTICK:
-            _release(sample)
+        # Windows MF 开流初期会先吐 STREAMTICK / 空 sample（实测 0 次 251 ms
+        # 返回空、第 1 次 446 ms 才出真帧）。这里做**有界**重试跳过它们：
+        # 最多 2.0 s / 10 次 ReadSample；hr < 0 立即失败，绝不死等。
+        # 注意锁只包住上面的 _open() 初始化，重试循环不持锁，避免阻塞 release()。
+        deadline = time.monotonic() + 2.0
+        for _attempt in range(10):
+            if time.monotonic() >= deadline:
+                return False, None, time.perf_counter()
+            actual = ctypes.c_uint32()
+            flags = ctypes.c_uint32()
+            ts = ctypes.c_longlong()
+            sample = ctypes.c_void_p()
+            hr = _vt(self._reader, 9, HRESULT, ctypes.c_uint32, ctypes.c_uint32,
+                     ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+                     ctypes.POINTER(ctypes.c_longlong),
+                     ctypes.POINTER(ctypes.c_void_p))(
+                self._reader, FIRST_VIDEO, 0, ctypes.byref(actual),
+                ctypes.byref(flags), ctypes.byref(ts), ctypes.byref(sample))
+            if hr < 0:
+                return False, None, time.perf_counter()
+            if (not sample) or (int(flags.value) & MF_SOURCE_READERF_STREAMTICK):
+                _release(sample)
+                continue
+            break
+        else:
             return False, None, time.perf_counter()
         buf = ctypes.c_void_p()
         try:
@@ -670,6 +820,6 @@ class MFCameraSource(VideoSource):
 
 __all__ = [
     "MFDevice", "MFError", "MFCameraSource", "MediaType",
-    "decode_frame", "find_device", "list_devices",
+    "decode_frame", "find_device", "list_devices", "list_native_modes",
     "parse_symbolic_link", "select_native_type",
 ]

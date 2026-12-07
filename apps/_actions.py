@@ -529,8 +529,9 @@ def calibrate_axial_args(
 
 def calibrate_device90_args(
     *,
-    left_dir: str,
-    right_dir: str,
+    left_dir: str = "",
+    right_dir: str = "",
+    session_json: str = "",
     intrinsics: str = "",
     left_intrinsics: str = "",
     right_intrinsics: str = "",
@@ -538,8 +539,6 @@ def calibrate_device90_args(
     out: str = "",
     rot_axis: str = "y",
     rot_angle: str | float = "90",
-    z_a_mm: str | float | None = None,
-    z_b_mm: str | float | None = None,
     expected_baseline_mm: float | str | None = None,
     baseline_tolerance: float = 0.05,
     force_save: bool = False,
@@ -550,13 +549,11 @@ def calibrate_device90_args(
     或合并 `--intrinsics`）；**不带** `--ref-pair-*` / `--pair-frame`
     （这正是该模式省掉的 ③④）。
     """
-    cmd = _argv(
-        ROOT / "apps" / "calibrate_device90.py",
-        "--left-dir",
-        str(left_dir),
-        "--right-dir",
-        str(right_dir),
-    )
+    cmd = _argv(ROOT / "apps" / "calibrate_device90.py")
+    if str(session_json or "").strip():
+        cmd += ["--session", str(session_json).strip()]
+    else:
+        cmd += ["--left-dir", str(left_dir), "--right-dir", str(right_dir)]
     _li = str(left_intrinsics or "").strip()
     _ri = str(right_intrinsics or "").strip()
     _ci = str(intrinsics or "").strip()
@@ -577,8 +574,6 @@ def calibrate_device90_args(
         "--baseline-tolerance",
         f"{float(baseline_tolerance):g}",
     ]
-    cmd += _positive("--z-a", z_a_mm)
-    cmd += _positive("--z-b", z_b_mm)
     cmd += _positive("--expected-baseline-mm", expected_baseline_mm)
     if str(out or "").strip():
         cmd += ["--out", str(out).strip()]
@@ -794,13 +789,18 @@ def camera_modes(
     modes: str = "",
     fps: str = "",
     backend: str = "msmf",
+    probe: bool = False,
 ) -> list[str]:
-    """「使用相机实际模式」：逐档真开、报实际宽高/实测帧率（只读）。
+    """「使用相机实际模式」：默认**只读硬件能力**（秒级），可选逐档真开。
 
     走 `cameras.py modes --json`：最后一行是 JSON，界面从任务日志尾解析。
     `indices` 非空时按**实测采集编号**打开（覆盖 left/right）；否则按角色名
     解析 capture_index。空 `--left/--right` 不传（脚本有默认），空
-    `--modes/--fps` 也不传（默认梯子 + 按 30 请求并实测）。整场只用一个后端。
+    `--modes/--fps` 也不传。
+
+    `probe=False`（默认）：不加 `--probe`，`cameras.py modes` 走能力直读，
+    秒级回报硬件真实支持档与推荐档 —— 不再逐档真开等几十秒。
+    `probe=True`：显式加 `--probe`（或给了 `modes`）才逐档真开、报实测帧率。
     """
     who = (
         ["--indices", str(indices).strip()]
@@ -814,6 +814,8 @@ def camera_modes(
         *_flag("--modes", modes),
         *_flag("--fps", fps),
         *_flag("--backend", backend),
+        # 默认走能力直读（秒级）；只有调用方显式 probe=True 才逐档真开实测。
+        *(["--probe"] if probe else []),
         "--json",
     )
 

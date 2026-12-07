@@ -112,6 +112,11 @@ from sphere_tracker.types import Detection
 from sphere_tracker.viz import draw_3d_panel
 from stereo import MatchConfig, StereoReconstructor
 from stereo.angled import AngledMatchConfig, AngledReconstructor
+from stereo.pipeline_setup import (
+    DEFAULT_STEREO_DETECT_WIDTH,
+    apply_detect_width,
+    make_stereo_pipeline,
+)
 from stereo.pair_source import (
     HIGH_SPEED_EXPOSURE_US,
     HIGH_SPEED_FPS,
@@ -166,7 +171,8 @@ def default_max_skew_ms(fps: float) -> float:
 SKEW_MIN_HITS = 3
 #: 检测默认宽度：全分辨率 color 17.8 ms/路，两路 35.6 ms 达不到 >=20 fps 的目标；
 #: 960 宽像素只有 1/4，实测 4~5 ms/路（`pipeline.py:197-202` 口径）。
-DEFAULT_DETECT_WIDTH = 960
+#: 数值单点在 `stereo.pipeline_setup`，与离线入口共享（离线因种子坐标仍用原图）。
+DEFAULT_DETECT_WIDTH = DEFAULT_STEREO_DETECT_WIDTH
 #: 显示宽度（**整幅并排图**的宽度，对半给每路）。imshow 一张 1920x1080 实测 17.74 ms，
 #: 先缩到 960x540 只要 1.84 ms —— 这是单目实时里最有效的一步（见 `run_realtime.py:110-118`）。
 DEFAULT_DISPLAY_WIDTH = 1600
@@ -974,16 +980,8 @@ def make_pipeline(cfg: AppConfig, rig: StereoRig, side: str) -> SpherePipeline:
     所以有球径时直接把该路的标定内参塞进去（口径与
     `apps/run_stereo_video.py:238-253 _make_pipeline` 一致）。
     """
-    pipe = SpherePipeline(cfg)
-    K = rig.K1 if side == "left" else rig.K2
-    if cfg.camera.ball_diameter_m:
-        pipe.camera = CameraModel(
-            width=int(rig.image_size[0]), height=int(rig.image_size[1]),
-            fx=float(K[0, 0]), fy=float(K[1, 1]),
-            cx=float(K[0, 2]), cy=float(K[1, 2]),
-            ball_diameter_m=float(cfg.camera.ball_diameter_m),
-        )
-    return pipe
+    # 装配逻辑与离线 `run_stereo_video` 共用同一处（内参口径不再各写一遍）。
+    return make_stereo_pipeline(cfg, rig, side)
 
 
 def resolve_rig(arg: str | None) -> tuple[StereoRig | None, str]:
@@ -1615,9 +1613,10 @@ def main(argv: list[str] | None = None) -> int:
 
     pipe_l = make_pipeline(cfg, rig, "left")
     pipe_r = make_pipeline(cfg, rig, "right")
+    # 缩图逻辑与离线共用同一个 `apply_detect_width`（坐标换算只在
+    # `SpherePipeline.set_detect_width` 一处实现，两端不会漂移）。
+    apply_detect_width((pipe_l, pipe_r), args.detect_width)
     if args.detect_width:
-        for pipe in (pipe_l, pipe_r):
-            pipe.set_detect_width(args.detect_width)
         print(f"检测跑在 {args.detect_width}px 宽的图上（坐标会自动换算回原图）。"
               f"\n  代价：小目标的定位精度会下降；换来的是两路都能留在实时。"
               f"（全分辨率 color 实测 17.8 ms/路，两路 35.6 ms 达不到 >=20 fps）")

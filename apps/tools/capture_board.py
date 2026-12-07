@@ -59,10 +59,14 @@ while not (ROOT / "src" / "sphere_tracker").is_dir() and ROOT.parent != ROOT:
     ROOT = ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-for _p in (ROOT / "src",):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
-sys.path.insert(0, str(ROOT / "apps"))
+if str(ROOT / "apps") not in sys.path:
+    sys.path.insert(0, str(ROOT / "apps"))
+# **本地 src 必须占 sys.path[0]**（最后插入）：myenv 里 editable 安装的旧工作区
+# 同样提供 calib / sphere_tracker；不把本地源码顶到最前，改了代码仍会跑到旧包。
+_src = str(ROOT / "src")
+if _src in sys.path:
+    sys.path.remove(_src)
+sys.path.insert(0, _src)
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -165,7 +169,8 @@ def _camera_identity(want: str | None, index: int | None = None) -> dict:
 def write_capture_sidecar(out_dir: Path, spec: BoardSpec, *, camera: str,
                           width: int, height: int, fps: float,
                           backend: str, count: int,
-                          camera_index: int | None = None) -> Path:
+                          camera_index: int | None = None,
+                          shots: list[dict] | None = None) -> Path:
     """把采集元数据写成 ``<out_dir>/_capture.json``，返回边车路径。
 
     为什么必须有（2026-10-27 计划书 §3.1 ②）：此前采集只写日志不落盘，
@@ -192,6 +197,24 @@ def write_capture_sidecar(out_dir: Path, spec: BoardSpec, *, camera: str,
         "count": int(count),
         "tool_version": _tool_version(),
     }
+    # 逐张溯源（2026-12-06）：只在新调用方传入时追加，**原有字段一个不动** ——
+    # 已有边车文件与读它的代码按 schema capture-board/1 走，加键不改键。
+    if shots is not None:
+        payload["shots"] = [
+            {"file": str(s.get("file", "")),
+             "detector": str(s.get("detector", "")),
+             "n_corners": int(s.get("n_corners", 0)),
+             "focus": float(s.get("focus", 0.0))}
+            for s in shots
+        ]
+        summary = {"sb": 0, "partial_subgrid": 0, "manual_raw": 0}
+        for s in shots:
+            det = str(s.get("detector", ""))
+            # ""（SB 的老写法）与 "classic" 都归进 sb：本工具从不主动用经典检测器，
+            # 这里只是让老边车与本地降级三态落在同一张表里。
+            key = "sb" if det in ("", "classic", "sb") else det
+            summary[key] = int(summary.get(key, 0)) + 1
+        payload["detector_summary"] = summary
     path = out_dir / SIDECAR_NAME
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                     encoding="utf-8")
@@ -267,14 +290,80 @@ def corner_shift_px(prev: np.ndarray | None, cur: np.ndarray | None) -> float:
 
     用**最大**而不是均值：均值会被 40 个几乎不动的角点稀释，
     板一端翘起来（手在转）也照样能过门限 —— 那正是最该拦下的帧。
+
+    局部格网（``partial_subgrid``）的边缘点会在相邻帧增减 1~2 个，形状不等时
+    直接 ``inf`` 会把局部自动拍永久卡死。此时退到「质心位移 + 双向最近邻
+    位移的 90 分位」：板真在动时这个值一样大，不会把运动误判成静止。
     """
     if prev is None or cur is None:
         return float("inf")
     a = np.asarray(prev, np.float32).reshape(-1, 2)
     b = np.asarray(cur, np.float32).reshape(-1, 2)
-    if a.shape != b.shape or len(a) == 0:
+    if len(a) == 0 or len(b) == 0:
         return float("inf")
-    return float(np.max(np.linalg.norm(a - b, axis=1)))
+    if a.shape == b.shape:
+        return float(np.max(np.linalg.norm(a - b, axis=1)))
+    try:
+        from scipy.spatial import cKDTree        # 与 subgrid_axial 同一份依赖
+    except ImportError:                          # noqa: BLE001
+        return float("inf")                      # 没它就不猜，维持"不可判"
+    centroid = float(np.linalg.norm(a.mean(axis=0) - b.mean(axis=0)))
+    da, _ = cKDTree(a).query(b)
+    db, _ = cKDTree(b).query(a)
+    nn = float(max(np.percentile(da, 90), np.percentile(db, 90)))
+    return float(max(centroid, nn))
+
+
+def _grid_step_px(pts: np.ndarray) -> float:
+    """格网相邻点间距的中位数（像素）—— 给 `sharpness = focus / step` 用。"""
+    p = np.asarray(pts, np.float64).reshape(-1, 2)
+    if len(p) < 2:
+        return 0.0
+    d = np.linalg.norm(p[:, None, :] - p[None, :, :], axis=2)
+    np.fill_diagonal(d, np.inf)
+    return float(np.median(d.min(axis=1)))
+
+
+def _detect_partial_board(gray: np.ndarray, spec: BoardSpec) -> BoardObservation:
+    """整板 SB 拒检时，用**鞍点格网**做局部/遮挡降级检测。
+
+    边界裁剪（去掉最外一圈被 NMS 截断的点）、行列 ≥5、角点 ≥25、步长连续性、
+    覆盖面积门限全部复用 `calib.mono_calib._partial_board_from_lattice` ——
+    它的底层正是 `calib.subgrid_axial.detect_saddle_lattice`，这里不重造轮子。
+
+    `gray` 必须是**全分辨率**灰度图：缩到 960 宽会让鞍点响应变弱、小格网直接
+    检不出。成功返回 `detector="partial_subgrid"` 的观测（`focus` 与 board 同口径）；
+    失败返回 `found=False` 的观测，调用方据此保留整板失败原因。
+    """
+    from calib.mono_calib import _partial_board_from_lattice  # 惰性：它拉 scipy
+
+    h, w = gray.shape[:2]
+    try:
+        obj3, uv, meta = _partial_board_from_lattice(gray, spec, (w, h))
+    except (ValueError, cv2.error) as exc:
+        obs = BoardObservation()
+        obs.note = f"局部格网不可用（{exc}）"
+        return obs
+
+    pts = np.asarray(uv, np.float64).reshape(-1, 2)
+    obs = BoardObservation()
+    obs.found = True
+    obs.detector = "partial_subgrid"
+    obs.precise = True
+    obs.corners = pts.astype(np.float32).reshape(-1, 1, 2)
+    obs.area_ratio = float(meta["area_ratio"])
+    obs.focus = float(meta["focus"])
+    obj_xy = np.asarray(obj3, np.float32)[:, :2]
+    H, _ = cv2.findHomography(obj_xy, pts.astype(np.float32), 0)
+    obs.homography = H
+    obs.square_px = _grid_step_px(pts)
+    obs.sharpness = obs.focus / obs.square_px if obs.square_px > 0 else 0.0
+    obs.margin_px = float(min(pts[:, 0].min(), pts[:, 1].min(),
+                              w - 1 - pts[:, 0].max(), h - 1 - pts[:, 1].max()))
+    xi = np.clip(pts[:, 0].astype(np.int32), 0, w - 1)
+    yi = np.clip(pts[:, 1].astype(np.int32), 0, h - 1)
+    obs.brightness = float(gray[yi, xi].mean())
+    return obs
 
 
 def gate_frame(gray: np.ndarray, spec: BoardSpec, prev_corners: np.ndarray | None,
@@ -286,11 +375,18 @@ def gate_frame(gray: np.ndarray, spec: BoardSpec, prev_corners: np.ndarray | Non
     只有检出时才更新基准帧：板短暂丢失（手挡了一下）不该把下一帧判成"还在动"，
     否则用户会莫名其妙地被卡住。
 
+    整板拒检（铺满画幅 / 裁切无白边 / 局部遮挡）时用**全分辨率**鞍点格网降级，
+    不再让 `judge_capture` 在整板失败时直接锁死。降级失败就保留原整板 `obs`。
+
     ``focus_hist`` 是**已存下**各帧的 focus（相对判据的基准）。只看已存下的帧：
     被拒的帧不该把中位数拉低，否则"越来越糊"的一组会互相掩护着全进来。
     """
     hist = focus_hist if focus_hist is not None else []
     obs = detect_board(gray, spec, work_width=GATE_WORK_WIDTH, exhaustive=False)
+    if not obs.found:
+        partial = _detect_partial_board(gray, spec)
+        if partial.found:
+            obs = partial
     still = corner_shift_px(prev_corners, obs.corners if obs.found else None)
     can, reason = judge_capture(
         obs.found, still, obs.focus, stationary_px, min_sharpness,
@@ -434,8 +530,41 @@ def _open_source(source: str | None, camera: str | None, args,
     if index is None:
         raise RuntimeError(f"没能把 {want!r} 解析成相机索引；"
                            f"先跑 python apps/tools/cameras.py list --probe")
-    return open_source(camera=index, width=args.width, height=args.height,
-                       fps=args.fps, backend=_backend_const(args.backend))
+    # UVC 入口去盲高默认：`_check_args` 填的 2560×1440/30 只是哨兵，不是用户要的档。
+    # 没显式给宽高、也不是高速档时，先只读问硬件能力，一次选最优原生档。
+    has_explicit_wh = bool(getattr(args, "_explicit_width", None)
+                           and getattr(args, "_explicit_height", None))
+    high_speed = bool(getattr(args, "high_speed", False))
+    uvc_fps = float(getattr(args, "_explicit_fps", None) or 0.0)
+    uvc_width, uvc_height = int(args.width), int(args.height)
+    if not has_explicit_wh and not high_speed:
+        from sphere_tracker import camera_capabilities
+
+        caps = camera_capabilities.query_usb_capabilities(index=index)
+        if caps is not None and caps.modes:
+            # width/height=0：让 CameraSource 的能力直读一次挑出最优原生档。
+            uvc_width, uvc_height = 0, 0
+        else:
+            # 查不到能力表：回落安全档，不再盲开 2560×1440。
+            uvc_width, uvc_height = 1920, 1080
+            uvc_fps = uvc_fps or float(args.fps)
+    # 只有显式给的曝光（或高速预设填的曝光）才往前传；0 = 不动相机曝光。
+    uvc_exposure = float(getattr(args, "_explicit_exposure_us", None) or 0.0) \
+        or float(getattr(args, "exposure_us", 0.0) or 0.0)
+    src = open_source(camera=index, width=uvc_width, height=uvc_height,
+                      fps=uvc_fps, backend=_backend_const(args.backend),
+                      exposure_us=uvc_exposure)
+    # 采图边车/画布写真帧尺寸；控制报告是新接口，有就打印（不破坏替身）。
+    args.width = int(src.info.width)
+    args.height = int(src.info.height)
+    args.fps = float(src.info.fps or args.fps)
+    report = getattr(src, "control_report", None)
+    if callable(report):
+        rpt = report()
+        print(f"[采集] {want}: {rpt['width']}x{rpt['height']}@{rpt['fps']:.1f}fps "
+              f"(backend={rpt['backend']}, source={rpt['capability_source']})",
+              flush=True)
+    return src
 
 
 CANVAS_MIN = (640, 360)            # 兜底下限：窗口被拖到极小时也不至于除零
@@ -521,7 +650,11 @@ def lane_progress(stage: str, counts: dict[int, int] | set[int],
     if stage == "ref":
         if ref_base is None or not obs.found or obs.corners is None:
             return {"ref_shift": None}
-        shift, _pair = reference_shift([ref_base, obs.corners.reshape(-1, 2)])
+        cur = obs.corners.reshape(-1, 2)
+        if np.asarray(ref_base).reshape(-1, 2).shape != cur.shape:
+            # 局部格网边缘点会增减 1~2 个；reference_shift 的逐点相减会抛 ValueError。
+            return {"ref_shift": corner_shift_px(ref_base, cur)}
+        shift, _pair = reference_shift([ref_base, cur])
         return {"ref_shift": shift}
     # 兼容旧调用方（传 set）：set 里的区域视为"拍过 1 张"。
     if isinstance(counts, set):
@@ -629,19 +762,41 @@ def _paint_lane(canvas: np.ndarray, x0: int, y0: int, w: int, h: int,
                 cv2.FONT_HERSHEY_SIMPLEX, fs * 0.6, guide, 1, cv2.LINE_AA)
 
     # 2) 角点：映射到画布坐标再画
+    n_corners = 0
     if obs.found and obs.corners is not None and len(obs.corners):
         pts = obs.corners.reshape(-1, 2).astype(np.float32) * scale
         pts[:, 0] += x0 + ox
         pts[:, 1] += y0 + oy
-        cv2.drawChessboardCorners(canvas, spec.pattern_size,
-                                  pts.reshape(-1, 1, 2), True)
+        n_corners = len(pts)
+        is_partial = (getattr(obs, "detector", "") == "partial_subgrid"
+                      or (spec is not None and n_corners != spec.n_points))
+        if is_partial:
+            # 局部格网点数 != cols*rows，drawChessboardCorners 会直接 Assertion 崩溃。
+            # 逐点高亮圆点 + 质心十字：既不崩，也一眼看出走的是降级路径。
+            col = ((0, 210, 255) if getattr(obs, "detector", "") == "partial_subgrid"
+                   else (60, 180, 255))
+            r = max(2, int(round(3 * fs)))
+            for (px, py) in pts:
+                cv2.circle(canvas, (int(round(px)), int(round(py))),
+                           r, col, -1, cv2.LINE_AA)
+            c = pts.mean(axis=0)
+            cv2.drawMarker(canvas, (int(round(c[0])), int(round(c[1]))),
+                           (30, 30, 235), cv2.MARKER_CROSS, r * 3, 2, cv2.LINE_AA)
+        elif spec is not None:
+            cv2.drawChessboardCorners(canvas, spec.pattern_size,
+                                      pts.reshape(-1, 1, 2), True)
 
     # 3) 文字：字号随格子高度走，全屏下也不会小；**垫一条深色底**，
     #    否则压在画面亮部就看不见（第一版直接写在图上，遇到白背景等于消失）。
     fs = max(0.5, h / 780.0)
     thick = max(1, int(round(fs * 2)))
     color = (80, 220, 120) if ok else (60, 180, 255)
-    head = f"{title}  " + ("OK" if ok else (reason or "—"))
+    if getattr(obs, "detector", "") == "partial_subgrid" and n_corners:
+        # 明确告诉用户当前是局部/遮挡降级路径（允许保存，但外参要整板锚定）。
+        head = (f"{title}  局部棋盘（{n_corners} 角点，降级）"
+                + ("  OK" if ok else f"  {reason or '—'}"))
+    else:
+        head = f"{title}  " + ("OK" if ok else (reason or "—"))
     # 原因可能很长（"棋盘还在移动（12px）"之类），超出格宽就截断 —— 宁可少几个字，
     # 也不要让文字横穿到隔壁那一路去（看起来像标错了路）。
     while len(head) > 4 and cv2.getTextSize(
@@ -664,7 +819,7 @@ def _paint_lane(canvas: np.ndarray, x0: int, y0: int, w: int, h: int,
         detail = (f"板 {area:.1f}%{warn}  清晰度 {obs.focus:.0f}  "
                   f"距边 {edge:.0f}px")
     else:
-        detail = "未检出：整块入框、别贴边、别斜到看不见格"
+        detail = "未检出整板或有效局部格网（空格仍可手动存原图）"
     dy = y0 + h - int(12 * fs)
     (dw, dh), _ = cv2.getTextSize(detail, cv2.FONT_HERSHEY_SIMPLEX, fs * 0.78, 1)
     cv2.rectangle(canvas, (x0, dy - dh - int(8 * fs)), (x0 + dw + int(22 * fs), y0 + h),
@@ -1058,6 +1213,7 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
         log.info("自动保存：连稳 %d 帧、间隔 %.1f s（空格仍可随时存）", hold, gap)
 
     saved: list[Path] = []
+    shots: list[dict] = []            # 逐张溯源：file / detector / n_corners / focus
     prev_corners: np.ndarray | None = None
     focus_hist: list[float] = []      # 已存帧的 focus（相对判据的基准）
     # 整段进度（判据来自 calib.board_coverage，这里只攒状态）：
@@ -1176,7 +1332,10 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
                     log.info("用户退出（q/ESC）")
                     break
 
-            if not can:
+            # **空格必须先于 `if not can`**：原实现把它排在后面，手动直接拍
+            # 被整板/遮挡检测硬锁，用户按空格毫无反应（2026-12-06 用户截图）。
+            manual = show and pressed == 32
+            if not can and not manual:
                 # 不刷屏：原因类别变了、或距上次打印超过 0.5 s 才输出一行
                 now = time.perf_counter()
                 cat = reason.split()[0]
@@ -1186,7 +1345,6 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
                     last_print = now
                 continue
 
-            manual = show and pressed == 32
             if not (go or manual):
                 now = time.perf_counter()
                 # 「冷却中 x.x s」必须打出来：用户看到"板停住了却没存"，
@@ -1200,16 +1358,36 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
 
             # 真要落盘：全分辨率精确复核（这一步才贵，所以只在候选帧上做）
             acc = detect_board(gray, spec, exhaustive=True)
+            det = (acc.detector or "sb") if acc.found else ""
             if not acc.found:
-                log.info("跳过：精确复核没检出整块棋盘")
-                continue
-            can_acc, reason_acc = judge_capture(
-                True, still, acc.focus, args.stationary_px, args.min_sharpness,
-                median_focus=float(np.median(focus_hist)) if focus_hist else float("nan"),
-                n_samples=len(focus_hist))
-            if not can_acc:
-                log.info("跳过：精确复核 %s", reason_acc)
-                continue
+                # 整板失败不再是终点：精确复核也用全分辨率鞍点格网试一次。
+                # 自动存与手动存都走这条，只有"两级都没检出"才分道扬镳。
+                partial = _detect_partial_board(gray, spec)
+                if partial.found:
+                    acc = partial
+                    det = "partial_subgrid"
+            if not acc.found:
+                if not manual:
+                    log.info("跳过：精确复核没检出整块棋盘")
+                    continue
+                # 第三态：重度遮挡/无板，用户仍坚持按空格 → 直接存当前原始帧。
+                det = "manual_raw"
+                n_corners = 0
+                focus = 0.0
+                print("[手动存原图] 未检出完整/局部棋盘，已直接保存原图")
+            else:
+                can_acc, reason_acc = judge_capture(
+                    True, still, acc.focus, args.stationary_px, args.min_sharpness,
+                    median_focus=float(np.median(focus_hist)) if focus_hist else float("nan"),
+                    n_samples=len(focus_hist))
+                if not can_acc and not manual:
+                    log.info("跳过：精确复核 %s", reason_acc)
+                    continue
+                if not can_acc:
+                    log.info("手动保存：精确复核 %s（用户按空格，仍存）", reason_acc)
+                n_corners = (int(len(acc.corners.reshape(-1, 2)))
+                             if acc.corners is not None else 0)
+                focus = float(acc.focus)
 
             name = f"shot_{len(saved) + 1:02d}_{int(time.time() * 1000)}.png"
             path = out_dir / name
@@ -1217,7 +1395,10 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
                 print(f"[错误] 写不进文件：{path}")
                 return 1
             saved.append(path)
-            focus_hist.append(float(acc.focus))
+            shots.append({"file": name, "detector": det,
+                          "n_corners": n_corners, "focus": focus})
+            if det != "manual_raw":          # 原图没有可比 focus，不进相对判据基准
+                focus_hist.append(focus)
             # 整段进度只在**真正落盘**时更新：被拒的帧没进这批图，不该算"拍到了"。
             if stage == "ref":
                 if ref_base is None and acc.corners is not None:
@@ -1246,11 +1427,12 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
                     cover_reached = True
                     cover_note = (f"  已过分化线（{args.relax_after} 张），"
                                   f"角绿 {len(green)}/{goal} 按 {args.relax_cover}/{goal} 收工")
-            print(f"{verb} {name}  （已拍 {len(saved)} 张，"
-                  f"focus {acc.focus:.0f}，原始清晰度 {acc.sharpness:.0f}，位移 {still:.1f} px）"
+            print(f"{verb} {name}  （已拍 {len(saved)} 张，detector {det}，"
+                  f"focus {focus:.0f}，原始清晰度 {acc.sharpness:.0f}，位移 {still:.1f} px）"
                   + cover_note)
-            log.info("保存 %s（focus %.0f，原始清晰度 %.0f，格子 %.1fpx，位移 %.1f px）",
-                     path, acc.focus, acc.sharpness, acc.square_px, still)
+            log.info("保存 %s（detector %s，focus %.0f，原始清晰度 %.0f，"
+                     "格子 %.1fpx，位移 %.1f px）",
+                     path, det, focus, acc.sharpness, acc.square_px, still)
             stable = 0
             last_save_ts = ts
             if cover_reached:
@@ -1272,7 +1454,8 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
             out_dir, spec, camera=args.camera or args.side or "",
             width=src.info.width, height=src.info.height, fps=src.info.fps,
             backend=src.info.backend, count=len(saved),
-            camera_index=_opened_index(args.camera or args.side or ""))
+            camera_index=_opened_index(args.camera or args.side or ""),
+            shots=shots)
     except OSError as exc:
         print(f"[错误] 元数据边车写不进：{out_dir / SIDECAR_NAME}（{exc}）")
         return 1
@@ -1315,6 +1498,8 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
     log.info("双路自动保存：连稳 %d 帧、间隔 %.1f s，目标 %d 对", hold, gap, args.target)
 
     saved = 0
+    shots_l: list[dict] = []            # 两路各自的逐张溯源（文件名成对一致）
+    shots_r: list[dict] = []
     prev_l: np.ndarray | None = None
     prev_r: np.ndarray | None = None
     focus_hist_l: list[float] = []      # 两路各记各的（两路画质可以差很多）
@@ -1369,6 +1554,11 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                     seen = f"左路未满足：{why_l}"
                 else:
                     seen = f"两路都未满足｜左 {why_l or 'OK'}｜右 {why_r or 'OK'}"
+                if ("partial_subgrid" in (getattr(obs_l, "detector", ""),
+                                           getattr(obs_r, "detector", ""))):
+                    # 只提醒、不阻塞：局部降级帧可以采集，但双目外参要把整板
+                    # 物理原点作为锚定，否则局部坐标系之间无从对齐。
+                    seen += "  ⚠含局部降级观测（外参需整板物理原点锚定，不阻塞）"
                 footer = (f"{saved}/{args.target} 对   {seen}   "
                           f"空格 立即存   q 退出   {wins.fullscreen_hint()}")
                 canvas = _compose(
@@ -1387,7 +1577,9 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                     log.info("用户退出（q/ESC）")
                     break
 
-            if not both_ok:
+            # 空格必须先于 `if not both_ok`：局部/遮挡下手动也要能成对存。
+            manual = show and pressed == 32
+            if not both_ok and not manual:
                 now = time.perf_counter()
                 cat = (why_l or why_r).split()[0]
                 if cat != last_cat or now - last_print > 0.5:
@@ -1396,7 +1588,6 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                     last_print = now
                 continue
 
-            manual = show and pressed == 32
             if not (go or manual):
                 now = time.perf_counter()
                 cat = auto_reason.split()[0]
@@ -1406,20 +1597,50 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                     last_print = now
                 continue
 
-            # 两路都精确复核：任一路不过就不存这一对（宁可少一对，不要错一对）
+            # 两路都精确复核：整板失败再用局部格网；两级都失败才分自动/手动。
             acc_l = detect_board(gl, spec, exhaustive=True)
             acc_r = detect_board(gr, spec, exhaustive=True)
-            ok_l2, why_l2 = judge_capture(
-                acc_l.found, still_l, acc_l.focus, args.stationary_px, args.min_sharpness,
-                median_focus=float(np.median(focus_hist_l)) if focus_hist_l else float("nan"),
-                n_samples=len(focus_hist_l))
-            ok_r2, why_r2 = judge_capture(
-                acc_r.found, still_r, acc_r.focus, args.stationary_px, args.min_sharpness,
-                median_focus=float(np.median(focus_hist_r)) if focus_hist_r else float("nan"),
-                n_samples=len(focus_hist_r))
-            if not (ok_l2 and ok_r2):
-                log.info("跳过：精确复核 左 %s｜右 %s", why_l2 or "OK", why_r2 or "OK")
+            det_l = (acc_l.detector or "sb") if acc_l.found else ""
+            det_r = (acc_r.detector or "sb") if acc_r.found else ""
+            if not acc_l.found:
+                p = _detect_partial_board(gl, spec)
+                if p.found:
+                    acc_l, det_l = p, "partial_subgrid"
+            if not acc_r.found:
+                p = _detect_partial_board(gr, spec)
+                if p.found:
+                    acc_r, det_r = p, "partial_subgrid"
+            raw_pair = not (acc_l.found and acc_r.found)
+            if raw_pair and not manual:
+                log.info("跳过：精确复核 左 %s｜右 %s",
+                         "整板/局部都没检出" if not acc_l.found else "OK",
+                         "整板/局部都没检出" if not acc_r.found else "OK")
                 continue
+            if raw_pair:
+                det_l = det_r = "manual_raw"
+                n_l = n_r = 0
+                focus_l = focus_r = 0.0
+                print("[手动存原图] 未检出完整/局部棋盘，已直接保存原图")
+            else:
+                ok_l2, why_l2 = judge_capture(
+                    True, still_l, acc_l.focus, args.stationary_px, args.min_sharpness,
+                    median_focus=float(np.median(focus_hist_l)) if focus_hist_l else float("nan"),
+                    n_samples=len(focus_hist_l))
+                ok_r2, why_r2 = judge_capture(
+                    True, still_r, acc_r.focus, args.stationary_px, args.min_sharpness,
+                    median_focus=float(np.median(focus_hist_r)) if focus_hist_r else float("nan"),
+                    n_samples=len(focus_hist_r))
+                if not (ok_l2 and ok_r2) and not manual:
+                    log.info("跳过：精确复核 左 %s｜右 %s", why_l2 or "OK", why_r2 or "OK")
+                    continue
+                if not (ok_l2 and ok_r2):
+                    log.info("手动保存：精确复核 左 %s｜右 %s（用户按空格，仍存）",
+                             why_l2 or "OK", why_r2 or "OK")
+                n_l = (int(len(acc_l.corners.reshape(-1, 2)))
+                       if acc_l.corners is not None else 0)
+                n_r = (int(len(acc_r.corners.reshape(-1, 2)))
+                       if acc_r.corners is not None else 0)
+                focus_l, focus_r = float(acc_l.focus), float(acc_r.focus)
 
             n = saved + 1
             ms = int(time.time() * 1000)
@@ -1429,8 +1650,14 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                 print(f"[错误] 写不进文件：{pl} 或 {pr}")
                 return 1
             saved = n
-            focus_hist_l.append(float(acc_l.focus))
-            focus_hist_r.append(float(acc_r.focus))
+            shots_l.append({"file": name, "detector": det_l,
+                            "n_corners": n_l, "focus": focus_l})
+            shots_r.append({"file": name, "detector": det_r,
+                            "n_corners": n_r, "focus": focus_r})
+            if det_l != "manual_raw":
+                focus_hist_l.append(focus_l)
+            if det_r != "manual_raw":
+                focus_hist_r.append(focus_r)
             # 两路进度各自更新（与单路同一套口径，见 capture_stage / lane_progress）
             if stage == "ref":
                 if ref_base_l is None and acc_l.corners is not None:
@@ -1447,9 +1674,9 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                     if idx_r >= 0:
                         covered_r.add(idx_r)
             print(f"已存第 {n} 对（左 {n} / 右 {n}）  {name}  "
-                  f"（focus 左 {acc_l.focus:.0f} / 右 {acc_r.focus:.0f}；"
+                  f"（左 {det_l} / 右 {det_r}；focus 左 {focus_l:.0f} / 右 {focus_r:.0f}；"
                   f"原始清晰度 {acc_l.sharpness:.0f} / {acc_r.sharpness:.0f}）")
-            log.info("保存一对 %s", name)
+            log.info("保存一对 %s（左 %s / 右 %s）", name, det_l, det_r)
             stable = 0
             last_save_ts = ts
             if saved >= args.target:
@@ -1463,14 +1690,15 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
     print(f"共保存 {saved} 对 → {out_left} ; {out_right}")
     # 每个目录各写一份**自包含**的边车：count 按"该目录里的图数"算（= 对数，
     # 每对在两个目录各落一张、文件名 pair_* 前后一致）。
-    for out_dir, camera, info in (
-            (out_left, args.camera_left or "left", src_l.info),
-            (out_right, args.camera_right or "right", src_r.info)):
+    for out_dir, camera, info, shots in (
+            (out_left, args.camera_left or "left", src_l.info, shots_l),
+            (out_right, args.camera_right or "right", src_r.info, shots_r)):
         try:
             sidecar = write_capture_sidecar(
                 out_dir, spec, camera=camera, width=info.width,
                 height=info.height, fps=info.fps, backend=info.backend,
-                count=saved, camera_index=_opened_index(camera))
+                count=saved, camera_index=_opened_index(camera),
+                shots=shots)
         except OSError as exc:
             print(f"[错误] 元数据边车写不进：{out_dir / SIDECAR_NAME}（{exc}）")
             return 1

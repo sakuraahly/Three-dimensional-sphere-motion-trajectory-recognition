@@ -13,12 +13,14 @@ Windows 上打开摄像头的坑都在这里处理掉了：
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -116,6 +118,23 @@ def backend_name(api: int | None) -> str:
         if value == api:
             return name
     return f"backend#{api}"
+
+
+def _decode_fourcc(raw: float) -> str:
+    """把 ``CAP_PROP_FOURCC`` 的浮点读回值译成 4 字符 FourCC。
+
+    四个字节**都必须是可打印 ASCII**（32..126）才认为是真 FourCC；否则返回
+    空串。测试替身常把 ``get(CAP_PROP_FOURCC)`` 留成默认 ``0.0`` / ``30.0``
+    （30 含控制字符 0x1e），必须安全回落请求时的 FourCC，绝不编造格式。
+    """
+    try:
+        value = int(float(raw)) & 0xFFFFFFFF
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    chars = [(value >> shift) & 0xFF for shift in (0, 8, 16, 24)]
+    if not all(32 <= b <= 126 for b in chars):
+        return ""
+    return "".join(chr(b) for b in chars).strip()
 
 
 def quiet_repeated_grab_warnings() -> None:
@@ -389,12 +408,23 @@ class CameraSource(VideoSource):
         search_budget_s: float = 60.0,
         first_frame_timeout_s: float = 3.0,
         strict_mode: bool = False,
+        exposure_us: float | None = None,
     ) -> None:
         self.cap = None
         self.backend_name = ""
         self.resolution_fallback = False
         self._index, self._api = index, backend
         self._fps_req, self._fourcc = fps, fourcc
+        # 打开后从 CAP_PROP_FOURCC 读回的真实格式；读不到时回落请求的 _fourcc。
+        self._actual_fourcc = ""
+        # UVC 手动曝光（微秒）。None / <=0 = 不请求，完全向后兼容。
+        self._req_exposure_us = (
+            float(exposure_us)
+            if exposure_us is not None and float(exposure_us) > 0 else 0.0
+        )
+        # 与 HarvesterSource 同名字段：真正设上的 / 没设上的，打开后立即可见。
+        self.applied: dict[str, str] = {}
+        self.rejected: dict[str, str] = {}
         # 打开失败的相机要**多快放弃**：默认 60 s 适合正式启动（宁可等也别误判），
         # 但设备识别/预览只想知道“能不能看到画面”，不该让人干等一分钟。
         self._search_budget_s = float(search_budget_s)
@@ -405,6 +435,10 @@ class CameraSource(VideoSource):
         # 预览可以给足时间（见 cameras.PREVIEW_*），正式启动保持 3 s。
         self._first_frame_timeout_s = float(first_frame_timeout_s)
         self.mode_probed = False
+        # 硬件能力直读的结果（只读查询，不开流）。`None` = 没查到/不支持，
+        # 调用方必须平滑回退到原来的 `probe_order` 队列语义。
+        self._hw_caps = None
+        self._hw_chosen = None
         candidates = (
             [(backend_name(backend), backend)] if backend is not None
             else [(n, b) for n, b in WINDOWS_BACKENDS]
@@ -430,6 +464,38 @@ class CameraSource(VideoSource):
         # "先试用户要的、失败再降级"的老行为。
         if strict_mode and width > 0 and height > 0:
             res_candidates = [(int(width), int(height))]
+
+        # ---- 能力参数驱动：先只读问硬件，一次选档，不再逐档盲开 ----
+        # 只在「非严格单档 + 走优化路径」时查。失败一律 `None`（无设备/非 Windows/
+        # 假测试替身），此时 res_candidates 保持上面的 probe_order 队列不变。
+        caps_helper = None
+        # ⚠️ 2026-12-06：**不再看 `optimize`**。所有真实打开入口（预览 / 配对 /
+        # `probe_index` / `list_cameras`）过去传 `optimize=False`，于是统统绕过
+        # 毫秒级能力直读、退回 `for 后端 × for probe_order` 逐档盲试（MSMF 每档
+        # 6–24 s）。只要不是 `strict_mode`（那一路要回答"请求的这一档实际给什么"，
+        # 必须保留逐档语义），就先问一次硬件、一次选档。
+        # 拿不到能力表（无设备 / 非 Windows / 测试替身）时 `caps` 为 None，
+        # `res_candidates` 保持上面的 probe_order 队列不变 —— 老行为无缝保留。
+        if not strict_mode:
+            try:
+                from . import camera_capabilities as caps_helper
+
+                caps = caps_helper.query_usb_capabilities(index=index)
+            except Exception:                                # noqa: BLE001
+                caps = None
+            if caps is not None and caps.modes:
+                chosen = caps_helper.choose_best_mode(
+                    caps.modes, width, height,
+                    target_fps=max(float(target_fps), float(fps or 30.0)))
+                if chosen is not None:
+                    self._hw_caps = caps
+                    self._hw_chosen = chosen
+                    # 硬件不支持的档一律不进队列；真正要开的只有这一档。
+                    res_candidates = [(chosen.width, chosen.height)]
+                    if chosen.pixel_format in {"MJPG", "YUY2", "NV12"}:
+                        self._fourcc = chosen.pixel_format
+                    print(f"[相机 {index}] 硬件能力直读：{len(caps.modes)} 个原生档，"
+                          f"选 {chosen.label()}（只读查询，不开流）", flush=True)
 
         self._cached_hit = False
         # 先看缓存：上次探测出的"后端 + 分辨率"直接拿来打开，
@@ -666,12 +732,20 @@ class CameraSource(VideoSource):
                     # "能打开、读不到帧"，而那种情况**降一档就好**。
                     # 所以先补试一次最低带宽的 640x480；它也不行，才认定是设备层面
                     # （掉线 / 采集会话失效 -2147483638 / 后端不工作）并跳过其余分辨率。
-                    if not lowres_retried and (rw, rh) != LOWRES_RETRY_MODE:
+                    # 有硬件能力表时，降级也只从**硬件真实存在**的档里取下一档；
+                    # 没有能力表才退回写死的 LOWRES_RETRY_MODE（旧测试语义保留）。
+                    lowres_mode = LOWRES_RETRY_MODE
+                    if self._hw_caps is not None and caps_helper is not None:
+                        lower = caps_helper.fallback_modes_below(
+                            self._hw_caps.modes, (rw, rh))
+                        if lower:
+                            lowres_mode = (lower[0].width, lower[0].height)
+                    if not lowres_retried and (rw, rh) != lowres_mode:
                         lowres_retried = True
-                        _log(f"↓ 一帧都没有，补试最低带宽的一档 "
-                             f"{LOWRES_RETRY_MODE[0]}x{LOWRES_RETRY_MODE[1]}"
+                        _log(f"↓ 一帧都没有，补试更低带宽的一档 "
+                             f"{lowres_mode[0]}x{lowres_mode[1]}"
                              f"（带宽/协商不足时降档就好）")
-                        res_queue.insert(pos, LOWRES_RETRY_MODE)
+                        res_queue.insert(pos, lowres_mode)
                     else:
                         no_frame_at_all = True
             if self.cap is not None:
@@ -770,6 +844,76 @@ class CameraSource(VideoSource):
         self._interval = 1.0 / real_fps if real_fps and real_fps > 1 else 0.0
         self._emit_interval = 0.0
         self._next_t = 0.0
+        # ---- 统一控制报告：打开后如实记下"设上了什么 / 没设上什么" ----
+        self.applied["Width"] = str(w)
+        self.applied["Height"] = str(h)
+        self.applied["FPS"] = f"{real_fps:.2f}"
+        # 读回硬件真正给出的 FourCC（内置相机常见 NV12 原生未压缩流）。
+        # 读不到 / 是测试替身的假值（0.0 / 30.0）时安全回落请求的 _fourcc。
+        try:
+            readback = _decode_fourcc(float(self.cap.get(cv2.CAP_PROP_FOURCC)))
+        except Exception:                                    # noqa: BLE001
+            readback = ""
+        self._actual_fourcc = readback or str(self._fourcc or "")
+        if self._actual_fourcc:
+            self.applied["FOURCC"] = self._actual_fourcc
+        if width > 0 and height > 0 and (w, h) != (int(width), int(height)):
+            self.rejected["Resolution"] = (
+                f"Resolution: 请求 {width}x{height}，实际 {w}x{h}")
+        if self._req_exposure_us > 0 and self.cap is not None:
+            self._apply_uvc_exposure()
+
+    def _apply_uvc_exposure(self) -> None:
+        """尝试 UVC 手动曝光；设不上就**明确**记进 rejected（绝不静默假装生效）。
+
+        Windows UVC 的 ``CAP_PROP_EXPOSURE`` 常用 log2(秒) 表示，所以把微秒
+        换成 ``log2(us/1e6)`` 再写；``CAP_PROP_AUTO_EXPOSURE`` 先切到手动（1）。
+        只有两个 set 都返回 True、且读回值有限且不是已知无效哨兵，才算生效。
+        """
+        shot = round(math.log2(max(self._req_exposure_us / 1e6, 1e-6)), 2)
+        auto_ok = False
+        exp_ok = False
+        try:
+            auto_ok = bool(self.cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1))
+        except Exception:                                    # noqa: BLE001
+            auto_ok = False
+        if auto_ok:
+            try:
+                exp_ok = bool(self.cap.set(cv2.CAP_PROP_EXPOSURE, shot))
+            except Exception:                                # noqa: BLE001
+                exp_ok = False
+        readback = float("nan")
+        if exp_ok:
+            try:
+                readback = float(self.cap.get(cv2.CAP_PROP_EXPOSURE))
+            except Exception:                                # noqa: BLE001
+                readback = float("nan")
+        # -1 / 0 / INT32_MIN 是 OpenCV/UVC 常见的"不支持"哨兵，不能当成生效。
+        invalid = {-1.0, 0.0, float("-2147483648")}
+        if exp_ok and math.isfinite(readback) and readback not in invalid:
+            self.applied["ExposureTime"] = f"{readback:g}"
+        else:
+            self.rejected["ExposureTime"] = (
+                f"ExposureTime: 请求 {self._req_exposure_us:g} us "
+                f"(UVC={shot:g})，set 返回 {auto_ok}/{exp_ok}，"
+                f"读回 {readback!r} —— 曝光未生效（自动曝光可能仍开着）")
+
+    def control_report(self) -> dict[str, Any]:
+        """所有后端同构的控制报告（9 个键，不各写一份）。"""
+        return {
+            "width": int(self.info.width),
+            "height": int(self.info.height),
+            "fps": float(self.info.fps),
+            "pixel_format": str(self._actual_fourcc or self._fourcc or ""),
+            "exposure_us": float(self._req_exposure_us or 0.0),
+            "backend": str(self.backend_name or self.info.backend),
+            "capability_source": (
+                "hw_caps" if self._hw_caps is not None
+                else ("cache" if self._cached_hit else "probe")
+            ),
+            "applied": dict(self.applied),
+            "rejected": dict(self.rejected),
+        }
 
     def measure_fps(self, duration: float = 1.0, warmup: int = 3) -> float:
         """实测摄像头真实帧率（读若干帧计时）。
@@ -899,6 +1043,20 @@ class CameraSource(VideoSource):
         key = str(self._index)
         api = self._api if self._api is not None else cv2.CAP_DSHOW
         name = self.backend_name or "DSHOW"
+        # 当前帧率不达标时先看硬件能力表：构造时查过就直接用，否则现场查一次
+        # （毫秒级）；查不到才走旧的 CANDIDATE_MODES 兜底。
+        try:
+            from . import camera_capabilities as caps_helper
+        except Exception:                                    # noqa: BLE001
+            caps_helper = None
+        caps = self._hw_caps
+        if caps is None and caps_helper is not None:
+            try:
+                caps = caps_helper.query_usb_capabilities(index=self._index)
+            except Exception:                                # noqa: BLE001
+                caps = None
+            if caps is not None and caps.modes:
+                self._hw_caps = caps
         cw = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         ch = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         cur_rate = self._measure_rate(self.cap, budget)
@@ -934,8 +1092,13 @@ class CameraSource(VideoSource):
         if cur_rate >= target_fps * 0.9:
             self.mode_fps = cur_rate
             self.mode_probed = True
-            cache[key] = {"v": 2, "backend": name, "width": cw, "height": ch,
-                          "actual_width": cw, "actual_height": ch, "fps": round(cur_rate, 2)}
+            cache[key] = {
+                "v": 2, "backend": name, "width": cw, "height": ch,
+                "actual_width": cw, "actual_height": ch,
+                "fps": round(cur_rate, 2),
+                **({"device_id": caps.device_id}
+                   if caps is not None and caps.device_id else {}),
+            }
             _save_mode_cache(cache)
             return
 
@@ -970,7 +1133,24 @@ class CameraSource(VideoSource):
         # 同一后端下逐个分辨率试。DSHOW 打开只要 0.7 秒，试几个可以接受；
         # MSMF 打开要 7 秒且每次 set 都要重协商，所以**不做后端对比**
         # （实测那样启动要 30-60 秒，比卡顿更难受）。
-        for (rw, rh) in CANDIDATE_MODES:
+        #
+        # ⚡ 有硬件能力表时，候选**只从硬件真实存在的档里取**（按分辨率递减），
+        # 不再遍历写死的 CANDIDATE_MODES 去试硬件根本不支持的档。没有能力表
+        # （非 Windows / 假测试替身 / 查询失败）才保留旧的盲搜语义。
+        if caps is not None and caps_helper is not None:
+            hw = caps_helper.fallback_modes_below(
+                caps.modes, (cw, ch), target_fps=target_fps)
+            search_modes = [(m.width, m.height) for m in hw]
+            if search_modes:
+                print(f"[相机 {self._index}] 硬件档优先，只试真实存在的 "
+                      f"{len(search_modes)} 档："
+                      + "、".join(f"{w}x{h}" for w, h in search_modes),
+                      flush=True)
+            else:
+                search_modes = list(CANDIDATE_MODES)
+        else:
+            search_modes = list(CANDIDATE_MODES)
+        for (rw, rh) in search_modes:
             if (rw, rh) == (cw, ch):
                 continue
             cap = self._raw_open(api, rw, rh)
@@ -1009,8 +1189,12 @@ class CameraSource(VideoSource):
         if (gw, gh) != (cw, ch) or brate > cur_rate * 1.3:
             print(f"[相机 {self._index}] 自动改到 请求{bw}x{bh} -> 实际 {gw}x{gh} "
                   f"@ {brate:.1f} fps（原 {cw}x{ch} @ {cur_rate:.1f} fps）")
-        cache[key] = {"v": 2, "backend": name, "width": bw, "height": bh,
-                      "actual_width": gw, "actual_height": gh, "fps": round(brate, 2)}
+        cache[key] = {
+            "v": 2, "backend": name, "width": bw, "height": bh,
+            "actual_width": gw, "actual_height": gh, "fps": round(brate, 2),
+            **({"device_id": caps.device_id}
+               if caps is not None and caps.device_id else {}),
+        }
         _save_mode_cache(cache)
 
     def release(self) -> None:
@@ -1113,7 +1297,8 @@ def open_camera_source(
     return CameraSource(
         index=int(index), width=width, height=height, fps=fps,
         backend=backend, optimize=optimize,
-        first_frame_timeout_s=first_frame_timeout_s)
+        first_frame_timeout_s=first_frame_timeout_s,
+        exposure_us=exposure_us)
 
 
 class ImageSource(VideoSource):
@@ -1243,6 +1428,8 @@ def open_camera_arg(
         cam_kwargs["height"] = int(height)
     if fps is not None:
         cam_kwargs["fps"] = float(fps)
+    if exposure_us is not None:
+        cam_kwargs["exposure_us"] = float(exposure_us)
 
     if isinstance(camera, int):
         return CameraSource(index=camera, **cam_kwargs)

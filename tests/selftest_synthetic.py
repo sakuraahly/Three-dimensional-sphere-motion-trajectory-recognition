@@ -1067,6 +1067,109 @@ def run_b184_checks() -> bool:
     return ok
 
 
+def run_realtime_offline_equivalence_checks() -> bool:
+    """实时/离线走同一 `SpherePipeline`：细化半径 + 深度逐帧一致，且灰度只转一次。
+
+    Stage 6 Part B 的单一真实来源判据。改前：
+      - 离线 `run_video.py` 在 `pipe.process()` **之外**又自己 `cvtColor(BGR2GRAY)`
+        → `refine_circle_subpixel` → `RadiusGate` → 二次 `apply_depth`；
+      - 实时入口 `run_realtime.py` 只走 `process()`，**根本不细化/不门控**，
+        于是同一段视频两端半径、深度不一致，离线还每帧多转一次灰度。
+    改后这些都在 `SpherePipeline` 内，两端用同样的开关即可。
+
+    这里用同一段合成帧喂两个独立 pipeline（模拟"实时流"与"离线回放"），断言：
+      - 逐帧 `radius_refined_px` / `gate` / `position_3d` 完全相同；
+      - 每帧 BGR2GRAY 恰好转一次（灰度来自 `process()` 算好的那一帧，
+        `_refine_and_gate` 不再自己转）。
+    """
+    print("===== 实时/离线 SpherePipeline 同构（细化半径 + 深度 + 单次灰度） =====")
+    import sphere_tracker.pipeline as pipe_mod
+
+    rng = np.random.default_rng(20261206)
+    frames: list[np.ndarray] = []
+    truth: list[tuple[float, float, float]] = []
+    for i in range(6):
+        img = np.full((240, 400, 3), 60, np.uint8)
+        cx, cy, r = 200.0 + 4.0 * i, 120.0, 32.0
+        cv2.circle(img, (int(round(cx)), int(round(cy))), int(round(r)),
+                   (250, 250, 250), -1, cv2.LINE_AA)
+        img = np.clip(img.astype(np.float32) + rng.normal(0, 2.0, img.shape),
+                      0, 255).astype(np.uint8)
+        frames.append(img)
+        truth.append((cx, cy, r))
+
+    class _Stub:
+        """固定圆心/半径的假检测器：自身不碰 cv2，不干扰灰度计数。"""
+
+        last_error = ""
+        last_warning = ""
+
+        def __init__(self) -> None:
+            self._i = 0
+
+        def reset(self) -> None:
+            self._i = 0
+
+        def detect(self, frame, ctx=None) -> list[Detection]:
+            cx, cy, r = truth[min(self._i, len(truth) - 1)]
+            self._i += 1
+            return [Detection(x=cx, y=cy, radius=r, score=0.9, method="stub")]
+
+    cfg = AppConfig()
+    cfg.camera.enable_3d = True
+    cfg.camera.hfov_deg = 60.0
+    cfg.camera.ball_diameter_m = 0.22
+    cam = CameraModel(width=400, height=240, hfov_deg=60.0,
+                      ball_diameter_m=0.22)
+    cfg.camera.fx = cam.fx
+
+    pipe_rt = SpherePipeline(cfg, detector=_Stub(), enable_subpixel_refine=True)
+    pipe_off = SpherePipeline(cfg, detector=_Stub(), enable_subpixel_refine=True)
+    pipe_rt.camera = cam
+    pipe_off.camera = cam
+
+    gray_calls = {"n": 0}
+    real_cvtColor = pipe_mod.cv2.cvtColor
+
+    def counting_cvtColor(src, code, *a, **k):
+        if code == cv2.COLOR_BGR2GRAY:
+            gray_calls["n"] += 1
+        return real_cvtColor(src, code, *a, **k)
+
+    pipe_mod.cv2.cvtColor = counting_cvtColor                  # type: ignore[assignment]
+    try:
+        rt = [pipe_rt.process(img, i / 60.0) for i, img in enumerate(frames)]
+        off = [pipe_off.process(img, i / 60.0) for i, img in enumerate(frames)]
+    finally:
+        pipe_mod.cv2.cvtColor = real_cvtColor                  # type: ignore[assignment]
+
+    checks: list[tuple[str, bool]] = []
+    checks.append((
+        "逐帧 radius_refined_px 完全相同（实时=离线）且确实跑了细化",
+        all(a.radius_refined_px == b.radius_refined_px
+            for a, b in zip(rt, off))
+        and any(a.radius_refined_px is not None for a in rt)))
+    checks.append((
+        "逐帧 gate 判定完全相同",
+        all(a.gate == b.gate for a, b in zip(rt, off))
+        and any(a.gate for a in rt)))
+    checks.append((
+        "逐帧 position_3d 有无一致且数值相同（同一深度口径）",
+        all((a.position_3d is None) == (b.position_3d is None)
+            and (a.position_3d is None
+                 or np.allclose(a.position_3d, b.position_3d))
+            for a, b in zip(rt, off))
+        and any(a.position_3d is not None for a in rt)))
+    expect = 2 * len(frames)          # 两个 pipeline × 每帧一次
+    checks.append((
+        f"每帧 BGR2GRAY 只转一次（总 {gray_calls['n']} 次 / 应为 {expect} 次）",
+        gray_calls["n"] == expect))
+
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
 def check_ai() -> None:
     print("\n=== AI 依赖检查 ===")
     for mod in ("torch", "ultralytics", "onnxruntime"):
@@ -1108,8 +1211,9 @@ def main() -> int:
 
     motion_ok = run_motion_checks()
     b184_ok = run_b184_checks()
+    equivalence_ok = run_realtime_offline_equivalence_checks()
     if args.motion:
-        ok = motion_ok and b184_ok
+        ok = motion_ok and b184_ok and equivalence_ok
         print("判定结果：" + ("全部通过" if ok else "有不达标项"))
         return 0 if ok else 1
 
@@ -1155,7 +1259,7 @@ def main() -> int:
         "pred_0.1s_px": "稳定段0.1s", "pred_0.2s_px": "稳定段0.2s", "pred_0.3s_px": "稳定段0.3s",
     }
 
-    ok = motion_ok and b184_ok
+    ok = motion_ok and b184_ok and equivalence_ok
     for scenario in scenarios:
         if scenario == "fruit":
             ok = bool(ok and run_fruit_checks())

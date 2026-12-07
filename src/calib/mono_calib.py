@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -188,6 +189,12 @@ class MonoCalib:
     device_identity: str = ""
     created_at: str = ""
     source_dir: str = ""
+    #: 每个视角的角点来自谁与张数（整板 SB / 局部鞍点格网）。
+    #: 为什么必须记：满屏/裁切无白边的棋盘会让 SB 拒检，自动降级后若报告里
+    #: 看不出"这次有几张是局部格网"，用户会把降级结果当成整板结果用（2026-12-06）。
+    detectors: dict = field(default_factory=dict)
+    #: 降级提示（人话）。只有发生降级或拒检时才非空，报告与 JSON 都写。
+    detector_note: str = ""
 
     # ---------- 派生 ----------
     @property
@@ -244,6 +251,8 @@ class MonoCalib:
             "device_identity": self.device_identity,
             "created_at": self.created_at,
             "source_dir": self.source_dir,
+            "detectors": dict(self.detectors),
+            "detector_note": self.detector_note,
             "quality": dict(QUALITY),
         }
 
@@ -311,6 +320,8 @@ class MonoCalib:
             device_identity=str(raw.get("device_identity") or ""),
             created_at=str(raw.get("created_at") or ""),
             source_dir=str(raw.get("source_dir") or ""),
+            detectors=dict(raw.get("detectors") or {}),
+            detector_note=str(raw.get("detector_note") or ""),
         )
 
 
@@ -329,6 +340,130 @@ def _object_points(spec: BoardSpec) -> np.ndarray:
     pts[:, 0] = xs.ravel() * spec.square_mm
     pts[:, 1] = ys.ravel() * spec.square_mm
     return pts
+
+
+def _partial_board_from_lattice(
+    gray: np.ndarray, spec: BoardSpec, image_size: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """整板 SB 拒检时，用**这一帧专属**的鞍点格网代替整板观测。
+
+    为什么能这么做（2026-12-06）：张正友单目标定 ``cv2.calibrateCamera`` 原生
+    支持**逐帧不同的物体点数组**，不需要跨帧共享同一块物理板中心。棋盘铺满
+    画面、或裁切后没有白边时 ``findChessboardCornersSB`` 必然拒检（它靠外圈
+    背景定位角点序列），但角点本身还在 —— ``detect_saddle_lattice`` 能把它们
+    长成 2D 整数格网 ``ij``。取 ``obj_i = (ij - ij.mean(axis=0)) * square_mm``
+    （减均值只平移原点，由每帧自己的 ``tvec`` 吸收，不影响内参）即可参与求解。
+
+    Returns
+    -------
+    ``(obj_i, uv, meta)``
+        ``obj_i`` 为 ``(M,3) float32``（z=0），``uv`` 为对应的亚像素坐标，
+        ``meta`` 含 ``area_ratio`` / ``focus`` / ``center`` / ``grid``。
+    Raises
+    ------
+    ValueError
+        不是有效 2D 整数格网、角点不足 25、格网步长不连续、覆盖过小。
+    """
+    # 惰性 import：subgrid_axial 顶层会拉起 scipy（约 1 s），整板能检出的
+    # 常规单目标定不该为降级路径背这份成本。
+    from .subgrid_axial import detect_saddle_lattice
+
+    ij, uv = detect_saddle_lattice(gray)
+    ij = np.asarray(ij)
+    uv = np.asarray(uv, np.float64)
+    if ij.ndim != 2 or ij.shape[1] != 2 or len(ij) < 25:
+        raise ValueError(f"局部格网只有 {len(ij)} 个角点（需要 ≥ 25）")
+    if len(np.unique(ij[:, 0])) < 5 or len(np.unique(ij[:, 1])) < 5:
+        raise ValueError("局部格网不是有效的二维整数格网（行/列都不足 5）")
+    if not np.isfinite(uv).all():
+        raise ValueError("局部格网角点含非有限坐标")
+
+    # 裁掉最外一圈：局部裁切的边界格子被 NMS margin / cornerSubPix 窗口截断，
+    # 那里检出的"角点"其实是内侧一格的鞍点，却被 BFS 记成外侧格号 —— 实测
+    # 最外圈物体点偏 0.2 格（约 10 px），整体 RMS 从 0.18 涨到 3.2 px 且
+    # 焦距跟着偏。裁掉后配对 100% 正确；只有裁完还剩 ≥ 25 点、行列仍 ≥ 5
+    # 才裁，避免小格网被裁空。
+    imin, imax = int(ij[:, 0].min()), int(ij[:, 0].max())
+    jmin, jmax = int(ij[:, 1].min()), int(ij[:, 1].max())
+    if imax - imin >= 6 and jmax - jmin >= 6:
+        keep = ((ij[:, 0] > imin) & (ij[:, 0] < imax)
+                & (ij[:, 1] > jmin) & (ij[:, 1] < jmax))
+        if int(keep.sum()) >= 25:
+            ij, uv = ij[keep], uv[keep]
+
+    # 步长连续性：BFS 用局部步长生长，断格/串行会让相邻格点的像素间距突变，
+    # 物体点就会和错误的像素点配对 —— 这种错在 RMS 上未必看得出来。
+    lookup = {(int(a), int(b)): k for k, (a, b) in enumerate(ij)}
+    steps: list[float] = []
+    for di, dj in ((1, 0), (0, 1)):
+        for (a, b), k in lookup.items():
+            j2 = lookup.get((a + di, b + dj))
+            if j2 is not None:
+                steps.append(float(np.linalg.norm(uv[j2] - uv[k])))
+    if not steps:
+        raise ValueError("局部格网没有相邻点")
+    med_step = float(np.median(steps))
+    if (med_step <= 0 or min(steps) < 0.4 * med_step
+            or max(steps) > 2.5 * med_step):
+        raise ValueError(
+            f"局部格网步长不连续（{min(steps):.1f}~{max(steps):.1f} px，"
+            f"中位 {med_step:.1f}）")
+
+    hull = cv2.convexHull(uv.astype(np.float32))
+    area = float(cv2.contourArea(hull) / float(image_size[0] * image_size[1]))
+    if area < QUALITY["min_area_ratio"]:
+        raise ValueError(
+            f"局部格网覆盖太小（{area:.1%}，至少 {QUALITY['min_area_ratio']:.0%}）")
+
+    # 与 board._sharpness 同口径（尺度无关的 focus = sharpness × 格子像素数），
+    # 仅作报告；focus 在单目标定里不参与门限（见 BoardObservation 注释）。
+    x0, y0 = int(uv[:, 0].min()), int(uv[:, 1].min())
+    x1, y1 = int(uv[:, 0].max()) + 1, int(uv[:, 1].max()) + 1
+    roi = gray[max(0, y0 - 4):min(gray.shape[0], y1 + 4),
+               max(0, x0 - 4):min(gray.shape[1], x1 + 4)]
+    sharp = float(cv2.Laplacian(roi, cv2.CV_64F).var()) if roi.size >= 100 else 0.0
+
+    obj3 = np.zeros((len(ij), 3), np.float32)
+    obj3[:, :2] = (ij - ij.mean(axis=0)).astype(np.float32) * spec.square_mm
+    return obj3, uv, {
+        "area_ratio": area,
+        "focus": sharp * med_step,
+        "center": (float(uv[:, 0].mean()), float(uv[:, 1].mean())),
+        "grid": {"cols": int(ij[:, 0].max() - ij[:, 0].min() + 1),
+                 "rows": int(ij[:, 1].max() - ij[:, 1].min() + 1)},
+    }
+
+
+def _detect_one_image(
+    item: tuple[Path, np.ndarray, tuple[int, int], BoardSpec],
+) -> tuple:
+    """一帧的完整检测：整板 SB → 失败则降级局部鞍点格网。
+
+    纯帧级独立计算，OpenCV 在 C++ 侧释放 GIL，因此可以在线程池里并行跑，
+    结果与原串行循环**逐位相同**。返回
+    ``(reject_reason, detector, pts, obj_i, extra)``；``reject_reason`` 非空
+    表示这一帧被拒，其余字段为 ``None``。整板帧的 ``obj_i`` 为 ``None``，
+    由调用方统一填共享 ``objp``（局部帧才有自己专属的物体点）。
+    """
+    p, gray, size, spec = item
+    obs = detect_board(gray, spec)
+    if obs.found and obs.corners is not None:
+        if obs.area_ratio < QUALITY["min_area_ratio"]:
+            return (f"板太小（占画面 {obs.area_ratio:.1%}，"
+                    f"至少要 {QUALITY['min_area_ratio']:.0%}）",
+                    None, None, None, None)
+        pts = obs.corners.reshape(-1, 2).astype(np.float64)
+        return (None, obs.detector or "sb", pts, None,
+                {"area_ratio": float(obs.area_ratio),
+                 "focus": float(obs.focus)})
+    # 整板拒检（铺满画幅 / 裁切无白边）→ 自动降级到局部鞍点格网。
+    # 失败要说清两级原因，不许只写"没检出棋盘"，否则用户以为图全废了。
+    try:
+        obj_i, pts, extra = _partial_board_from_lattice(gray, spec, size)
+    except (ValueError, cv2.error) as exc:
+        return (f"整板没检出（{obs.note or '未知原因'}），"
+                f"局部格网也不可用（{exc}）", None, None, None, None)
+    return (None, "partial_subgrid", pts, obj_i, extra)
 
 
 def _region_index(cx: float, cy: float, w: int, h: int) -> int:
@@ -457,7 +592,8 @@ def _pick_session(paths: Sequence[Path], session: str | None) -> list[Path]:
 # --------------------------------------------------------------------------- #
 # 标定
 # --------------------------------------------------------------------------- #
-def _leave_one_out_fx(objp: np.ndarray, imgpoints: Sequence[np.ndarray],
+def _leave_one_out_fx(objp: np.ndarray | Sequence[np.ndarray],
+                      imgpoints: Sequence[np.ndarray],
                       image_size: tuple[int, int], cfg: CalibConfig, *,
                       region_of_view: Sequence[int], names: Sequence[str],
                       elapsed: float, t_solve: float
@@ -514,10 +650,15 @@ def _leave_one_out_fx(objp: np.ndarray, imgpoints: Sequence[np.ndarray],
                 fold_desc.append(f"区域 {r}（{len(idxs)} 张）")
         mode = "按区域"
 
+    # ``objp`` 既可以是整板共用的单个 (N,3) 数组（旧接口），也可以是逐帧一份的
+    # 列表（局部鞍点格网降级）。两种形态的留一法都必须按同一批 sub 索引取子集，
+    # 否则"去掉一张"会去掉错的物体点，fx 极差就失去意义。
+    per_frame_obj = isinstance(objp, (list, tuple))
     fxs: list[float] = []
     for k, sub in enumerate(folds):
+        sub_obj = [objp[i] for i in sub] if per_frame_obj else objp
         try:
-            r = calibrate_mono_points(objp, [imgpoints[i] for i in sub],
+            r = calibrate_mono_points(sub_obj, [imgpoints[i] for i in sub],
                                       image_size, cfg)
         except cv2.error as exc:
             # 去掉这一组就解不出来 —— 这本身就是"焦距定不住"的最硬证据，
@@ -577,15 +718,18 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
                 else float(fx_spread_max))
 
     objp = _object_points(spec)
+    objpoints: list[np.ndarray] = []
     imgpoints: list[np.ndarray] = []
     meta: list[dict] = []
     rejected: list[tuple[str, str]] = []
+    degraded = 0
     image_size: tuple[int, int] | None = None
 
-    # ---- 检测一次，之后复用 ------------------------------------------------
-    # 留一法只重复**求解**、不重复 imread+detect_board：全分辨率 SB 检测约
-    # 357 ms/张（2026-10-29 实测 60 张 21.4 s），15 张重测一遍就是 5 s，
-    # 而重复求解只要 50 ms/次。把"检测"和"求解"分开是这条判据能落地的前提。
+    # ---- 读图：会话守卫在上面 _pick_session，严格先于任何读图 -------------
+    # 留一法只重复**求解**、不重复 imread+detect_board：全分辨率检测是端到端
+    # 耗时的大头（12 张满屏图 26.6 s，实测），15 张重测一遍就是半分钟，
+    # 而重复求解只要几十毫秒。把"检测"和"求解"分开是这条判据能落地的前提。
+    read_items: list[tuple[Path, np.ndarray, tuple[int, int]]] = []
     for p in paths:
         gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
         if gray is None:
@@ -597,20 +741,31 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
         elif size != image_size:
             rejected.append((p.name, f"尺寸不一致 {size[0]}×{size[1]}"))
             continue
-        obs = detect_board(gray, spec)
-        if not obs.found or obs.corners is None:
-            rejected.append((p.name, f"没检出棋盘（{obs.note or '未知原因'}）"))
+        read_items.append((p, gray, size))
+
+    # ---- 检测：帧级独立，线程池并行，ex.map 保序（结果逐位一致） ----------
+    # detect_board / detect_saddle_lattice 都是纯帧级计算，OpenCV 在 C++ 侧
+    # 释放 GIL；4 线程实测 26.6 s → 13.3 s（2.0x）。单帧或极少帧时直接串行，
+    # 不付线程池开销。任何一帧抛异常都不会吞掉 —— 与旧的串行循环同语义。
+    items = [(p, g, s, spec) for p, g, s in read_items]
+    if len(items) <= 1:
+        detected = [_detect_one_image(it) for it in items]
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+            detected = list(pool.map(_detect_one_image, items))
+
+    for (p, _gray, _size), (why, det, pts, obj_i, extra) in zip(read_items, detected):
+        if why is not None:
+            rejected.append((p.name, why))
             continue
-        if obs.area_ratio < QUALITY["min_area_ratio"]:
-            rejected.append(
-                (p.name, f"板太小（占画面 {obs.area_ratio:.1%}，"
-                         f"至少要 {QUALITY['min_area_ratio']:.0%}）"))
-            continue
-        pts = obs.corners.reshape(-1, 2).astype(np.float64)
         imgpoints.append(pts)
-        meta.append({"name": p.name, "area_ratio": float(obs.area_ratio),
-                     "focus": float(obs.focus), "detector": obs.detector,
-                     "center": (float(pts[:, 0].mean()), float(pts[:, 1].mean()))})
+        # 整板帧 obj_i=None → 共享 objp；局部帧用自己的逐帧物体点。
+        objpoints.append(objp if obj_i is None else obj_i)
+        meta.append({"name": p.name, "detector": det,
+                     "center": (float(pts[:, 0].mean()),
+                                float(pts[:, 1].mean())), **extra})
+        if det == "partial_subgrid":
+            degraded += 1
 
     if image_size is None:
         raise MonoCalibError("一张图都读不出来", rejected)
@@ -631,7 +786,7 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
 
     t0 = time.perf_counter()
     K, D, rms, per_view_arr = _unpack(calibrate_mono_points(
-        objp, imgpoints, image_size, cfg))
+        objpoints, imgpoints, image_size, cfg))
     t_solve = time.perf_counter() - t0
 
     # ---- 剔除离群观测后重标 ------------------------------------------------
@@ -649,10 +804,14 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
         keep_idx = [i for i in range(len(imgpoints)) if i not in set(bad_idx)]
         outliers = [(meta[i]["name"], float(per_view_arr[i])) for i in bad_idx]
         res2 = calibrate_mono_points(
-            objp, [imgpoints[i] for i in keep_idx], image_size, cfg)
+            [objpoints[i] for i in keep_idx],
+            [imgpoints[i] for i in keep_idx], image_size, cfg)
         K, D, rms, per_view_arr = _unpack(res2)
         meta = [meta[i] for i in keep_idx]
         imgpoints = [imgpoints[i] for i in keep_idx]
+        # 逐帧物体点必须与像素点、meta 同步剔除；漏掉这一行会让局部格网
+        # 的 obj_i 和别的视角的像素点配对，cv2 直接报"矩阵尺寸不对"。
+        objpoints = [objpoints[i] for i in keep_idx]
         kept_paths = [paths[i] for i in keep_idx]
     else:
         kept_paths = paths
@@ -671,7 +830,7 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
     # 放在覆盖检查之前算：即使这组图因其它原因被拒，"fx 飘多少"也要能报出来
     # （诊断表要的是全部数字，不是第一道闸的数字）。成本约 n×50 ms。
     fx_spread, fx_mode, fx_lo, fx_hi = _leave_one_out_fx(
-        objp, imgpoints, image_size, cfg,
+        objpoints, imgpoints, image_size, cfg,
         region_of_view=region_of_view,
         names=[m["name"] for m in meta],
         elapsed=time.perf_counter() - t_start,
@@ -708,6 +867,24 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
             f"{fx_spread:.1%}，这组结果拿去做定量会系统性偏",
             rejected)
 
+    # 整板 / 局部各自检出张数：从**最终参与求解**的 meta 统计（离群剔除后也算准）。
+    # 有降级就必须留痕，否则用户会把局部格网的结果当成整板结果用。
+    detectors: dict[str, int] = {}
+    for m in meta:
+        d = str(m["detector"])
+        detectors[d] = detectors.get(d, 0) + 1
+    full_count = sum(v for k, v in detectors.items() if k != "partial_subgrid")
+    partial_count = detectors.get("partial_subgrid", 0)
+    detector_note = ""
+    if partial_count:
+        detector_note = (
+            f"{partial_count} 张整板 SB 拒检（铺满画幅/裁切无白边），已自动降级为"
+            f"局部鞍点格网（partial_subgrid）参与标定；整板 {full_count} 张"
+        )
+    if rejected:
+        detector_note += (("；" if detector_note else "")
+                          + f"另有 {len(rejected)} 张被拒（见逐图原因）")
+
     d5 = np.zeros(5, np.float64)
     d5[:min(5, D.size)] = D[:5]
     return MonoCalib(
@@ -731,6 +908,8 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
                        else "unknown"),
         created_at=time.strftime("%Y-%m-%d %H:%M:%S"),
         source_dir=str(kept_paths[0].parent) if kept_paths else "",
+        detectors=detectors,
+        detector_note=detector_note,
     )
 
 
@@ -1033,6 +1212,10 @@ def report_text(calib: MonoCalib) -> str:
         f"  姿态覆盖 {cov.get('count', '?')}/{cov.get('total', QUALITY['regions_total'])} 个区域"
         f"，板 {calib.board.get('cols', '?')}×{calib.board.get('rows', '?')}"
         f"，方格 {calib.board.get('square_mm', '?')} mm",
+        *([f"  角点来源：整板 {sum(v for k, v in calib.detectors.items() if k != 'partial_subgrid')} 张"
+           f"、局部格网 {calib.detectors.get('partial_subgrid', 0)} 张"]
+          if calib.detectors else []),
+        *([f"  [降级] {calib.detector_note}"] if calib.detector_note else []),
     ]
     if calib.fx_spread >= 0:
         lines.append(f"  焦距稳定性：留一法 fx 极差 {calib.fx_spread:.1%}"

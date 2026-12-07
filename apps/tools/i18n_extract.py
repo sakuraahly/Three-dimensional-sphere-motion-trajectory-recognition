@@ -68,6 +68,9 @@ SCAN_NAMES = {
     "run_policy.py",          # 2026-11-28 开发者自检/诊断窗（此前为 ASCII，中文用户看不到中文）
     "_stale.py",              # 2026-12-02 「代码在 X 更新过，本窗口跑的还是旧的」
     "_gui_mono.py", "_gui_stereo.py", "_gui_bench.py", "_gui_console.py",
+    # Stage 10：`METHODS` 等界面词表从 `_gui_stereo.py` 迁到这里（纯 Python），
+    # 不白名单就会漏扫 → `METHODS` 里的中文在英文界面留中文。
+    "_stereo_session_helpers.py",
     "_gui_geometry.py", "help_content.py", "help_window.py",
     "data_manager.py", "view_3d.py", "junk_dialog.py", "cleanup_dialog.py",
     "profile_dialog.py", "fov_dialog.py", "seed_picker.py", "tools_dialog.py",
