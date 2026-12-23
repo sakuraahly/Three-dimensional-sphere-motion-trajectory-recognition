@@ -23,6 +23,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -33,6 +35,7 @@ __all__ = [
     "CameraCapabilities",
     "NativeMode",
     "choose_best_mode",
+    "clear_capability_cache",
     "fallback_modes_below",
     "query_gentl_capabilities",
     "query_usb_capabilities",
@@ -256,6 +259,55 @@ def shared_hardware_modes(
     return [key for key, _lm, _rm in shared]
 
 
+#: 能力查询进程内缓存 TTL（秒）。查询本身是只读的（MF `GetNativeMediaType`），
+#: 但单次 ~0.4–0.6 s；双目协商查完紧接着 `CameraSource.__init__` 又查一遍，
+#: 8 秒足够覆盖"协商 → 并行打开"这一段，又不会把换相机/拔插拖太久。
+_CAPABILITY_CACHE_TTL_S = 8.0
+#: 缓存最多保留多少台设备的结果（防止长时间运行时无限增长）。
+_CAPABILITY_CACHE_MAX = 32
+
+_capability_cache_lock = threading.Lock()
+#: key -> (expire_monotonic_s, CameraCapabilities)
+_capability_cache: dict[tuple, tuple[float, CameraCapabilities]] = {}
+
+
+def clear_capability_cache() -> None:
+    """清空进程内能力查询缓存（单测改桩 / 拔插设备后可立即重新查询）。"""
+    with _capability_cache_lock:
+        _capability_cache.clear()
+
+
+def _capability_cache_fingerprint(mf_module, registry_module) -> tuple:
+    """把查询所用 helper 的**可调用对象身份**编进缓存 key。
+
+    单测经常直接 monkeypatch `mf_camera.list_native_modes` /
+    `camera_registry.list_devices` 等内部函数；如果只按参数缓存，改桩后仍会
+    命中旧结果。把模块对象 id 与这些函数的 id 纳入 key，换桩自动失效；
+    还原后 id 回到原值，原结果仍可复用（不依赖测试记得清缓存）。
+    """
+    def _ids(module, names: tuple[str, ...]) -> tuple:
+        if module is None:
+            return (None,) * len(names)
+        return tuple(id(getattr(module, name, None)) for name in names)
+
+    return (
+        id(mf_module),
+        _ids(mf_module, ("list_native_modes", "find_device", "_enumerate",
+                         "list_devices", "_co_init_thread",
+                         "parse_symbolic_link")),
+        id(registry_module),
+        _ids(registry_module, ("list_devices", "windows_devices",
+                               "current_platform", "read_windows_pnputil",
+                               "device_properties")),
+    )
+
+
+def _prune_capability_cache_locked(now: float) -> None:
+    expired = [k for k, (exp, _v) in _capability_cache.items() if exp <= now]
+    for key in expired:
+        _capability_cache.pop(key, None)
+
+
 def query_usb_capabilities(
     *, identity: str = "", port: str = "", symbolic_link: str = "",
     index: int | None = None,
@@ -265,24 +317,53 @@ def query_usb_capabilities(
     给了 ``index`` 而没给身份时，借助 ``camera_registry.list_devices()`` 按
     ``order == index`` 找对应设备。**只读匹配**：0 台 / 多台 / 不在线 /
     非 Windows 一律返回 `None`，绝不按名字或"第一台"猜设备。
+
+    成功结果带线程安全的短 TTL 进程内缓存（``_CAPABILITY_CACHE_TTL_S``），
+    同一 `(index, identity, port, symbolic_link)` 在 TTL 内直接返回同一快照；
+    key 还包含内部查询函数的对象 id，monkeypatch 内部 helper 不会拿到旧结果。
+    查询失败（None）**不缓存**，避免一次瞬时枚举失败把相机钉死 8 秒。
     """
     ident = str(identity or "").strip()
     prt = str(port or "").strip()
     link = str(symbolic_link or "").strip()
+    if not (ident or prt or link) and index is None:
+        return None
+
+    try:
+        from . import mf_camera
+    except Exception:                                        # noqa: BLE001
+        return None
+    try:
+        from . import camera_registry as cr
+    except Exception:                                        # noqa: BLE001
+        cr = None
+
+    key = (
+        int(index) if index is not None else None,
+        ident, prt, link,
+        _capability_cache_fingerprint(mf_camera, cr),
+    )
+    ttl = float(_CAPABILITY_CACHE_TTL_S)
+    now = time.monotonic()
+    with _capability_cache_lock:
+        _prune_capability_cache_locked(now)
+        hit = _capability_cache.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+
     name = ""
     if not (ident or prt or link):
-        if index is None:
+        if index is None or cr is None:
             return None
         try:
-            from . import camera_registry as cr
-
             devs = cr.list_devices()
         except Exception:                                    # noqa: BLE001
             return None
         hits = [d for d in devs if int(d.order) == int(index)]
-        # 单设备场景：索引给的是 0 而注册表只有一个设备时才允许；多台时
-        # "order 没命中"就是没命中，不退化成"拿第一台顶上"。
-        if len(hits) == 0 and len(devs) == 1:
+        # 单设备场景：只有**索引就是 0** 时才允许兜底。注释一直这么写，代码却
+        # 漏了 `index == 0` —— 任何幽灵编号（比如已拔掉的 #5）都会拿到唯一那台
+        # 真机的能力表，于是诊断把"不存在的相机"描述成成 1080p。
+        if len(hits) == 0 and len(devs) == 1 and int(index) == 0:
             hits = list(devs)
         if len(hits) != 1 or not hits[0].present:
             return None
@@ -294,8 +375,6 @@ def query_usb_capabilities(
             return None
 
     try:
-        from . import mf_camera
-
         native = mf_camera.list_native_modes(
             identity=ident, port=prt, symbolic_link=link)
     except Exception:                                        # noqa: BLE001
@@ -312,7 +391,7 @@ def query_usb_capabilities(
         )
         for mt in native
     )
-    return CameraCapabilities(
+    caps = CameraCapabilities(
         device_id=ident or link or prt
         or (f"index:{index}" if index is not None else ""),
         name=name,
@@ -320,6 +399,14 @@ def query_usb_capabilities(
         modes=modes,
         source="mf",
     )
+    if ttl > 0:
+        now_saved = time.monotonic()
+        with _capability_cache_lock:
+            _prune_capability_cache_locked(now_saved)
+            _capability_cache[key] = (now_saved + ttl, caps)
+            while len(_capability_cache) > _CAPABILITY_CACHE_MAX:
+                _capability_cache.pop(next(iter(_capability_cache)))
+    return caps
 
 
 def query_gentl_capabilities(serial: str,

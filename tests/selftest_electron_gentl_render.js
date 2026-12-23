@@ -1032,6 +1032,131 @@ ck('viewer3d_view 用 kind 过滤双目，并保留旧 group 回退',
      && !/rot_angle/.test(dtsBody),
      (dtsBody.match(/\w+\s*[?:]/g) || []).join(','));
 
+  // ---------------- 场景 11：双目「实时三维」要说真话（§6.8 第 2 卡） ----------------
+  // 实时三维开的是**本机独立的 OpenCV 原生窗口**，不是本页 preview_host 预览。
+  // 旧实现点完只回一句"任务已启动"，用户以为按钮没作用；预览进程也没被停，
+  // 会和实时任务抢相机。这里加载**真实的** stereo_view.js，走真实点击路径。
+  {
+    const stereoSrc = fs.readFileSync(
+      path.join(ROOT, 'electron/src/views/stereo_view.js'), 'utf8');
+    const stereoStage = makeEl('div');
+    stereoStage.dataset = { stage: 'stereo' };
+    const stereoHandlers = {};
+    stereoStage.addEventListener = (type, fn) => { stereoHandlers[type] = fn; };
+    stereoStage.querySelectorAll = () => [];
+    const prevQuerySelector = document.querySelector;
+    document.querySelector = (sel) => (
+      sel === '.stage[data-stage="stereo"]' ? stereoStage : prevQuerySelector(sel));
+
+    const realDaemonCall = window.shell.daemonCall;
+    const realPreviewStopAll = window.shell.previewStopAll;
+    const realOpenPath = window.shell.openPath;
+    const calls = [];
+    let stopAll = 0;
+    window.shell.daemonCall = async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'stereo.sessions.list') return { ok: true, data: { items: [] } };
+      if (method === 'system.state') return { ok: true, data: {} };
+      if (method === 'prefs.set') return { ok: true, data: {} };
+      if (method === 'stereo.realtime.start') {
+        return { ok: true, data: { key: 'daemon-rt-1', pid: 7,
+          log_path: 'logs/tasks/daemon-rt-1.log', released_previews: 2 } };
+      }
+      if (method === 'task.list') {
+        return { ok: true, data: { items: [{ key: 'daemon-rt-1', state: 'running', exit_code: null }] } };
+      }
+      return { ok: true, data: {} };
+    };
+    window.shell.previewStopAll = async () => { stopAll += 1; return { ok: true }; };
+    window.shell.openPath = async (target) => { calls.push({ method: 'openPath', params: target }); return { ok: true }; };
+
+    try { new Function(stereoSrc)(); } catch (error) {
+      ck('加载 stereo_view.js 失败', false, `${error.constructor.name}: ${error.message}`);
+    }
+    window.Views.stereo.init({});
+    // 走真实点击路径。宽度/高度/帧率留空 = UI 没有值，必须不传。
+    stereoHandlers.click({ target: { closest: (sel) => (
+      sel === '[data-stereo-action]' ? { dataset: { stereoAction: 'realtime' } } : null) } });
+    await flushTasks(); await flushTasks(); await flushTasks(); await flushTasks();
+
+    const rt = calls.find((item) => item.method === 'stereo.realtime.start');
+    ck('实时三维点下去真的调 stereo.realtime.start', !!rt,
+      rt ? JSON.stringify(rt.params) : 'no call');
+    ck('启动前先关闭 Electron 预览进程（避免与实时任务抢相机）', stopAll >= 1, `stopAll=${stopAll}`);
+    ck('空着的 width/height/fps 不传 0（Number("")===0 会被后端当成非法值）',
+      !!rt && !('width' in rt.params) && !('height' in rt.params) && !('fps' in rt.params),
+      rt ? JSON.stringify(rt.params) : '');
+    ck('不虚构 UI 没有的 preset/detect_width/display_width',
+      !!rt && !('preset' in rt.params) && !('detect_width' in rt.params)
+      && !('display_width' in rt.params));
+    ck('普通模式只传 method=color', !!rt && rt.params.method === 'color');
+
+    const html = stereoStage.innerHTML;
+    ck('界面说明这是本机独立的 OpenCV 原生窗口（不是本页预览）',
+      html.includes('OpenCV 原生窗口'), '');
+    ck('界面显示真实 task key', html.includes('daemon-rt-1'), '');
+    ck('界面显示真实日志路径', html.includes('logs/tasks/daemon-rt-1.log'), '');
+    ck('界面显示真实任务状态（task.list → 运行中）', html.includes('运行中'), '');
+
+    // ---- 11.1 「实时三维」的落盘文案必须说真话（默认 --save-session，但不保证每次落盘）----
+    ck('按钮不再写「不落盘」（默认会存会话，≥30 点才落，点数不够不留）',
+      !html.includes('不落盘') && html.includes('实时三维（原生窗口）'), '');
+    ck('说明写明落盘条件（≥30 点存会话、按 b 录原始+检测画面、不保证每次落盘）',
+      html.includes('三维点足够（≥30）会存成会话') && html.includes('按 b 还会录原始+检测画面')
+      && html.includes('不保证每次运行都落盘'), '');
+
+    // ---- 11.2 stopPreviewsForRealtime 必须检查返回值，不可虚报"已关闭" ----
+    const realtimeStartCount = () =>
+      calls.filter((item) => item.method === 'stereo.realtime.start').length;
+    const triggerRealtime = async () => {
+      stereoHandlers.click({ target: { closest: (sel) => (
+        sel === '[data-stereo-action]' ? { dataset: { stereoAction: 'realtime' } } : null) } });
+      await flushTasks(); await flushTasks(); await flushTasks(); await flushTasks();
+    };
+    ck('预览停止成功时如实说已关闭（且不误报占用告警）',
+      stopAll >= 1
+      && stereoStage.innerHTML.includes('实时三维已启动')
+      && !stereoStage.innerHTML.includes('badge-warn'), '');
+
+    // {ok:false, error}：必须报出原因与"相机可能被占用"，且不出现"已关闭"的假话。
+    const countBeforeFail = realtimeStartCount();
+    window.shell.previewStopAll = async () => ({ ok: false, error: '主进程未响应' });
+    await triggerRealtime();
+    ck('预览停止返回 {ok:false} 时显示失败原因，不虚报已关闭',
+      stereoStage.innerHTML.includes('主进程未响应')
+      && stereoStage.innerHTML.includes('相机可能仍被占用')
+      && stereoStage.innerHTML.includes('badge-warn'), '');
+    ck('预览停止失败仍按项目行为继续启动实时任务（并明确说明已启动）',
+      realtimeStartCount() === countBeforeFail + 1
+      && stereoStage.innerHTML.includes('实时三维已启动'), `starts=${realtimeStartCount()}`);
+
+    // 接口缺失：必须说清没有接口，同样不虚报成功、仍按项目行为继续。
+    const countBeforeMissing = realtimeStartCount();
+    window.shell.previewStopAll = undefined;
+    await triggerRealtime();
+    ck('缺少 previewStopAll 接口时明确说明（不静默、不虚报已关闭）',
+      stereoStage.innerHTML.includes('没有可用的预览停止接口')
+      && stereoStage.innerHTML.includes('相机可能仍被占用')
+      && stereoStage.innerHTML.includes('badge-warn'), '');
+    ck('缺少接口仍按项目行为继续启动实时任务（并说明相机可能被占用）',
+      realtimeStartCount() === countBeforeMissing + 1
+      && stereoStage.innerHTML.includes('实时三维已启动')
+      && stereoStage.innerHTML.includes('相机可能仍被占用'), `starts=${realtimeStartCount()}`);
+    window.shell.previewStopAll = async () => { stopAll += 1; return { ok: true }; };
+
+    stereoHandlers.click({ target: { closest: (sel) => (
+      sel === '[data-stereo-realtime-log]' ? {} : null) } });
+    await flushTasks();
+    ck('「打开日志」按钮真的走 shell.openPath（用户能找到日志）',
+      calls.some((item) => item.method === 'openPath'
+        && item.params === 'logs/tasks/daemon-rt-1.log'));
+
+    document.querySelector = prevQuerySelector;
+    window.shell.daemonCall = realDaemonCall;
+    window.shell.previewStopAll = realPreviewStopAll;
+    window.shell.openPath = realOpenPath;
+  }
+
   console.log(`\n共 ${results.length} 项，不达标 ${results.filter(r => !r[1]).length} 项`);
   console.log(`判定结果：${okAll ? '全部通过' : '有不达标项'}`);
   process.exit(okAll ? 0 : 1);

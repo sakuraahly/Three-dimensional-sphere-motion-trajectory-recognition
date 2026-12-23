@@ -30,14 +30,18 @@ marshal 侥幸能跑，但两个后台线程同时回投时会争同一把内部
     job.close()                             # 窗口销毁前调用（可选，见下）
 
 ``start()`` 返回 False 表示上一次还没结束 —— 调用方据此提示"正在处理中"，
-而不是再起一个线程。窗口先被销毁时不用显式 ``close()``：轮询发现
-``winfo_exists()`` 为假就自行停下，绝不再碰已销毁的控件。
+而不是再起一个线程。窗口先被销毁时不用显式 ``close()``：``<Destroy>``
+绑定会先取消排队的 ``after`` 并标记关闭（否则销毁后定时器仍会触发，
+stderr 冒出 ``invalid command name "..._poll"``）；轮询发现
+``winfo_exists()`` 为假也会自行停下，绝不再碰已销毁的控件。
 """
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import tkinter as tk
+import traceback
 from collections.abc import Callable
 from typing import Any
 
@@ -53,11 +57,27 @@ class Background:
 
     def __init__(self, widget: tk.Misc, *, poll_ms: int = POLL_MS) -> None:
         self._w = widget
+        #: 语义化别名（与任务约定一致；`_w` 保留给既有静态判据）。
+        self._host = widget
         self._poll_ms = poll_ms
         self._q: queue.Queue[QueueItem] = queue.Queue()
         self._after_id: str | None = None
         self._closed = False
         self.busy = False
+        # 控件销毁时**必须先取消已排队的 after**：``after`` 注册的 Tcl 命令
+        # 归这个控件所有，destroy() 会把它删掉，但事件队列里那次回调仍会触发，
+        # 于是 stderr 冒出 `invalid command name "..._poll"`（窗口已经没了）。
+        # ``<Destroy>`` 在命令被删之前触发，此时 ``after_cancel`` 仍然有效。
+        try:
+            widget.bind("<Destroy>", self._on_widget_destroy, add="+")
+        except (tk.TclError, AttributeError):
+            pass                    # 替身 / 无 Tk 环境：没有 after 可泄漏
+
+    def _on_widget_destroy(self, event: tk.Event) -> None:
+        # 子控件销毁也会把事件送到这里（绑定在 Toplevel 时）；只有本对象绑定
+        # 的控件真没了才收工，否则关一个字卡片就把外层轮询一起停了。
+        if getattr(event, "widget", self._host) is self._host:
+            self.close()
 
     # ---------- 对外 ----------
     def start(self, work: Callable[[], Any], *,
@@ -135,8 +155,11 @@ class Background:
                 continue
             try:
                 callback(payload)
-            except Exception:              # noqa: BLE001
-                # 回调自己出错不该让轮询停摆 —— 否则后续任务的结果永远收不到。
+            except tk.TclError:
                 pass
+            except Exception:              # noqa: BLE001
+                # 回调自己出错不该让轮询停摆 —— 否则后续任务的结果永远收不到，
+                # 但绝不静默吞掉非 TclError 异常，照实打到 stderr 便于排查。
+                traceback.print_exc(file=sys.stderr)
         if self.busy:
             self._arm()

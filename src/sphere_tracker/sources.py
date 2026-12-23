@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -27,6 +28,19 @@ import numpy as np
 
 from . import video_profiles
 from .plugins import register, resolve
+
+#: 模块导入时的真实 OpenCV 类（测试会把 `cv2.VideoCapture` 换成假工厂；
+#: 用它区分「真实 3 参数打开已应用属性」与「替身需要补调 cap.set」）。
+_REAL_VIDEO_CAPTURE = cv2.VideoCapture
+
+#: 本机 OpenCV 的 MSMF 后端在 3 参数 `VideoCapture(index, api, params)` 里
+#: 对 `CAP_PROP_OPEN_TIMEOUT_MSEC`（53）/ `READ_TIMEOUT_MSEC`（54）会报
+#: "can't set property 53" 并让整次打开失败（实测 OpenCV 5.0 MSMF）。首次
+#: 探测失败后记住结果，后续直接用不含这两个属性的 3 参数打开，避免反复报错/重试。
+_MSMF_TIMEOUT_PARAMS_SUPPORTED: bool | None = None
+#: 同理：OpenCV 5.0 MSMF 在 openFinalize 里连 FOURCC 等属性也可能拒收
+#: （实测 "can't set property 6"）。首次失败后记住，真实后端直接回退 2 参数 + set。
+_MSMF_OPEN_PARAMS_SUPPORTED: bool | None = None
 
 WINDOWS_BACKENDS = [
     ("DSHOW", cv2.CAP_DSHOW),
@@ -120,6 +134,47 @@ def backend_name(api: int | None) -> str:
     return f"backend#{api}"
 
 
+def _safe_print(*args: object, **kwargs: object) -> None:
+    """进度打印：GBK 控制台编不出 ✔/✘/⚠ 时**绝不**让打开相机失败。
+
+    ``CameraSource.__init__`` 的进度行带 ✔(U+2714)/✘(U+2718)/⚠(U+26A0) 等符号；
+    中文 Windows 无控制台（``launcher.exe → run.bat guiw → pythonw``，stdout 落到
+    管道/文件）时默认用 ANSI 码页（GBK），编不出这些符号就抛 ``UnicodeEncodeError``
+    —— 相机已经开了一半，却被一句进度提示整条拖垮（用户截图：正在打开 + 红错）。
+
+    所以这里先照常 ``print``；编不出就用**目标流的编码**（拿不到就 ascii）以
+    ``errors='replace'`` 把每个字符串片段重打一次 —— 最坏只是进度符号变成 ``?``，
+    打开流程永不因一句进度提示而崩。``sys.stdout`` 为 ``None``（纯 pythonw）或
+    不可写时安全吞掉，绝不再抛。
+    """
+    try:
+        print(*args, **kwargs)
+        return
+    except UnicodeEncodeError:
+        pass
+    stream = kwargs.get("file") or sys.stdout
+    if stream is None or not hasattr(stream, "write"):
+        return
+    try:
+        encoding = getattr(stream, "encoding", None)
+        if not isinstance(encoding, str) or not encoding:
+            encoding = "ascii"
+    except (ValueError, OSError):
+        encoding = "ascii"
+
+    def _safe(arg: object) -> str:
+        text = str(arg)
+        try:
+            return text.encode(encoding, "replace").decode(encoding, "replace")
+        except (LookupError, UnicodeError):
+            return text.encode("ascii", "replace").decode("ascii", "replace")
+
+    try:
+        print(*(_safe(a) for a in args), **kwargs)
+    except Exception:                                     # noqa: BLE001
+        pass
+
+
 def _decode_fourcc(raw: float) -> str:
     """把 ``CAP_PROP_FOURCC`` 的浮点读回值译成 4 字符 FourCC。
 
@@ -185,10 +240,10 @@ def _report_silent_grab_error() -> None:
     _grab_error_announced = True
     detail = "\n".join("       " + line
                        for line in explain_grab_error().splitlines())
-    print("[提示] OpenCV 的抓帧 WARN 被本程序静音了（它每 10 秒刷一条，"
-          "会把有用信息淹掉）。\n"
-          "       它真正想说的是：\n"
-          f"{detail}", flush=True)
+    _safe_print("[提示] OpenCV 的抓帧 WARN 被本程序静音了（它每 10 秒刷一条，"
+                "会把有用信息淹掉）。\n"
+                "       它真正想说的是：\n"
+                f"{detail}", flush=True)
 
 
 @dataclass
@@ -243,12 +298,32 @@ from sphere_tracker.paths import ROOT as _REPO_ROOT
 
 _MODE_CACHE = _REPO_ROOT / "config" / "camera_modes.json"
 
+#: 稳定设备键前缀：`device:<device_id>` 与旧的 `str(index)` 顶层键并存。
+#: 旧读法（`.get(str(index))` / `.items()`）仍只看到 dict-of-dicts，不会被打断；
+#: 新读法优先按 `device_id` 命中，USB 枚举编号漂移（相机在 #0/#1/#2 之间换位）
+#: 后同一台相机仍能命中同一条缓存，不再因编号变化重新探测。
+_MODE_CACHE_DEVICE_PREFIX = "device:"
+
+
+def _device_mode_key(device_id: str) -> str:
+    return _MODE_CACHE_DEVICE_PREFIX + str(device_id or "").strip()
+
 
 def _load_mode_cache() -> dict:
-    try:
-        return json.loads(_MODE_CACHE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    """读模式缓存；编码/形状问题一律回退空 dict。
+
+    缓存是"上次探测的备忘录"，不是配置真相 —— 一份被记事本存成 ANSI/UTF-16
+    或顶层写成数组的 ``camera_modes.json`` 不该让开相机在 ``json.loads`` /
+    ``cached.get`` 上崩掉。统一走 `read_json_object`（与相机配置同一份编码口径）。
+
+    顶层键包含旧的 ``str(index)`` 与稳定的 ``device:<device_id>``；两类值都是
+    dict，非对象条目逐条丢弃（其余条目照用）。
+    """
+    from .config import read_json_object
+
+    data = read_json_object(_MODE_CACHE) or {}
+    # 每条缓存必须是对象；手改成字符串/数组的那条直接丢掉（其余条目照用）。
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
 
 
 def _save_mode_cache(cache: dict) -> None:
@@ -259,8 +334,45 @@ def _save_mode_cache(cache: dict) -> None:
         pass
 
 
-def _drop_mode_cache(index: int | str) -> bool:
-    """作废某个相机编号的模式缓存。返回是否真的删掉了。
+def _remember_mode_cache(cache: dict, index: int | str, device_id: str,
+                         entry: dict) -> None:
+    """同时写旧编号键与稳定 `device:<id>` 键（保证旧读者/旧缓存兼容）。
+
+    没有 ``device_id`` 时只写旧编号键，行为与升级前完全一致。
+    """
+    did = str(device_id or "").strip()
+    stored = dict(entry)
+    if did:
+        stored["device_id"] = did
+        cache[_device_mode_key(did)] = dict(stored)
+    cache[str(index)] = stored
+
+
+def _find_mode_cache(cache: dict, index: int | str,
+                     device_id: str = "") -> dict | None:
+    """按 ``device:<id>`` 优先、再按旧 ``str(index)`` 查找模式缓存。
+
+    旧编号键里若带 ``device_id`` 且与当前设备非空不一致，视为另一台相机的
+    缓存，返回 None（绝不把上一台的档位套到新设备上）。
+    """
+    did = str(device_id or "").strip()
+    if did:
+        dev_entry = cache.get(_device_mode_key(did))
+        if isinstance(dev_entry, dict):
+            entry_id = str(dev_entry.get("device_id") or did).strip()
+            if not entry_id or entry_id == did:
+                return dev_entry
+    legacy = cache.get(str(index))
+    if isinstance(legacy, dict):
+        legacy_id = str(legacy.get("device_id") or "").strip()
+        if did and legacy_id and legacy_id != did:
+            return None
+        return legacy
+    return None
+
+
+def _drop_mode_cache(index: int | str, device_id: str = "") -> bool:
+    """作废某个相机编号 / 设备身份的模式缓存。返回是否真的删掉了。
 
     ## 为什么缓存需要"作废"这个动作
 
@@ -279,10 +391,26 @@ def _drop_mode_cache(index: int | str) -> bool:
     让下一次启动直接重新探测。删一条缓存是零风险的
     （它本来就只是"上次探测的备忘录"），而留着一个坏模式
     会让人以为相机坏了。
+
+    升级后一条缓存同时存在 ``str(index)`` 与 ``device:<id>`` 两个键；作废时
+    两个键都要删（只删编号键会让设备身份键把坏档位继续喂回来）。给了
+    ``device_id`` 但编号已漂移时也要能删到——否则换号后的坏缓存永久打不掉。
     """
     cache = _load_mode_cache()
+    removed = False
+    wanted_id = str(device_id or "").strip()
+    if wanted_id and cache.pop(_device_mode_key(wanted_id), None) is not None:
+        removed = True
+    entry = cache.get(str(index))
     if not cache.pop(str(index), None):
-        return False
+        if not removed:
+            return False
+        _save_mode_cache(cache)
+        return True
+    if isinstance(entry, dict):
+        entry_id = str(entry.get("device_id") or "").strip()
+        if entry_id and cache.pop(_device_mode_key(entry_id), None) is not None:
+            removed = True
     _save_mode_cache(cache)
     return True
 
@@ -313,6 +441,7 @@ class LatestFrameCamera:
         # （交接文档 §P0-1：滞后 1 帧 → 三维误差 440 mm）。
         self._t_cap = 0.0
         self._stop = False
+        self._released = False
         self.dropped = 0
         # ── 采集健康度：为什么必须有这两个计数器 ──────────────────────────
         #
@@ -334,25 +463,30 @@ class LatestFrameCamera:
         self._thread.start()
 
     def _run(self) -> None:
-        while not self._stop:
-            try:
-                ok, frame, t_cap = self.source.read()
-            except Exception:
-                self.read_errors += 1
-                time.sleep(0.05)
-                continue
-            if not ok or frame is None:
-                # 读「成功但没帧」也算一次失败：拔线之后 `read()` 往往返回 (False, None)
-                # 而不是抛异常，两条路径都要计入，否则拔线仍然看不出来。
-                self.read_errors += 1
-                time.sleep(0.005)
-                continue
-            with self._lock:
-                self._frame = frame
-                self._seq += 1
-                self._t_cap = t_cap          # 采集时刻**跟着帧走**，不再丢
-                self.read_errors = 0
-                self.last_ok_t = time.monotonic()
+        try:
+            while not self._stop:
+                try:
+                    ok, frame, t_cap = self.source.read()
+                except Exception:
+                    self.read_errors += 1
+                    time.sleep(0.05)
+                    continue
+                if not ok or frame is None:
+                    # 读「成功但没帧」也算一次失败：拔线之后 `read()` 往往返回 (False, None)
+                    # 而不是抛异常，两条路径都要计入，否则拔线仍然看不出来。
+                    self.read_errors += 1
+                    time.sleep(0.005)
+                    continue
+                with self._lock:
+                    self._frame = frame
+                    self._seq += 1
+                    self._t_cap = t_cap          # 采集时刻**跟着帧走**，不再丢
+                    self.read_errors = 0
+                    self.last_ok_t = time.monotonic()
+        finally:
+            # 线程退出时由**它自己**释放：`stop()` 在 join 超时后不再并发
+            # release（OpenCV 不保证同一个 VideoCapture 的 read/release 并发安全）。
+            self._release_source_once()
 
     def latest(self, last_seq: int = -1):
         """返回 `(seq, frame, t_capture)`。
@@ -388,9 +522,25 @@ class LatestFrameCamera:
         return None
 
     def stop(self) -> None:
+        """停止采集并释放底层源；线程没能在超时内退出时**不并发 release**。
+
+        `read()` 在设备失效时实测可阻塞 ~10 秒；旧实现 `join(1.5)` 超时后照样
+        `source.release()`，等于在主线程与采集线程之间对同一个 `VideoCapture`
+        并发调用 `release` / `read` —— 未定义行为。现在超时就把释放交给采集
+        线程自己的 `finally`（它退出时会调用同一个 `_release_source_once`），
+        释放仍然恰好发生一次，只是稍晚（最多等当前那次 read 返回）。
+        """
         self._stop = True
         if self._thread.is_alive():
             self._thread.join(timeout=1.5)
+        if not self._thread.is_alive():
+            self._release_source_once()
+
+    def _release_source_once(self) -> None:
+        """释放底层源，**恰好一次**（stop 与采集线程的 finally 都可能走到）。"""
+        if self._released:
+            return
+        self._released = True
         self.source.release()
 
 
@@ -415,6 +565,10 @@ class CameraSource(VideoSource):
         self.resolution_fallback = False
         self._index, self._api = index, backend
         self._fps_req, self._fourcc = fps, fourcc
+        # 构造期打开时已经验证过的首帧：原实现校验完就丢掉，调用方紧接着
+        # `read()` 等于再等一帧（界面卡在"已连接，等第一帧…"）。
+        self._prefetched_frame: np.ndarray | None = None
+        self._prefetched_ts: float = 0.0
         # 打开后从 CAP_PROP_FOURCC 读回的真实格式；读不到时回落请求的 _fourcc。
         self._actual_fourcc = ""
         # UVC 手动曝光（微秒）。None / <=0 = 不请求，完全向后兼容。
@@ -452,7 +606,9 @@ class CameraSource(VideoSource):
         #   · auto（width<=0 或 height<=0）→ `probe_order(None)`：从最高档（4K）
         #     一路降到原生档，**不被一个写死的默认档限制死**；
         #   · 显式档 → `probe_order(get(width, height))`：**先试用户要的那一档**，
-        #     再逐级降档（含 1920x1080；旧梯子恰好漏了它，见 planbook §2）。
+        #     再依次回退后续候选（含 1920x1080；旧梯子恰好漏了它，见 planbook §2）。
+        #     注意这是**能力查询不可用时的回退队列**；拿到硬件能力表后下面
+        #     会把它替换成能力直选的单档。
         # 原意保留："先试用户要的、失败再降级"。
         if width <= 0 or height <= 0:
             res_candidates: list[tuple[int, int]] = video_profiles.probe_order(None)
@@ -494,10 +650,17 @@ class CameraSource(VideoSource):
                     res_candidates = [(chosen.width, chosen.height)]
                     if chosen.pixel_format in {"MJPG", "YUY2", "NV12"}:
                         self._fourcc = chosen.pixel_format
-                    print(f"[相机 {index}] 硬件能力直读：{len(caps.modes)} 个原生档，"
-                          f"选 {chosen.label()}（只读查询，不开流）", flush=True)
+                    _safe_print(f"[相机 {index}] 硬件能力直读：{len(caps.modes)} 个原生档，"
+                                f"选 {chosen.label()}（只读查询，不开流）", flush=True)
+
+        # 硬件能力来自 Windows MF 的设备编号空间。旧 DSHOW 模式缓存既可能
+        # 指向另一台设备，也会把本机 UVC 的启动拖到 6 秒以上；自动模式
+        # 直接使用同一编号空间的 MSMF。显式指定后端仍严格遵从调用者。
+        if self._hw_caps is not None and backend is None:
+            candidates = [("MSMF", cv2.CAP_MSMF)]
 
         self._cached_hit = False
+        self._cached_entry: dict | None = None
         # 先看缓存：上次探测出的"后端 + 分辨率"直接拿来打开，
         # 省掉整个后端/分辨率搜索（MSMF 每次打开要 7 秒，不能白白重开）。
         # 指定后端时缓存**只在其后端一致时才用** —— 否则会把用户指定的后端
@@ -516,7 +679,34 @@ class CameraSource(VideoSource):
         # （搜索完会把正确的那条写回缓存，所以只贵这一次）。
         want_wh = (int(width), int(height)) if (width and height) else None
         if optimize:
-            cached = _load_mode_cache().get(str(index))
+            cache_now = _load_mode_cache()
+            current_device_id = (
+                str(getattr(self._hw_caps, "device_id", "") or "")
+                if self._hw_caps is not None else "")
+            # 优先按稳定设备身份查找（USB 枚举编号漂移后仍能命中同一台相机）；
+            # 找不到才回退旧编号键（兼容旧缓存 / 无 device_id 的旧格式）。
+            cached = None
+            if current_device_id:
+                dev_cached = cache_now.get(_device_mode_key(current_device_id))
+                if isinstance(dev_cached, dict):
+                    cached = dev_cached
+            if cached is None:
+                raw_cached = cache_now.get(str(index))
+                # 手改/旧格式：缓存值不一定是对象；不是对象就当没有缓存（不崩）。
+                cached = raw_cached if isinstance(raw_cached, dict) else None
+                # 「换过相机」必须让旧档位失效：`device_id` 就是为这件事写进缓存的
+                # （camera_capabilities 文档串："避免换相机后沿用上一台的档位"）。
+                # 以前只写不读 —— 同一编号换了设备会继承上一台的后端/分辨率，
+                # 而且 hw_caps 明明选了 1080p，缓存却静默把它钉回 640x480。
+                if cached and self._hw_caps is not None:
+                    cached_id = str(cached.get("device_id") or "")
+                    current_id = str(getattr(self._hw_caps, "device_id", "") or "")
+                    if cached_id and current_id and cached_id != current_id:
+                        _safe_print(
+                            f"[相机 {index}] 缓存属于另一台设备（{cached_id} ≠ "
+                            f"{current_id}）—— **跳过缓存**，按当前设备重新协商",
+                            flush=True)
+                        cached = None
             cached_api = (getattr(cv2, f"CAP_{cached['backend']}", None)
                           if cached and cached.get("backend") else None)
             if cached:
@@ -524,9 +714,11 @@ class CameraSource(VideoSource):
                             int(cached.get("height", 0) or 0))
             # v2 之前的缓存存的是"实际分辨率"而不是"请求分辨率"，会导致重开掉速，一律作废
             if cached and want_wh and cache_wh and cache_wh != want_wh:
-                print(f"[相机 {index}] 缓存里记的是 {cache_wh[0]}x{cache_wh[1]}，"
-                      f"而这次请求 {want_wh[0]}x{want_wh[1]} —— **跳过缓存**，"
-                      f"按请求值重新探测", flush=True)
+                _safe_print(f"[相机 {index}] 缓存里记的是 {cache_wh[0]}x{cache_wh[1]}，"
+                            f"而这次请求 {want_wh[0]}x{want_wh[1]} —— **跳过缓存**，"
+                            f"按请求值重新探测", flush=True)
+                cached = None
+            if self._hw_caps is not None and backend is None and cached_api != cv2.CAP_MSMF:
                 cached = None
             if cached and cached.get("v") == 2 and cached_api is not None \
                     and (backend is None or cached_api == backend):
@@ -535,10 +727,10 @@ class CameraSource(VideoSource):
                 # 0.63s vs 9.7s，负载高时 40.7s）。缓存命中**不等于快**，
                 # 所以这里必须先说"我要开始开了、用的是记住的模式"，
                 # 否则用户点完按钮之后是一片死寂 —— 和卡死没有区别。
-                print(f"[相机 {index}] 用上次记住的模式打开："
-                      f"{cached['backend']} {cached.get('width')}x{cached.get('height')}"
-                      f"（已记住，不必重新搜索；但**MSMF 本身可能就要十几秒**）",
-                      flush=True)
+                _safe_print(f"[相机 {index}] 用上次记住的模式打开："
+                            f"{cached['backend']} {cached.get('width')}x{cached.get('height')}"
+                            f"（已记住，不必重新搜索；但**MSMF 本身可能就要十几秒**）",
+                            flush=True)
                 t_c = time.perf_counter()
                 cap = self._raw_open(api, int(cached.get("width", width)),
                                      int(cached.get("height", height)))
@@ -548,13 +740,14 @@ class CameraSource(VideoSource):
                     self.backend_name = str(cached["backend"])
                     self._api = api
                     self._cached_hit = True
-                    print(f"[相机 {index}] ✔ 打开完成（{took_c:.1f}s）",
-                          flush=True)
+                    self._cached_entry = dict(cached)
+                    _safe_print(f"[相机 {index}] ✔ 打开完成（{took_c:.1f}s）",
+                                flush=True)
                 else:
                     # ── 缓存命中了，但**这个模式给不出帧** ──────────────────
                     #
                     # ⚠️ 2026-10-14 修的真缺陷：这里原来只是打印一句
-                    # "记住的模式这次打不开，改为逐个尝试"，然后照常往下走 ——
+                    # "记住的模式这次打不开、继续往下试"，然后照常往下走 ——
                     # **但缓存不删**。而 `_raw_open` 已经校验过首帧
                     # （3 次内要拿到非黑帧），所以走到这里就意味着
                     # **这条缓存是坏的**；不删它，下次启动还会先等它一遍。
@@ -568,13 +761,20 @@ class CameraSource(VideoSource):
                     # 坏缓存必须**自己作废**，否则 `camera_modes.json` 会一直
                     # 把用户钉在那个后端上（`交接文档.md` 坑 35 记过同一件事：
                     # "缓存没有过期概念"）。
-                    if _drop_mode_cache(index):
-                        print(f"[相机 {index}] ⚠ 记住的模式（{cached['backend']} "
-                              f"{cached.get('width')}x{cached.get('height')}）"
-                              f"这次给不出帧，**已作废这条缓存**"
-                              f"（下次启动会重新探测，不必再白等）", flush=True)
-                    print(f"[相机 {index}] ✘ 记住的模式这次打不开"
-                          f"（{took_c:.1f}s），改为逐个尝试", flush=True)
+                    drop_id = current_device_id or str(cached.get("device_id") or "")
+                    if _drop_mode_cache(index, device_id=drop_id):
+                        _safe_print(f"[相机 {index}] ⚠ 记住的模式（{cached['backend']} "
+                                    f"{cached.get('width')}x{cached.get('height')}）"
+                                    f"这次给不出帧，**已作废这条缓存**"
+                                    f"（下次启动会重新探测，不必再白等）", flush=True)
+                    if self._hw_caps is not None and getattr(
+                            self._hw_caps, "modes", ()):
+                        _safe_print(f"[相机 {index}] ✘ 记住的模式这次打不开"
+                                    f"（{took_c:.1f}s），按硬件能力支持档重新打开",
+                                    flush=True)
+                    else:
+                        _safe_print(f"[相机 {index}] ✘ 记住的模式这次打不开"
+                                    f"（{took_c:.1f}s），改为逐个尝试", flush=True)
 
         errors: list[str] = []
         # ---- 打开过程必须**可见**（2026-10-14 修的真缺陷）----
@@ -592,13 +792,15 @@ class CameraSource(VideoSource):
             took = time.perf_counter() - t_start
             # 刚开始那几毫秒报"已等 0.0s"是噪音；只在真的等了一会儿之后才报时长
             suffix = f"（已等 {took:.1f}s）" if took >= 1.0 else ""
-            print(f"[相机 {index}] {msg}{suffix}", flush=True)
+            _safe_print(f"[相机 {index}] {msg}{suffix}", flush=True)
 
-        if self.cap is None and len(candidates) * len(res_candidates) > 1:
+        if (self.cap is None and self._hw_caps is None
+                and len(candidates) * len(res_candidates) > 1):
             # ⚠️ 这里原来写死"**MSMF 后端单次可能要 20 秒以上**"。但走 DSHOW
             # 时它照样打这一句（实测：`--backend dshow` 的日志里也有），
             # 于是读者会以为"在用 MSMF"——用户 2026-10-14 两次被它误导。
             # 改成把**本次真的要试的后端**列出来，不再替某一种后端说话。
+            # 只有拿不到硬件能力表（真走回退梯子）时才用"逐个尝试"的措辞。
             tried = "、".join(n for n, _a in candidates) or "（无）"
             _log(f"开始逐个尝试打开：{len(candidates)} 个后端 × "
                  f"{len(res_candidates)} 个分辨率（本次试：{tried}）。"
@@ -636,6 +838,7 @@ class CameraSource(VideoSource):
         # —— 一律跳过分辨率等于把本来能用的相机判死。所以这里给最低带宽的那一档
         # 一次机会（只一次：每档失败实测要 10~30 秒，多试几档就又变成"卡死"）。
         lowres_retried = False
+        retried_mode: tuple[int, int] | None = None
         no_frame_at_all = False
         # 用可追加的队列而不是 `for res_candidates`：补试那一档要**插到队首**，
         # 而不是等其余分辨率试完才轮到它（那就白等了）。
@@ -647,8 +850,15 @@ class CameraSource(VideoSource):
                 rw, rh = res_queue[pos]
                 pos += 1
                 if no_frame_at_all:
-                    errors.append(f"{name}: 一帧都读不到（{LOWRES_RETRY_MODE[0]}x"
-                                  f"{LOWRES_RETRY_MODE[1]} 也试过），跳过其余分辨率")
+                    if retried_mode is not None:
+                        tried_txt = (f"（{retried_mode[0]}x{retried_mode[1]} "
+                                     f"也试过）")
+                    elif self._hw_caps is not None and caps_helper is not None:
+                        tried_txt = "（硬件没有更低档可退）"
+                    else:
+                        tried_txt = (f"（{LOWRES_RETRY_MODE[0]}x"
+                                     f"{LOWRES_RETRY_MODE[1]} 也试过）")
+                    errors.append(f"{name}: 一帧都读不到{tried_txt}，跳过其余分辨率")
                     _log(f"⏭ {name} 一帧都读不到（设备层面问题），"
                          f"不再试其它分辨率")
                     break
@@ -666,21 +876,21 @@ class CameraSource(VideoSource):
                     _log(f"⏱ 已超总预算 {search_budget_s:.0f}s，停止搜索"
                          f"（相机一直给不出画面，继续试只是让人干等）")
                     break
-                _log(f"试 {name} @ {rw or '原始'}x{rh or '原始'}…")
-                cap = cv2.VideoCapture(index, api)
+                if (self._hw_caps is not None and self._hw_chosen is not None
+                        and (int(rw), int(rh)) == (
+                            int(self._hw_chosen.width), int(self._hw_chosen.height))):
+                    _log(f"按硬件支持档打开：{name} @ {rw}x{rh}…")
+                else:
+                    _log(f"试 {name} @ {rw or '原始'}x{rh or '原始'}…")
+                cap = self._open_capture(api, rw, rh,
+                                         fourcc=self._fourcc, fps=fps)
                 if not cap.isOpened():
                     cap.release()
                     errors.append(f"{name}: 打不开")
                     _log(f"{name} 整个后端打不开，换下一个")
                     break                      # 该后端整体不可用，换下一个后端
-                if fourcc:
-                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*fourcc))
-                if rw and rh:
-                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, rw)
-                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, rh)
-                cap.set(cv2.CAP_PROP_FPS, fps)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 frame = None
+                frame_ts = 0.0
                 # ⚠️ **每次读也要有上限**：正常情况下 `cap.read()` 是**毫秒级**，
                 # 而设备不响应时 MSMF 一次要 **10 秒**才返回失败。
                 # 12 次 × 10 秒 = 120 秒，光"等它自己承认失败"就两分钟。
@@ -689,19 +899,34 @@ class CameraSource(VideoSource):
                 # ⚠️ 上限来自构造参数：慢相机（实测 ~24 s）在这里被误杀过一次。
                 ff_budget = float(getattr(self, "_first_frame_timeout_s", 3.0))
                 for _ in range(12):
-                    if time.perf_counter() - t_read > ff_budget:
+                    if time.perf_counter() - t_read >= ff_budget:
                         break                  # 这个组合不值得再等
+                    t_one = time.perf_counter()
                     ret, f = cap.read()
+                    read_took = time.perf_counter() - t_one
                     if ret and f is not None:
                         frame = f
+                        frame_ts = time.perf_counter()
                         # 真实传感器一定有噪声：整帧完全不变 = 这条流是假的
                         if float(f.std()) > BLACK_FRAME_STD:
                             break
+                    elif read_took >= ff_budget:
+                        # 单次 read 已经吃满首帧预算：再读只会重复阻塞。
+                        break
                     else:
                         time.sleep(0.05)
                 if frame is not None and float(frame.std()) > BLACK_FRAME_STD:
                     self.cap = cap
+                    self._prefetched_frame = frame
+                    self._prefetched_ts = frame_ts or time.perf_counter()
                     self.backend_name = name
+                    # ⚠️ `_api` 必须跟着更新：`optimize_mode()` 用它决定"在哪个
+                    # 后端上重新协商"。以前这里只写 backend_name，而 `_api` 仍是
+                    # 构造参数（auto 时是 None），于是 `optimize_mode` 落到
+                    # `CAP_DSHOW` 的默认值 —— 明明是用 MSMF 打开成功的相机，帧率
+                    # 偏低时却改成 DSHOW 重开/搜索：打不开就报"重新打开失败"，
+                    # 打开成功则 backend 报 MSMF、实际跑 DSHOW，模式缓存也跟着错。
+                    self._api = api
                     # ⚠️ auto（width<=0 或 height<=0）时**不许谎报回退**：
                     # 此时用户没要任何具体档，`(rw,rh) != (width,height)` 恒为真，
                     # 于是每次都打一句"[提示] 摄像头 N 不支持 0x0"——纯噪音，
@@ -714,10 +939,13 @@ class CameraSource(VideoSource):
                     _log(f"✔ {name} @ {rw or '原始'}x{rh or '原始'} 打开成功"
                          f"（实际 {got_w}x{got_h}）")
                     if self.resolution_fallback:
-                        print(
+                        if got_w * got_h > int(width) * int(height):
+                            change = f"已自动改用硬件支持档 {got_w}x{got_h}。"
+                        else:
+                            change = f"已自动降到 {got_w}x{got_h}。"
+                        _safe_print(
                             f"[提示] 摄像头 {index} 不支持 {width}x{height}"
-                            f"（该分辨率下拿不到可用画面），"
-                            f"已自动降到 {got_w}x{got_h}。"
+                            f"（该分辨率下拿不到可用画面），{change}"
                         )
                     break
                 cap.release()
@@ -733,15 +961,21 @@ class CameraSource(VideoSource):
                     # 所以先补试一次最低带宽的 640x480；它也不行，才认定是设备层面
                     # （掉线 / 采集会话失效 -2147483638 / 后端不工作）并跳过其余分辨率。
                     # 有硬件能力表时，降级也只从**硬件真实存在**的档里取下一档；
-                    # 没有能力表才退回写死的 LOWRES_RETRY_MODE（旧测试语义保留）。
-                    lowres_mode = LOWRES_RETRY_MODE
+                    # 没有更低档就**不再凭空造一个 640x480**（设备根本没有这档，
+                    # 硬试只会在 MSMF 上再白等一轮）；只有没有能力表时才退回
+                    # 写死的 LOWRES_RETRY_MODE（旧测试语义保留）。
+                    lowres_mode: tuple[int, int] | None = LOWRES_RETRY_MODE
                     if self._hw_caps is not None and caps_helper is not None:
                         lower = caps_helper.fallback_modes_below(
                             self._hw_caps.modes, (rw, rh))
                         if lower:
                             lowres_mode = (lower[0].width, lower[0].height)
-                    if not lowres_retried and (rw, rh) != lowres_mode:
+                        else:
+                            lowres_mode = None
+                    if (lowres_mode is not None and not lowres_retried
+                            and (rw, rh) != lowres_mode):
                         lowres_retried = True
+                        retried_mode = lowres_mode
                         _log(f"↓ 一帧都没有，补试更低带宽的一档 "
                              f"{lowres_mode[0]}x{lowres_mode[1]}"
                              f"（带宽/协商不足时降档就好）")
@@ -770,10 +1004,16 @@ class CameraSource(VideoSource):
                 _report_silent_grab_error()
                 detail = "\n".join("  " + ln
                                    for ln in explain_grab_error().splitlines())
+                if retried_mode is not None:
+                    tried_suffix = (
+                        f"读 12 次全空，含 "
+                        f"{retried_mode[0]}x{retried_mode[1]} 这一档")
+                else:
+                    tried_suffix = (
+                        "硬件能力表无更低原生档，已跳过盲试降档，一帧都拿不到")
                 raise RuntimeError(
                     f"摄像头 {index} 用 {backend_name(backend)} 能打开，"
-                    f"但**一帧都拿不到**（读 12 次全空，含 "
-                    f"{LOWRES_RETRY_MODE[0]}x{LOWRES_RETRY_MODE[1]} 这一档）。\n"
+                    f"但**一帧都拿不到**（{tried_suffix}）。\n"
                     f"{detail}\n"
                     f"  ⚠ 本程序**不会自动换后端** —— 同一进程里混用 DSHOW + MSMF\n"
                     f"     会让 MSMF 那路「打开成功但抓不到帧」（本项目已实测过），\n"
@@ -818,7 +1058,37 @@ class CameraSource(VideoSource):
         # 真正的失败收场（跳过其余分辨率、换后端的说明）在上面的搜索循环里，
         # 那里才有 `no_frame_at_all` 这个状态。
         if optimize and not self._cached_hit:
-            self.optimize_mode(target_fps=target_fps)
+            saved_fast = False
+            if self._hw_caps is not None and self._hw_chosen is not None:
+                # 硬件能力直选档已打开：短测一次；达到目标帧率 80% 就直接记进
+                # 模式缓存，不再跑 optimize_mode() 的降档 sweep（每档重开 MSMF
+                # 要 6–24 s，而且硬件表之外的档本来就不支持）。
+                rate = self._measure_rate(self.cap, 0.25)
+                need = float(target_fps or 0.0) * 0.8
+                if rate > 0 and rate >= need:
+                    self.mode_fps = rate
+                    self.mode_probed = True
+                    cache_now = _load_mode_cache()
+                    ch_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    ch_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    dev_id = str(getattr(self._hw_caps, "device_id", "") or "")
+                    # `width`/`height` 记**请求值**（与 optimize_mode 最终写缓存同口径，
+                    # 下次同请求才能通过 want_wh 守卫命中）；实际给帧尺寸记 actual_*。
+                    req_w = int(width) if width > 0 else int(self._hw_chosen.width)
+                    req_h = int(height) if height > 0 else int(self._hw_chosen.height)
+                    _remember_mode_cache(cache_now, index, dev_id, {
+                        "v": 2,
+                        "backend": self.backend_name or backend_name(
+                            self._api if self._api is not None else cv2.CAP_MSMF),
+                        "width": req_w,
+                        "height": req_h,
+                        "actual_width": ch_w, "actual_height": ch_h,
+                        "fps": round(rate, 2),
+                    })
+                    _save_mode_cache(cache_now)
+                    saved_fast = True
+            if not saved_fast:
+                self.optimize_mode(target_fps=target_fps)
         w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         real_fps = float(self.cap.get(cv2.CAP_PROP_FPS))
@@ -830,8 +1100,10 @@ class CameraSource(VideoSource):
             real_fps = float(self.mode_fps)
             self.fps_measured = True
         elif self._cached_hit:
-            _c = _load_mode_cache().get(str(index), {})
-            if _c.get("fps"):
+            _c = (self._cached_entry
+                  if isinstance(getattr(self, "_cached_entry", None), dict)
+                  else _load_mode_cache().get(str(index), {}))
+            if isinstance(_c, dict) and _c.get("fps"):
                 real_fps = float(_c["fps"])
                 self.fps_measured = True
         if not real_fps or real_fps <= 1.0 or real_fps != real_fps:
@@ -908,8 +1180,11 @@ class CameraSource(VideoSource):
             "exposure_us": float(self._req_exposure_us or 0.0),
             "backend": str(self.backend_name or self.info.backend),
             "capability_source": (
-                "hw_caps" if self._hw_caps is not None
-                else ("cache" if self._cached_hit else "probe")
+                # 缓存命中的优先级最高：这一档**实际来自缓存**，即使硬件能力表
+                # 也算出了同一档。先报 hw_caps 会让日志说"硬件选的"却掩盖
+                # "这次其实没重新协商"。
+                "cache" if self._cached_hit
+                else ("hw_caps" if self._hw_caps is not None else "probe")
             ),
             "applied": dict(self.applied),
             "rejected": dict(self.rejected),
@@ -940,6 +1215,13 @@ class CameraSource(VideoSource):
         return float(fps) if fps > 1.0 else 30.0
 
     def read(self) -> tuple[bool, np.ndarray | None, float]:
+        # 构造/重开时已经验证过的首帧直接交付（不额外等设备下一帧）。
+        if self._prefetched_frame is not None:
+            frame = self._prefetched_frame
+            ts = self._prefetched_ts or time.perf_counter()
+            self._prefetched_frame = None
+            self._prefetched_ts = 0.0
+            return True, frame, ts
         assert self.cap is not None
         ret, frame = self.cap.read()
         t = time.perf_counter()
@@ -948,31 +1230,144 @@ class CameraSource(VideoSource):
         return True, frame, t
 
     # ------------------------------------------------------------------
+    def _clear_prefetched(self) -> None:
+        self._prefetched_frame = None
+        self._prefetched_ts = 0.0
+
+    def _open_capture(self, api: int | None, width: int, height: int, *,
+                      fourcc: str | None = None, fps: float | None = None):
+        """打开 `cv2.VideoCapture`：MSMF 一次带属性+超时，旧版/替身回退 2 参数 + set。
+
+        为什么不能继续「2 参数打开 + 连续 4 次 cap.set」：MSMF 每次 set 都会
+        重新协商 Media Foundation topology（单步可达数秒）；没有
+        `CAP_PROP_READ_TIMEOUT_MSEC` 时坏态 `cap.read()` 还要在 C++ 里死等 ~10 s。
+        """
+        global _MSMF_TIMEOUT_PARAMS_SUPPORTED, _MSMF_OPEN_PARAMS_SUPPORTED
+        api_id = int(cv2.CAP_ANY if api is None else api)
+        fc = str(self._fourcc if fourcc is None else fourcc or "")
+        fps_req = float(self._fps_req if fps is None else fps)
+        props: list[tuple[int, int]] = []
+        if fc:
+            try:
+                fc_val = int(cv2.VideoWriter.fourcc(*fc))
+            except Exception:                                # noqa: BLE001
+                fc_val = 0
+            if fc_val:
+                props.append((int(cv2.CAP_PROP_FOURCC), fc_val))
+        if int(width or 0) > 0:
+            props.append((int(cv2.CAP_PROP_FRAME_WIDTH), int(width)))
+        if int(height or 0) > 0:
+            props.append((int(cv2.CAP_PROP_FRAME_HEIGHT), int(height)))
+        if fps_req > 0:
+            props.append((int(cv2.CAP_PROP_FPS), int(round(fps_req))))
+        props.append((int(cv2.CAP_PROP_BUFFERSIZE), 1))
+
+        def _flatten(pairs: list[tuple[int, int]]) -> list[int]:
+            out: list[int] = []
+            for prop, val in pairs:
+                out.extend([int(prop), int(val)])
+            return out
+
+        cap = None
+        opened_via_params = False
+        real_vc = (cv2.VideoCapture is _REAL_VIDEO_CAPTURE)
+        if api_id == cv2.CAP_MSMF:
+            base_params = _flatten(props)
+            timeout_pairs: list[tuple[int, int]] = []
+            open_to = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+            read_to = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
+            if open_to is not None and read_to is not None:
+                ff_budget = float(getattr(self, "_first_frame_timeout_s", 3.0))
+                timeout_ms = max(2000, min(int(max(ff_budget, 0.0) * 1000), 7000))
+                timeout_pairs = [(int(open_to), timeout_ms),
+                                 (int(read_to), timeout_ms)]
+            timeout_params: list[int] = []
+            if timeout_pairs and (not real_vc
+                                  or _MSMF_TIMEOUT_PARAMS_SUPPORTED is not False):
+                timeout_params = _flatten(timeout_pairs + props)
+            include_base = bool(base_params)
+            if real_vc and _MSMF_OPEN_PARAMS_SUPPORTED is False:
+                include_base = False
+            attempts: list[tuple[list[int], str]] = []
+            if timeout_params:
+                attempts.append((timeout_params, "timeout"))
+            if include_base and (not attempts
+                                 or attempts[0][0] != base_params):
+                attempts.append((base_params, "base"))
+            for attempt_params, kind in attempts:
+                cand = None
+                try:
+                    cand = cv2.VideoCapture(self._index, api_id, attempt_params)
+                except (TypeError, cv2.error):
+                    cand = None
+                if cand is None:
+                    continue
+                try:
+                    is_open = bool(cand.isOpened())
+                except Exception:                            # noqa: BLE001
+                    is_open = False
+                if is_open:
+                    cap = cand
+                    opened_via_params = True
+                    if real_vc:
+                        if kind == "timeout":
+                            _MSMF_TIMEOUT_PARAMS_SUPPORTED = True
+                        else:
+                            _MSMF_OPEN_PARAMS_SUPPORTED = True
+                    break
+                try:
+                    cand.release()
+                except Exception:                            # noqa: BLE001
+                    pass
+                if real_vc:
+                    # 该 OpenCV 的 MSMF 不支持这些 open params（实测 prop 53/54 与
+                    # FOURCC prop 6 会被 openFinalize 拒收）：记住，后续直接回退。
+                    if kind == "timeout":
+                        _MSMF_TIMEOUT_PARAMS_SUPPORTED = False
+                    else:
+                        _MSMF_OPEN_PARAMS_SUPPORTED = False
+        if cap is None:
+            cap = cv2.VideoCapture(self._index, api_id)
+        # 真实 OpenCV 的 3 参数打开已把属性写进去，不再逐条 set；
+        # 替身（测试 monkeypatch 的工厂）或回退路径必须补 set（测试靠它观测请求档）。
+        if not (opened_via_params and real_vc):
+            try:
+                is_open_now = bool(cap.isOpened())
+            except Exception:                                # noqa: BLE001
+                is_open_now = False
+            if is_open_now:
+                for prop, val in props:
+                    try:
+                        cap.set(prop, val)
+                    except Exception:                        # noqa: BLE001
+                        pass
+        return cap
+
     def _open_attempt(self, width: int, height: int, api: int | None = None):
         """按给定分辨率重开一次，返回可用的 cap（画面非全黑）或 None。"""
         use_api = api if api is not None else (self._api if self._api is not None else cv2.CAP_ANY)
-        cap = cv2.VideoCapture(self._index, use_api)
+        self._clear_prefetched()
+        cap = self._open_capture(use_api, width, height)
         if not cap.isOpened():
             cap.release()
             return None
-        if self._fourcc:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*self._fourcc))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        cap.set(cv2.CAP_PROP_FPS, self._fps_req)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         frame = None
+        frame_ts = 0.0
         for _ in range(12):
             ret, f = cap.read()
             if ret and f is not None:
                 frame = f
+                frame_ts = time.perf_counter()
                 if float(f.std()) > BLACK_FRAME_STD:
                     break
             else:
                 time.sleep(0.03)
         if frame is None or float(frame.std()) <= BLACK_FRAME_STD:
             cap.release()
+            self._clear_prefetched()
             return None
+        self._prefetched_frame = frame
+        self._prefetched_ts = frame_ts or time.perf_counter()
         return cap
 
     @staticmethod
@@ -1006,27 +1401,26 @@ class CameraSource(VideoSource):
         调用方（`__init__` 的缓存分支 / `optimize_mode`）负责打印上下文，
         这里只保证**打开动作本身**可被观测：先报"开始打开"，成功/失败各报一次。
         """
+        self._clear_prefetched()
         t0 = time.perf_counter()
-        cap = cv2.VideoCapture(self._index, api)
+        cap = self._open_capture(api, width, height)
         if not cap.isOpened():
             cap.release()
             return None
-        if self._fourcc:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*self._fourcc))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        cap.set(cv2.CAP_PROP_FPS, self._fps_req)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         for _ in range(3):
             ret, f = cap.read()
             if ret and f is not None and float(f.std()) > BLACK_FRAME_STD:
-                took = time.perf_counter() - t0
+                ts = time.perf_counter()
+                self._prefetched_frame = f
+                self._prefetched_ts = ts
+                took = ts - t0
                 # 只有**真的等了一会儿**才值得报一句（<2s 属于正常，报了是噪音）
                 if took >= 2.0:
                     print(f"[相机 {self._index}] 打开用了 {took:.1f}s（{backend_name(api)} "
                           f"请求 {width}x{height}）", flush=True)
                 return cap
         cap.release()
+        self._clear_prefetched()
         return None
 
     def optimize_mode(self, target_fps: float = 25.0, budget: float = 0.25) -> None:
@@ -1040,7 +1434,6 @@ class CameraSource(VideoSource):
         结果缓存到 config/camera_modes.json，之后启动直接用它打开。
         """
         cache = _load_mode_cache()
-        key = str(self._index)
         api = self._api if self._api is not None else cv2.CAP_DSHOW
         name = self.backend_name or "DSHOW"
         # 当前帧率不达标时先看硬件能力表：构造时查过就直接用，否则现场查一次
@@ -1057,6 +1450,7 @@ class CameraSource(VideoSource):
                 caps = None
             if caps is not None and caps.modes:
                 self._hw_caps = caps
+        dev_id = str(getattr(caps, "device_id", "") or "") if caps is not None else ""
         cw = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         ch = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         cur_rate = self._measure_rate(self.cap, budget)
@@ -1092,25 +1486,24 @@ class CameraSource(VideoSource):
         if cur_rate >= target_fps * 0.9:
             self.mode_fps = cur_rate
             self.mode_probed = True
-            cache[key] = {
+            _remember_mode_cache(cache, self._index, dev_id, {
                 "v": 2, "backend": name, "width": cw, "height": ch,
                 "actual_width": cw, "actual_height": ch,
                 "fps": round(cur_rate, 2),
-                **({"device_id": caps.device_id}
-                   if caps is not None and caps.device_id else {}),
-            }
+            })
             _save_mode_cache(cache)
             return
 
         # 真的慢（不是"没测到"）才走搜索。而且**只要缓存里已经有一个可用的模式，
         # 就先别搜** —— 缓存的模式是"上次实测够快"才写进去的，重新搜一轮
         # 每个候选都要 30 秒，代价远大于收益。
-        cached = cache.get(key)
+        cached = _find_mode_cache(cache, self._index, dev_id)
         if cached and cached.get("v") == 2 and cached.get("fps", 0) >= target_fps * 0.9:
             print(f"[相机 {self._index}] 当前 {cw}x{ch} 只有 {cur_rate:.1f} fps，"
                   f"但缓存里有上次实测 {cached.get('fps')} fps 的模式"
                   f"（{cached.get('backend')} {cached.get('width')}x{cached.get('height')}）——"
                   f"**沿用缓存，不做昂贵搜索**", flush=True)
+            self._clear_prefetched()
             self.cap.release()
             cap2 = self._raw_open(api, int(cached["width"]), int(cached["height"]))
             if cap2 is not None:
@@ -1122,6 +1515,7 @@ class CameraSource(VideoSource):
                 return
             print(f"[相机 {self._index}] 缓存的模式这次打不开，改为搜索", flush=True)
 
+        self._clear_prefetched()
         self.cap.release()
         self.cap = None
         print(f"[相机 {self._index}] 当前 {cw}x{ch} 只有 {cur_rate:.1f} fps，"
@@ -1160,6 +1554,7 @@ class CameraSource(VideoSource):
             gh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             rate = self._measure_rate(cap, budget)
             cap.release()
+            self._clear_prefetched()
             print(f"    请求 {rw}x{rh} -> 实际 {gw}x{gh} @ {rate:.1f} fps", flush=True)
             # 评分 = 像素数 x min(帧率, 目标)：既不牺牲流畅度，也不白白降分辨率
             if (gw * gh * min(rate, target_fps)) > (best[4] * best[5] * min(best[6], target_fps)):
@@ -1189,15 +1584,14 @@ class CameraSource(VideoSource):
         if (gw, gh) != (cw, ch) or brate > cur_rate * 1.3:
             print(f"[相机 {self._index}] 自动改到 请求{bw}x{bh} -> 实际 {gw}x{gh} "
                   f"@ {brate:.1f} fps（原 {cw}x{ch} @ {cur_rate:.1f} fps）")
-        cache[key] = {
+        _remember_mode_cache(cache, self._index, dev_id, {
             "v": 2, "backend": name, "width": bw, "height": bh,
             "actual_width": gw, "actual_height": gh, "fps": round(brate, 2),
-            **({"device_id": caps.device_id}
-               if caps is not None and caps.device_id else {}),
-        }
+        })
         _save_mode_cache(cache)
 
     def release(self) -> None:
+        self._clear_prefetched()
         if self.cap is not None:
             self.cap.release()
             self.cap = None
@@ -1216,6 +1610,9 @@ class FileSource(VideoSource):
             raise FileNotFoundError(f"视频文件不存在：{p}")
         self.cap = cv2.VideoCapture(str(p))
         if not self.cap.isOpened():
+            # 打开失败也必须 release：Windows 上一个失败的 VideoCapture 可能已
+            # 占住设备/文件句柄，不释放会让"同一进程里重试打开"或删除这个文件失败。
+            self.cap.release()
             raise RuntimeError(f"无法打开视频：{p}")
         w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -1282,7 +1679,8 @@ def open_camera_source(
             from .mf_camera import MFCameraSource  # 惰性：不用 MF 就不加载 COM
             return MFCameraSource(
                 identity=identity, port=port, symbolic_link=symbolic_link,
-                width=width, height=height, fps=fps)
+                width=width, height=height, fps=fps,
+                read_timeout_s=float(first_frame_timeout_s or 3.0))
         except Exception as exc:                         # noqa: BLE001
             if api == "mf":
                 raise

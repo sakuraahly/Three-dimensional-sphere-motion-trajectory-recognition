@@ -16,15 +16,18 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
+import weakref
 from collections import deque
+from itertools import islice
 
 import cv2
 import numpy as np
 
 from . import track as _track_plugins  # noqa: F401  import 只为触发 tracker 注册（R1）
-from .camera_motion import GlobalMotionEstimator
+from .camera_motion import GlobalMotionEstimator, MotionEstimate
 from .config import AppConfig
 from .detectors import build_detector
 from .geometry import (
@@ -32,6 +35,7 @@ from .geometry import (
     circle_radial_gradient_stats,
     refine_circle_subpixel,
 )
+from .lighting import LightingAnalyzer
 from .plugins import default, resolve
 from .predict import TrajectoryPredictor
 from .track import RadiusGate
@@ -63,6 +67,28 @@ RADIUS_EVIDENCE_MIN_DELTA = 0.05
 RADIUS_EVIDENCE_NEIGHBOR = 0.15
 #: 亚像素细化只在 ±3 px 内找边缘（宽搜会挑到球内部反射亮斑）。
 REFINE_SEARCH_PX = 3.0
+
+
+def _sample_luma(frame: np.ndarray) -> np.ndarray:
+    """1/8 边长采样灰度图；与 ``cvtColor(frame[::8, ::8], BGR2GRAY)`` 逐位相同。
+
+    宽高都是 8 的倍数时（1920x1080 / 1280x720 / 640x480 …），OpenCV 的
+    ``INTER_NEAREST`` 下采样恰好取 (0,8,16,…) 网格，与步长切片逐位相等，
+    但走的是连续内存 SIMD 路径（1080p 约 0.03 ms vs 步长切片 cvtColor 约
+    0.10–0.20 ms，省掉 ROI 路径上一半的固定开销）。非对齐尺寸回退原切片
+    口径，数值与旧行为完全一致。
+    """
+    h, w = int(frame.shape[0]), int(frame.shape[1])
+    is_bgr = frame.ndim == 3 and frame.shape[2] == 3
+    if h >= 8 and w >= 8 and h % 8 == 0 and w % 8 == 0:
+        small = cv2.resize(frame, (w // 8, h // 8),
+                           interpolation=cv2.INTER_NEAREST)
+        if is_bgr:
+            return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        return small
+    if is_bgr:
+        return cv2.cvtColor(frame[::8, ::8], cv2.COLOR_BGR2GRAY)
+    return np.ascontiguousarray(frame[::8, ::8])
 
 
 def radius_evidence(
@@ -105,6 +131,41 @@ def radius_evidence_lines(radius: float, support: float, verdict: str) -> list[s
     ]
 
 
+def _shift_detection(det, dx: int, dy: int):
+    """Translate a Detection from ROI-local to full-frame coordinates.
+
+    Contour points are shifted on a copy; ``mask`` is dropped (like
+    ``Detection.scaled`` — a cropped local mask cannot stand for a full-frame
+    mask). ``dx``/``dy`` are the integer slice origins of the ROI.
+    """
+    from .types import Detection
+    if dx == 0 and dy == 0:
+        return det
+    if det.contour is None:
+        shifted = None
+    else:
+        arr = np.asarray(det.contour)
+        if np.issubdtype(arr.dtype, np.integer):
+            shifted = arr.copy()
+            shifted[..., 0] += dx
+            shifted[..., 1] += dy
+        else:
+            shifted = arr.astype(np.float64, copy=True)
+            shifted[..., 0] += float(dx)
+            shifted[..., 1] += float(dy)
+    return Detection(
+        x=float(det.x) + dx,
+        y=float(det.y) + dy,
+        radius=det.radius,
+        score=det.score,
+        method=det.method,
+        parts=dict(det.parts or {}),
+        contour=shifted,
+        mask=None,
+        extra=dict(det.extra or {}),
+    )
+
+
 class SpherePipeline:
     """把各个模块串起来的编排器。
 
@@ -134,12 +195,25 @@ class SpherePipeline:
         predictor: object | None = None,
         radius_gate: RadiusGate | None = None,
         enable_subpixel_refine: bool = False,
+        enable_roi_tracking: bool = False,
     ) -> None:
         self.cfg = cfg or AppConfig()
         # 亚像素细化 + 帧层半径门：**默认关**，老单测/老调用方（不期望门控
         # 拒帧）行为一分不变。实时/离线两端显式打开，走同一套步骤。
         self.enable_subpixel_refine = bool(enable_subpixel_refine)
         self.radius_gate = radius_gate
+        # Realtime-first adaptive ROI tracking: **default False** so every
+        # legacy test/caller gets identical full-frame behavior. Realtime
+        # entrypoints turn it on with `set_roi_tracking(True)`.
+        self.enable_roi_tracking = bool(enable_roi_tracking)
+        self._roi_hits = 0
+        self._roi_fallbacks = 0
+        self._roi_prev_state = None
+        self._roi_prev_ok = False
+        # Most recent ROI prediction error (full-frame px); adapts ROI margin
+        # when KF prediction drifts (e.g. oscillating/accelerating motion).
+        self._roi_pred_err = 0.0
+        self._roi_last_pred = None
         # process() 算过的灰度图留在这里给细化/证据诊断复用，避免 app 端
         # 再做一次 `cv2.cvtColor(frame, BGR2GRAY)`（离线端原有技术债）。
         self._last_gray: np.ndarray | None = None
@@ -169,6 +243,23 @@ class SpherePipeline:
             feature_fallback=self.cfg.detector.motion_feature_fallback,
         )
         self._prev_gray: np.ndarray | None = None
+        # 光照画像分析器（1/8 采样；每帧挂到 FrameContext.lighting 供检测器消费）
+        self.lighting_analyzer = LightingAnalyzer()
+        # 全分辨率灰度 / 1/8 采样灰度**分开缓存**：两条运动估计路径各自的"上一帧"。
+        # 混用一个字段会让"从采样切到全图"时报形状不一致（估计器直接返回 none），
+        # 而那一刻正是相机刚启动、最需要判"在不在动"的时候。
+        self._prev_sample: np.ndarray | None = None
+        self._last_frame: np.ndarray | None = None
+        # Process keeps only a weak reference to the current BGR frame by
+        # default: holding a strong 1080p (6 MB) reference meant assigning the
+        # next frame freed the previous one *inside* process() (~0.2-0.4 ms of
+        # allocator churn on every ROI frame). The caller still owns the frame
+        # during process() and while calling diagnostics right after it, so a
+        # weakref stays valid for patch refinement / explain_radius_evidence.
+        # Tests (and callers that need a sticky frame) can still assign a
+        # strong ``_last_frame`` directly; it takes precedence.
+        self._last_frame_ref: weakref.ReferenceType | None = None
+        self._motion_idle_frames = 0
         self._motion_recent: deque[float] = deque(maxlen=6)   # 最近几帧的全局位移幅值
         # 0 检出时的诊断：**按前 24 字去重 + 全程最多 10 条**。
         # 为什么不是"字符串变了就打印"：specular 的丢失提示里带帧号/跳变像素，
@@ -183,14 +274,133 @@ class SpherePipeline:
         self.history3d.clear()
         self.detector.reset()
         self.motion_estimator.reset()
+        self.lighting_analyzer.reset()
         self._prev_gray = None
+        self._prev_sample = None
         self._last_gray = None
+        self._last_frame = None
+        self._last_frame_ref = None
+        self._motion_idle_frames = 0
         # 半径门不在这里重建：它记的是"上一帧接受的半径"与种子尺度，
         # 换轨迹不改尺度基准（与旧 run_video 的 reset 语义一致）。
         self._frame_index = 0
         self._prev_t = None
         self._notes_seen.clear()
         self._warnings_seen.clear()
+        self._roi_hits = 0
+        self._roi_fallbacks = 0
+        self._roi_prev_state = None
+        self._roi_prev_ok = False
+        self._roi_pred_err = 0.0
+        self._roi_last_pred = None
+
+    def set_roi_tracking(self, enabled: bool) -> None:
+        """Enable/disable realtime adaptive ROI tracking (default off)."""
+        self.enable_roi_tracking = bool(enabled)
+
+    def _roi_detector_safe(self) -> bool:
+        """Whether the current detector can be fed a cropped ROI frame.
+
+        Excludes motion detectors (need full-frame background model / camera
+        motion), specular (stateful CSRT tracker bound to full-frame coords),
+        seeded detectors (seed gate coordinates are full-frame), and fusion
+        with any stateful/motion member. Stateless detectors (generic, hough,
+        unseeded color/metal) are fine; a ROI hit is always validated by the
+        full-frame fallback path when nothing is found in the ROI.
+        """
+        if self._detector_needs_motion():
+            return False
+        det = self.detector
+        name = str(getattr(det, "name", "") or "")
+        if name in ("motion", "specular"):
+            return False
+        members = getattr(det, "members", None)
+        if isinstance(members, dict):
+            for mname, m in members.items():
+                nm = str(getattr(m, "name", mname) or mname)
+                if nm in ("motion", "specular", "color"):
+                    return False
+                if getattr(m, "consumes_camera_motion", False):
+                    return False
+                if getattr(m, "_seed", None) is not None:
+                    return False
+        if getattr(det, "_seed", None) is not None:
+            return False
+        needs_seed = getattr(det, "requires_seed", False)
+        if callable(needs_seed):
+            try:
+                needs_seed = bool(needs_seed())
+            except Exception:                              # noqa: BLE001
+                needs_seed = False
+        if needs_seed and getattr(det, "_seed", None) is None:
+            return False
+        return True
+
+    def _roi_plan(self, detect_frame: np.ndarray, detect_scale: float,
+                  t: float):
+        """Return ``(x0, y0, x1, y1)`` ROI in detect_frame coords, or None."""
+        self._roi_last_pred = None
+        if not (self.enable_roi_tracking and self._roi_prev_ok):
+            return None
+        state = self._roi_prev_state
+        if state is None:
+            return None
+        try:
+            sx = float(state.x); sy = float(state.y)
+            vx = float(state.vx); vy = float(state.vy)
+            ax = float(state.ax); ay = float(state.ay)
+            radius = float(state.radius)
+            state_t = float(state.t)
+            confirmed = bool(state.confirmed)
+            coasting = bool(state.coasting)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if not confirmed or coasting or radius <= 0.0:
+            return None
+        if not all(math.isfinite(v) for v in (sx, sy, vx, vy, ax, ay, radius)):
+            return None
+        dt = float(t) - state_t
+        if not math.isfinite(dt) or dt < -1e-6 or dt > 0.5:
+            return None
+        dt = max(dt, 0.0)
+        px = sx + vx * dt + 0.5 * ax * dt * dt
+        py = sy + vy * dt + 0.5 * ay * dt * dt
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return None
+        h, w = int(detect_frame.shape[0]), int(detect_frame.shape[1])
+        if h <= 0 or w <= 0:
+            return None
+        s = float(detect_scale)
+        cx = px * s
+        cy = py * s
+        base = max(radius, 8.0) * s
+        speed_work = math.hypot(vx, vy) * s
+        # Keep the ROI tight enough that 1080p hough stays well under the
+        # realtime latency budget: median blur + Hough voting dominate and scale
+        # with ROI area. 2.5x the ball radius leaves a 1.5r margin around the
+        # predicted centre for a well-behaved KF track (typically <1px error);
+        # when the prediction actually drifts (accelerating / oscillating ball),
+        # the observed prediction error widens the margin on the next frame
+        # instead of clipping the ball. Any genuinely missed ball still triggers
+        # the same-frame full-frame fallback below — correctness never depends
+        # on the ROI containing it.
+        pred_margin = 2.0 * max(0.0, float(self._roi_pred_err)) * s
+        half = int(max(
+            2.5 * base,
+            1.75 * speed_work * dt + 16.0 * s,
+            base + pred_margin + 16.0 * s,
+        ))
+        half = max(half, 24)
+        x0 = max(0, int(math.floor(cx)) - half)
+        x1 = min(w, int(math.ceil(cx)) + half + 1)
+        y0 = max(0, int(math.floor(cy)) - half)
+        y1 = min(h, int(math.ceil(cy)) + half + 1)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            return None
+        if (x1 - x0) * (y1 - y0) >= 0.4 * float(w * h):
+            return None
+        self._roi_last_pred = (float(t), px, py, float(s))
+        return (x0, y0, x1, y1)
 
     def set_detect_width(self, width: int | None) -> None:
         """让检测跑在**缩小的图**上（坐标会自动换算回原图）。
@@ -218,6 +428,33 @@ class SpherePipeline:
             distortion=getattr(c, "distortion", None),
         )
 
+    def _detector_needs_motion(self) -> bool:
+        """当前检测器是否真的读 ``ctx.motion``（= 需要**精确**的全局运动）。
+
+        **唯一判据、唯一产地。** 只有两种检测器消费它：
+
+        - `detectors/motion.MotionDetector`：相机补偿要用矩阵 warp 上一帧；
+        - `FusionDetector` 的成员里含 motion（它把 `ctx` 原样转发给每个成员）。
+
+        为什么 HUD / 预测的 ``camera_moving`` **不**算"需要精确运动"：它们只要
+        "相机在不在动"这个判断，采样估计（8 倍下采样 + 每 12 帧复查）就够用 ——
+        这正是 `fast_motion` 分支一直以来对非细化路径做的事。精确到亚像素的
+        全局位移只有在**要拿它变换图像**时才值得每帧付 1.7 ms。
+        """
+        from .detectors.motion import MotionDetector     # 局部 import：避免 import 环
+
+        det = self.detector
+        if getattr(det, "consumes_camera_motion", False):
+            return True
+        if isinstance(det, MotionDetector):
+            return True
+        members = getattr(det, "members", None)          # FusionDetector.members
+        if isinstance(members, dict):
+            return any(getattr(m, "consumes_camera_motion", False)
+                       or isinstance(m, MotionDetector)
+                       for m in members.values())
+        return False
+
     # ------------------------------------------------------------------
     def process(self, frame: np.ndarray, t: float | None = None) -> FrameResult:
         """处理一帧。t 是秒（视频文件用帧号/fps，摄像头用 perf_counter）。"""
@@ -237,11 +474,64 @@ class SpherePipeline:
         # ---- 每帧只算一次：灰度图 + 相机自运动 ----
         # 灰度图给 color/hough/亚像素细化共用；相机自运动用来区分
         # "画面在动"到底是因为相机在动，还是因为球在动。
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        self._last_gray = gray          # 给细化/证据诊断复用（全帧只转一次）
-        motion = self.motion_estimator.estimate(self._prev_gray, gray)
-        camera_moving = self.motion_estimator.is_moving(motion)
-        self._prev_gray = gray
+        self._last_frame = None
+        try:
+            self._last_frame_ref = weakref.ref(frame)
+        except TypeError:
+            self._last_frame_ref = None
+        # 灰度图是否**必须**算：检测器自己不要（color 的红色预设等）且没开
+        # 亚像素细化时可以为 None。
+        gray_optional = (
+            callable(getattr(self.detector, "requires_full_gray", None))
+            and not self.detector.requires_full_gray(bool(self.cfg.viz.show_mask))
+        )
+        # 相机自运动的"精度档位"与灰度图**分开判**（2026-12-14 性能整改）：
+        # 只有真要拿运动矩阵去 warp 图像的检测器（motion / fusion 含 motion）
+        # 才值得每帧在全分辨率灰度上跑特征点 + RANSAC。其余检测器用采样估计
+        # （1/8 边长、静止时每 12 帧复查一次）—— 与"没开亚像素细化"时的既有
+        # `fast_motion` 路径**完全同一套**代码，HUD 的位移与预测的
+        # `camera_moving` 门限照常拿到值，只是精度是采样级。
+        sample_motion = not self._detector_needs_motion()
+        # 亚像素细化不再强制整帧灰度：`_refine_and_gate` 在 gray=None 时只把
+        # 圆心邻域的一小块 BGR 裁片转灰度（与整帧 BGR2GRAY 逐位一致，1080p 上
+        # 省掉约 2M 像素的整帧转换）。只有检测器本身要整帧灰度（gray_optional
+        # 为 False）或运动估计要精确全分辨率灰度时才转整帧。
+        need_gray = (not gray_optional) or not sample_motion
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if need_gray else None
+        self._last_gray = gray
+        if sample_motion:
+            # A tiny sample detects broad scene changes between full checks.
+            # 已经有全分辨率灰度时**从它取**，不再对 BGR 做第二次 cvtColor ——
+            # 判据 `selftest_synthetic` 盯着「每帧 BGR2GRAY 只转一次」。
+            if gray is not None:
+                sample = _sample_luma(gray)
+            else:
+                sample = _sample_luma(frame)
+            previous = self._prev_sample
+            scene_changed = (previous is not None and previous.shape == sample.shape and
+                             cv2.countNonZero(cv2.absdiff(previous, sample)) > sample.size // 6)
+            check_motion = (self._motion_idle_frames < 3 or
+                            self._motion_idle_frames % 12 == 0 or scene_changed)
+            if check_motion:
+                motion = self.motion_estimator.estimate(previous, sample)
+                # The estimator sees an eighth-scale image; report source pixels.
+                motion.dx *= 8.0
+                motion.dy *= 8.0
+                if motion.matrix is not None:
+                    motion.matrix[0, 2] *= 8.0
+                    motion.matrix[1, 2] *= 8.0
+                camera_moving = self.motion_estimator.is_moving(motion)
+                self._motion_idle_frames = 0 if camera_moving else self._motion_idle_frames + 1
+            else:
+                motion = MotionEstimate(method="idle", response=1.0)
+                camera_moving = False
+                self._motion_idle_frames += 1
+            self._prev_sample = sample
+        else:
+            motion = self.motion_estimator.estimate(self._prev_gray, gray)
+            camera_moving = self.motion_estimator.is_moving(motion)
+            self._prev_gray = gray
+            self._motion_idle_frames = 0
         self._motion_recent.append(float(motion.magnitude))
         # 区分"匀速移动"和"抖动/加速"：
         #   匀速平移只是给图像叠加一个常数速度，不引入额外的表观加速度，
@@ -254,8 +544,28 @@ class SpherePipeline:
             # 容差要能容忍"亚像素位移被取整"造成的 1 px 跳动，
             # 又要能把真正的抖动/加减速区分出来
             steady = (hi - lo) <= max(1.0, 0.5 * hi)
+        lighting = None
+        adaptive_lighting = True
+        if hasattr(self.cfg.detector, "adaptive_lighting"):
+            adaptive_lighting = bool(self.cfg.detector.adaptive_lighting)
+        if adaptive_lighting:
+            # 1/8 采样统计（不转全帧灰度、不新增 BGR2GRAY），非 normal 光照才
+            # 会在检测器里触发区间/白平衡调整。复用上面相机自运动已经算好的
+            # 1/8 灰度采样，避免同一帧对 frame[::8, ::8] 读两遍。
+            luma_sample = None
+            if sample_motion:
+                luma_sample = sample
+            elif gray is not None and isinstance(gray, np.ndarray):
+                try:
+                    luma_sample = _sample_luma(gray)
+                except (TypeError, ValueError):
+                    luma_sample = None
+            lighting = self.lighting_analyzer.analyze(
+                frame, luma_sample=luma_sample)
         ctx = FrameContext(t=t, gray=gray, motion=motion, camera_moving=camera_moving,
                            want_mask=bool(self.cfg.viz.show_mask))
+        # 光照画像挂到上下文上（getattr(ctx, "lighting", None) 对老调用方仍安全）。
+        ctx.lighting = lighting
 
         t_det = time.perf_counter()
         # ---- 检测可以在**更小的图**上跑（2026-10-14 加）----
@@ -285,13 +595,65 @@ class SpherePipeline:
             detect_frame = cv2.resize(
                 frame, None, fx=detect_scale, fy=detect_scale,
                 interpolation=cv2.INTER_AREA)
-        try:
-            detections = self.detector.detect(detect_frame, ctx)
-        except RuntimeError as exc:  # AI 后端未安装时给出清晰提示
-            detections = []
-            if self._detector_error is None:
-                self._detector_error = str(exc)
-                print(f"[检测器不可用] {exc}")
+        detections = None
+        roi_attempted = False
+        if (self.enable_roi_tracking and self._roi_prev_ok
+                and not camera_moving and not ctx.want_mask
+                and self._roi_detector_safe()):
+            plan = self._roi_plan(detect_frame, detect_scale, t)
+            if plan is not None:
+                roi_attempted = True
+                x0, y0, x1, y1 = plan
+                roi_frame = detect_frame[y0:y1, x0:x1]
+                roi_gray = None
+                gsrc = ctx.gray
+                if (
+                    isinstance(gsrc, np.ndarray) and gsrc.ndim == 2
+                    and gsrc.dtype == np.uint8
+                    and gsrc.shape[:2] == detect_frame.shape[:2]
+                ):
+                    roi_gray = gsrc[y0:y1, x0:x1]
+                roi_ctx = FrameContext(
+                    t=t, gray=roi_gray, motion=ctx.motion,
+                    camera_moving=camera_moving, want_mask=False)
+                roi_ctx.lighting = getattr(ctx, "lighting", None)
+                try:
+                    raw_roi = self.detector.detect(roi_frame, roi_ctx) or []
+                except RuntimeError:
+                    raw_roi = []
+                real_roi = [
+                    d for d in raw_roi
+                    if not ((getattr(d, "extra", None) or {}).get("seed_anchor"))
+                ]
+                if real_roi:
+                    pred = self._roi_last_pred
+                    if pred is not None and abs(pred[0] - t) <= 1e-6:
+                        _, px_pred, py_pred, s_pred = pred
+                        try:
+                            err = min(
+                                math.hypot(
+                                    (float(x0) + float(d.x)) / s_pred - px_pred,
+                                    (float(y0) + float(d.y)) / s_pred - py_pred)
+                                for d in real_roi)
+                        except (TypeError, ValueError, OverflowError):
+                            err = 0.0
+                        if math.isfinite(err) and err >= 0.0:
+                            self._roi_pred_err = max(
+                                err, 0.85 * float(self._roi_pred_err))
+                    detections = [_shift_detection(d, x0, y0) for d in real_roi]
+                    self._roi_hits += 1
+        if detections is None:
+            if roi_attempted:
+                # ROI 0 检出（球跳出了预测区 / 遮挡后重现 / 意外反弹）：
+                # 同一帧立刻整帧检测，跟踪可靠性绝不为 ROI 让路。
+                self._roi_fallbacks += 1
+            try:
+                detections = self.detector.detect(detect_frame, ctx)
+            except RuntimeError as exc:  # AI 后端未安装时给出清晰提示
+                detections = []
+                if self._detector_error is None:
+                    self._detector_error = str(exc)
+                    print(f"[检测器不可用] {exc}")
         detect_ms = (time.perf_counter() - t_det) * 1000.0
 
         # 检测是在缩小的图上做的 -> **坐标必须换算回原图**。
@@ -304,6 +666,28 @@ class SpherePipeline:
         # 多候选裁决要用到"本帧跟踪器真正关联了哪一个检测"，所以跟踪必须先跑。
         track = self.tracker.update(detections, t)
         state = track.state() if track is not None else None
+
+        # 下一帧是否允许做自适应 ROI 跟踪：必须已确认、本帧有观测（非外推）、
+        # 命中 >= 3 且无 miss。条件不满足（漏检/遮挡/新建轨迹）就回整帧。
+        self._roi_prev_ok = False
+        if track is not None and state is not None:
+            try:
+                _confirmed = bool(getattr(track, "confirmed", False))
+                _coasting = bool(getattr(track, "coasting", True))
+                _hits = int(getattr(track, "hits", 0) or 0)
+                _misses = int(getattr(track, "misses", 1))
+                _st_coast = bool(getattr(state, "coasting", False))
+            except (TypeError, ValueError):
+                _confirmed = False
+                _coasting = True
+                _hits = 0
+                _misses = 1
+                _st_coast = True
+            if (_confirmed and not _coasting and not _st_coast
+                    and _hits >= 3 and _misses == 0
+                    and bool(getattr(state, "confirmed", False))):
+                self._roi_prev_state = state
+                self._roi_prev_ok = True
 
         best = detections[0] if detections else None
         # B-184：检测器在"同色近圆多候选"时会如实返回全部候选并标
@@ -346,7 +730,7 @@ class SpherePipeline:
                         f"r={best.radius:.1f}：检测器没有给出真实测量，"
                         f"这是用户点选的位置")
             # 数字（帧号/百分比/像素）替换掉再取前缀：同类提示只打印一次
-            key = re.sub(r"\d+", "#", note)[:40]
+            key = re.sub(r"\d+", "#", note)[:40] if note else ""
             if note and key not in self._notes_seen and len(self._notes_seen) < 10:
                 self._notes_seen.add(key)
                 # 前缀带 [锚点]：一眼分清"真的检到了"和"退回用户点选值"
@@ -354,7 +738,7 @@ class SpherePipeline:
         # 有检测结果、但检测器自己说"这一帧可疑"（例如掩膜把背景吃进来）：
         # 不能当成错误去中断，也不能完全不说。同样按前缀去重、最多 5 条。
         warning = str(getattr(self.detector, "last_warning", "") or "")
-        wkey = re.sub(r"\d+", "#", warning)[:40]
+        wkey = re.sub(r"\d+", "#", warning)[:40] if warning else ""
         if warning and wkey not in self._warnings_seen and len(self._warnings_seen) < 5:
             self._warnings_seen.add(wkey)
             print(f"[检测器][注意] {warning}")
@@ -423,7 +807,8 @@ class SpherePipeline:
                 f_now = 0.5 * (self.camera.fx + self.camera.fy) if self.camera else 1.0
                 tol_m = self.cfg.predict.residual_tol * z_now / max(f_now, 1e-6)
                 pred = self.predictor.predict(
-                    list(self.history3d), state, dims=3, residual_tol=tol_m, t_now=state.t,
+                    list(islice(self.history3d, max(0, len(self.history3d) - 60), None)),
+                    state, dims=3, residual_tol=tol_m, t_now=state.t,
                     t_break=state.last_maneuver_t,
                 )
                 if pred is not None:
@@ -451,10 +836,25 @@ class SpherePipeline:
         return result
 
     # ------------------------------------------------------------------
-    def _refine_and_gate(self, det, gray: np.ndarray) -> tuple[float | None, str]:
+    def _current_frame(self) -> np.ndarray | None:
+        """Most recent frame: strong ``_last_frame`` override, else weakref."""
+        frame = self._last_frame
+        if frame is not None:
+            return frame
+        ref = self._last_frame_ref
+        if ref is None:
+            return None
+        frame = ref()
+        return frame if isinstance(frame, np.ndarray) else None
+
+    def _refine_and_gate(self, det, gray: np.ndarray | None) -> tuple[float | None, str]:
         """边缘亚像素细化 + 帧层半径门（**唯一的调用点**在 `process()`）。
 
-        灰度图是 `process()` 已经算好的 `gray`，这里绝不自己再 `cvtColor`。
+        `gray` 是 `process()` 算好的整帧灰度图；快路径（color 等
+        ``gray_optional`` 检测器）为了省掉 1080p 整帧 ``BGR2GRAY`` 会传
+        ``gray=None`` —— 那时只从 ``self._last_frame`` 裁圆心周围
+        ``r_anchor + REFINE_SEARCH_PX + 8`` 的一小块 BGR 转灰度再做细化，
+        与整帧灰度结果逐位/数值一致（``<1e-9``）。
         门限来自 `self.cfg.tracker` / `self.cfg.detector.subpixel_rays`；
         外部可注入 `radius_gate`（例如离线端 `--seed` 给的尺度基准）。
         """
@@ -463,8 +863,34 @@ class SpherePipeline:
             gate = RadiusGate(cfg=self.cfg.tracker)
             self.radius_gate = gate
         r_anchor = gate.r_prev if gate.r_prev is not None else float(det.radius)
+        cx, cy = float(det.x), float(det.y)
+        if gray is None:
+            r_ref = float(r_anchor)
+            frame = self._current_frame()
+            if frame is not None and getattr(frame, "size", 0):
+                h, w = int(frame.shape[0]), int(frame.shape[1])
+                pad = float(r_anchor) + REFINE_SEARCH_PX + 8.0
+                if (h > 0 and w > 0 and math.isfinite(cx) and math.isfinite(cy)
+                        and math.isfinite(pad)):
+                    x0 = max(0, int(math.floor(cx - pad)))
+                    y0 = max(0, int(math.floor(cy - pad)))
+                    x1 = min(w, int(math.ceil(cx + pad)) + 1)
+                    y1 = min(h, int(math.ceil(cy + pad)) + 1)
+                    if x1 > x0 and y1 > y0:
+                        patch = frame[y0:y1, x0:x1]
+                        patch_gray = None
+                        if patch.ndim == 3 and patch.shape[2] == 3:
+                            patch_gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+                        elif patch.ndim == 2:
+                            patch_gray = patch
+                        if patch_gray is not None and patch_gray.size:
+                            _rx, _ry, r_ref = refine_circle_subpixel(
+                                patch_gray, cx - x0, cy - y0, float(r_anchor),
+                                n_rays=int(self.cfg.detector.subpixel_rays),
+                                search=REFINE_SEARCH_PX)
+            return gate.accept(float(r_ref))
         _rx, _ry, r_ref = refine_circle_subpixel(
-            gray, float(det.x), float(det.y), float(r_anchor),
+            gray, cx, cy, float(r_anchor),
             n_rays=int(self.cfg.detector.subpixel_rays),
             search=REFINE_SEARCH_PX)
         return gate.accept(float(r_ref))
@@ -474,10 +900,16 @@ class SpherePipeline:
 
         app 只在**一次性诊断**时调（例如 `run_video` 的无种子首帧告警），
         不逐帧调 —— 那三次 `circle_radial_gradient_stats` 没必要每帧都做。
+        快路径（``gray_optional`` + ROI / patch 细化）下 `_last_gray` 可能是
+        None：这里在这唯一一次调用上懒转一次整帧灰度并缓存。
         """
         gray = self._last_gray
         if gray is None:
-            return []
+            frame = self._current_frame()
+            if frame is None:
+                return []
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            self._last_gray = gray
         support, evidence = radius_evidence(
             gray, float(det.x), float(det.y), float(det.radius))
         return radius_evidence_lines(float(det.radius), support, evidence)

@@ -38,7 +38,7 @@
 ## 1. 这是什么
 
 用**两台普通 USB 摄像头**，实时识别球形物体的三维位置、重建轨迹并预测。
-单目侧（`sphere_tracker/`）负责"看见球"，双目侧（`calib/` + `stereo/`）负责"定位球"。
+单目侧（`src/sphere_tracker/`）负责"看见球"，双目侧（`src/calib/` + `src/stereo/`）负责"定位球"。
 
 **深度靠视差**，这是双目存在的全部意义；单目只能靠球径先验，精度差一个量级。
 
@@ -344,12 +344,12 @@ run.bat / install.bat / uninstall.bat         ← 根目录：运行 / 安装 / 
 apps/gui_main.py / apps/cli_main.py          ← 入口壳：`apps/gui_main.py` 只做两件事 —— 默认启动新 GUI + 拒绝 `--legacy`（经典界面已废止并封存，2026-12-04；旧 `Launcher` 存档于 `legacy/gui_main_classic.py`，任何入口都不 import）/ CLI 主程序（已搬出根目录）
 launcher.exe                                ← 编译产物（不是脚本），双击静默起 GUI
 native/launcher/  Go 源码（main.go 启动编排 + splash_windows.go 原生 Win32 双缓冲启动动画窗）+ 图标 + build.bat ← 重建 launcher.exe 的唯一来源
-sphere_tracker/   单目核心库（检测 → 跟踪 → 预测）；discovery.py = 会话目录枚举（全仓库唯一口径，纯 stdlib，不拉 cv2/scipy）；video_files.py = 原始左右录像文件名唯一产地；api/ = **新内核契约面**（结构化结果，与现有实现并存）
-calib/            双目标定（离线一次）
-stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
+src/sphere_tracker/   单目核心库（检测 → 跟踪 → 预测）；discovery.py = 会话目录枚举（全仓库唯一口径，纯 stdlib，不拉 cv2/scipy）；video_files.py = 原始左右录像文件名唯一产地；api/ = **新内核契约面**（结构化结果，与现有实现并存）
+src/calib/            双目标定（离线一次）
+src/stereo/           双目逐帧（同步 → 成对取帧 → 配对 → 三角测量）
 apps/             可执行程序；tools/ 放一次性设置与诊断；bridge/ = **新桥标准**（信封 + 自描述）
 electron/         实验性 Electron 界面原型（主进程 / 安全桥 / 渲染层；不接业务、不进发布包）
-tests/            回归测试（47 个，改动后必跑）
+tests/            回归测试（48 个，改动后必跑）
 docs/             文档
 assets/ data/ config/ outputs/ models/ legacy/   静态素材 / 录制数据 / 运行期产物 / 旧实现存档（`legacy/gui_main_classic.py` = 已封存的经典 Launcher，只存档、不可 import）
 logs/             运行日志（按来源 + 时间分片；路径唯一来源 paths.log_dir()）
@@ -357,9 +357,9 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 
 ### 七条放置规则
 
-1. **库代码放 `sphere_tracker/`、`calib/`、`stereo/`**，不写进 `apps/`。
+1. **库代码放 `src/sphere_tracker/`、`src/calib/`、`src/stereo/`**，不写进 `apps/`。
    判据：能被 import 复用 = 库；跑一次就有结果 = app。
-2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 47 个回归测试必须能一键复跑。
+2. **测试放 `tests/`，一次性工具放 `apps/tools/`**。改动代码后 48 个回归测试必须能一键复跑。
 3. **能重新生成的东西不进版本库**（`outputs/`、`config/`、权重、视频素材）。
 4. **交付物不放 `outputs/`**。`outputs/` 的语义是"删了也能重新生成"，
    而开题报告、答辩稿删了就没了 —— 它们放 `docs/` 或课程目录。
@@ -414,8 +414,8 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 - **去重不许按目录名**：`parallel/20261021-120000` 与 `angled/20261021-120000`
   是**两段不同会话**，按 `d.name` 去重会吃掉一段（`apps/_gui_stereo.py` 里
   那行 `if d.name in seen` 已删）。要按 `resolve()` 后的路径。
-- **它为什么在 `sphere_tracker/` 而不是 `stereo/`**：放 `apps/` 不行
-  （`stereo/` 不许 import `apps/`）；放 `stereo/` 方向对但**代价错** ——
+- **它为什么在 `src/sphere_tracker/` 而不是 `src/stereo/`**：放 `apps/` 不行
+  （`src/stereo/` 不许 import `apps/`）；放 `src/stereo/` 方向对但**代价错** ——
   `stereo/__init__.py` 会把 `pair_source`（cv2）与 `sync`（scipy）拉起来，
   `import apps.data_manager` 从 **0.06s 变成 1.56s**（数据管理窗口多等 1.5 秒）。
   搬到最底层后 **0.29s**。纯 stdlib 的目录枚举不该背重依赖的账，而这个代价
@@ -426,7 +426,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 逻辑是"虚拟集合（`data/collections.json`）优先，没有就按磁盘相对目录兜底"。
 任何地方再写一次"父目录名就是分组"，两处迟早对不上 ——
 用户在面板里归的类和磁盘上的位置本来就是可以不一致的两件事。
-（注意两个产地要分清：**枚举**在 `sphere_tracker/discovery.py`，
+（注意两个产地要分清：**枚举**在 `src/sphere_tracker/discovery.py`，
 **分组**在 `apps/_session_index.py`。）
 
 > 为什么这两条要写进 AGENTS.md 而不是只写在模块文档串里：
@@ -436,7 +436,7 @@ logs/             运行日志（按来源 + 时间分片；路径唯一来源 p
 >
 > 判据：`tests/selftest_session_index.py` 钉四入口集合相等、宽严子集关系、
 > `recursive=False` 是真子集（含变异自证）；`tests/selftest_doc_facts.py` 守着本节的引用与计数。
-> 口径的完整说明在 `sphere_tracker/discovery.py` 的模块文档串
+> 口径的完整说明在 `src/sphere_tracker/discovery.py` 的模块文档串
 > （"为什么分组是虚拟的"那半在 `apps/_session_index.py`）。
 
 ### 标定图：一次采集 = 一个会话子目录（2026-11-09）
@@ -592,11 +592,11 @@ apps / tests                        （只调用，不被调用）
 - `camera_registry` 与 `sources` 同层：只**惰性** import 一次 `sources`
   （`camera_registry.py:397`），其余只用标准库；反过来 `sources` 不 import 它，不成环。
 - **反向依赖**（如 `geometry.py` 去 import `pipeline`）会立刻把项目变成一团乱麻。
-  库层（`sphere_tracker/` `calib/` `stereo/`）**不许** import `apps/` —— 由同一条 AST 测试守着。
+  库层（`src/sphere_tracker/` `src/calib/` `src/stereo/`）**不许** import `apps/` —— 由同一条 AST 测试守着。
 - **模块划分已经审计过：分层清晰、无循环依赖 → 不做大改。**
   不要为了"整洁"重排目录；`sources.py` 是下一个拆分候选，但**别为了拆而拆**。
 
-### 5.1 两个契约面：`sphere_tracker/api/`（新内核）与 `apps/bridge/`（新桥标准）
+### 5.1 两个契约面：`src/sphere_tracker/api/`（新内核）与 `apps/bridge/`（新桥标准）
 
 > 2026-11-26 用户裁决：「如果有问题（比如强依赖 GUI，而不是 GUI 根据有的模块而建立），
 > 这就是要修改的，**但是不要修覆写目前的，而是重构一个新的内核，和一套新的接口标准**」。
@@ -615,7 +615,7 @@ apps / tests                        （只调用，不被调用）
 - 三个入口**全是包装，不重写算法/判定**：`assess_calibration()` 读
   `calib/stereo_calib.py` 的判定；`check_frame()` 调 `calib/board.detect_board()`
   的真实测量；`open_pair()` 调 `stereo/pair_source.from_args()` 只把 print 转事件。
-- `sphere_tracker/api/` 里**零 `print`、零 `import argparse`、零 `import apps`**，
+- `src/sphere_tracker/api/` 里**零 `print`、零 `import argparse`、零 `import apps`**，
   由 `tests/selftest_api_kernel.py` 的 AST 判据守着（不是约定，是红灯）。
 - 公开名字**只有 `__all__` 一份**（`PUBLIC_NAMES`），并带 `API_VERSION`；
   破坏性改动必须 +1。
@@ -707,11 +707,11 @@ apps / tests                        （只调用，不被调用）
 
 ---
 
-## 7. 质量底线：47 个回归测试
+## 7. 质量底线：48 个回归测试
 
 ```powershell
 run.bat test              # fast 档：自动跳过中位耗时 > 60s 的慢测试（当前名单见 --list）
-run.bat test full         # 全套 47 个（改代码后必跑；串行约 5.8 分钟）
+run.bat test full         # 全套 48 个（改代码后必跑；串行约 5.8 分钟）
 run.bat test full -j 6    # 同上但并行 6 路，约 3.4 分钟（结果与串行一致）
 run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 ```
@@ -769,9 +769,10 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 | `selftest_elevation.py` | **统一提权关口**（15 项；2026-12-01 用户裁决「提权是设计需要」）：`run.bat` 的模式按「**会不会开相机**」分两类 —— `gui/guiw/run/setup/check/precheck/calibrate/verify/diag/doctor` 必须申请提权，`install/test/standards/gate/i18n-guard/cli/legacy` 一律不提（`install` 尤其不能提：提权装出来的 conda 环境归 Administrators，普通账户之后反而用不了）；关口必须在 **Python 探测之前**；`--elevated` 幂等、`--no-elevate` 逃生门（排障时确认「是不是权限导致的」）；**与 electron 分支不重叠**（后者在关口之前就 `goto :do_electron`，否则会两次 UAC）。**验的是真实输出**：会提权的模式打印「本程序需要管理员权限」、不提权的打印「普通权限」提示 —— 比替换脚本片段可靠（那种探针两次都没插对位置）。**不验**「提权后真的是管理员」（那要 UAC 交互） |
 | `selftest_single_instance.py` | **GUI 单实例锁真的挡得住**（10 项；B-147）：起三个进程实测「首个拿到锁 / 第二个被挡 / 前一个退出后能重拿」——只验实现存在是不够的，锁要真能互斥才有意义；并断言 `_claim_single_instance` 里**没有** `bind`/`socket`（**必须剥掉注释再查**：那段注释本身在解释「为什么不用端口」，全文匹配会命中它）；被挡住时 `run()` 必须返回 2 而不是 0（返 0 会让 `run.bat` 以为启动成功直接收工，用户只看到「打不开、自动退出」） |
 | `selftest_gui_highspeed.py` | **GUI 能进高速双目档**（21 项；B-217）：`_actions.record_args` / `stereo_realtime_args` 接受 `high_speed` / `exposure_us`，且**只传开关、不抄数字**（预设唯一定义在 `stereo/pair_source.py`）；**默认 argv 逐字不变**（加功能不许悄悄改旧路径）；`--high-speed` / `--exposure-us` 是在**共享参数块** `_common.add_stereo_source_args()` 里声明的，判据必须查那里 + 确认入口调了它（只 grep 脚本正文会得到假红）；**反向自证** `calibrate_stereo.py` 是离线读图、从不读 `args.high_speed`，`_actions.calibrate_args` 也不许传它 —— 防止有人照待办描述给离线工具加无意义开关 |
-| `selftest_multi_entry.py` | **多端一致性**（21 项）：`ball_kind` 语义在离线/实时两个入口一致（空值→specular 的旧会话兼容**不许改**、metal→specular、plastic→保留 color）；**反向自证** 不写 `ball_kind` 时离线确实改判（证明判据不空转）；实时 `_write_seeds` 必须带合法值（`color`/`motion`→`plastic`，不写检测器名）；往返验证实时写出的 seeds.json 被离线读回后检测器不变；另钉住两处**有意差异**（离线极线门限 2.5 vs 实时 4×RMS、detect_width 0 vs 960）必须可查不许悄悄漂 |
+| `selftest_multi_entry.py` | **多端一致性**（35 项）：`ball_kind` 语义在离线/实时两个入口一致（空值→specular 的旧会话兼容**不许改**、metal→specular、plastic→保留 color）；**反向自证** 不写 `ball_kind` 时离线确实改判（证明判据不空转）；实时 `_write_seeds` 必须带合法值（`color`/`motion`→`plastic`，不写检测器名）；往返验证实时写出的 seeds.json 被离线读回后检测器不变；另钉住两处**有意差异**（离线极线门限 2.5 vs 实时 4×RMS、detect_width 0 vs 960）必须可查不许悄悄漂；**实时保存会话**（2026-12-13 卡 1）：默认 argv 无 `--no-save-session` 且真实 `parse_args` 得 `save_session=True`，勾「本次不保存会话」后 argv 带该开关且解析为 `False`（其余参数逐项不变），按钮/帮助/i18n 不再声称"不落盘"且开关真的接到 `stereo_realtime_args` |
 | `selftest_gentl_modes.py` | **工业相机档位决策 + 静默失败消费**（50 项，纯逻辑不需要硬件）：`resolve_request()` 的优先级（高速预设 > 显式宽高 > 标定档 > 档案档 > 相机最大）、只给宽不给高时视为没给、`check_consistency()` 给的是可执行修法（不是笼统的 `--width`）；**反向自证** 旧行为「非高速档丢弃 `--width/--height`」已删除且新行为真生效（用替身捕获 `PairSource` 的实参）；`open_camera_source` 真的透传 `exposure_us`（以前签名里根本没这个参数）；`HarvesterSource.rejected` 在录制/拍图/双目三处都有人读，且库层与 `apps/_gentl_report` 的 critical 节点清单逐项一致 |
 | `selftest_taskbar_icon.py` | **任务栏图标来自 exe 本身**（2026-11-26 用户第三次报还是羽毛）：前两轮修的都是窗口图标（`WM_GETICON` 非 0、抠出像素确实是靛蓝球），但任务栏仍显示 Python 羽毛 —— 因为任务栏优先用 **AUMID 匹配的快捷方式 → 进程 exe 的图标**，窗口图标排在其后。本机是外部 conda（`kind=adopted`），GUI 由 `pythonw.exe` 跑 → 羽毛。判据：① `make_app_exe.py` 真的用 `BeginUpdateResourceW` 写 `RT_GROUP_ICON`；② 「已是最新」按**图标内容**判断（复制出来的 exe 与源同大小同 mtime，用那两个判据会让补丁永不执行）；③ 工具不调 Python 回调的 `EnumResourceNamesW`（Python 3.14 下 `_PyThreadState_Attach` 直接 abort）；④ `run.bat` 用延迟展开 `!SM_DIR!`（`for` 块内 `%SM_DIR%` 会展开成空值）；⑤ **实测** `SphereMotion.exe` 的 `SHGetFileInfo` 中心像素是靛蓝球、`pythonw.exe` 的不是（对照证明判据不空转） |
+| `selftest_camera_capabilities.py` | **能力查询 TTL 缓存 + 模式缓存 `device_id` 跨索引命中**（22 项，无硬件依赖）：`clear_capability_cache` 导出、TTL 内免重复查询、monkeypatch 后端自动失效、TTL 到期刷新、索引命中跳过枚举；`device:<id>` 与编号双键保存、USB 索引漂移仍命中、跨设备旧编号拒绝、`_drop_mode_cache` 双键作废 |
 | `selftest_mutation_guards.py` | **变异自证总集**：把 13 处"当初的缺陷"逐个放回去，证明对应判据**真的会红**（改源码前有备份/恢复 + SHA256 校验；锚点不唯一就跳过）。**慢**，属 full 档 |
 
 **判定口径**：每个都打印 `判定结果：全部通过`，且退出码 `0`。
@@ -903,7 +904,7 @@ run.bat standards         # 规范落差自查（引用 / 来源 / 计数）
 
 1. **标准 `src/` 布局 + 业务目录零测试代码**：核心业务库（`src/sphere_tracker/`、`src/calib/`、`src/stereo/`，由根目录 `pyproject.toml` 声明）与 `apps/` 内**禁止**定义内联 `def _self_test()` / `def self_test()`；大角度三模块原有的 600 行内联单测已迁出至 `tests/_angled_unit.py`。
 2. **禁止反向依赖与界面侵入核心**：核心业务库（`src/sphere_tracker/`、`src/calib/`、`src/stereo/`）内**禁止** `import tests`、`apps`、`scripts` 或 `tkinter`。
-3. **测试运行器归属 `tests/` + 四层分级**：唯一实现在 `tests/runner.py`（支持 `run.bat test unit|pipeline|gui|contract` 与 `fast`/`full`，全部 46 个测试均须归入 `TEST_TIERS` 四层架构）；`apps/run_tests.py` 仅保留兼容转发垫片直至后续阶段退役。
+3. **测试运行器归属 `tests/` + 四层分级**：唯一实现在 `tests/runner.py`（支持 `run.bat test unit|pipeline|gui|contract` 与 `fast`/`full`，全部 48 个测试均须归入 `TEST_TIERS` 四层架构）；`apps/run_tests.py` 仅保留兼容转发垫片直至后续阶段退役。
 4. **应用层与工程层边界**：`apps/gui/`（延迟导出 Tk 界面层）、`apps/cli/`（21 个 CLI 入口目录）与 `scripts/dev/`、`scripts/release/`（研发门禁与发布打包，不进用户安装包）明确分层。
 5. **可执行守卫**：上述条款由 `tests/selftest_ci_gate.py` 用 AST 自动检查，违者直接红灯。
 

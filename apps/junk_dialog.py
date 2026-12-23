@@ -95,6 +95,20 @@ class JunkDialog(tk.Toplevel):
         # 删文件是 IO（几十个会话缓存要十几秒），必须在后台跑：
         # 主线程被按住时 Windows 会把窗口标成"未响应"（2026-11-28 用户报卡死）。
         self._job = Background(self)
+        # **扫描**同样不能在主线程：`scan_junk` 本机实测 1.9 s（递归 outputs/
+        # __pycache__/data 里的 session.json.bak），而它在建窗、每次「重新扫描」、
+        # 切时间范围、删完重扫时都会跑 —— 窗口会整片空白、标题栏"未响应"。
+        # 与删除分两个 Background：删到一半切时间范围不会互相顶掉。
+        self._scan = Background(self)
+        #: 最近一次「请求」的扫描条件与「正在跑的那次」实际用的条件；
+        #: 两者不一致 = 扫描期间用户改了时间范围/标记，完成后要重扫。
+        self._scan_request: tuple[int | None, set[str]] = (None, set())
+        self._scan_used: tuple[int | None, set[str]] = (None, set())
+        #: 最近一次**操作结果**（"已删除 N 个文件…"）的原话与颜色。扫描在后台
+        #: 跑完会重画说明行；没有这一份，扫描结束会把删除结果盖成默认说明 ——
+        #: 用户点完清理，几秒后"结果自己消失了"（2026-12-14 实测）。
+        #: 新的扫描请求会清掉它（那时用户要看的是新盘点的结论）。
+        self._op_note: tuple[str, str] | None = None
         self._picked: set[str] = set()
         self._muted: set[str] = self._load_muted()
 
@@ -287,16 +301,48 @@ class JunkDialog(tk.Toplevel):
         return next((d for name, d in RANGES if name == label), RANGES[0][1])
 
     def _reload(self) -> None:
-        try:
-            self.plan = scan_junk(self.root, older_than_days=self._days(),
-                                  muted=self._muted)
-        except (OSError, ValueError) as exc:
-            self.lbl_sum.configure(text=f"扫描失败：{exc}", foreground=WARN)
+        """请求重新扫描（后台线程）。
+
+        ``scan_junk`` 本机实测 1.9 s —— 建窗时、每次「重新扫描」、切时间范围、
+        删完重扫都会跑。留在主线程与删除一样会让 Windows 标「未响应」
+        （2026-12-14，AGENTS「主线程单次阻塞 ≤ 150 ms」）。判定口径不变：
+        默认勾中「推荐」档，且尊重「标为不动」。
+        """
+        # 下面两句必须在**主线程**取好再交给后台：`_days()` 读 Tk 变量，
+        # `_muted` 是界面会改的集合（后台边迭代边改会 RuntimeError）。
+        self._op_note = None            # 新的盘点请求 = 用户要看新结论
+        self._scan_request = (self._days(), set(self._muted))
+        if self._scan.busy:
+            # 上一次还在扫：把这次的参数记下，它完成时会发现不一致并重扫；
+            # 否则会把旧时间范围的计划当成新范围的结果显示。
             return
-        # 默认勾中"推荐"档，且尊重"标为不动"
+        self._launch_scan()
+
+    def _launch_scan(self) -> None:
+        days, muted = self._scan_request
+        self._scan_used = self._scan_request
+        root = self.root
+        self.lbl_sum.configure(text=i18n.t("正在扫描可清理项…"), foreground=MUTED)
+        self._scan.start(
+            lambda: scan_junk(root, older_than_days=days, muted=muted),
+            on_done=self._after_scan, on_error=self._on_scan_error,
+            name="junk-scan")
+
+    def _after_scan(self, plan: JunkPlan) -> None:
+        """扫描完成（主线程）：换计划、按**推荐档 + 未标记不动**预勾，再重画。"""
+        self.plan = plan
         self._picked = {i.key for i in self.plan.items
                         if i.danger == DANGER_SAFE and not i.muted}
         self._fill()
+        if self._scan_request != self._scan_used:
+            self._launch_scan()      # 扫描期间条件又变了：按新条件再扫一遍
+
+    def _on_scan_error(self, exc: BaseException) -> None:
+        """扫描失败（主线程）：只说结论与异常；旧列表保持不动，不伪装成"没有垃圾"。"""
+        self.lbl_sum.configure(text=i18n.t("扫描失败") + f"：{exc}",
+                               foreground=WARN)
+        if self._scan_request != self._scan_used:
+            self._launch_scan()
 
     def _fill(self) -> None:
         for item in self.tree.get_children():
@@ -341,6 +387,13 @@ class JunkDialog(tk.Toplevel):
                 size=human_size(self.plan.filtered_bytes),
                 files=self.plan.filtered_files)
         self.lbl_sum.configure(text=text)
+
+        # 操作结果优先：后台扫描可能在删除完成之后才画界面（两份 Background
+        # 各自排队），默认说明不许把"已删除 N 个文件"盖掉。
+        if self._op_note is not None:
+            note, color = self._op_note
+            self.lbl_note.configure(text=note, foreground=color)
+            return
 
         notes: list[str] = []
         if self.plan.missing:
@@ -398,6 +451,7 @@ class JunkDialog(tk.Toplevel):
         why = it.note or it.detail
         if not why:
             return
+        self._op_note = None        # 用户主动看某一项：它才是当前该显示的说明
         self.lbl_note.configure(
             text=f"{it.label}：{why}",
             foreground=WARN if it.danger != DANGER_SAFE else MUTED)
@@ -435,6 +489,7 @@ class JunkDialog(tk.Toplevel):
             and not i.muted
         ]
         if not items:
+            self._op_note = None
             self.lbl_note.configure(text=missing_hint, foreground=MUTED)
             return
         self._execute(items, title=title)
@@ -445,6 +500,7 @@ class JunkDialog(tk.Toplevel):
         if not chosen:
             # 运行期写入点现场翻译：这条提示由按钮触发、发生在 after_idle
             # 自动 apply 之后，写中文会一直留在英文界面（2026-11-25 操作审计）。
+            self._op_note = None
             self.lbl_note.configure(text=i18n.t("先勾选要清理的项"),
                                     foreground=WARN)
             return
@@ -472,22 +528,29 @@ class JunkDialog(tk.Toplevel):
 
         # 删文件是 IO：几十个会话缓存实测十几秒。留在主线程会让窗口整片变白、
         # 标题栏出现"未响应"（2026-11-28 用户报"点按钮卡死"）。
-        # 这里只把删除挪走，重扫仍留在回调里（1.5 秒，且必须按删除后的真实
-        # 磁盘重算，不然列表里会留着刚删掉的项）。
+        # 重扫也是同一类 IO（2026-12-14 起同样走 Background）—— 删除完成后的
+        # 重扫由 `_after_clean` 发起，必须按删除后的真实磁盘重算，否则列表里
+        # 会留着刚删掉的项。
         started = self._job.start(
             lambda: clean_junk(JunkPlan(items=items), self.root),
             on_done=lambda res: self._after_clean(title, res),
-            on_error=lambda exc: self.lbl_note.configure(
-                text=f"{title}失败：{type(exc).__name__}: {exc}",
-                foreground=WARN),
+            on_error=lambda exc: self._on_clean_error(title, exc),
             name="junk-clean")
         if not started:
+            self._op_note = None
             self.lbl_note.configure(text="上一次清理还没结束，请等它跑完",
                                     foreground=WARN)
             return
+        self._op_note = None
         self.lbl_note.configure(
             text=f"正在删除 {files} 个文件（{human_size(total)}）…",
             foreground=MUTED)
+
+    def _on_clean_error(self, title: str, exc: BaseException) -> None:
+        """删除失败（主线程）：结果行要像成功路径一样**不被后台扫描盖掉**。"""
+        note = f"{title}失败：{type(exc).__name__}: {exc}"
+        self._op_note = (note, WARN)
+        self.lbl_note.configure(text=note, foreground=WARN)
 
     def _after_clean(self, title: str, res) -> None:
         """删除完成（主线程）：先重扫，再写结果 —— 顺序不能反。"""
@@ -496,7 +559,8 @@ class JunkDialog(tk.Toplevel):
         if failures:
             note += f"；{len(failures)} 个没删掉（多为正被占用）：{failures[0]}"
         self._reload()          # 重扫会把 lbl_note 刷掉，所以下面再写一次
-        self.lbl_note.configure(text=note, foreground=WARN if failures else MUTED)
+        self._op_note = (note, WARN if failures else MUTED)
+        self.lbl_note.configure(text=note, foreground=self._op_note[1])
 
 
 def _ago(ts: float) -> str:

@@ -54,8 +54,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -524,16 +526,24 @@ def save_store(store: Mapping[str, Any],
         raise ProfileError(f"档案里有无法序列化的值（NaN/Infinity？）：{exc}") from exc
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
+    # 临时文件名必须**每进程唯一**：`config/profiles.json` 同时被 Tk GUI 与
+    # Electron 起的 daemon 进程写。固定 `profiles.json.tmp` 时，两个写入者会
+    # 互相覆盖/删除对方的临时文件，`os.replace` 可能装进半截内容或抛
+    # FileNotFoundError。`mkstemp` 同一目录（保证 os.replace 原子）+ fsync。
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, target)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -714,10 +724,16 @@ class CalibrationSpecs(NamedTuple):
 
 
 def _as_float(v: object) -> float | None:
-    """收成 float；``bool`` 不算（``True`` 当 1.0 是错的）。"""
+    """收成 float；``bool`` 与 **NaN/inf** 都不算。
+
+    ``NaN`` 是 float，但它是"没算出来"的哨兵，不是测量值：直接放行会让档案
+    UI 打印 “nan px / nan mm”（真实标定 `config/calib/实验性质大角度1.json`
+    的 quality 里就是字面 ``NaN``）。本模块的契约是"缺就是 None，不编默认值"。
+    """
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    value = float(v)
+    return value if math.isfinite(value) else None
 
 
 def _as_int(v: object) -> int | None:

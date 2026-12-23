@@ -88,7 +88,7 @@ def main() -> int:
                    and "CreateInputFilePage" not in iss
                    and "PathPage.ID" not in iss))
     checks.append((".iss 总是安装内嵌运行时",
-                   'DestDir: "{localappdata}\\SphereMotion\\runtime"' in iss
+                   'DestDir: "{app}\\runtime"' in iss
                    and "runtime\\*" in iss
                    and "Check: WantBundledPython" not in iss))
     checks.append((".iss 首装与升级都指向 bundled",
@@ -127,6 +127,13 @@ def main() -> int:
                    and "RuntimeDir" in helper
                    and "Get-CimInstance Win32_Process" in helper))
     br = _read(BUILD_RUNTIME)
+    checks.append(("运行时在临时目录完成构建并记录验证 manifest",
+                   'TemporaryDirectory(prefix="sphere_rt_build_")' in br
+                   and 'tf.extractall(work_root)' in br
+                   and 'shutil.copytree(work_py, STAGE)' in br
+                   and '_runtime_manifest.json' in br
+                   and 'requirements_sha256' in br
+                   and 'manifest_valid(stage)' in br))
     rb = _read(RUN_BAT)
     # run.bat 现在把 Python 目录先存进 SM_DIR（延迟展开 !SM_DIR!），
     # 再从中挑 SphereMotion.exe；不再有 `PYRUN=%%~dpISphereMotion.exe` 那种
@@ -221,7 +228,7 @@ def main() -> int:
     for key in ("python=", "kind=", "created=", "python_version=", "verified="):
         checks.append((f".iss 写指针含 {key}", f"lines.Add('{key}" in iss))
     checks.append((".iss 内嵌解释器写 C: 的绝对路径（换机仍指对）",
-                   "ExpandConstant('{localappdata}\\SphereMotion\\runtime\\python\\python.exe')"
+                   "ExpandConstant('{app}\\runtime\\python\\python.exe')"
                    in iss))
     checks.append(("setup_env.py 用同一指针格式",
                    "sphere-python-env v1" in setup and "def write_pointer" in setup))
@@ -273,9 +280,49 @@ def main() -> int:
                    "filepath.IsAbs(v)" in go and "filepath.Join(root, filepath.FromSlash(v))" in go))
 
     # 4. runtime 是产物，不进源码白名单；MIT LICENSE 必须随源码包分发
-    checks.append(("内嵌 runtime 不进源码包白名单（允许重建脚本 build_runtime.py）",
-                   "runtime" not in bundle.replace("build_runtime.py", "")
+    # 注意判据要**按路径**判：旧写法 `"runtime" not in bundle` 会被
+    # `installer/verify_runtime.py` 这个合法文件名误伤（它确实含 runtime
+    # 子串，但不是构建产物）。这里只禁止把 runtime 目录本身写进白名单。
+    checks.append(("内嵌 runtime 是构建产物，不进源码包白名单（允许重建脚本）",
+                   re.search(r'["\']runtime(?:[/\\]|["\'])', bundle) is None
                    and "release_stage" not in bundle))
+    # 2026-12-14：源码包必须能重建原生组件。`splash_windows.go` 曾漏收，
+    # 而 main.go 的 launchWithSplash 就定义在里面 → 接收方 build.bat 直接
+    # "undefined: launchWithSplash"；core_rs 的 Rust 源同样漏收，而
+    # sphere_core.dll 是 verify_payload.REQUIRED 的必需 payload。
+    sys.path.insert(0, str(ROOT / "apps" / "tools"))
+    import make_clean_bundle  # noqa: E402
+    collected = {p.relative_to(ROOT).as_posix() for p in make_clean_bundle.collect()}
+    native_sources = (
+        [f"native/launcher/{p.name}" for p in (GO.parent).glob("*.go")]
+        + ["native/core_rs/Cargo.toml"]
+        + [p.relative_to(ROOT).as_posix()
+           for p in (ROOT / "native" / "core_rs" / "src").rglob("*.rs")]
+    )
+    missing_native = [rel for rel in native_sources if rel not in collected]
+    checks.append((f"纯净包收齐原生重建源（launcher Go / Rust 核；缺 {missing_native}）",
+                   bool(native_sources) and not missing_native))
+    installer_py = [f"installer/{p.name}" for p in (ROOT / "installer").glob("*.py")]
+    missing_installer = [rel for rel in installer_py if rel not in collected]
+    checks.append((f"纯净包收齐 installer 脚本（缺 {missing_installer}）",
+                   bool(installer_py) and not missing_installer))
+    checks.append(("反向：main.go 真的依赖 splash_windows.go（漏收就编译不过）",
+                   "launchWithSplash(root)" in go
+                   and "func launchWithSplash(" in _read(GO.parent / "splash_windows.go")
+                   and "native/launcher/splash_windows.go" in collected))
+    verify_py_text = _read(ROOT / "installer" / "verify_payload.py")
+    verify_copy_text = _read(ROOT / "installer" / "verify_installed_copy.py")
+    checks.append(("payload / 安装副本校验从 build_runtime 取版本（不再抄字面量）",
+                   "build_runtime.PY_VERSION" in verify_py_text
+                   and "build_runtime.EXPECTED_CV2" in verify_py_text
+                   and "build_runtime.EXPECTED_CV2" in verify_copy_text
+                   and '"3.14.10"' not in verify_py_text
+                   and "'5.0.0'" not in verify_py_text
+                   and "'5.0.0'" not in verify_copy_text))
+    checks.append(("build_runtime 的 import 探针引用 EXPECTED_CV2（不另抄版本）",
+                   "EXPECTED_CV2!r" in br))
+    checks.append(("payload 自检把缺失的 runtime manifest 判为问题（不静默通过）",
+                   "缺少 _runtime_manifest.json" in verify_py_text))
     checks.append(("MIT LICENSE 存在且进入纯净包白名单",
                    LICENSE.is_file()
                    and "MIT License" in _read(LICENSE)

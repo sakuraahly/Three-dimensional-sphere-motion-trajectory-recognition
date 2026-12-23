@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -26,6 +27,8 @@ for _p in (ROOT / "src",):
         sys.path.insert(0, str(_p))
 
 from PIL import Image, ImageDraw
+
+from apps._common import ensure_utf8_stdio  # noqa: E402
 
 MM_PER_INCH = 25.4
 DPI = 300
@@ -91,6 +94,7 @@ def make_board(cols: int, rows: int, square_mm: float, page: str, out_dir: Path)
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="生成可打印的棋盘格标定板")
     ap.add_argument("--cols", type=int, default=8, help="内角点列数")
     ap.add_argument("--rows", type=int, default=5, help="内角点行数")
@@ -100,15 +104,27 @@ def main() -> int:
     ap.add_argument("--all", action="store_true", help="生成常用组合")
     args = ap.parse_args()
 
+    # 1x1 内角点不成棋盘；0/负数/NaN 的方格边长会让 PIL 直接抛
+    # "x1 must be greater than or equal to x0"（traceback，用户看不懂）。
+    if args.cols < 2 or args.rows < 2:
+        ap.error(f"--cols / --rows 必须 >= 2（内角点数），收到 {args.cols}x{args.rows}")
+    if not (math.isfinite(args.square) and args.square > 0):
+        ap.error(f"--square 必须是有限正数（毫米），收到 {args.square!r}")
+
     out = Path(args.out)
     if not out.is_absolute():
         out = ROOT / out
     print("生成标定板：")
-    if args.all:
-        make_board(8, 5, 25.0, "a4-landscape", out)
-        make_board(8, 5, 20.0, "a4-portrait", out)
-    else:
-        make_board(args.cols, args.rows, args.square, args.page, out)
+    try:
+        if args.all:
+            make_board(8, 5, 25.0, "a4-landscape", out)
+            make_board(8, 5, 20.0, "a4-portrait", out)
+        else:
+            make_board(args.cols, args.rows, args.square, args.page, out)
+    except (OSError, ValueError) as exc:
+        # "放不进这张纸"是**参数问题**，不是崩溃：给一句原因和下一步，别打 traceback。
+        print(f"\n[错误] {exc}")
+        return 2
     print()
     print("打印与核对：")
     print("  1) 打印时选『实际大小 / 100%』，不要选『适应页面 / 缩放』")

@@ -38,7 +38,9 @@ import json
 import logging
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # --- 让脚本在任意目录深度都能找到项目根 ---
@@ -63,7 +65,7 @@ from calib import detect_board, detect_two_boards
 from calib.methods import plan as method_plan
 from calib.methods import single_board as single_board_method
 from calib.relative_pose import compose, invert, rotation_angle_deg
-from calib.stereo_calib import board_pose_from_points, calibrate_mono_points
+from calib.stereo_calib import apply_cv_gate, board_pose_from_points, calibrate_mono_points
 from stereo.profiles import get_active, resolve_calibration_base
 from stereo.fov_align import (
     FovAlignment,
@@ -78,6 +80,13 @@ from sphere_tracker.sources import quiet_repeated_grab_warnings
 WINDOW = "stereo calibration"
 PREVIEW_W = 720          # 单路预览宽度的**上限**（实际按屏幕与文字条带反推，见主循环）
 FOOTER_LINE_H = 19       # 文字条带每行高度（像素）
+# 实时预览渲染节流：相机可以跑 24/500 fps，但 imshow/waitKey 按 30 Hz 刷新即可。
+PREVIEW_EVERY_S = 1.0 / 30.0
+# 实时预览后台棋盘格检测的投帧间隔（约 8 Hz）：判"板停没停稳"是秒级动作，
+# 不需要每帧都跑；主线程读帧/渲染绝不等它。
+LIVE_DETECT_EVERY_S = 0.12
+# 缺边诊断（partial_board_hint）在预览线程里的限频（每侧内部还要跑 2 次 SB）。
+LIVE_HINT_EVERY_S = 1.0
 # chain（90°）产物的口径提示，必须与报告一起打印：这份参数**不能**喂给视差逻辑。
 NONE_RAW_NOTE = ("未做极线校正：坐标即原始 left_camera 系；"
                  "任何依赖极线水平/视差（SGBM、y 差口径）的方法都不适用。")
@@ -265,6 +274,154 @@ def _detect_two_boards(gray: np.ndarray, spec: BoardSpec):
     这里**不做 A/B 语义分配**（谁是被左相机看到的 A，由 `_assign_ab` 判）。
     """
     return detect_two_boards(gray, spec)
+
+
+def _detect_pair(pool: ThreadPoolExecutor, gl: np.ndarray, gr: np.ndarray,
+                 spec: BoardSpec):
+    """左右两路标定板检测并发跑：cv2 SB 在 C++ 侧释放 GIL，互不依赖。
+
+    线程池由调用方创建并在 ``with``/``finally`` 里关闭（见 `_ref_pair_poses`
+    与 `_run_chain`）；这里只提交两个任务，返回顺序固定为 (左, 右)。
+    """
+    fut_l = pool.submit(detect_board, gl, spec, exhaustive=True)
+    fut_r = pool.submit(detect_board, gr, spec, exhaustive=True)
+    return fut_l.result(), fut_r.result()
+
+
+class _AsyncCollectorWorker:
+    """平行标定实时预览用的**单槽最新帧**后台检测器。
+
+    根因（2026-12-16 用户报「工业相机平行标定预览卡成 PPT」）：
+      * 主循环原本每帧同步调用 `collector.offer()`，`imshow/waitKey` 必须等它
+        返回 —— 检测耗时直接等于预览帧时间；
+      * 无板帧会触发 4 级增强回退 + `partial_board_hint`（再 2×4 次增强），
+        工业相机 720×540 实测曾到 ~3.3 s/帧。
+    这里把 `offer()` 整个挪到后台线程：
+      * 主线程只投最新帧（旧未检帧被覆盖）并取回结果，永不等待检测；
+      * 结果队列保留**每个完成结果**（不是只留最后一个），收下的帧对应的
+        左/右原图随结果一起带回，保证 `--save-pairs` 存的就是被判定那一帧；
+      * `set_fps` 让停稳判据按主循环实测帧率做时间域换算；`offer` 还收到
+        该帧的采集时刻用于按真实观测间隔换算高帧率门限。
+    """
+
+    def __init__(self, collector, spec: BoardSpec, *,
+                 allow_enhance: bool = False,
+                 hint_interval_s: float = LIVE_HINT_EVERY_S,
+                 keep_frames: bool = False) -> None:
+        self._collector = collector
+        self._spec = spec
+        self._allow_enhance = bool(allow_enhance)
+        self._hint_interval_s = float(hint_interval_s)
+        self._keep_frames = bool(keep_frames)
+        self._cond = threading.Condition()
+        self._pending: tuple[int, np.ndarray, np.ndarray, float] | None = None
+        self._results: list[dict] = []
+        self._stop = False
+        self._reset = False
+        self._full = False
+        self._fps: float | None = None
+        self._seq = 0
+        self._thread = threading.Thread(
+            target=self._loop, name="calib-live-detect", daemon=True)
+        self._thread.start()
+
+    def set_fps(self, fps: float) -> None:
+        with self._cond:
+            self._fps = float(fps)
+
+    def submit(self, left: np.ndarray, right: np.ndarray, timestamp: float) -> int:
+        with self._cond:
+            if self._stop or self._full:
+                return self._seq
+            self._seq += 1
+            self._pending = (self._seq, left, right, float(timestamp))
+            self._cond.notify()
+            return self._seq
+
+    def request_reset(self) -> None:
+        with self._cond:
+            if self._stop:
+                return
+            self._reset = True
+            self._pending = None
+            self._cond.notify()
+
+    def drain(self) -> list[dict]:
+        with self._cond:
+            out = self._results
+            self._results = []
+        return out
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+        self._thread.join()
+
+    def _loop(self) -> None:
+        while True:
+            with self._cond:
+                while (not self._stop and not self._reset
+                       and self._pending is None):
+                    self._cond.wait()
+                if self._stop:
+                    return
+                if self._reset:
+                    self._reset = False
+                    self._pending = None
+                    self._full = False
+                    do_reset = True
+                    item = None
+                    fps = None
+                else:
+                    do_reset = False
+                    item = self._pending
+                    self._pending = None
+                    fps = self._fps
+            if do_reset:
+                self._collector.reset()
+                snap = self._collector.snapshot()
+                with self._cond:
+                    if not self._stop:
+                        self._results.append({
+                            "seq": -1, "accepted": False, "reason": "",
+                            "det_ms": 0.0, "snapshot": snap, "frames": None,
+                            "full": False, "reset": True,
+                        })
+                continue
+            seq, left, right, ts = item
+            if fps is not None:
+                self._collector.fps = fps
+            t0 = time.perf_counter()
+            try:
+                gl = (cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
+                      if getattr(left, "ndim", 2) == 3 else left)
+                gr = (cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
+                      if getattr(right, "ndim", 2) == 3 else right)
+                accepted, reason = self._collector.offer(
+                    gl, gr, self._spec,
+                    allow_enhance=self._allow_enhance,
+                    timestamp=ts,
+                    hint_interval_s=self._hint_interval_s)
+            except Exception as exc:                       # noqa: BLE001
+                log.warning("后台实时检测异常：%s", exc)
+                accepted, reason = False, f"检测异常：{type(exc).__name__}: {exc}"
+            det_ms = (time.perf_counter() - t0) * 1000.0
+            full = bool(self._collector.full)
+            snap = self._collector.snapshot()
+            frames = (left, right) if (accepted and self._keep_frames) else None
+            with self._cond:
+                if self._reset:
+                    continue
+                if full:
+                    self._full = True
+                    self._pending = None
+                self._results.append({
+                    "seq": seq, "accepted": bool(accepted), "reason": reason,
+                    "det_ms": det_ms, "snapshot": snap, "frames": frames,
+                    "full": full, "reset": False,
+                })
 
 
 def _pnp_reproj_rms(objp, corners, K, D) -> tuple[np.ndarray, float]:
@@ -569,7 +726,8 @@ def _resolve_pair_samples(frames, ref_rots: list[np.ndarray], spec: BoardSpec,
 
 
 def check_pair_prior_consistency(samples, *, prior_baseline_mm=None,
-                                 prior_angle_deg=None) -> dict:
+                                 prior_angle_deg=None,
+                                 prior_T_AB=None) -> dict:
     """第四层守卫：用装置先验复核 `_resolve_pair_samples` 的 T_AB 样本。
 
     只复核、不改样本、不抛异常、不改退出码 —— 结果由调用方写进
@@ -583,6 +741,11 @@ def check_pair_prior_consistency(samples, *, prior_baseline_mm=None,
         卷尺量的两板间距（mm）。None/非正表示没先验，跳过基线项。
     prior_angle_deg : float | None
         装置设计/上次标定得到的两板相对角（度）。None 表示跳过角度项。
+    prior_T_AB : np.ndarray | None
+        上次标定的**完整** 4x4 `T_AB`。标量基线长度/旋转角对 `A/B 互换`
+        是不变量（`T` 与 `inv(T)` 的平移模长、旋转测地角都相同），也抓不到
+        30° 相对旋转或垂直基线 80 mm 平移这类破坏；给了它就对旋转矩阵与
+        平移向量做全量 SE(3) 对比。
 
     返回
     ----
@@ -597,6 +760,9 @@ def check_pair_prior_consistency(samples, *, prior_baseline_mm=None,
         "prior_baseline_mm": prior_baseline_mm,
         "prior_angle_deg": prior_angle_deg,
         "baseline_rel_err": None, "angle_err_deg": None,
+        "prior_T_AB_present": prior_T_AB is not None,
+        "T_AB_rot_err_deg": None, "T_AB_trans_err_mm": None,
+        "T_AB_trans_rel_err": None,
     }
     if not samples:
         return info
@@ -606,6 +772,39 @@ def check_pair_prior_consistency(samples, *, prior_baseline_mm=None,
     medoid = min(samples, key=lambda s: sum(
         rotation_angle_deg(s[:3, :3], t[:3, :3]) for t in samples))
     info["angle_deg"] = rotation_angle_deg(medoid[:3, :3], np.eye(3))
+
+    if prior_T_AB is not None:
+        try:
+            T_prior = np.asarray(prior_T_AB, dtype=np.float64)
+            if T_prior.shape == (4, 4) and bool(np.all(np.isfinite(T_prior))):
+                T_cur = np.asarray(medoid, dtype=np.float64)
+                rot_err = rotation_angle_deg(T_cur[:3, :3], T_prior[:3, :3])
+                trans_err_mm = float(np.linalg.norm(
+                    T_cur[:3, 3] - T_prior[:3, 3]) * 1000.0)
+                prior_norm_mm = float(np.linalg.norm(T_prior[:3, 3]) * 1000.0)
+                rel_trans = (trans_err_mm / prior_norm_mm
+                             if prior_norm_mm > 0.0 else None)
+                info["T_AB_rot_err_deg"] = float(rot_err)
+                info["T_AB_trans_err_mm"] = float(trans_err_mm)
+                info["T_AB_trans_rel_err"] = (None if rel_trans is None
+                                              else float(rel_trans))
+                info["checked"].append("T_AB_pose")
+                if rot_err > PAIR_PRIOR_ANGLE_TOL_DEG:
+                    info["ok"] = False
+                    info["reasons"].append(
+                        f"T_AB 相对旋转与上次标定相差 {rot_err:.1f}°"
+                        f"（门限 {PAIR_PRIOR_ANGLE_TOL_DEG:.0f}°）—— "
+                        f"疑似同框图 A/B 板相对位姿被改动或指派错")
+                if rel_trans is not None and rel_trans > PAIR_PRIOR_BASELINE_REL_TOL:
+                    info["ok"] = False
+                    info["reasons"].append(
+                        f"T_AB 平移向量与上次标定相差 {trans_err_mm:.1f} mm"
+                        f"（为上次两板基线 {prior_norm_mm:.1f} mm 的 "
+                        f"{rel_trans * 100:.1f}%，门限 "
+                        f"{PAIR_PRIOR_BASELINE_REL_TOL * 100:.0f}%）—— "
+                        f"疑似同框图两板相对位置被改动或 A/B 互换")
+        except Exception:                              # noqa: BLE001
+            info["checked"].append("T_AB_pose")
 
     if prior_baseline_mm is not None and float(prior_baseline_mm) > 0:
         prior_b = float(prior_baseline_mm)
@@ -634,14 +833,17 @@ def check_pair_prior_consistency(samples, *, prior_baseline_mm=None,
     return info
 
 
-def _device_pair_priors(args) -> tuple[float | None, float | None]:
-    """从**当前正式标定 json** 读装置先验（两板基线 / 相对角）。
+def _device_pair_priors(args) -> tuple[float | None, float | None, np.ndarray | None]:
+    """从**当前正式标定 json** 读装置先验（两板基线 / 相对角 / 完整 T_AB）。
 
     这不是新数据源：chain 第④步同框图左右看不同板、没有同名点，连 angled
     极线复核都被跳过（见下方 `angled_grade = "未评估"`），唯一独立于本次
-    样本的证据就是上一次标定落盘时留下的卷尺基线 `quality.consistency.baseline_mm`
-    与装置夹角 `angle_deg`。首次标定、旧格式、坏 JSON 都返回 (None, None)，
-    第四层守卫随即跳过 —— 缺先验绝不误判。
+    样本的证据就是上一次双板标定落盘时留下的：
+      * `quality.t_ab_mm` / `quality.t_ab_angle_deg`（标量先验）
+      * `quality.t_ab_matrix`（完整 4x4 `T_AB`；标量抓不到 30° 旋转破坏或
+        垂直平移 80 mm / A-B 互换）
+    首次标定、旧格式、坏 JSON 都返回 `(None, None, None)`，第四层守卫随即
+    跳过 —— 缺先验绝不误判。
     """
     def _pos_finite(v):
         try:
@@ -650,19 +852,39 @@ def _device_pair_priors(args) -> tuple[float | None, float | None]:
         except (TypeError, ValueError):
             return None
 
+    def _as_prior_T(v):
+        try:
+            from calib import relative_pose as _rp
+            return _rp._as_T(np.asarray(v, dtype=np.float64), "prior T_AB")
+        except Exception:                            # noqa: BLE001
+            return None
+
     try:
         out = Path(str(args.out))
         js = out.with_suffix(".json")
         if not js.is_file():
-            return None, None
+            return None, None, None
         data = json.loads(js.read_text(encoding="utf-8"))
+        # 只有**双板链式**产物才有"两板"先验：
+        #   · `same_board: true` 的 `consistency.baseline_mm` 其实是相机基线
+        #     （`_same_board_samples` 返回 T_camR_camL），不是两板间距；
+        #   · 顶层 `angle_deg` 是相机光轴夹角（`rig_angle(res.R)`），不是两板
+        #     相对角。旧逻辑把这两项当两板先验，会让同一台装置正常复标也被判
+        #     "疑似错解"（实测 75° 合成装置：两板相对角 41.1° vs 光轴 74.9°
+        #     → 33.7° > 15° 误拒）。两板相对角单独落盘为 `quality.t_ab_angle_deg`；
+        #     缺这项的旧文件跳过角度项（缺先验绝不误判）。
+        if data.get("same_board") is not False:
+            return None, None, None
         quality = data.get("quality") or {}
         cons = quality.get("consistency") or {}
-        baseline = _pos_finite(cons.get("baseline_mm"))
-        angle = _pos_finite(data.get("angle_deg") or quality.get("angle_deg"))
-        return baseline, angle
+        baseline = _pos_finite(quality.get("t_ab_mm"))
+        if baseline is None:
+            baseline = _pos_finite(cons.get("baseline_mm"))
+        angle = _pos_finite(quality.get("t_ab_angle_deg"))
+        T_prior = _as_prior_T(quality.get("t_ab_matrix"))
+        return baseline, angle, T_prior
     except Exception:                                # noqa: BLE001
-        return None, None
+        return None, None, None
 
 
 def _chain_input_error(args) -> str | None:
@@ -882,11 +1104,23 @@ def resolve_board_spec(argv: dict, session: dict | None,
 
 
 def make_board_spec(values: dict) -> tuple[BoardSpec | None, int]:
-    """构造 `BoardSpec`，越界时打印 `[参数错误] ...` 返回 ``(None, 2)`` 而非抛 traceback。"""
+    """构造 `BoardSpec`，越界/缺字段时打印 `[参数错误] ...` 返回 ``(None, 2)``。
+
+    接受两种键名：``square_mm``（`resolve_board_spec` 的归一化结果）与
+    ``square``（`main()` 里 `--square` 的原始 argv 字典）。2026-12-14 实测：
+    joint 路径直接把 ``{"cols", "rows", "square"}`` 传进来，函数却只读
+    ``values["square_mm"]`` → `KeyError`，**平行/大角度标定在开相机之前就崩**
+    （GUI「开始标定」100% 失败）。这里两种都认，并把 KeyError 也收成参数错误。
+    """
     try:
+        square = values["square_mm"] if "square_mm" in values else values["square"]
         spec = BoardSpec(cols=int(values["cols"]), rows=int(values["rows"]),
-                         square_mm=float(values["square_mm"]))
-    except ValueError as exc:
+                         square_mm=float(square))
+    except KeyError as exc:
+        print(f"[参数错误] 板规格缺字段 {exc}（需要 cols/rows/square 或 "
+              "cols/rows/square_mm）")
+        return None, 2
+    except (TypeError, ValueError) as exc:
         print(f"[参数错误] {exc}")
         return None, 2
     return spec, 0
@@ -895,6 +1129,10 @@ def make_board_spec(values: dict) -> tuple[BoardSpec | None, int]:
 # 单板模式：一组"板不动"的参考图之间允许的位姿离散度。超过就不是"没动"了。
 REF_ROT_WARN_DEG = 0.5
 REF_TRANS_WARN_MM = 2.0
+# 参考对 / 同框图单张图的 PnP 重投影上限（px）：超过它说明所用内参 K/D 或
+# 棋盘规格与这张图不匹配（或角点严重错位），不是可接受的位姿样本。
+# 真机 2560x1440 双板会话实测正常 0.2~2.9 px；误用另一台相机内参实测 6.8~12.7 px。
+PAIR_PNP_MAX_ERR_PX = 5.0
 
 
 def _ref_board_poses(paths, spec, objp, K, D, label):
@@ -974,27 +1212,33 @@ def _ref_pair_poses(left_paths: list[Path], right_paths: list[Path], spec: Board
             "  手工整理时请把同一时刻的两张图取同一个名字，或各只放一张。")
 
     rows, bad = [], []
-    for pl, pr in pairs:
-        gl = cv2.imread(str(pl), cv2.IMREAD_GRAYSCALE)
-        gr = cv2.imread(str(pr), cv2.IMREAD_GRAYSCALE)
-        if gl is None or gr is None:
-            bad.append(f"{pl.name}/{pr.name}（读不出来）")
-            continue
-        if (gl.shape[1], gl.shape[0]) != size_l or (gr.shape[1], gr.shape[0]) != size_r:
-            bad.append(f"{pl.name}/{pr.name}（尺寸与内参段不一致："
-                       f"{gl.shape[1]}x{gl.shape[0]} / {gr.shape[1]}x{gr.shape[0]}，"
-                       f"应为 {size_l[0]}x{size_l[1]} / {size_r[0]}x{size_r[1]}）")
-            continue
-        obs_l = detect_board(gl, spec, exhaustive=True)
-        obs_r = detect_board(gr, spec, exhaustive=True)
-        if not (obs_l.found and obs_l.corners is not None
-                and obs_r.found and obs_r.corners is not None):
-            bad.append(f"{pl.name}/{pr.name}（有一路没完整检出整块 "
-                       f"{spec.cols}x{spec.rows} 棋盘）")
-            continue
-        T_l, e_l = _pnp_reproj_rms(objp, obs_l.corners, K_l, D_l)
-        T_r, e_r = _pnp_reproj_rms(objp, obs_r.corners, K_r, D_r)
-        rows.append((pl.name, T_l, T_r, e_l, e_r))
+    with ThreadPoolExecutor(max_workers=2,
+                            thread_name_prefix="calib-refpair") as pool:
+        for pl, pr in pairs:
+            gl = cv2.imread(str(pl), cv2.IMREAD_GRAYSCALE)
+            gr = cv2.imread(str(pr), cv2.IMREAD_GRAYSCALE)
+            if gl is None or gr is None:
+                bad.append(f"{pl.name}/{pr.name}（读不出来）")
+                continue
+            if (gl.shape[1], gl.shape[0]) != size_l or (gr.shape[1], gr.shape[0]) != size_r:
+                bad.append(f"{pl.name}/{pr.name}（尺寸与内参段不一致："
+                           f"{gl.shape[1]}x{gl.shape[0]} / {gr.shape[1]}x{gr.shape[0]}，"
+                           f"应为 {size_l[0]}x{size_l[1]} / {size_r[0]}x{size_r[1]}）")
+                continue
+            obs_l, obs_r = _detect_pair(pool, gl, gr, spec)
+            if not (obs_l.found and obs_l.corners is not None
+                    and obs_r.found and obs_r.corners is not None):
+                bad.append(f"{pl.name}/{pr.name}（有一路没完整检出整块 "
+                           f"{spec.cols}x{spec.rows} 棋盘）")
+                continue
+            T_l, e_l = _pnp_reproj_rms(objp, obs_l.corners, K_l, D_l)
+            T_r, e_r = _pnp_reproj_rms(objp, obs_r.corners, K_r, D_r)
+            if max(e_l, e_r) > PAIR_PNP_MAX_ERR_PX:
+                bad.append(
+                    f"{pl.name}/{pr.name}（重投影 {e_l:.1f}/{e_r:.1f} px > "
+                    f"{PAIR_PNP_MAX_ERR_PX:g} px，内参与图像/板规格不匹配？）")
+                continue
+            rows.append((pl.name, T_l, T_r, e_l, e_r))
     if bad:
         raise ValueError(
             "参考对有图不能用：" + "、".join(bad[:5])
@@ -1177,15 +1421,22 @@ def finalize_and_save(rig: StereoRig, args, *, unusable: bool,
     if unusable:
         verdict = str(rig.quality.get("verdict") or "不可用")
         # 产物自证：forced_unusable 可机读，verdict 追加人话；grade 保持判定原值。
-        rig.quality["forced_unusable"] = True
-        rig.quality["verdict"] = f"{verdict} 【仅链路测试，不得用于数据结论】"
+        rig.quality["original_verdict"] = verdict
+        rig.quality.setdefault("warnings", []).append(verdict)
+        rig.quality["forced_unusable"] = not force_save
+        rig.quality["usable"] = force_save
+        if force_save:
+            rig.quality["user_adopted"] = True
+            rig.quality["forced_override"] = True
+            rig.quality["verdict"] = "用户强制采用（已保留原始告警）"
+        else:
+            rig.quality["verdict"] = verdict
         if force_save:
             print("\n" + "!" * 66)
-            print("⚠ 用户强制保存不可用标定（仅链路测试，写入正式 --out 路径）")
+            print("⚠ 用户强制采用标定结果（写入正式 --out 路径；原始告警已保留）")
             print(f"  判定：{verdict}")
-            print("  这份参数不得用于任何数据结论；下游据此应拒绝出数。")
             print("!" * 66 + "\n")
-            log.warning("标定质量不合格，给了 --force-save：写入正式路径（仅链路测试）")
+            log.warning("标定质量不合格，用户采用并写入正式路径：%s", verdict)
         else:
             args.out = _bypass_calibration_out(str(args.out))
             bypassed = True
@@ -1207,6 +1458,17 @@ def _run_chain(args, spec: BoardSpec, log: logging.Logger) -> int:
     同一个世界系，链式外参退化成 `T_{C_R←W} · T_{W←C_L}`。
     """
     same_board = bool(getattr(args, "same_board", False))
+    if int(spec.cols) == int(spec.rows):
+        msg = (
+            f"chain 方法不支持正方形（对称）棋盘格 {spec.cols}x{spec.rows}："
+            "正方形内角点阵在 90° 旋转下自同构，检测器在不同视角可能把角点编号整体转 "
+            "90°；现有 180° 等价解纠错不覆盖 90°，链式外参会静默错约 30~60° 却仍判"
+            "「优秀/可用」（合成 6x6 实测：R 误差 55.3° / T 误差 919 mm，仍判优秀）。\n"
+            "  下一步：改用非正方形棋盘格（cols ≠ rows，如 8x5）重拍；或改用两路共视 "
+            "joint 标定。此限制为物理格点对称性，无法靠内参或角点质量门限发现。")
+        print(f"\n[错误] {msg}")
+        log.error("chain 正方形棋盘被拒：%s", msg.replace("\n", " "))
+        return 2
     problem = _chain_input_error(args)
     if problem:
         print(f"\n[错误] {problem}")
@@ -1264,8 +1526,12 @@ def _run_chain(args, spec: BoardSpec, log: logging.Logger) -> int:
                 failed += 1
         return corners, size, failed
 
-    c_left, size_left, fail_l = _read_corners(left_paths, "--left-dir")
-    c_right, size_right, fail_r = _read_corners(right_paths, right_label)
+    with ThreadPoolExecutor(max_workers=2,
+                            thread_name_prefix="calib-chain") as pool:
+        fut_l = pool.submit(_read_corners, left_paths, "--left-dir")
+        fut_r = pool.submit(_read_corners, right_paths, right_label)
+        c_left, size_left, fail_l = fut_l.result()
+        c_right, size_right, fail_r = fut_r.result()
     if c_left is None or c_right is None:
         return 1
     print(f"[chain] 检出：左 {len(c_left)}/{len(left_paths)}（{fail_l} 张未检出），"
@@ -1328,10 +1594,16 @@ def _run_chain(args, spec: BoardSpec, log: logging.Logger) -> int:
         samples, pair_rows = [np.eye(4)], []
         ref_note = ""
         try:
-            T_ref_l, info_l = _ref_board_poses(ref_left_paths, spec, objp,
-                                               mono_l["K"], mono_l["D"], "--ref-left")
-            T_ref_r, info_r = _ref_board_poses(ref_right_paths, spec, objp,
-                                               mono_r["K"], mono_r["D"], "--ref-right")
+            with ThreadPoolExecutor(max_workers=2,
+                                    thread_name_prefix="calib-refboard") as pool:
+                fut_l = pool.submit(
+                    _ref_board_poses, ref_left_paths, spec, objp,
+                    mono_l["K"], mono_l["D"], "--ref-left")
+                fut_r = pool.submit(
+                    _ref_board_poses, ref_right_paths, spec, objp,
+                    mono_r["K"], mono_r["D"], "--ref-right")
+                T_ref_l, info_l = fut_l.result()
+                T_ref_r, info_r = fut_r.result()
         except ValueError as exc:
             print(f"\n[错误] {exc}")
             log.error("chain 单板参考图不可用：%s", exc)
@@ -1399,6 +1671,7 @@ def _run_chain(args, spec: BoardSpec, log: logging.Logger) -> int:
         pair_cam_size = size_left if args.pair_camera == "left" else size_right
 
         frames = []
+        pnp_bad = 0
         for p in pair_paths:
             gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
             if gray is None:
@@ -1414,13 +1687,24 @@ def _run_chain(args, spec: BoardSpec, log: logging.Logger) -> int:
                 continue
             T1, e1 = _pnp_reproj_rms(objp, found[0].corners, K_pair, D_pair)
             T2, e2 = _pnp_reproj_rms(objp, found[1].corners, K_pair, D_pair)
+            if max(e1, e2) > PAIR_PNP_MAX_ERR_PX:
+                pnp_bad += 1
+                print(f"  [跳过] {p.name}：位姿重投影 {e1:.2f}/{e2:.2f} px "
+                      f"超过 {PAIR_PNP_MAX_ERR_PX:g} px（内参与同框图不匹配或板规格错？）")
+                log.warning("chain：同框图 %s PnP 重投影超限 %.2f/%.2f px",
+                            p, e1, e2)
+                continue
             frames.append({"name": p.name, "poses": [T1, T2], "errs": [e1, e2]})
 
         if not frames:
-            print("\n[错误] --pair-frame 里没有一张图能**同时**检出 A、B 两块板。\n"
+            extra = (f"（另有 {pnp_bad} 张虽检出两板，但位姿重投影超过 "
+                     f"{PAIR_PNP_MAX_ERR_PX:g} px，所用内参/板规格与同框图不匹配）"
+                     if pnp_bad else "")
+            print("\n[错误] --pair-frame 里没有一张图能**同时**检出 A、B 两块板。"
+                  + extra + "\n"
                   "  下一步：把双板靶标放到 --pair-camera 那一路的画面中央、光照均匀、"
                   "两块板都完整入画，重拍 3~5 张。")
-            log.error("chain：没有可用的同框图")
+            log.error("chain：没有可用的同框图%s", extra)
             return 1
         try:
             samples, pair_rows, t_ab_corrections, t_ab_before = _resolve_pair_samples(
@@ -1458,14 +1742,21 @@ def _run_chain(args, spec: BoardSpec, log: logging.Logger) -> int:
               f"平移最大偏离 {cons['trans_max_mm']:.3f} mm  两板间距 "
               f"{cons['baseline_mm']:.1f} mm")
         # ---- 第四层：装置先验复核（三层全过也照判的错解）----
-        pri_b, pri_a = _device_pair_priors(args)
+        pri_b, pri_a, pri_T = _device_pair_priors(args)
         pair_prior = check_pair_prior_consistency(
-            samples, prior_baseline_mm=pri_b, prior_angle_deg=pri_a)
+            samples, prior_baseline_mm=pri_b, prior_angle_deg=pri_a,
+            prior_T_AB=pri_T)
+        _full_prior_txt = ""
+        if pair_prior.get("T_AB_rot_err_deg") is not None:
+            _full_prior_txt = (
+                f"；T_AB 完整位姿偏差 旋转 {pair_prior['T_AB_rot_err_deg']:.2f}° / "
+                f"平移向量 {pair_prior['T_AB_trans_err_mm']:.1f} mm")
         print(f"[chain] T_AB 装置先验复核：基线实测 {pair_prior['baseline_mm']:.1f} mm"
               + (f" / 先验 {pri_b:.1f} mm（偏离 {pair_prior['baseline_rel_err'] * 100:.1f}%）"
                  if pri_b is not None else " / 先验缺省")
               + f"；相对角实测 {pair_prior['angle_deg']:.1f}°"
               + (f" / 先验 {pri_a:.1f}°" if pri_a is not None else " / 先验缺省")
+              + _full_prior_txt
               + f" -> {'通过' if pair_prior['ok'] else '错解：' + '；'.join(pair_prior['reasons'])}")
 
     # 链上用的两路板位姿（2026-11-09 方案 A）。
@@ -1516,6 +1807,15 @@ def _run_chain(args, spec: BoardSpec, log: logging.Logger) -> int:
     rig.quality["consistency"] = res.consistency
     if not same_board:
         rig.quality["t_ab_mm"] = res.consistency.get("baseline_mm", float("nan"))
+        # 两板相对角（`T_AB` 的旋转测地角，与 `check_pair_prior_consistency`
+        # 的判据同源）。**不能**拿顶层 angle_deg（光轴夹角）冒充它。
+        if pair_prior is not None and "angle_deg" in pair_prior:
+            rig.quality["t_ab_angle_deg"] = float(pair_prior["angle_deg"])
+        # 完整 T_AB（4x4）落盘：下一次标定的装置先验可以抓 A/B 互换与相对
+        # 旋转/平移向量破坏（标量基线长度 + 旋转角对这些情况是不变量/过敏）。
+        if getattr(res, "T_AB", None) is not None:
+            rig.quality["t_ab_matrix"] = np.asarray(
+                res.T_AB, dtype=np.float64).reshape(4, 4).tolist()
         # 180° 等价解纠错台账：哪张图、哪块板、原解/翻转解、修正前后散布。
         # 不落盘的话，这组"被纠正过"的 T_AB 和"一次就测对"的落盘文件长得一样。
         rig.quality["t_ab_corrections"] = {
@@ -1560,8 +1860,10 @@ def _run_chain(args, spec: BoardSpec, log: logging.Logger) -> int:
         rig.quality["t_ab_prior_guard"] = pair_prior
     if prior_bad:
         reason_text = "；".join(pair_prior["reasons"])
+        rig.quality["calib_verdict_before_prior"] = rig.quality["verdict"]
         rig.quality["verdict"] = (
-            f"{rig.quality['verdict']} 【装置先验复核判错解：{reason_text}】")
+            f"不可用 —— 装置先验复核判错解：{reason_text}"
+            f"（原始判定：{rig.quality['calib_verdict_before_prior']}）")
         rig.quality.setdefault("warnings", []).append(
             "T_AB 装置先验复核判错解：" + reason_text)
         rig.quality["grade"] = "不可用"
@@ -1732,6 +2034,9 @@ def build_report_figure(rig: StereoRig, pairs, spec: BoardSpec, out_path: Path) 
 
 
 def main() -> int:
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     quiet_repeated_grab_warnings()
     ap = argparse.ArgumentParser(description="自动双目标定")
     add_stereo_source_args(ap)
@@ -1805,7 +2110,7 @@ def main() -> int:
                          "左/右各拍一轮（--left-dir/--right-dir），"
                          "无需双板靶标与同框图。此时 T_AB 按定义取 I")
     ap.add_argument("--force-save", action="store_true",
-                    help="⚠ 仅链路测试，不得用于数据结论：质量差时把结果写入正式 --out 路径。"
+                    help="质量未达自动门限时由用户确认采用，并写入正式 --out 路径。"
                          "默认（不加此开关）不中止程序，但会把结果另存为 "
                          "*_unusable_<时间戳>.npz/.json 旁路文件供检查，"
                          "激活装置档案绝不改动；加此开关才写正式路径。"
@@ -1898,7 +2203,7 @@ def main() -> int:
     log = logging.getLogger("calibrate")
     print(f"本次日志：{log_path}")
     log.info("=== 双目标定开始 ===")
-    _size_note = ("自适应（逐档协商）" if (args.width <= 0 or args.height <= 0)
+    _size_note = ("自适应（按硬件支持档）" if (args.width <= 0 or args.height <= 0)
                   else f"{args.width}x{args.height}")
     log.info("参数：left=%s right=%s backend=%s 采集档=%s@%d 目标 %d 对（最少 %d）",
              args.left or args.left_video or args.left_dir,
@@ -1916,11 +2221,24 @@ def main() -> int:
     spec_values = {"cols": args.cols, "rows": args.rows, "square": args.square}
     if method.offline_only:
         session = None
-        dirs = current_chain_dirs()
-        if dirs is not None:
-            sjson = Path(dirs["left"]).parent / "session.json"
+        # 只读**本次输入目录所属**的会话记录，不盲读全局 `_current.json`：
+        # CLI 显式给 --left-dir（合成/外部/另一段会话）时，全局指针可能指向
+        # 另一套板规格的会话，旧逻辑会把合法输入直接按规格不一致拒掉 (exit 2)。
+        _left_arg = str(getattr(args, "left_dir", "") or "").strip()
+        _sjson = None
+        if _left_arg:
+            _cand = Path(_left_arg).parent / "session.json"
+            if _cand.is_file():
+                _sjson = _cand
+        else:
+            _dirs = current_chain_dirs()
+            if _dirs is not None:
+                _cand = Path(_dirs["left"]).parent / "session.json"
+                if _cand.is_file():
+                    _sjson = _cand
+        if _sjson is not None:
             try:
-                session = json.loads(sjson.read_text(encoding="utf-8"))
+                session = json.loads(_sjson.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 print(f"[板规格] 会话记录读不出来（{exc}），无法核对；按命令行规格继续。")
         spec_values, code = resolve_board_spec(
@@ -1950,23 +2268,13 @@ def main() -> int:
         log.info("method=%s same_board=%s", args.method, args.same_board)
         return _run_chain(args, spec, log)
 
-    print("提示：把板举到**两路都能看到**的位置，慢慢移动，每个姿势停一下（程序只收停稳的帧）")
-    print()
-
-    src = open_pair_source(args)
-    if src is None:
-        log.error("取帧源装配失败，退出")
-        return 1
-    print(src.describe())
-    log.info("取帧源：%s", src.describe())
-    src.report_warnings()
-    for w in getattr(src, "warnings", []) or []:
-        log.warning("取帧源告警：%s", w)
-
     # ---- 双目模式：入口层唯一解析点 ----
     # auto 必须在这里落定；核心层 normalize_mode() 收到 auto 会直接报错。
     # 旧输出 JSON 的 meta 是**平铺**的（StereoRig.save 不做嵌套），所以整份
     # JSON 直接当 calibration 传进去，不要包成 {"meta": old}（那样永远查不到）。
+    # 这一步与下面两个参数互斥检查都在 `open_pair_source` **之前**做：
+    # 参数组合不合法时不该先打开相机（否则 ap.error 抛 SystemExit 时
+    # 两路采集源没有机会 release —— 句柄泄漏在错误返回路径上）。
     prev_meta = _previous_calib_meta(args.out)
     mode = resolve_auto(args.stereo_mode, calibration=prev_meta)
     if args.stereo_mode == "auto":
@@ -1989,6 +2297,25 @@ def main() -> int:
         ap.error("--require-fov 在 angled 模式下无意义（该模式不做 FOV 对齐）。"
                  "要强制对齐请加 --fov；要严格的失败语义请用 --stereo-mode parallel。")
     do_fov = not args.skip_fov and (mode != "angled" or args.fov)
+    if args.fov_from_profile and not do_fov:
+        # 显式要求复用档案 FOV，但本次模式根本不做 FOV 对齐：不能静默忽略。
+        ap.error("--fov-from-profile 需要 FOV 对齐处于开启状态："
+                 "--stereo-mode angled 默认跳过 FOV；要复用请显式加 --fov，"
+                 "或去掉 --fov-from-profile（链式/device90 标定不做 FOV 对齐）")
+
+    print("提示：把板举到**两路都能看到**的位置，慢慢移动，每个姿势停一下（程序只收停稳的帧）")
+    print()
+
+    src = open_pair_source(args)
+    if src is None:
+        log.error("取帧源装配失败，退出")
+        return 1
+    print(src.describe())
+    log.info("取帧源：%s", src.describe())
+    src.report_warnings()
+    for w in getattr(src, "warnings", []) or []:
+        log.warning("取帧源告警：%s", w)
+
     if mode == "angled" and not do_fov:
         print("[FOV] 跳过视场对齐（angled）：单应/裁剪的前提只对近平行成立；"
               "两路按各自原始画面标定。")
@@ -2189,6 +2516,10 @@ def main() -> int:
     det_ms = 0.0
     t_prev = time.perf_counter()
     fps_frames = 0
+    preview_fps = 0.0
+    preview_frames = 0
+    preview_fps_t0 = t_prev
+    last_status_ts = t_prev
     pairs_dir: Path | None = Path(args.save_pairs) if args.save_pairs else None
     if pairs_dir:
         (pairs_dir / "left").mkdir(parents=True, exist_ok=True)
@@ -2209,6 +2540,42 @@ def main() -> int:
     # 启动时估计 FOV 用的那帧对**不能丢**：第一轮直接用它喂 collector。
     pending_pair = first_pair
     first_pair = None
+
+    # 实时相机 + 预览窗：检测放后台线程，主线程“读帧 → 渲染 → 收结果”永不
+    # 等待棋盘检测（无板帧不再把预览拖成 PPT）。离线目录/视频仍同步逐帧处理
+    # （单槽最新帧会跳过独立静帧），保持标定输入口径不变。
+    live_preview = bool(src.is_live and not args.no_show)
+    worker: _AsyncCollectorWorker | None = None
+    display = collector
+    if live_preview:
+        display = collector.snapshot()
+        worker = _AsyncCollectorWorker(
+            collector, spec, allow_enhance=False,
+            hint_interval_s=LIVE_HINT_EVERY_S,
+            keep_frames=bool(pairs_dir))
+    last_submit_ts = 0.0
+    last_render_ts = 0.0
+    full_hit = False
+
+    def _flush_results(results: list[dict]) -> None:
+        nonlocal display, det_ms, full_hit, cov_cache_n
+        for res in results:
+            snap = res.get("snapshot")
+            if snap is not None:
+                display = snap
+            if res.get("reset"):
+                cov_cache_n = -1
+                continue
+            det_ms = float(res.get("det_ms", det_ms) or 0.0)
+            frames_pair = res.get("frames")
+            if frames_pair is not None and pairs_dir is not None and snap is not None:
+                # 存的是**被检测判定那一帧**的原图，不是之后读到的更新帧。
+                i = int(snap.count)
+                cv2.imwrite(str(pairs_dir / "left" / f"{i:03d}.png"), frames_pair[0])
+                cv2.imwrite(str(pairs_dir / "right" / f"{i:03d}.png"), frames_pair[1])
+            if res.get("full"):
+                full_hit = True
+
     try:
         while True:
             if pending_pair is not None:
@@ -2227,13 +2594,13 @@ def main() -> int:
                     health = getattr(src, "health_line", None)
                     if callable(health):
                         why = f"（{health()}）"
-                    print(f"\n⚠ 读不到画面了{why}。已收 {collector.count} 对。", flush=True)
+                    print(f"\n⚠ 读不到画面了{why}。已收 {display.count} 对。", flush=True)
                     print("   常见原因：相机被别的程序占用 / USB 掉线 / 掉电。"
                           "拔插一次 USB 往往就好。", flush=True)
                     print("   再等 5 秒；还是不行就保存已收的对并退出。", flush=True)
                 if miss >= 150:                      # 约 5 秒（30fps）
                     print(f"\n✘ 连续 5 秒读不到画面，停止采集。"
-                          f"已收 {collector.count} 对（目标 {args.target}）。", flush=True)
+                          f"已收 {display.count} 对（目标 {args.target}）。", flush=True)
                     break
                 time.sleep(0.02)
                 continue
@@ -2249,19 +2616,44 @@ def main() -> int:
             if fov is not None:
                 left, right = fov.apply(left, right)
 
-            t0 = time.perf_counter()
-            gl = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
-            gr = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
-            accepted, reason = collector.offer(gl, gr)
-            det_ms = 0.9 * det_ms + 0.1 * (time.perf_counter() - t0) * 1000.0
+            now = time.perf_counter()
             fps_frames += 1
+            if worker is not None:
+                # 后台结果先收（可能包含收下的帧，需按当时那帧落盘）再投最新帧。
+                results = worker.drain()
+                if results:
+                    _flush_results(results)
+                if now - last_submit_ts >= LIVE_DETECT_EVERY_S:
+                    worker.submit(left, right, now)
+                    last_submit_ts = now
+            else:
+                t0 = time.perf_counter()
+                gl = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
+                gr = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
+                # 实时光路粗检走快速模式（不跑重度增强链）；离线目录/视频
+                # 保持完整增强回退。收帧前的 ROI 精确复核默认仍带 enhancement。
+                fast_gate = bool(src.is_live)
+                accepted, reason = collector.offer(
+                    gl, gr,
+                    allow_enhance=not fast_gate,
+                    timestamp=now if src.is_live else None,
+                    hint_interval_s=(LIVE_HINT_EVERY_S if src.is_live else 0.0))
+                det_ms = 0.9 * det_ms + 0.1 * (time.perf_counter() - t0) * 1000.0
+                if accepted and pairs_dir:
+                    i = collector.count
+                    cv2.imwrite(str(pairs_dir / "left" / f"{i:03d}.png"), left)
+                    cv2.imwrite(str(pairs_dir / "right" / f"{i:03d}.png"), right)
+                display = collector
 
-            if accepted and pairs_dir:
-                i = collector.count
-                cv2.imwrite(str(pairs_dir / "left" / f"{i:03d}.png"), left)
-                cv2.imwrite(str(pairs_dir / "right" / f"{i:03d}.png"), right)
-
-            if not args.no_show:
+            do_render = (not args.no_show) and (
+                worker is None or now - last_render_ts >= PREVIEW_EVERY_S)
+            if do_render:
+                last_render_ts = now
+                preview_frames += 1
+                if now - preview_fps_t0 >= 0.5:
+                    preview_fps = preview_frames / max(now - preview_fps_t0, 1e-6)
+                    preview_frames = 0
+                    preview_fps_t0 = now
                 # 直接复用粗检结果画框 —— 之前这里又检测了一遍，
                 # 每帧 4 次全图精确检测（约 1.2 秒）就是卡顿的根源。
                 #
@@ -2273,9 +2665,10 @@ def main() -> int:
                 # 所以现在把两路图像 + 覆盖率图放上面，所有文字放**下面独立的条带**里，
                 # 并且反过来让图像去适应文字，而不是让文字去挤图像。
                 footer_lines = (
-                    collector.status_lines()
-                    + collector.side_lines()
+                    display.status_lines()
+                    + display.side_lines()
                     + [f"detect {det_ms:.0f} ms/frame  ({1000.0 / max(det_ms, 1e-3):.0f} fps)"
+                       f"   preview {preview_fps:5.1f} fps"
                        f"   [q] 退出  [r] 清空重收  [f] 全屏（Esc 退出全屏）"]
                 )
                 footer_h = len(footer_lines) * FOOTER_LINE_H + 10
@@ -2303,11 +2696,12 @@ def main() -> int:
                 for img in (a, b):
                     if img.shape[0] != img_h:
                         img = np.vstack([img, np.zeros((img_h - img.shape[0], img.shape[1], 3), np.uint8)])
-                for img, obs, sc in ((a, collector.last_obs[0], scale_l),
-                                     (b, collector.last_obs[1], scale_r)):
+                obs_pair = display.last_obs
+                for img, obs, sc in ((a, obs_pair[0], scale_l),
+                                     (b, obs_pair[1], scale_r)):
                     if obs is None or not obs.found or obs.corners is None:
                         continue
-                    colour = (0, 220, 0) if collector.last_accepted else (0, 140, 255)
+                    colour = (0, 220, 0) if display.last_accepted else (0, 140, 255)
                     quad = obs.quad()
                     if quad is not None:
                         cv2.polylines(img, [(quad * sc).astype(np.int32)], True, colour, 2)
@@ -2326,15 +2720,15 @@ def main() -> int:
                                 (0, 255, 0), 2, cv2.LINE_AA)
 
                 # 覆盖率图只在收帧数变化时重画（原来每帧都重建一次画布）
-                if collector.count != cov_cache_n:
+                if display.count != cov_cache_n:
                     # **给输出画布尺寸**（不是源图尺寸）—— 这样位姿一定会被缩放并
                     # 居中画进面板里。曾经把源尺寸当成输出尺寸传，导致姿态画到画布外，
                     # 面板看起来是空的（用户："看不到已经标定的姿态和位置"）。
-                    cov_cache = collector.coverage_image(out_size=(cov_w, img_h))
-                    cov_cache_n = collector.count
+                    cov_cache = display.coverage_image(out_size=(cov_w, img_h))
+                    cov_cache_n = display.count
                 cov = cov_cache
                 if cov is None or cov.shape[:2] != (img_h, cov_w):
-                    cov = collector.coverage_image(out_size=(cov_w, img_h))
+                    cov = display.coverage_image(out_size=(cov_w, img_h))
                 row = np.hstack([a, b, cov])
 
                 # 文字条带：整幅宽度，画在图像**下方**，永远不会压住画面
@@ -2350,23 +2744,37 @@ def main() -> int:
                 if key in (ord("q"), 27):
                     break
                 if key == ord("r"):
-                    collector.reset()
+                    if worker is not None:
+                        worker.request_reset()
+                        cov_cache_n = -1
+                    else:
+                        collector.reset()
                     print("已清空重新收集")
 
-            if collector.full:
-                print(f"已收满 {collector.count} 对，开始标定…")
+            if full_hit or (worker is None and collector.full):
+                print(f"已收满 {display.count} 对，开始标定…")
                 break
-            if src.is_live and frames % 60 == 0:
-                now = time.perf_counter()
+            if src.is_live and (now - last_status_ts) >= 2.0:
                 fps = fps_frames / max(now - t_prev, 1e-6)
                 t_prev = now
                 fps_frames = 0
+                last_status_ts = now
                 # 实测帧率交给 collector：>60 fps 时停稳门限必须按时间域换算，
                 # 否则 3 px/帧 在 526 fps 下等于 1578 px/s（见 stillness_gate）。
-                collector.fps = fps
-                print(f"  已收 {collector.count}/{args.target}  {fps:5.1f} fps  "
-                      f"检测 {det_ms:.0f} ms/帧  ({collector.last_reason})")
+                if worker is not None:
+                    worker.set_fps(fps)
+                else:
+                    collector.fps = fps
+                print(f"  已收 {display.count}/{args.target}  {fps:5.1f} fps  "
+                      f"检测 {det_ms:.0f} ms/帧  ({display.last_reason})")
     finally:
+        if worker is not None:
+            worker.stop()
+            _flush_results(worker.drain())
+        try:
+            collector.close()
+        except Exception:                                  # noqa: BLE001
+            pass
         src.release()
         if not args.no_show:
             cv2.destroyAllWindows()
@@ -2426,10 +2834,11 @@ def main() -> int:
     cv_ip1 = [ip1[i] for i in cv_idx]
     cv_ip2 = [ip2[i] for i in cv_idx]
     if args.no_cv:
-        res.cv = {"skipped": "--no-cv"}
+        res.cv = {"skipped": "--no-cv", "reason": "no_cv"}
     elif len(cv_idx) < CV_MIN_PAIRS:
         res.cv = {"skipped": f"有效对 n={len(cv_idx)} < {CV_MIN_PAIRS}，4 折拆不开"
-                              f"（每折至少留 1 对只打分）"}
+                              f"（每折至少留 1 对只打分）",
+                  "reason": "insufficient_pairs"}
     else:
         t_cv = time.perf_counter()
         try:
@@ -2442,6 +2851,14 @@ def main() -> int:
         for fold in (res.cv.get("failed_folds") or []):
             print(f"  [CV] 折 {fold['fold']} 失败（训 {fold['n_train']} / "
                   f"测 {fold['n_test']}）：{fold['error']}")
+
+    # ---- CV 泛化闸门（唯一判定入口）----
+    # 必须在 res.report() **之前**、quality_bad 与构造 rig **之前**：
+    # 之后三条路径（报告 / 旁路保存 / 正式采用）看到的是同一份判定。
+    # 不改成功求解的数值参数，也不重写 CV 算法 —— 只并入既有结论。
+    _cv_gate = apply_cv_gate(res)
+    if _cv_gate.get("forced"):
+        print(f"[CV] 泛化闸门：{_cv_gate.get('message')}")
     print(res.report())
     log.info("标定结果：\n%s", res.report())
 

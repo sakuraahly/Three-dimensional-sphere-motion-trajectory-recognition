@@ -13,12 +13,18 @@ from .types import Detection, TrailPoint, TrackState
 
 
 def _color_from_progress(p: float, base: tuple[int, int, int] = (0, 255, 255)) -> tuple[int, int, int]:
-    """按进度在 深蓝 -> 基色 之间插值，做出"尾巴渐隐"的效果。"""
+    """按进度在 深蓝 -> 基色 之间插值，做出"尾巴渐隐"的效果。
+
+    纯标量浮点运算（不分配 numpy 数组）：每段拖尾调一次，逐段分配两个
+    ``np.array`` 是白开销；数值与 ``start*(1-p)+end*p`` 的 int 截断一致。
+    """
     p = float(max(0.0, min(1.0, p)))
-    start = np.array([120, 40, 0], dtype=np.float64)   # BGR 暗蓝
-    end = np.array(base, dtype=np.float64)
-    c = start * (1.0 - p) + end * p
-    return int(c[0]), int(c[1]), int(c[2])
+    inv = 1.0 - p
+    b0, b1, b2 = base
+    # BGR 暗蓝起点 (120, 40, 0)
+    return (int(120.0 * inv + float(b0) * p),
+            int(40.0 * inv + float(b1) * p),
+            int(0.0 * inv + float(b2) * p))
 
 
 def draw_trail(
@@ -178,9 +184,9 @@ def draw_hud(frame: np.ndarray, lines: list[str], origin: tuple[int, int] = (10,
     h = lh * len(lines) + pad
     x, y = int(round(origin[0] * scale)), int(round(origin[1] * scale))
     x2, y2 = min(x + w, frame.shape[1]), min(y + h, frame.shape[0])
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (x, y), (x2, y2), (0, 0, 0), -1)
-    cv2.addWeighted(overlay, 0.45, frame, 0.55, 0, frame)
+    if x2 > x and y2 > y:
+        roi = frame[y:y2 + 1, x:x2 + 1]
+        cv2.multiply(roi, 0.55, dst=roi)
     for i, text in enumerate(lines):
         cv2.putText(frame, text, (x + pad, y + pad + lh * (i + 1) - int(round(5 * fscale * 2))),
                     font, fscale, (255, 255, 255), thick, cv2.LINE_AA)
@@ -220,16 +226,13 @@ def _project_2d(
         x_max = x_min + 1e-3
     if v_max - v_min < 1e-9:
         v_max = v_min + 1e-3
-    out = np.empty((points.shape[0], 2), dtype=np.float64)
-    for i, p in enumerate(points):
-        if view == "top":
-            a, b = p[0], p[2]
-        else:
-            a, b = p[1], p[2]
-        # 深度 Z 越大越远 -> 画在面板上方
-        px = (a - x_min) / (x_max - x_min) * (xs - 1)
-        py = (ys - 1) - (b - v_min) / (v_max - v_min) * (ys - 1)
-        out[i] = (px, py)
+    pts = np.asarray(points, dtype=np.float64)
+    # 深度 Z 越大越远 -> 画在面板上方（整列向量化，不逐点 Python 循环）
+    a = pts[:, 0] if view == "top" else pts[:, 1]
+    b = pts[:, 2]
+    out = np.empty((pts.shape[0], 2), dtype=np.float64)
+    out[:, 0] = (a - x_min) / (x_max - x_min) * (xs - 1)
+    out[:, 1] = (ys - 1) - (b - v_min) / (v_max - v_min) * (ys - 1)
     return out
 
 
@@ -276,6 +279,11 @@ def draw_3d_panel(
     pad_y = max(0.02, 0.15 * (y_max - y_min))
     pad_z = max(0.02, 0.15 * (z_max - z_min))
 
+    hist_arr = (np.asarray(history, dtype=np.float64)
+                if history is not None and len(history) > 1 else None)
+    pred_arr = (np.asarray(prediction, dtype=np.float64)
+                if prediction is not None and len(prediction) > 1 else None)
+    line_th = max(1, int(round(2 * scale)))
     for idx, (view, bounds, label) in enumerate(
         [
             ("top", (x_min - pad_x, x_max + pad_x, z_min - pad_z, z_max + pad_z), "top view  X-Z"),
@@ -286,26 +294,23 @@ def draw_3d_panel(
         sub_h = split if idx == 0 else h - split
         cv2.putText(panel, label, (margin, y_off + int(round(30 * scale))),
                     cv2.FONT_HERSHEY_SIMPLEX, fs_label, (160, 220, 160), th, cv2.LINE_AA)
-        if history is not None and len(history) > 1:
-            pts = _project_2d(np.asarray(history, dtype=np.float64), w, sub_h, view, bounds)
-            for i in range(1, len(pts)):
-                cv2.line(
-                    panel,
-                    (int(pts[i - 1][0]), int(pts[i - 1][1]) + y_off),
-                    (int(pts[i][0]), int(pts[i][1]) + y_off),
-                    (0, 255, 255), max(1, int(round(2 * scale))), cv2.LINE_AA,
-                )
-        if prediction is not None and len(prediction) > 1:
-            pts = _project_2d(np.asarray(prediction, dtype=np.float64), w, sub_h, view, bounds)
-            for i in range(1, len(pts)):
-                if i % 3 == 0:
-                    continue
-                cv2.line(
-                    panel,
-                    (int(pts[i - 1][0]), int(pts[i - 1][1]) + y_off),
-                    (int(pts[i][0]), int(pts[i][1]) + y_off),
-                    (0, 140, 255), max(1, int(round(2 * scale))), cv2.LINE_AA,
-                )
+        if hist_arr is not None:
+            pts = _project_2d(hist_arr, w, sub_h, view, bounds)
+            pts_int = pts.astype(np.int32)
+            pts_int[:, 1] += y_off
+            # 一条折线代替 299 次 Python→C 的 cv2.line 调用
+            cv2.polylines(panel, [pts_int], False, (0, 255, 255),
+                          line_th, cv2.LINE_AA)
+        if pred_arr is not None:
+            pts = _project_2d(pred_arr, w, sub_h, view, bounds)
+            iv = pts.astype(np.int32)
+            iv[:, 1] += y_off
+            # 虚线：保留原来每 3 段跳过 1 段的节奏；所有线段一次提交
+            segs = [iv[i - 1:i + 1].reshape(1, 2, 2)
+                    for i in range(1, len(iv)) if i % 3 != 0]
+            if segs:
+                cv2.polylines(panel, segs, False, (0, 140, 255),
+                              line_th, cv2.LINE_AA)
     return panel
 
 

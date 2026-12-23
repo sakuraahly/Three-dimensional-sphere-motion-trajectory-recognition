@@ -304,6 +304,96 @@ def make_rpc_exception(req_id: Any, exc: BaseException) -> dict[str, Any]:
 # Canonical RPC method registry & schema export
 # ---------------------------------------------------------------------------
 RPC_METHODS: dict[str, dict[str, Any]] = {
+    **{name: {"summary": summary, "params": params, "required": required,
+              "returns": {"type": "object"}} for name, summary, params, required in (
+        ("device90.session.create", "Create a schema 2 fixed-step capture sequence.",
+         {"root": {"type": "string"}, "left_cam": {"type": "string"},
+          "right_cam": {"type": "string"}, "cols": {"type": "integer"},
+          "rows": {"type": "integer"}, "square": {"type": "number"},
+          "step_mm": {"type": "number"}}, ["root", "step_mm", "square"]),
+        *[(f"device90.session.{action}", summary, params, ["root"])
+          for action, summary, params in (
+              ("load", "Load a schema 2 sequence.", {"root": {"type": "string"}}),
+              ("status", "Get current segment, station and QC status.", {"root": {"type": "string"}}),
+              ("capture", "Capture and inspect one camera frame.", {"root": {"type": "string"}}),
+              ("retake", "Replace the current station frame.", {"root": {"type": "string"}}),
+              ("advance", "Confirm fixed step and advance station.",
+               {"root": {"type": "string"}, "delta_d_mm": {"type": "number"}}),
+              ("finish_segment", "Finish the active segment.", {"root": {"type": "string"}}),
+              ("switch_b", "Reset to origin and rotate to segment B.",
+               {"root": {"type": "string"}, "confirmed_reset_and_rotate": {"type": "boolean"}}))],
+    )},
+    **{name: {"summary": summary, "params": params, "required": required,
+              "returns": {"type": "object"}} for name, summary, params, required in (
+        ("mono.capture.start", "Capture monocular board frames in a new session.",
+         {k: {"type": "string" if k == "camera" else "number"} for k in
+          ("camera", "cols", "rows", "square", "target", "relax_after", "stationary_px",
+           "min_sharpness", "width", "height", "fps", "exposure_us", "timeout")}, []),
+        ("mono.calib.load", "Validate and inspect monocular intrinsics.",
+         {"path": {"type": "string"}}, ["path"]),
+        ("mono.record.start", "Record monocular video.",
+         {"camera": {"type": "string"}, "duration": {"type": "number"},
+          "container": {"type": "string"}, "label": {"type": "string"},
+          "width": {"type": "integer"}, "height": {"type": "integer"},
+          "fps": {"type": "number"}, "backend": {"type": "string"},
+          "countdown": {"type": "number"}, "codec": {"type": "string"},
+          "no_preview": {"type": "boolean"}}, []),
+        ("mono.video.analyze", "Analyze monocular video.",
+         {"session": {"type": "string"}, "video": {"type": "string"},
+          "diameter_mm": {"type": "number"}, "method": {"type": "string"}}, ["diameter_mm"]),
+        ("mono.realtime.start", "Start monocular realtime tracking.",
+         {"camera": {"type": "string"}, "diameter_mm": {"type": "number"},
+          "method": {"type": "string"}, "preset": {"type": "string"},
+          "width": {"type": "integer"}, "height": {"type": "integer"},
+          "fps": {"type": "number"}, "detect_width": {"type": "integer"},
+          "display_width": {"type": "integer"}}, ["diameter_mm"]),
+        ("mono.focal_estimate.start", "Estimate focal length from known sphere distance.",
+         {"camera": {"type": "string"}, "diameter_mm": {"type": "number"},
+          "distance_mm": {"type": "number"}}, ["diameter_mm", "distance_mm"]),
+        ("mono.color_calib.start", "Open color calibration.",
+         {"camera": {"type": "string"}}, []),
+        ("mono.sessions.list", "List monocular calibration sessions.", {}, []),
+        ("stereo.verify_calib", "Run stereo calibration verification.",
+         {"npz": {"type": "string"}}, []),
+        ("stereo.check_setup", "Run stereo setup preflight.",
+         {"mode": {"type": "string"}}, []),
+        ("stereo.realtime.start", "Start stereo realtime 3D tracking.",
+         {"method": {"type": "string"}}, []),
+        ("stereo.sessions.list", "List stereo calibration sessions.", {}, []),
+    )},
+    "system.state": {
+        "summary": "Full mono, stereo, profile, role, detector, container and Device90 snapshot.",
+        "params": {}, "required": [], "returns": {"type": "object"},
+    },
+    "help.topics": {
+        "summary": "Structured operating guide sections, optionally filtered by words.",
+        "params": {"query": {"type": "string", "default": ""}},
+        "required": [], "returns": {"type": "object", "properties": ["sections", "total"]},
+    },
+    "stereo.validate": {
+        "summary": "Check calibration directory completeness without opening cameras.",
+        "params": {"method": {"type": "string"}, "mode": {"type": "string"},
+                   "root": {"type": "string"}}, "required": [],
+        "returns": {"type": "object", "properties": ["ok", "missing", "directories"]},
+    },
+    "stereo.start": {
+        "summary": "Start capture, chain check, stereo/axial/Device90 calibration, recording or offline analysis.",
+        "params": {"action": {"type": "string"}, "method": {"type": "string"},
+                   "mode": {"type": "string"}, "root": {"type": "string"},
+                   "cols": {"type": "integer"}, "rows": {"type": "integer"},
+                   "square": {"type": "number"}, "target": {"type": "integer"},
+                   "stage": {"type": "string"}, "force_save": {"type": "boolean"},
+                   "container": {"type": "string"}, "duration": {"type": "number"},
+                   "width": {"type": "integer"}, "height": {"type": "integer"},
+                   "fps": {"type": "number"}, "high_speed": {"type": "boolean"},
+                   "session": {"type": "string"}, "detector": {"type": "string"}},
+        "required": ["action"], "returns": {"type": "object", "properties": ["key", "pid", "log_path"]},
+    },
+    "camera.probe": {
+        "summary": "Start an explicit real camera doctor probe as a tracked task.",
+        "params": {}, "required": [],
+        "returns": {"type": "object", "properties": ["key", "pid", "log_path"]},
+    },
     "system.ping": {
         "summary": "Liveness and protocol version probe.",
         "params": {},
@@ -476,6 +566,87 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
         "required": ["name"],
         "returns": {"type": "object", "properties": ["deleted", "active"]},
     },
+    # ---- FOV Manager & calibration sync (S5-A) ----
+    # 权威字段仍是装置档案的 fov / fov_apply（stereo.profiles + apps._fov_store）：
+    # path/root 仅用于隔离测试；fov_deg 是可选测量来源标注，不伪造裁剪几何。
+    "fov.get": {
+        "summary": "Read the active (or named) rig profile's FOV enable/crop/margin settings plus calibration linkage, without mutating anything.",
+        "params": {
+            "profile": {"type": "string", "default": "", "description": "Profile name; empty = active profile."},
+            "path": {"type": "string", "default": "", "description": "profiles.json path override (isolated tests)."},
+            "root": {"type": "string", "default": "", "description": "Repo root override; resolves <root>/config/profiles.json."},
+        },
+        "required": [],
+        "returns": {"type": "object", "properties": [
+            "profile", "enabled", "fov_apply", "has_record", "fov", "scale",
+            "crop_side", "crop_rect", "target_size", "margin", "status", "calibration",
+        ]},
+    },
+    "fov.set": {
+        "summary": "Validate and persist FOV fields plus the device-level enable flag to the rig profile (atomic write with backup).",
+        "params": {
+            "profile": {"type": "string", "default": "", "description": "Profile name; empty = active profile."},
+            "enabled": {"type": "boolean", "description": "Device-level apply flag (profile.fov_apply)."},
+            "fov": {"type": ["object", "null"], "description": "Full FOV record; replaces the existing record when given."},
+            "reference_side": {"type": "string", "enum": ["left", "right"]},
+            "crop_side": {"type": "string", "enum": ["left", "right", "none"]},
+            "crop_rect": {"type": "array", "items": {"type": "integer"}},
+            "target_size": {"type": "array", "items": {"type": "integer"}},
+            "scale": {"type": "number"},
+            "method": {"type": "string"},
+            "inliers": {"type": "integer"},
+            "quality": {"type": "number"},
+            "left_size": {"type": "array", "items": {"type": "integer"}},
+            "right_size": {"type": "array", "items": {"type": "integer"}},
+            "measured_at": {"type": "string"},
+            "source": {"type": "string"},
+            "fov_deg": {"type": "number", "description": "Optional measurement angle annotation stored in fov.source."},
+            "path": {"type": "string", "default": ""},
+            "root": {"type": "string", "default": ""},
+        },
+        "required": [],
+        "returns": {"type": "object", "properties": [
+            "profile", "enabled", "has_record", "fov", "margin", "backup",
+        ]},
+    },
+    "fov.reset": {
+        "summary": "Clear the rig profile's FOV record and disable the apply flag cleanly (atomic write with backup).",
+        "params": {
+            "profile": {"type": "string", "default": "", "description": "Profile name; empty = active profile."},
+            "path": {"type": "string", "default": ""},
+            "root": {"type": "string", "default": ""},
+        },
+        "required": [],
+        "returns": {"type": "object", "properties": [
+            "profile", "enabled", "has_record", "fov", "backup", "reset",
+        ]},
+    },
+    "prefs.get": {
+        "summary": (
+            "Read shared UI preferences from config/gui_state.json (the same store Tk uses). "
+            "Only whitelisted mono.* / stereo.* / shared board.* keys are returned; "
+            "'prefix' filters the namespace and 'root' overrides the store for isolated tests."
+        ),
+        "params": {
+            "prefix": {"type": "string", "default": "", "description": "Optional namespace filter, e.g. 'mono.' or 'stereo.'."},
+            "root": {"type": "string", "default": "", "description": "Optional repo root override (tests only)."},
+        },
+        "required": [],
+        "returns": {"type": "object", "properties": ["values", "prefix", "store"]},
+    },
+    "prefs.set": {
+        "summary": (
+            "Validate and atomically save shared UI preferences into config/gui_state.json. "
+            "Unknown prefixes / unsafe keys / wrong value types are rejected with bad_params; "
+            "existing Tk keys are preserved."
+        ),
+        "params": {
+            "values": {"type": "object", "description": "Map of whitelisted mono.* / stereo.* / board.* keys to scalar values."},
+            "root": {"type": "string", "default": "", "description": "Optional repo root override (tests only)."},
+        },
+        "required": ["values"],
+        "returns": {"type": "object", "properties": ["values", "store", "saved", "total"]},
+    },
     "camera.list": {
         "summary": "Discover connected cameras (PnP and GenTL) and return current role bindings and ignored devices in-process.",
         "params": {},
@@ -486,9 +657,16 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
         },
     },
     "camera.pin": {
-        "summary": "Pin a camera role (left/right/main) in config/cameras.json via camera_registry.",
+        "summary": (
+            "Pin a camera role (left/right/main) in config/cameras.json. "
+            "Accepts { role, value } (same grammar as cameras.py pin) or the "
+            "explicit { role, identity/serial/index/... } form."
+        ),
         "params": {
-            "role": {"type": "string"},
+            "role": {"type": "string", "enum": ["left", "right", "main"]},
+            "value": {"type": "string", "default": "",
+                      "description": "id:/port:/name:/serial:/capture-index:/N/#N/auto; "
+                                     "delegates to cameras.py pin."},
             "serial": {"type": "string", "default": ""},
             "name": {"type": "string", "default": ""},
             "identity": {"type": "string", "default": ""},
@@ -498,7 +676,7 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
             "backend": {"type": "string", "default": "opencv"},
         },
         "required": ["role"],
-        "returns": {"type": "object", "properties": ["role", "spec", "roles"]},
+        "returns": {"type": "object", "properties": ["role", "value", "spec", "roles"]},
     },
     "session.list": {
         "summary": "Enumerate recorded mono and stereo sessions on disk; lite=true skips traj3d.json parsing (no traj_points).",
@@ -518,16 +696,35 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
         "required": [],
         "returns": {"type": "object", "properties": ["items", "total"]},
     },
+    "task.events": {
+        "summary": "Task-ledger delta since a stamp; an unchanged stamp is a near-zero-cost no-op.",
+        "params": {
+            "since_stamp": {
+                "type": "string", "default": "",
+                "description": "Opaque stamp returned by the previous task.events call.",
+            },
+        },
+        "required": [],
+        "returns": {
+            "type": "object",
+            "properties": ["stamp", "changed", "running_count", "tasks", "dropped"],
+        },
+    },
     "task.log": {
         "summary": "Read tail lines and status of a task log from the task registry in-process.",
         "params": {
             "key": {"type": "string", "description": "Task registry key."},
             "tail_lines": {"type": "integer", "default": 200},
+            "offset": {"type": "integer", "default": 0,
+                       "description": "Optional byte offset for incremental tailing."},
+            "max_bytes": {"type": "integer", "default": 65536,
+                          "description": "Max bytes returned per incremental tail read."},
         },
         "required": ["key"],
         "returns": {
             "type": "object",
-            "properties": ["key", "lines", "running", "exit_code", "stop_reason", "title", "log"],
+            "properties": ["key", "lines", "running", "exit_code", "stop_reason", "title", "log",
+                           "offset", "next_offset", "truncated"],
         },
     },
     "task.stop": {
@@ -560,6 +757,99 @@ RPC_METHODS: dict[str, dict[str, Any]] = {
         "required": [],
         "returns": {"type": "object", "properties": ["frame_b64", "byte_length", "header_size"]},
     },
+    "media.preview.status": {
+        "summary": "Report daemon-held preview slots and camera arbitration history.",
+        "params": {}, "required": [],
+        "returns": {"type": "object", "properties": ["active_preview_streams", "held_camera_keys", "arbitration_releases", "last_release_reason", "last_release_at"]},
+    },
+    "media.preview.stop_all": {
+        "summary": "Release every daemon-held preview camera slot.",
+        "params": {}, "required": [],
+        "returns": {"type": "object", "properties": ["released", "active"]},
+    },
+    "media.snapshot": {
+        "summary": "Encode one image source frame as base64 JPEG, or return a structured unavailable error.",
+        "params": {"camera": {"type": "string"}, "source": {"type": "string"},
+                   "width": {"type": "integer"}, "height": {"type": "integer"}},
+        "required": [],
+        "returns": {"type": "object", "properties": ["ok", "codec", "mime_type", "width", "height", "jpeg_b64", "error"]},
+    },
+    # ---- Data Manager (S3-A) ----
+    "data.sessions.list": {
+        "summary": "List normalized sessions (active and optionally trashed) under a data root.",
+        "params": {
+            "root": {"type": "string", "default": "", "description": "Optional data root override (isolated tests)."},
+            "kind": {"type": "string", "default": "all", "description": "all / mono / stereo / calib."},
+            "include_trash": {"type": "boolean", "default": False},
+        },
+        "required": [],
+        "returns": {"type": "object", "properties": ["items", "total", "root"]},
+    },
+    "data.session.inspect": {
+        "summary": "Inspect one session: metadata, sidecar JSONs, trajectory summary, calibration quality and file list.",
+        "params": {
+            "rel_path": {"type": "string", "description": "Session relative path (active or _trash/...)."},
+            "root": {"type": "string", "default": ""},
+        },
+        "required": ["rel_path"],
+        "returns": {"type": "object", "properties": ["metadata", "sidecars", "trajectory", "calibration", "files"]},
+    },
+    "data.session.rename": {
+        "summary": "Safely update a session label and/or notes via atomic write with backup.",
+        "params": {
+            "rel_path": {"type": "string"},
+            "label": {"type": "string"},
+            "notes": {"type": "string"},
+            "root": {"type": "string", "default": ""},
+        },
+        "required": ["rel_path"],
+        "returns": {"type": "object", "properties": ["rel_path", "label", "notes"]},
+    },
+    "data.session.export": {
+        "summary": "Export one session as a clean zip or folder bundle to a path outside the data root.",
+        "params": {
+            "rel_path": {"type": "string"},
+            "dest_zip": {"type": "string", "description": "Zip destination (mutually exclusive with dest_dir)."},
+            "dest_dir": {"type": "string", "description": "Folder destination (mutually exclusive with dest_zip)."},
+            "root": {"type": "string", "default": ""},
+        },
+        "required": ["rel_path"],
+        "returns": {"type": "object", "properties": ["mode", "output", "n_files", "bytes_written", "sessions"]},
+    },
+    "data.session.trash": {
+        "summary": "Move a session into the _trash/ batch bin instead of permanent deletion.",
+        "params": {
+            "rel_path": {"type": "string"},
+            "root": {"type": "string", "default": ""},
+        },
+        "required": ["rel_path"],
+        "returns": {"type": "object", "properties": ["is_trashed", "rel_path", "batch", "size_bytes"]},
+    },
+    "data.session.restore": {
+        "summary": "Restore a trashed session back to its active folder from a _trash/ batch.",
+        "params": {
+            "trash_rel_path": {"type": "string", "description": "Trashed session rel_path from data.sessions.list."},
+            "root": {"type": "string", "default": ""},
+        },
+        "required": ["trash_rel_path"],
+        "returns": {"type": "object", "properties": ["restored", "batch"]},
+    },
+    "data.calibs.list": {
+        "summary": "List calibration archives (config/calib/*.npz and mono/stereo JSONs) with quality and active flags.",
+        "params": {"root": {"type": "string", "default": ""}},
+        "required": [],
+        "returns": {"type": "object", "properties": ["items", "total", "root", "calib_dir"]},
+    },
+    "data.calib.activate": {
+        "summary": "Back up the current active calibration, then activate a chosen mono/stereo archive atomically.",
+        "params": {
+            "calib_path": {"type": "string", "description": "Archive path inside config/calib."},
+            "kind": {"type": "string", "description": "mono or stereo."},
+            "root": {"type": "string", "default": ""},
+        },
+        "required": ["calib_path", "kind"],
+        "returns": {"type": "object", "properties": ["kind", "calib_path", "activated", "backups", "active"]},
+    },
 }
 
 
@@ -572,6 +862,7 @@ def export_schema() -> dict[str, Any]:
         "endpoints": {
             "health": {"method": "GET", "path": "/health", "auth": False},
             "schema": {"method": "GET", "path": "/schema", "auth": False},
+            "media_status": {"method": "GET", "path": "/media/status", "auth": True},
             "rpc": {"method": "POST", "path": "/rpc", "auth": True},
             "ws_rpc": {"method": "GET", "path": "/ws/rpc", "upgrade": "websocket", "auth": True},
             "ws_media": {"method": "GET", "path": "/ws/media", "upgrade": "websocket", "auth": True},

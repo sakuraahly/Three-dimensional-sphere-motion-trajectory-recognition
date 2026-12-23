@@ -47,6 +47,17 @@ pixels and approximate for strongly distorted ones.  Metric triangulation
 is not affected.  The looser default ``max_epipolar_px=8.0`` (parallel mode
 uses 2.5 px) leaves room for that approximation.
 
+Performance (2026-12-14)
+------------------------
+The per-frame path triangulates exactly **one** pair per call, on purpose:
+the candidate is chosen purely by epipolar distance, so batching would mean
+triangulating candidates the policy rejects.  Batch triangulation therefore
+has no place here; it is used by ``calib.angled_quality.evaluate_angled``
+(many pairs per call).  The only O(N) per-pair loop in this module is the F
+scoring in :func:`_fundamental_quality`, which now goes through
+:func:`_epipolar_distances_batch` (same formula, same skip rules, one NumPy
+pass instead of a Python loop).
+
 Typical use::
 
     from stereo.angled import AngledReconstructor
@@ -252,6 +263,23 @@ def _epipolar_distance_or_none(
         return None
 
 
+def _finite_detection(det: object | None) -> bool:
+    """Fast guard: ``(x, y, radius)`` must all be finite.
+
+    One NaN/Inf detection must not reach ``epipolar_line`` / the
+    triangulation kernel nor be stored in the trajectory.  ``radius`` is
+    checked too because downstream radius/ratio policies divide by it.
+    """
+    if det is None:
+        return False
+    try:
+        return (math.isfinite(float(getattr(det, "x")))
+                and math.isfinite(float(getattr(det, "y")))
+                and math.isfinite(float(getattr(det, "radius"))))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _hartley_normalize(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Hartley normalize 2D points: centroid at origin, mean distance sqrt(2).
 
@@ -275,6 +303,55 @@ def _hartley_normalize(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return norm, T
 
 
+def _epipolar_distances_batch(
+    F: np.ndarray,
+    left: np.ndarray,
+    right: np.ndarray,
+) -> np.ndarray:
+    """Corresponding-pair epipolar distances, keeping only measurable ones.
+
+    Same formula and same rejection policy as calling
+    :func:`_epipolar_line_or_none` + :func:`_epipolar_distance_or_none` per
+    pair: non-finite pixels, a non-finite ``F`` and degenerate lines
+    (``a == b == 0``) are skipped instead of raising.  Only
+    :func:`_fundamental_quality` consumes this (the per-frame
+    :meth:`AngledReconstructor.update` keeps the single-pair helpers, where
+    a Python loop over a handful of candidates is cheaper than NumPy).
+    """
+    l = np.asarray(left, dtype=np.float64).reshape(-1, 2)
+    r = np.asarray(right, dtype=np.float64).reshape(-1, 2)
+    if l.shape != r.shape or l.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    F_arr = np.asarray(F, dtype=np.float64)
+    if F_arr.shape != (3, 3) or not bool(np.all(np.isfinite(F_arr))):
+        return np.zeros(0, dtype=np.float64)
+
+    hom = np.concatenate([l, np.ones((l.shape[0], 1), dtype=np.float64)], axis=1)
+    lines = hom @ F_arr.T
+    # 与 `epipolar_line()` **逐位同构**：法向量有限且 >0 才归一化；
+    # 归一化结果非有限时保留原始系数（随后由 point_line_distance 的有限性检查拒绝）。
+    normals = np.hypot(lines[:, 0], lines[:, 1])
+    safe_normals = np.where(np.isfinite(normals) & (normals > 0.0), normals, 1.0)
+    normalized = lines / safe_normals[:, None]
+    use_norm = (np.isfinite(normals) & (normals > 0.0)
+                & np.isfinite(normalized).all(axis=1))
+    lines = np.where(use_norm[:, None], normalized, lines)
+    # `point_line_distance()` 再除一次自己的 hypot(a,b)（归一化后≈1，但不是精确 1）。
+    # 为了与逐对路径逐位一致，这里也除第二次。
+    denom = np.hypot(lines[:, 0], lines[:, 1])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        dists = np.abs(lines[:, 0] * r[:, 0] + lines[:, 1] * r[:, 1]
+                       + lines[:, 2]) / denom
+    ok = (
+        np.isfinite(l).all(axis=1)
+        & np.isfinite(r).all(axis=1)
+        & np.isfinite(lines).all(axis=1)
+        & (denom > 0.0)
+        & np.isfinite(dists)
+    )
+    return dists[ok]
+
+
 def _fundamental_quality(
     F: np.ndarray,
     left: np.ndarray,
@@ -286,19 +363,17 @@ def _fundamental_quality(
     The median is deliberately robust: a handful of wrong correspondences
     must not decide whether one F is better than another.  Non-matchable
     pairs (degenerate epipolar line) are simply dropped from the statistic.
+
+    The per-pair distance loop was vectorized (:func:`_epipolar_distances_batch`):
+    ``refine_fundamental`` scores two candidate matrices over every
+    correspondence, so this is O(N) per candidate.  The formula and the
+    skip rules are identical; parity is asserted against the per-pair
+    helpers in ``tests/selftest_stereo_branch.py``.
     """
-    dists: list[float] = []
-    for pl, pr in zip(left, right):
-        line = _epipolar_line_or_none(F, (float(pl[0]), float(pl[1])))
-        if line is None:
-            continue
-        dist = _epipolar_distance_or_none(line, (float(pr[0]), float(pr[1])))
-        if dist is not None and math.isfinite(dist):
-            dists.append(float(dist))
-    if not dists:
+    dists = _epipolar_distances_batch(F, left, right)
+    if dists.size == 0:
         return 0.0, float("inf")
-    arr = np.asarray(dists, dtype=np.float64)
-    return float(np.mean(arr <= inlier_px)), float(np.median(arr))
+    return float(np.mean(dists <= inlier_px)), float(np.median(dists))
 
 
 def refine_fundamental(
@@ -545,6 +620,11 @@ class AngledReconstructor:
         if not right_dets:
             self.n_no_right += 1
             return None
+        # Fast finite guard: ONE NaN/Inf detection must not reach the
+        # epipolar line / triangulation kernel or the trajectory history.
+        if not _finite_detection(det_left):
+            self.n_rejected += 1
+            return None
 
         line = _epipolar_line_or_none(self.F, (det_left.x, det_left.y))
         if line is None:
@@ -553,15 +633,27 @@ class AngledReconstructor:
             # a whole offline run.
             self.n_rejected += 1
             return None
+        # Per-frame allocations removed from the candidate loop: the line and
+        # its normal length are constant for all candidates, so hoist them to
+        # plain floats once.  Same formula/rounding as
+        # ``point_line_distance`` (verified bit-equal in
+        # ``tests/selftest_stereo_branch.py``).
+        a, b, c = float(line[0]), float(line[1]), float(line[2])
+        normal_length = float(np.hypot(a, b))
+        if not (math.isfinite(normal_length) and normal_length > 0.0):
+            # Degenerate line (a == b == 0): no candidate can be measured.
+            self.n_rejected += 1
+            return None
 
         best: Detection | None = None
         best_epipolar_px = float("inf")
         for cand in right_dets:
-            distance = _epipolar_distance_or_none(line, (cand.x, cand.y))
-            if distance is None:
-                # Degenerate line (left pixel at the epipole) or a non-finite
-                # candidate: it cannot be matched, skip it.  If every
+            if not _finite_detection(cand):
+                # A non-finite candidate cannot be matched; skip it.  If every
                 # candidate is like this, the frame ends up in ``n_rejected``.
+                continue
+            distance = abs(a * float(cand.x) + b * float(cand.y) + c) / normal_length
+            if not math.isfinite(distance):
                 continue
             if distance < best_epipolar_px:
                 best, best_epipolar_px = cand, distance

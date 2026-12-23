@@ -59,6 +59,27 @@ from pathlib import Path
 
 ROOT = next(p for p in Path(__file__).resolve().parents
             if (p / "src" / "sphere_tracker").is_dir())
+
+
+def no_window_kwargs() -> dict:
+    """GUI 可达子进程不闪黑框（**纯标准库**的本地最小实现）。
+
+    本文件要在"依赖一个都还没装"的首装场景下运行，所以不能 import 项目里的
+    ``sphere_tracker.camera_registry`` —— 判据见
+    ``tests/selftest_installer_runtime.py``「安装器只用标准库」。
+    语义与共享 helper 相同：``CREATE_NO_WINDOW`` + ``STARTUPINFO/SW_HIDE``。
+    """
+    if os.name != "nt":
+        return {}
+    kw: dict = {"creationflags": getattr(
+        subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    if hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0                       # SW_HIDE
+        kw["startupinfo"] = si
+    return kw
+
 DEFAULT_VENV = ROOT / ".venv"
 POINTER = ROOT / "config" / "python_env.txt"
 REQUIREMENTS = ROOT / "requirements.txt"
@@ -148,7 +169,10 @@ def pointer_value(py: Path, root: Path) -> str:
 
 def read_pointer() -> Path | None:
     try:
-        return parse_pointer(POINTER.read_text(encoding="utf-8"), ROOT)
+        # utf-8-sig：`config/python_env.txt` 可能被编辑器 / 别的工具加上 BOM。
+        # 用纯 utf-8 读时第一行会变成 "\ufeffpython=..."，key 对不上 → 已登记的
+        # 环境被当成"没登记"（启动器又去重探测一遍，用户以为装丢了）。
+        return parse_pointer(POINTER.read_text(encoding="utf-8-sig"), ROOT)
     except (OSError, UnicodeError):
         return None
 
@@ -166,7 +190,22 @@ def write_pointer(py: Path, kind: str, data: dict) -> str:
         "",
     ])
     POINTER.parent.mkdir(parents=True, exist_ok=True)
-    POINTER.write_text(text, encoding="utf-8")
+    # 指针是"下次启动去哪找解释器"的唯一依据：直接覆盖时如果在写到一半被杀，
+    # 文件会只剩半行，启动器读不出 python= → 把已装好的环境当成没装。
+    # 本文件必须只用标准库（依赖还没装时它就要能跑），所以这里是本文件内的
+    # 最小原子写：同目录临时文件 + os.replace；与 apps/_common 的语义一致，
+    # 但**不能 import** 它（那会拉起 cv2/numpy）。
+    tmp = POINTER.with_name(POINTER.name + f".tmp-{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, POINTER)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
     return value
 
 
@@ -184,7 +223,7 @@ def run(cmd: list[str], *, quiet: bool = False) -> tuple[int, str]:
         proc = subprocess.Popen(
             [str(c) for c in cmd], cwd=str(ROOT), stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-            errors="replace", env=env)
+            errors="replace", env=env, **no_window_kwargs())
     except OSError as exc:
         log(f"  启动失败：{exc}", echo=not quiet)
         return 1, str(exc)

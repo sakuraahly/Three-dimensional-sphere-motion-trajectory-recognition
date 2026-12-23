@@ -47,6 +47,10 @@ from stereo import profiles as rig_profiles
 
 WINDOW = "stereo setup check"
 PREVIEW_W = 620          # 单路预览宽度
+# 标定前置检查是**诊断采样**，不是录制：相机可以给 500 fps，但每对帧都跑
+# 两次 detect_board + imshow 只会把 CPU 烧光。整环（取帧 + 探测 + 预览）
+# 限到 ~30 Hz，`total` 仍然只数真正探测过的帧，检出率口径不变。
+PREVIEW_EVERY_S = 1.0 / 30.0
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # 2026-11-10：不再写死顶层标定，改按当前装置档案解析（见 _calib_base）。
@@ -230,6 +234,9 @@ def _print_profile_section() -> tuple[list[str], list[str]]:
 
 # --------------------------------------------------------------------------
 def main() -> int:
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="标定前置检查（两路是否都看到棋盘）")
     add_stereo_source_args(ap)
     ap.add_argument("--cols", type=int, default=8, help="棋盘格内角点列数")
@@ -262,7 +269,13 @@ def main() -> int:
         args.width, args.height = _w, _h
         print(f"[采集档] {_note}")
 
-    spec = BoardSpec(cols=args.cols, rows=args.rows, square_mm=args.square)
+    try:
+        spec = BoardSpec(cols=args.cols, rows=args.rows, square_mm=args.square)
+    except ValueError as exc:
+        # 这是 GUI「检查装置」按钮的后端；板参数越界必须给 `[参数错误]` + 退出 2，
+        # 否则用户看到的是 argparse 之后的 KeyError/ValueError traceback。
+        print(f"[参数错误] {exc}")
+        return 2
     print(f"标定板：{spec.describe()}")
     src = open_pair_source(args)
     if src is None:
@@ -286,6 +299,7 @@ def main() -> int:
     centers_r: list = []
     L_wh = R_wh = None
     t0 = time.perf_counter()
+    last_probe = 0.0
 
     try:
         while True:
@@ -293,6 +307,13 @@ def main() -> int:
             # 会在这里死循环（read() 一直失败 -> continue 永远不检查时间）。
             if src.is_live and (time.perf_counter() - t0) >= args.seconds:
                 break
+            # 实时相机节流到 ~30 Hz：整环一起跳（探测 + 预览），
+            # `total` 只数真正探测过的帧，所以下面的检出率分母仍然正确。
+            if src.is_live:
+                now = time.perf_counter()
+                if now - last_probe < PREVIEW_EVERY_S:
+                    continue
+                last_probe = now
             ok, left, right = src.read()
             if not ok or left is None or right is None:
                 if src.is_live:
@@ -304,9 +325,13 @@ def main() -> int:
                 R_wh = (right.shape[1], right.shape[0])
 
             obs_l = detect_board(_to_gray(left), spec,
-                                 work_width=args.work_width, exhaustive=args.exhaustive)
+                                 work_width=args.work_width,
+                                 exhaustive=args.exhaustive,
+                                 allow_enhance=False)
             obs_r = detect_board(_to_gray(right), spec,
-                                 work_width=args.work_width, exhaustive=args.exhaustive)
+                                 work_width=args.work_width,
+                                 exhaustive=args.exhaustive,
+                                 allow_enhance=False)
             n_l += int(obs_l.found)
             n_r += int(obs_r.found)
             n_both += int(obs_l.found and obs_r.found)

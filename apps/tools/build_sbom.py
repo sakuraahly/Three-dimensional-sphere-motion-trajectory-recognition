@@ -48,6 +48,8 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from sphere_tracker.camera_registry import no_window_kwargs  # noqa: E402
+
 SCHEMA_FILE = "sbom.cdx.json"
 MD_FILE = "SBOM.md"
 DEFAULT_OUT = ROOT / "docs"
@@ -258,10 +260,18 @@ def home_of(dist: md.Distribution) -> str:
 
 
 def git_commit() -> str:
+    """当前 git 短哈希；优先纯 Python 读 .git/HEAD（几十微秒），失败再回退子进程。"""
+    try:
+        from stereo.sessions import git_short_head
+        v = git_short_head(ROOT)
+        if v and v != "unknown":
+            return v
+    except Exception:
+        pass
     try:
         return subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT),
-            stderr=subprocess.DEVNULL, timeout=5,
+            stderr=subprocess.DEVNULL, timeout=5, **no_window_kwargs(),
         ).decode("ascii", "replace").strip()
     except Exception:
         return "unknown"
@@ -271,7 +281,7 @@ def _nvidia(query: str) -> str:
     try:
         out = subprocess.check_output(
             ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader"],
-            stderr=subprocess.DEVNULL, timeout=5,
+            stderr=subprocess.DEVNULL, timeout=5, **no_window_kwargs(),
         ).decode("utf-8", "replace").strip().splitlines()
         return out[0].strip() if out else ""
     except Exception:

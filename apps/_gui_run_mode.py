@@ -179,7 +179,11 @@ def choose(parent: tk.Misc | None = None) -> str:
         dlg.bind("<Map>", lambda _e: signal_splash_ready(), add="+")
         dlg.update()
         signal_splash_ready()
-        dlg.wait_window(dlg)
+        # update() 会处理已经排队的点击/关窗事件：用户（或自动化）可能在
+        # 首绘那一刻就点了按钮，finish() 随即销毁 dlg。此时再 wait_window
+        # 会抛 `TclError: bad window path name`。窗口已经完成使命就不要再等。
+        if dlg.winfo_exists():
+            dlg.wait_window(dlg)
         result = chosen.get()
         return result if result in MODES else default
     finally:

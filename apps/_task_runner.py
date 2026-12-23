@@ -29,9 +29,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 __all__ = ["ROOT", "Task", "TaskRunner", "alive_pids", "child_pids", "POLL_MS",
            "TAIL_LINES"]
@@ -50,6 +51,7 @@ for _p in (ROOT / "src",):
         sys.path.insert(0, str(_p))
 
 from sphere_tracker.paths import log_dir as _log_dir  # noqa: E402
+from sphere_tracker.camera_registry import no_window_kwargs  # noqa: E402
 from apps._task_registry import (  # noqa: E402
     external_history as _external_history,
     external_running as _external_running,
@@ -59,12 +61,87 @@ from apps._task_registry import (  # noqa: E402
 
 POLL_MS = 200
 
+#: 单次 ``pump_once()`` 最多交给界面的日志行数（突发保护）：任务瞬间吐出
+#: 上千行时，把每个 200ms tick 的 Text 插入量摊平，UI 不会被一次灌死。
+#: 取 500（很宽松）：短输出任务一个 tick 就全部排空；剩下的行下一 tick
+#: 继续排，不会丢行 —— 完成事件仍照常交付，不会死锁。
+MAX_LOG_LINES_PER_PUMP = 500
+
 #: 任务结束时留在 ``Task.tail`` 里的最后几行输出。
 #:
 #: 为什么留尾巴而不是"到日志里自己翻"：失败时用户要的是**当场一句原因**。
 #: 8 行的上限是实测折中 —— argparse 的报错在最后两行，OpenCV 的
 #: "can't open camera"也在一屏之内，再多就只是噪声。
 TAIL_LINES = 8
+
+#: 阶段标记：只认行首 ``[标定]`` / ``[相机 left]`` 这类短方括号，且只把
+#: 已知阶段前缀当成 stage（``[进度]``、``[任务]`` 之类不算）。
+_STAGE_TAG_RE = re.compile(r"^\[([^\]\r\n]{1,80})\]")
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_FRACTION_RE = re.compile(
+    r"(?<![\d/])(\d{1,5}(?:\.\d+)?)\s*/\s*(\d{1,5}(?:\.\d+)?)(?![\d/\-])")
+_STAGE_PREFIXES = ("标定", "校准", "录制", "重建", "硬件能力直读",
+                   "成对自适应", "相机")
+
+
+def _extract_progress(body: str) -> float | None:
+    """从一行输出里提取 0–100 的进度数（百分比优先，其次 ``a/b``）。"""
+    m = _PERCENT_RE.search(body)
+    if m is not None:
+        try:
+            value = float(m.group(1))
+        except ValueError:
+            return None
+        return max(0.0, min(100.0, value))
+    m = _FRACTION_RE.search(body)
+    if m is not None:
+        try:
+            cur, total = float(m.group(1)), float(m.group(2))
+        except ValueError:
+            return None
+        if total > 0 and 0 <= cur <= total:
+            return max(0.0, min(100.0, 100.0 * cur / total))
+    return None
+
+
+def _extract_stage(body: str) -> str:
+    """提取简洁的阶段名（去掉方括号、截到 24 字符）；不是阶段行返回空串。"""
+    m = _STAGE_TAG_RE.match(body)
+    if m is None:
+        return ""
+    tag = m.group(1).strip()
+    if not tag or tag.startswith("进度"):
+        return ""
+    if not tag.startswith(_STAGE_PREFIXES):
+        return ""
+    return tag[:24]
+
+
+def _update_live_progress(task: "Task", body: str) -> None:
+    """轻量更新 ``Task.stage`` / ``Task.progress``。
+
+    只有含 ``%`` / ``/`` 或以 ``[`` 开头的行进正则 —— 绝大多数普通输出行
+    只做一次字符判断，不付正则开销。
+    """
+    if "%" in body or "/" in body:
+        prog = _extract_progress(body)
+        if prog is not None:
+            task.progress = prog
+    if body.startswith("["):
+        stage = _extract_stage(body)
+        if stage:
+            task.stage = stage
+
+
+def _progress_int(task: "Task") -> int:
+    """状态签名里用的整数进度（None / 坏值统一 -1，避免签名抖动）。"""
+    prog = getattr(task, "progress", None)
+    if prog is None:
+        return -1
+    try:
+        return int(float(prog))
+    except (TypeError, ValueError):
+        return -1
 
 
 # --------------------------------------------------------------------------- #
@@ -150,6 +227,15 @@ class Task:
     owner: str = ""
     #: 最后 ``TAIL_LINES`` 行输出：失败时状态条要能直接引用原因。
     tail: list[str] = field(default_factory=list)
+    #: 最近输出行的内存副本（控制台可快速查，不用重读磁盘日志）。
+    log_lines: deque[str] = field(default_factory=lambda: deque(maxlen=2000))
+    #: 实时阶段 / 进度（从子进程输出里轻量解析；未知时保持空 / None）。
+    stage: str = ""
+    progress: float | None = None
+    #: 子进程最后吐的一行（原样，不做截断以外的加工）。
+    last_line: str = ""
+    #: ``_reader`` 持有的日志文件句柄（首尾都在同一线程；读完 finally 关闭）。
+    _log_fh: Any = field(default=None, repr=False, compare=False)
 
     @property
     def ok(self) -> bool:
@@ -215,8 +301,16 @@ class TaskRunner:
         #: 只在签名变化时发 ``_on_change`` —— 否则 200ms 一次的全表重建会
         #: 把任务表拖卡（原先"只要还有任务在跑就每帧发"就是这个毛病）。
         self._last_state_signature: tuple | None = None
+        self._poll_after_id: str | None = None
         if root is not None:
-            root.after(poll_ms, self._poll)
+            self._poll_after_id = root.after(poll_ms, self._poll)
+            # 根窗销毁时先把尚未触发的轮询取消：``after`` 注册的 Tcl 命令归根窗
+            # 所有，destroy() 会删除它，但事件队列里那次回调仍会触发，报
+            # `invalid command name "..._poll"`（2026-12-14 i18n 渲染判据抓到）。
+            try:
+                root.bind("<Destroy>", self._on_root_destroy, add="+")
+            except Exception:                       # noqa: BLE001
+                pass
 
     # ---------- 统一结束回调 ----------
     def add_finish_listener(self, cb: Callable[[Task], None]) -> None:
@@ -279,6 +373,34 @@ class TaskRunner:
     def select(self, tid: int) -> None:
         self._sel_tid = tid
 
+    def restart(self, task: Task) -> Task:
+        """重新启动一个已结束的 ``Task``（沿用原命令、标题、归属与 on_done）。
+
+        仍在跑的任务不重复启动（返回原对象并写一行提示）。否则起一个新
+        ``Task``（新 tid / 新日志文件），原任务对象与其日志保留不动。
+        """
+        if task.running:
+            self._emit(f"[任务 {task.tid}] 仍在运行，不重复启动")
+            return task
+        return self.start(list(task.cmd), task.title,
+                          on_done=task.on_done, owner=task.owner)
+
+    def clear_finished(self) -> int:
+        """从任务表移除所有已结束的本地 ``Task``（**不删**磁盘日志文件）。
+
+        返回移除的个数；有移除时更新状态签名并发一次 ``_on_change()``。
+        """
+        finished = [t for t in self._tasks if not t.running]
+        if not finished:
+            return 0
+        finished_ids = {t.tid for t in finished}
+        self._tasks = [t for t in self._tasks if t.running]
+        if self._sel_tid in finished_ids:
+            self._sel_tid = None
+        self._last_state_signature = self._task_state_signature()
+        self._on_change()
+        return len(finished)
+
     # ---------- 启动 ----------
     def _spawn(self, cmd: list[str]) -> subprocess.Popen:
         """起一个**可以被整树杀掉**的子进程。
@@ -297,14 +419,19 @@ class TaskRunner:
         kw: dict = dict(cwd=str(ROOT), stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                         text=True, encoding="utf-8", errors="replace", bufsize=1)
+        # 子进程必须继承 UTF-8 stdio：GUI（pythonw）里起的录制/标定/重建任务
+        # 无控制台，stdout 落 GBK 码页会把 ✔/✘/中文 进度行打成 UnicodeEncodeError。
+        # setdefault 只补缺、不覆盖调用者已显式设的值（例如 run.bat 已给的）。
+        env = os.environ.copy()
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        kw["env"] = env
         if os.name == "nt":
             # CREATE_NEW_PROCESS_GROUP 让 CTRL_BREAK_EVENT 能整组中断；
             # CREATE_NO_WINDOW 让 GUI（pythonw / SphereMotion.exe）起任务时
             # 不再闪一个控制台黑框。两者按位或，互不冲突：输出仍走 PIPE。
-            flags = subprocess.CREATE_NEW_PROCESS_GROUP
-            if hasattr(subprocess, "CREATE_NO_WINDOW"):
-                flags |= subprocess.CREATE_NO_WINDOW
-            kw["creationflags"] = flags
+            kw.update(no_window_kwargs(
+                extra_flags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)))
         else:
             kw["start_new_session"] = True
         return subprocess.Popen(cmd, **kw)
@@ -333,14 +460,24 @@ class TaskRunner:
                    f"（可在「任务」里中断）")
         if log_path:
             self._emit(f"[任务 {task.tid}] 完整日志：{log_path}")
+            fh = None
             try:
-                log_path.write_text(
+                fh = log_path.open("w", encoding="utf-8")
+                fh.write(
                     f"任务 {task.tid}：{title}\n"
                     f"启动：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
                     f"PID ：{proc.pid}\n"
                     f"命令：{task.cmdline()}\n"
-                    + "=" * 70 + "\n", encoding="utf-8")
+                    + "=" * 70 + "\n")
+                fh.flush()
+                task._log_fh = fh
             except OSError as exc:
+                if fh is not None:
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+                task._log_fh = None
                 self._emit(f"[任务 {task.tid}] 警告：日志文件写不了：{exc}")
                 task.log_path = None
         threading.Thread(target=self._reader, args=(task,), daemon=True).start()
@@ -371,15 +508,49 @@ class TaskRunner:
             return None
 
     def _task_log(self, task: Task, text: str) -> None:
-        """往任务的日志文件追加一行（失败不打断任务本身）。"""
-        if task.log_path is None:
-            return
+        """往任务的日志文件追加一行（复用持久句柄，失败不打断任务本身）。
+
+        以前每行都 ``open()/close()`` 一次（几千行输出就是几千次系统调用）；
+        现在 ``start()`` 打开（模式 w）后一直由 ``Task._log_fh`` 持有，
+        ``_reader()`` 的 ``finally`` 里 :meth:`_close_task_log` 关闭。
+        """
+        fh = getattr(task, "_log_fh", None)
+        if fh is None:
+            if task.log_path is None:
+                return
+            # 兼容直接构造 Task / 异常后重开的重试路径：惰性打开追加句柄。
+            try:
+                fh = task.log_path.open("a", encoding="utf-8")
+            except OSError:
+                task.log_path = None                        # 只报一次，不刷屏
+                return
+            task._log_fh = fh
         try:
-            with task.log_path.open("a", encoding="utf-8") as fh:
-                fh.write(text + "\n")
+            fh.write(text + "\n")
+            fh.flush()
             task.lines += 1
         except OSError:
             task.log_path = None                            # 只报一次，不刷屏
+            try:
+                fh.close()
+            except OSError:
+                pass
+            task._log_fh = None
+
+    def _close_task_log(self, task: Task) -> None:
+        """关闭任务持有的日志句柄（幂等；_reader 的 finally 保证调用一次）。"""
+        fh = getattr(task, "_log_fh", None)
+        task._log_fh = None
+        if fh is None:
+            return
+        try:
+            fh.flush()
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
 
     # ---------- 停止 ----------
     def _force_kill_tree(self, pid: int) -> str:
@@ -395,7 +566,8 @@ class TaskRunner:
                else ["kill", "-9", str(pid)])
         try:
             r = subprocess.run(cmd, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=10)
+                               encoding="utf-8", errors="replace", timeout=10,
+                               **no_window_kwargs())
         except Exception as exc:                            # noqa: BLE001
             return f"{type(exc).__name__}: {exc}"
         if r.returncode == 0:
@@ -541,27 +713,34 @@ class TaskRunner:
     def _reader(self, task: Task) -> None:
         proc = task.proc
         assert proc.stdout is not None
-        for line in proc.stdout:
-            body = line.rstrip()
-            task.stdout_lines += 1
-            task.tail.append(body)
-            if len(task.tail) > TAIL_LINES:                 # 只要尾巴，别把整段留在内存
-                del task.tail[0]
-            self._task_log(task, body)                      # 每行都落盘
-            self._log_queue.put(f"[{task.tid}] {body}")
-        proc.wait()
-        task.ended = time.monotonic()
-        task.exit_code = proc.returncode
-        register_end(task, source="runner")
-        why = f"（{task.stop_reason}）" if task.stop_reason else ""
-        tail = (f"[任务 {task.tid} 结束] 返回码 {proc.returncode}{why}，"
-                f"耗时 {task.elapsed():.1f}s")
-        self._task_log(task, "=" * 70)
-        self._task_log(task, tail)
-        if task.log_path is not None:
-            self._task_log(task, f"日志文件：{task.log_path}")
-        self._log_queue.put(tail)
-        self._done_queue.put(task.tid)
+        try:
+            for line in proc.stdout:
+                body = line.rstrip()
+                task.stdout_lines += 1
+                task.last_line = body
+                task.log_lines.append(body)
+                _update_live_progress(task, body)
+                task.tail.append(body)
+                if len(task.tail) > TAIL_LINES:             # 只要尾巴，别把整段留在内存
+                    del task.tail[0]
+                self._task_log(task, body)                  # 每行都落盘（复用句柄）
+                self._log_queue.put(f"[{task.tid}] {body}")
+            proc.wait()
+            task.ended = time.monotonic()
+            task.exit_code = proc.returncode
+            register_end(task, source="runner")
+            why = f"（{task.stop_reason}）" if task.stop_reason else ""
+            tail = (f"[任务 {task.tid} 结束] 返回码 {proc.returncode}{why}，"
+                    f"耗时 {task.elapsed():.1f}s")
+            self._task_log(task, "=" * 70)
+            self._task_log(task, tail)
+            if task.log_path is not None:
+                self._task_log(task, f"日志文件：{task.log_path}")
+            self._log_queue.put(tail)
+            self._done_queue.put(task.tid)
+        finally:
+            # 句柄归读线程所有：无论正常收尾还是异常/进程被杀，都保证关闭。
+            self._close_task_log(task)
 
     def _report_failure(self, task: Task) -> None:
         """非 0 退出时说人话；**启动即退**的要直接指出"多半是参数不对"。
@@ -597,25 +776,34 @@ class TaskRunner:
         "已运行"列必须走秒。取秒而不是毫秒 —— 签名每变一次就会触发
         console.refresh() 全表重建，按秒变化正好兼顾走秒与不卡。
         已结束的任务 elapsed 不再变，不放入（避免无意义地反复比同一串值）。
+        另纳入 ``stage`` 与整数进度 ``_progress_int``（未知 -1）：任务表在阶段或
+        进度推进时刷新，不再只在「运行时间秒数」变时才更新。
         """
         return tuple(
             (t.tid, t.running, t.ended, t.exit_code, t.stop_reason, t.kill_note,
-             int(t.elapsed()) if t.running else 0)
+             int(t.elapsed()) if t.running else 0,
+             getattr(t, "stage", ""), _progress_int(t))
             for t in self._tasks
         )
 
     def pump_once(self) -> None:
-        """把队列里的日志与完成事件排空一次（可手动驱动，供无界面测试）。"""
+        """把队列里的日志与完成事件排空一次（可手动驱动，供无界面测试）。
+
+        突发保护：单次最多发 ``MAX_LOG_LINES_PER_PUMP`` 行日志；超出的留在
+        队列里下一 tick 继续排（不丢行，完成事件仍照常处理，不会死锁）。
+        """
         # 基线必须是**上一次 pump 结束时**的签名，不能在本帧开头重算：
         # stop() 是被 Tk 回调在两次 pump 之间调用的，若本帧开头重算基线，
         # stop_reason 的突变就已经"算进基线"了 → 刷新永远不发生。
         before = self._last_state_signature
-        while True:
+        drained = 0
+        while drained < MAX_LOG_LINES_PER_PUMP:
             try:
                 line = self._log_queue.get_nowait()
             except queue.Empty:
                 break
             self._emit(line)
+            drained += 1
         changed = False
         while True:
             try:
@@ -644,13 +832,42 @@ class TaskRunner:
             self._on_change()
 
     def _poll(self) -> None:
+        self._poll_after_id = None
         self.pump_once()
         if self._root is not None and not self._stopping:
-            self._root.after(self._poll_ms, self._poll)
+            # 日志仍有积压（超过单 tick 上限）时用更短间隔继续排空，避免
+            # 大输出任务要等好几秒才显示完；空闲时仍按 poll_ms 走。
+            delay = self._poll_ms
+            try:
+                if not self._log_queue.empty() or not self._done_queue.empty():
+                    delay = min(delay, 50)
+            except Exception:                       # noqa: BLE001
+                pass
+            try:
+                self._poll_after_id = self._root.after(delay, self._poll)
+            except Exception:                       # noqa: BLE001
+                self._poll_after_id = None          # 根窗已销毁
+
+    def _on_root_destroy(self, event=None) -> None:
+        """根窗销毁：停轮询并取消已排队的那次 after（保持模块零 Tk 依赖）。"""
+        if event is not None and getattr(event, "widget", self._root) is not self._root:
+            return                                  # 只是某个子控件销毁
+        self._stopping = True
+        self._cancel_poll()
+
+    def _cancel_poll(self) -> None:
+        after_id, self._poll_after_id = self._poll_after_id, None
+        if after_id is None or self._root is None:
+            return
+        try:
+            self._root.after_cancel(after_id)
+        except Exception:                           # noqa: BLE001
+            pass                                    # 窗口/解释器已经没了
 
     def shutdown(self, *, graceful: bool = False, timeout: float = 6.0) -> int:
         """关窗口时调用：停掉全部任务并停止轮询。返回确认停掉的个数。"""
         self._stopping = True
+        self._cancel_poll()
         ok = self.stop_all(graceful=graceful)
         deadline = time.monotonic() + timeout
         while self.running() and time.monotonic() < deadline:
@@ -663,6 +880,9 @@ class TaskRunner:
 # --------------------------------------------------------------------------- #
 def _run_selftest() -> int:
     import tempfile
+
+    from apps._common import ensure_utf8_stdio
+    ensure_utf8_stdio()     # 下面会打 ✔/✘；GBK 管道编不出来（同 2026-12-14 那轮）
 
     print("=" * 70)
     print("_task_runner 自测：启动 → 收到 stdout → 退出码 → 停树杀干净")

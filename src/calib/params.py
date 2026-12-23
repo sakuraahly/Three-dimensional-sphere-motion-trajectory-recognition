@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from .stereo_calib import StereoCalibrationResult
+from sphere_tracker.config import read_json_object
 from sphere_tracker.geometry import (
     epipolar_line,
     fundamental_matrix_from_pose,
@@ -37,6 +38,22 @@ UNCORRECTED_RECTIFICATIONS: tuple[str, ...] = ("none_raw", "not_applicable")
 def is_uncorrected(rectification: object) -> bool:
     """``rectification`` 是否表示"未做极线校正"（见 :data:`UNCORRECTED_RECTIFICATIONS`）。"""
     return str(rectification or "").strip().lower() in UNCORRECTED_RECTIFICATIONS
+
+
+def _format_quality_px(value: object) -> str:
+    """把 ``quality`` 里的像素量格式化成 ``%.3f``；**非数字按 nan 显示，不崩**。
+
+    标定 JSON 是**可以被人手改的说明文件**：老文件缺键、有人把 ``rms`` 写成
+    ``null`` 或字符串，都不该让 ``describe()`` 抛 ``TypeError`` —— 那时用户看到
+    的是"标定读不出来"，而矩阵（.npz）其实完好。矩阵永远走 .npz，这里只影响
+    展示；数值型输入的输出与历史逐字一致。
+    """
+    try:
+        return f"{float(value):.3f}"
+    except (TypeError, ValueError):
+        return "nan"
+
+
 
 
 def optical_axis_angle_deg(R) -> float:
@@ -122,12 +139,14 @@ class StereoRig:
         return optical_axis_angle_deg(self.R)
 
     def describe(self) -> str:
-        q = self.quality
+        # quality 正常是 dict；手改文件里可能写成 null/字符串/列表 —— 那只是
+        # "没有质量说明"，不该让 describe() 崩（见 `_format_quality_px`）。
+        q = self.quality if isinstance(self.quality, dict) else {}
         lines = [
             f"双目装置  模式 {self.stereo_mode}  基线 {self.baseline_mm:.2f} mm   "
             f"光轴夹角 {self.angle_deg:.1f}°   图像 {self.image_size[0]}x{self.image_size[1]}",
-            f"  重投影 RMS {q.get('rms', float('nan')):.3f} px   "
-            f"极线误差 {q.get('epipolar_rms', float('nan')):.3f} px",
+            f"  重投影 RMS {_format_quality_px(q.get('rms'))} px   "
+            f"极线误差 {_format_quality_px(q.get('epipolar_rms'))} px",
         ]
         if self.meta.get("board"):
             lines.append(f"  标定板 {self.meta['board']}")
@@ -466,11 +485,14 @@ class StereoRig:
         meta: dict = {}
         js = p.with_suffix(".json")
         if js.exists():
-            try:
-                meta = json.loads(js.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                meta = {}
+            # 说明文件（quality/board/created）读不出就按"缺失"处理；
+            # 矩阵永远来自 .npz，不受编码/语法问题影响。
+            meta = read_json_object(js) or {}
         quality = meta.pop("quality", {})
+        if not isinstance(quality, dict):
+            # ``"quality": null`` / 字符串同样只是"没有质量说明"；下游
+            # （describe / geometry_verdict / epipolar_gate_px）都按 dict 读。
+            quality = {}
         size = tuple(int(v) for v in data["image_size"]) if "image_size" in data else (0, 0)
         return cls(
             **{k: data[k] for k in _MAT_KEYS if k in data},
@@ -519,8 +541,13 @@ class StereoRig:
             "fx_sigma_px": res.fx_sigma(),
             "depth_sigma_mm_at_0_6m": res.depth_sigma_mm(0.6),
         }
+        # CV 泛化闸门的判定随参数一起落盘：旁路文件与强制采用的文件都能自证
+        # 「为什么不可用 / 为什么仍可用」，不必回翻 stdout。
+        if getattr(res, "cv_gate", None) is not None:
+            quality["cv_gate"] = res.cv_gate
         if forced_unusable:
             quality["forced_unusable"] = True
+            quality["usable"] = False
         return cls(
             K1=res.K1, D1=res.D1, K2=res.K2, D2=res.D2, R=res.R, T=res.T,
             E=res.E, F=res.F, R1=res.R1, R2=res.R2, P1=res.P1, P2=res.P2, Q=res.Q,

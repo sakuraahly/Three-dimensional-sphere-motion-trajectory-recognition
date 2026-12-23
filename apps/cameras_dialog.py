@@ -14,8 +14,9 @@ CLI，界面里改成 Tk 自己的窗口。
 
 1. 旧实现用裸 `cv2.VideoCapture(index, CAP_MSMF)` + 请求 640x480 —— 项目
    `apps/tools/cameras.py::_try_open` 的注释早就记着，这些 aoni 在 MSMF 下
-   请求低分辨率会"打开成功但一帧都不给"，必须走 `CameraSource` 的分辨率
-   梯度（先 1920、逐级降档、逐档等首帧）。这里却把那套已验证的逻辑绕开了。
+   请求低分辨率会"打开成功但一帧都不给"，必须走 `CameraSource`：
+   先只读查询硬件原生档、按能力直选一次打开（拿不到能力表才回退到以 1920
+   开始的候选队列依次试开、逐档等首帧）。这里却把那套已验证的逻辑绕开了。
 2. 旧版那个 6 秒看门狗到点就 `stop.set()`。本机实测 aoni #0 的
    首帧要 19–24 秒（MSMF 报 -2147483638 后降档才出图）—— 6 秒必然误判成
    "打不开"，而且把正在慢慢开的相机强停了。
@@ -53,7 +54,10 @@ for _p in (ROOT / "src",):
         sys.path.insert(0, str(_p))
 
 from sphere_tracker import camera_registry as cr  # noqa: E402
+from sphere_tracker.camera_registry import no_window_kwargs  # noqa: E402
 from apps import _actions, i18n  # noqa: E402
+from apps._task_registry import (  # noqa: E402
+    register_action_end, register_action_start, track_action)
 from apps._gui_widgets import BG, MUTED  # noqa: E402
 
 #: 本模块被加载进内存的时刻。用来判断「用户点的这个窗口是不是旧版」：
@@ -71,6 +75,11 @@ _MODULE_LOADED_AT = time.time()
 #: 坏档 8 秒就降级；整台 18 秒封顶。
 OPEN_FIRST_FRAME_S = 7.0
 OPEN_BUDGET_S = 14.0
+#: 原生 Media Foundation 预览首帧/单次读帧超时（秒）。冷启动两台 USB 外接相机
+#: 时第二台首帧实测可达 ~6–10 s；原来 3.5 s 会在冷唤醒还没出帧时误调 Shutdown，
+#: 既误杀健康相机，也容易把 Windows FrameServer 会话打进失效态
+#: （-2147483638 / MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED）。
+MF_PREVIEW_TIMEOUT_S = 8.0
 #: 超过这个时间还没第一帧，**只提示不强停**（慢相机继续等）。
 WATCHDOG_S = 45.0
 #: 主线程轮询后台消息的间隔。
@@ -93,6 +102,43 @@ STATUS_LIMIT = 120
 #: 多路预览要的是"同时看画面"，不是"同时抢打开"——所以只把 open 这一步排队，
 #: 画面读帧仍然各路并行。
 _OPEN_LOCK = threading.Lock()
+
+#: 原生 MF 首帧握手锁：只串行化 `MFCameraSource(...)` 构造 + 首次有界 `read()`
+#: （ActivateObject / SetCurrentMediaType / 首帧等待），拿到首帧或失败后立刻释放；
+#: 后续 `_stream` 的连续读帧绝不持此锁，避免单路卡首帧拖住另一路持续预览。
+_MF_FIRST_FRAME_LOCK = threading.Lock()
+
+#: 进程内按设备身份记录仍在收尾的预览 worker（键 = pane.identity 或 idx:<index>）。
+#: 用户关掉相机管理后立刻重开时，旧 worker 可能还在 `src.read()` / `src.release()`；
+#: 新 worker 在真正打开前有界等它退出，避免同一设备叠两条 MSMF 会话。
+_ACTIVE_DEVICE_WORKERS: dict[str, threading.Thread] = {}
+_ACTIVE_DEVICE_WORKERS_LOCK = threading.Lock()
+ACTIVE_WORKER_WAIT_S = 1.5
+
+
+def _device_worker_key(pane, index: int) -> str:
+    ident = str(getattr(pane, "identity", "") or "").strip()
+    return ident if ident else f"idx:{int(index)}"
+
+
+def _wait_and_register_worker(key: str,
+                              timeout: float = ACTIVE_WORKER_WAIT_S) -> None:
+    """等同一设备的上一个 worker（有界）再登记自己，避免关窗后立刻重开叠会话。"""
+    me = threading.current_thread()
+    with _ACTIVE_DEVICE_WORKERS_LOCK:
+        prev = _ACTIVE_DEVICE_WORKERS.get(key)
+    if prev is not None and prev is not me and prev.is_alive():
+        prev.join(timeout=max(0.0, float(timeout)))
+    with _ACTIVE_DEVICE_WORKERS_LOCK:
+        _ACTIVE_DEVICE_WORKERS[key] = me
+
+
+def _unregister_worker(key: str,
+                       thread: threading.Thread | None = None) -> None:
+    me = thread if thread is not None else threading.current_thread()
+    with _ACTIVE_DEVICE_WORKERS_LOCK:
+        if _ACTIVE_DEVICE_WORKERS.get(key) is me:
+            _ACTIVE_DEVICE_WORKERS.pop(key, None)
 
 #: 「画面几乎全黑」判定的**预热与滞回**（2026-11-16 用户截图）。
 #:
@@ -160,6 +206,21 @@ def _is_invalidated(err) -> bool:
     return "2147483638" in text or "DEVICE_INVALIDATED" in text
 
 
+def _is_real_camera_source(source_cls) -> bool:
+    """判断 `sources.CameraSource` 是不是**未被单测打桩**的真实类。
+
+    预览优先走原生 `MFCameraSource`，但单元测试（如 #35b）会把
+    `sources.CameraSource` 换成假类来验证旧路径；那种情况必须尊重替身，
+    不去打开真实 MF 设备。模块若提供 `_REAL_CAMERA_SOURCE` 锚点则优先用它。
+    """
+    mod = sys.modules.get("sphere_tracker.sources")
+    real = getattr(mod, "_REAL_CAMERA_SOURCE", None)
+    if real is not None:
+        return source_cls is real
+    return (getattr(source_cls, "__name__", "") == "CameraSource"
+            and getattr(source_cls, "__module__", "") == "sphere_tracker.sources")
+
+
 #: 预览失败的三种"照着做"结论。中文原文**既是判断依据也是词典 key**：
 #: `_handle_event` 用 `"拔插" in short` 决定是否追加"重启电脑"提示，所以这里
 #: 返回的一律是中文原文；**翻译只发生在显示点**（`i18n.t(short)`），绝不改
@@ -200,6 +261,7 @@ TPL_AUTO_REFRESH = "自动刷新：{n} 台｜{check}"
 TPL_CHECK_OK = "{role}={label} 一致{drift}"
 TPL_CHECK_UNVERIFIED = "{role}={label} 采集索引未实测{drift}"
 TPL_CHECK_MISSING = "{role}={label} 不在线/身份变了{drift}"
+TPL_CHECK_DRIFT = "{role}={label} 位次或端口漂移{drift}"
 #: 漂移后缀的骨架：`（名字 a → b；端口变了）`。空 `{bits}` 时不加括号。
 #: 注意这个模板必须含**汉字**（`selftest_launcher_params.py` 断言 seed 里每个
 #: key 都有中文）—— 只写全角括号会被判成"译文错了语言"。
@@ -340,7 +402,10 @@ def _camera_hogs_text() -> str:
         try:
             import subprocess
             out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                                 capture_output=True, text=True, timeout=4)
+                                 capture_output=True, text=True,
+                                 encoding="mbcs" if sys.platform == "win32" else "utf-8",
+                                 errors="replace", timeout=4,
+                                 **no_window_kwargs())
             names = set()
             for line in (out.stdout or "").splitlines():
                 first = line.split(",", 1)[0].strip().strip('"').lower()
@@ -352,6 +417,52 @@ def _camera_hogs_text() -> str:
             text = ""
     _HOGS_CACHE = (now, text)
     return text
+
+
+def restart_usb_camera_device(identity: str) -> tuple[bool, str]:
+    """一键软重启一台 USB 相机的驱动（``pnputil /restart-device <InstanceId>``）。
+
+    只接受物理 USB 设备身份（``USB\\...``）且拒绝控制字符/换行，避免把任意
+    字符串塞进命令行；``shell=False`` + 参数列表，超时 15 秒。返回
+    ``(ok, message)``，message 已是当前语言的显示文案。
+    """
+    ident = str(identity or "").strip()
+    if (len(ident) <= 4
+            or not ident.upper().startswith("USB\\")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in ident)):
+        return False, i18n.t("仅 USB 物理设备支持驱动重置")
+    try:
+        proc = subprocess.run(
+            ["pnputil", "/restart-device", ident],
+            capture_output=True, text=True, timeout=15, shell=False,
+            **no_window_kwargs())
+    except FileNotFoundError:
+        return False, i18n.t(
+            "找不到 pnputil：无法重置驱动，请直接拔插一次该相机 USB")
+    except subprocess.TimeoutExpired:
+        return False, i18n.t("重置驱动超时（15 秒）：请直接拔插一次该相机 USB")
+    except BaseException as exc:                           # noqa: BLE001
+        return False, i18n.tf("重置驱动失败：{exc}", exc=_brief(exc, 100))
+    rc = getattr(proc, "returncode", 1)
+    try:
+        rc = int(rc)
+    except (TypeError, ValueError):
+        rc = 1
+    raw = " ".join(
+        str(x or "") for x in (getattr(proc, "stdout", ""),
+                               getattr(proc, "stderr", ""))
+    ).strip()
+    low = raw.lower()
+    if rc == 0:
+        return True, i18n.t("已软重启该相机 USB 驱动，正在重连…")
+    if rc == 5 or "拒绝访问" in raw or "access is denied" in low:
+        return False, i18n.t(
+            "需要管理员权限才能重置驱动：请用桌面启动器（launcher.exe）或"
+            "「管理员重启」后再点，或直接拔插一次该相机 USB")
+    if raw:
+        return False, i18n.tf("重置驱动失败（返回码 {rc}）：{detail}",
+                              rc=rc, detail=_brief(raw, 100))
+    return False, i18n.tf("重置驱动失败（返回码 {rc}）", rc=rc)
 
 
 #: 打开失败时说清「为什么不换后端试试」。
@@ -378,10 +489,12 @@ class _PreviewPane:
 
     def __init__(self, parent, index: int, name: str, on_close,
                  on_retry=None, on_assign_capture=None,
-                 identity: str = "") -> None:
+                 identity: str = "", on_reset_driver=None) -> None:
         self.index = index
         self.name = name
         self.identity = identity
+        #: 实测的采集索引（原生 MF 直连时取 `mf_src.mf_index`；未出图前 None）。
+        self.capture_index: int | None = None
         # 标题与 `{id}` 占位符用同一个称呼：GenTL → `GenTL · <serial>`，
         # OpenCV → `#编号 名字`。**绝不显示 `#-1`**（GenTL 的 order 是负数占位）。
         self.label_text = _device_label(index, identity, name)
@@ -426,9 +539,14 @@ class _PreviewPane:
         if on_retry is not None:
             ttk.Button(btns, text=i18n.t("重试这一路"), command=on_retry).pack(
                 side="right", padx=(0, 6))
+        if str(identity or "").upper().startswith("USB\\"):
+            ttk.Button(btns, text=i18n.t("重置驱动"),
+                       command=on_reset_driver).pack(side="right", padx=(0, 6))
 
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
+        #: 这一路预览在跨进程账本里的行动任务 handle（_open_preview 填）。
+        self.action: dict | None = None
         self.started = time.monotonic()
         self.got = False
         self.failed = False
@@ -483,13 +601,32 @@ class CamerasDialog(tk.Toplevel):
         self._status_error: bool = False
         self._pane_stage_zh: dict[int, str] = {}
         self._after_id: str | None = None
+        #: 构造期排的初始分栏位置定时器（`after(80, _init_sash)`）。
+        self._init_sash_id: str | None = None
+        #: 所有登记过的 after 定时器令牌（`_pump` 与初始分栏共用一张表）。
+        #: 销毁时统一取消，防止 `invalid command name "..._pump"`。
+        self._timers: set[str] = set()
+        self._closed = False
         #: 界面刷新链 (`_pump`) 累计出错次数。出错**不会**再让界面冻结。
         self._pump_failures = 0
         #: 设备自动检测：签名变化就刷新列表；不靠用户手动点「刷新列表」。
         self._device_sig = None
         self._polling = False
         self._autobind_running = False
+        #: 「自动绑定左右」是一次最长 120 秒、且会独占相机的子进程。关窗时
+        #: 必须结束它 —— 否则界面上已经没有这个窗口，它还在后台占着相机
+        #: （2026-12-14：`_close` 以前只停预览 worker，不管这个子进程）。
+        self._autobind_proc = None
+        #: 正在做 USB 驱动软重启的设备 order：期间暂停设备轮询，避免相机
+        #: 短暂离线被自动清理把角色绑定删掉。
+        self._resetting_orders: set[int] = set()
         self._last_poll = time.monotonic()
+        # 父窗/根窗销毁会直接销毁本窗口（不经 `_close`）：`<Destroy>` 里取消
+        # 定时器、停预览线程信号并杀掉自动绑定子进程。
+        try:
+            self.bind("<Destroy>", self._on_destroy, add="+")
+        except (tk.TclError, AttributeError):
+            pass
 
         # 筛选门限：默认值与配置合成一次，界面显示的就是**真正生效的值**。
         # `min_pair_fps` 空 = 沿用 14.4（不把默认值伪装成用户设置）。
@@ -666,7 +803,7 @@ class CamerasDialog(tk.Toplevel):
                 if e.widget.winfo_toplevel() is self else None)
         except tk.TclError:
             pass
-        self.after(80, self._init_sash)
+        self._init_sash_id = self._schedule_timer(80, self._init_sash)
 
         # 控件是在 Toplevel.__init__ 的 after_idle 钩子**之后**才加的，那次
         # apply() 够不着它们（截图实测 "正在打开…"/"停止预览"/标题全中文）。
@@ -716,10 +853,95 @@ class CamerasDialog(tk.Toplevel):
 
     def _init_sash(self) -> None:
         """初始分栏位置：设备表够看名字，剩下的都给预览网格。可随时拖。"""
+        if self._closed:
+            return
         try:
             self.panes.sashpos(0, self._left_width)
         except (tk.TclError, AttributeError):
             pass
+
+    # ------------------------------------------------------------------ #
+    # 定时器登记与销毁（防止 invalid command name "..._pump"）
+    # ------------------------------------------------------------------ #
+    def _schedule_timer(self, delay_ms: int, callback) -> str | None:
+        """排一个 after 定时器并登记 id；窗口已关闭/已销毁时直接不排。"""
+        if self._closed:
+            return None
+        box: list = [None]
+
+        def _fire() -> None:
+            aid = box[0]
+            if aid is not None:
+                self._timers.discard(aid)
+            if self._closed:
+                return
+            callback()
+
+        try:
+            _fire.__name__ = getattr(callback, "__name__", "_schedule_timer")
+        except Exception:                                  # noqa: BLE001
+            pass
+        try:
+            aid = self.after(delay_ms, _fire)
+        except (tk.TclError, AttributeError):
+            return None
+        box[0] = aid
+        self._timers.add(aid)
+        return aid
+
+    def _timer_pending(self, aid) -> bool:
+        """该 after 令牌当前是否仍在 Tk 队列里。"""
+        try:
+            info = self.tk.call("after", "info")
+        except (tk.TclError, AttributeError):
+            return False
+        if isinstance(info, tuple):
+            ids = {str(x) for x in info}
+        else:
+            ids = {str(info)} if info else set()
+        return str(aid) in ids
+
+    def _cancel_timers(self) -> None:
+        """取消全部已登记的 after 定时器（幂等，吞 TclError）。"""
+        ids = set(getattr(self, "_timers", ()))
+        for extra in (getattr(self, "_after_id", None),
+                      getattr(self, "_init_sash_id", None)):
+            if extra:
+                ids.add(extra)
+        for aid in ids:
+            try:
+                self.after_cancel(aid)
+            except (tk.TclError, AttributeError, ValueError):
+                pass
+        if hasattr(self, "_timers"):
+            self._timers.clear()
+        self._after_id = None
+        self._init_sash_id = None
+
+    def _stop_background_work(self) -> None:
+        """停掉后台动作：自动绑定子进程与各路预览 worker 的停止信号。"""
+        proc = getattr(self, "_autobind_proc", None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:                              # noqa: BLE001
+                pass
+        self._autobind_proc = None
+        for pane in list(getattr(self, "_previews", {}).values()):
+            try:
+                pane.stop.set()
+            except Exception:                              # noqa: BLE001
+                pass
+
+    def _on_destroy(self, event=None) -> None:
+        # 子控件销毁也会把事件送到 Toplevel；只有相机管理窗自己销毁才收尾。
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._closed = True
+        self._cancel_timers()
+        self._stop_background_work()
+        if _SINGLETON.get("win") is self:
+            _SINGLETON["win"] = None
 
     # ------------------------------------------------------------------ #
     # 状态 / 消息泵
@@ -752,7 +974,7 @@ class CamerasDialog(tk.Toplevel):
     def _log_line(self, text: str) -> None:
         """往预览日志追加**一行**（成功/路径也记）。
 
-        2026-11-08：以前日志只有失败，于是"到底走的是直连还是逐档、花了几秒"
+        2026-11-08：以前日志只有失败，于是"到底走的是直连还是回退逐档、花了几秒"
         全靠猜，同一件事反复排查。成功也留一行，下一次直接看日志就能定位。
         """
         try:
@@ -790,18 +1012,36 @@ class CamerasDialog(tk.Toplevel):
         新建的卡片永远停在「正在打开…」，既不出图也不报错，只有重启程序能好。
         这正好解释了「我这边全新进程 1.2 秒出图，用户那边点多少次都没画面」。
 
-        现在：一次异常只影响当前这一条消息，`finally` 里无论如何都会续约。
+        现在：一次异常只影响当前这一条消息，`finally` 里无论如何都会续约.
+        `_after_id` 记的是登记过的令牌，关窗/销毁时由 `_cancel_timers` 取消。
         """
+        prev = self._after_id
+        self._after_id = None
+        if prev is not None:
+            # 自己续约时到达的旧令牌已从队列消失；但 `_pump()` 也可能被手动
+            # 调用（测试/内部触发），此时旧定时器仍排队 —— 先撤掉它，否则
+            # 销毁后它会成为无人登记的孤儿定时器（invalid command name）。
+            if self._timer_pending(prev):
+                try:
+                    self.after_cancel(prev)
+                except (tk.TclError, ValueError):
+                    pass
+            self._timers.discard(prev)
+        if self._closed:
+            return
         try:
             self._drain()
         except BaseException:                                # noqa: BLE001
             self._on_pump_error()
         finally:
-            try:
-                if self.winfo_exists():
-                    self._after_id = self.after(POLL_MS, self._pump)
-            except tk.TclError:
-                pass                     # 窗口已销毁：不必再续约
+            if not self._closed:
+                try:
+                    if self.winfo_exists():
+                        self._after_id = self.after(POLL_MS, self._pump)
+                        self._timers.add(self._after_id)
+                except tk.TclError:
+                    self._after_id = None
+                    pass             # 窗口已销毁：不必再续约
 
     def _i18n_refresh(self) -> None:
         """切语言时重渲染异步产生的状态句（i18n.apply 的约定钩子）。
@@ -977,13 +1217,26 @@ class CamerasDialog(tk.Toplevel):
         elif kind == "autobind_done":
             self._autobind_running = False
             self._on_autobind_done(int(item[1]), str(item[2]), str(item[3]))
+        elif kind == "reset_done":
+            handler = getattr(self, "_on_reset_done", None)
+            if callable(handler):
+                handler(item[1], bool(item[2]), str(item[3]))
+            else:
+                CamerasDialog._on_reset_done(
+                    self, item[1], bool(item[2]), str(item[3]))
 
     # ------------------------------------------------------------------ #
     # 枚举
     # ------------------------------------------------------------------ #
     def _refresh_devices(self) -> None:
         self._say("正在读取设备列表（只枚举，不开相机）…")
-        threading.Thread(target=self._enumerate_worker, daemon=True).start()
+        # 枚举以前只在卡片上闪一句"正在读取"，管理器里一个字都没有 —— 记成
+        # 进程内行动任务：初始刷新与手动「刷新列表」都走这里。
+        handle = register_action_start(
+            "枚举相机设备", owner="cameras", source="cameras",
+            meta={"trigger": "manual_or_initial"})
+        threading.Thread(target=self._enumerate_worker, args=(handle,),
+                         daemon=True).start()
 
     def _list_all_devices(self) -> list[cr.DeviceEntry]:
         """设备表的唯一枚举口：OpenCV/PnP + Hikrobot/GenTL。
@@ -1012,16 +1265,24 @@ class CamerasDialog(tk.Toplevel):
             print(f"[相机] Hikrobot/GenTL 枚举失败：{exc}", flush=True)
         return devices
 
-    def _enumerate_worker(self) -> None:
+    def _enumerate_worker(self, handle: dict | None = None) -> None:
         try:
             devices = self._list_all_devices()
             self._events.put(("devices", devices, cr.device_signature(devices)))
         except Exception as exc:                              # noqa: BLE001
+            if handle is not None:
+                register_action_end(handle, exit_code=1,
+                                    stop_reason="error", status="失败")
             self._events.put(("error", f"设备列表读不出来：{exc}"))
+        else:
+            if handle is not None:
+                register_action_end(handle, status="完成")
 
     def _maybe_poll_devices(self) -> None:
         """每 DEVICE_POLL_S 后台枚举一次；签名变了才通知主线程刷新。"""
         if self._polling:
+            return
+        if getattr(self, "_resetting_orders", None):
             return
         if time.monotonic() - self._last_poll < DEVICE_POLL_S:
             return
@@ -1060,7 +1321,14 @@ class CamerasDialog(tk.Toplevel):
                 parts.append(i18n.tf(TPL_CHECK_UNVERIFIED, role=role,
                                      label=label, drift=drift))
             elif h.status == "missing":
-                parts.append(i18n.tf(TPL_CHECK_MISSING, role=role,
+                if spec is None:
+                    # 没配置的角色不是"离线/身份变了"：它压根没有身份。
+                    parts.append(f"{role}={i18n.t('未配置')}")
+                else:
+                    parts.append(i18n.tf(TPL_CHECK_MISSING, role=role,
+                                         label=label, drift=drift))
+            elif h.status == "drift":
+                parts.append(i18n.tf(TPL_CHECK_DRIFT, role=role,
                                      label=label, drift=drift))
             else:
                 parts.append(f"{role}={label} {h.detail}")
@@ -1100,6 +1368,43 @@ class CamerasDialog(tk.Toplevel):
                 # 走统一的停止路径：它会 join 采集线程，避免“看着停了其实还占着相机”。
                 self._stop_preview(idx)
 
+    def _prune_offline_and_drifted(
+        self, devices: list[cr.DeviceEntry]
+    ) -> tuple[list[str], list[str]]:
+        """枚举结果非空时自动清理离线/换口角色，并作废漂移的采集索引。
+
+        「选项 1」的界面接线：重插回同一 USB 口（同一 identity/port）仍保持
+        绑定；拔掉/换口的角色自动摘掉，不再作为死角色占着配置；在线设备若
+        PnP 位次漂移（``spec.index != d.order``），其 ``capture_index`` 清空成
+        未实测，由下一次 ``identify`` 重新确认。空枚举绝不清理（防瞬态 PnP
+        失败清空用户配置）。
+
+        只在真的改了配置时才保存并通知 ``on_changed``；这是被动清理，不记
+        ``track_action`` 动作账本，避免在对话框初始化 / 热插轮询时刷出任务。
+        """
+        if not devices:
+            return [], []
+        try:
+            reg = cr.load_registry()
+            pruned, invalidated = cr.prune_offline_roles(
+                reg, devices, invalidate_drifted_capture=True)
+            if not pruned and not invalidated:
+                return [], []
+            cr.save_registry(reg)
+        except (OSError, ValueError) as exc:
+            try:
+                self._log_line(f"自动清理离线角色失败：{exc}")
+            except Exception:                                # noqa: BLE001
+                pass
+            return [], []
+        cb = getattr(self, "on_changed", None)
+        if callable(cb):
+            try:
+                cb()
+            except Exception:                                # noqa: BLE001
+                pass
+        return list(pruned), list(invalidated)
+
     def _on_devices(self, devices: list[cr.DeviceEntry],
                     sig: tuple | None = None) -> None:
         selected = self._selected()
@@ -1107,6 +1412,9 @@ class CamerasDialog(tk.Toplevel):
         keep = selected.order if selected is not None else None
         # 改名检测必须在覆盖 self._devices **之前**做对比，否则就没得比了。
         renamed = self._detect_renamed(devices)
+        # 自动清理也必须在 _fill_tree / _auto_check_text 之前落盘：否则表格
+        # 与状态条读到的还是旧配置里的离线角色 / 漂移采集索引。
+        pruned, invalidated = self._prune_offline_and_drifted(devices)
         self._devices = list(devices)
         self._device_sig = sig or cr.device_signature(self._devices)
         self._stop_stale_previews()
@@ -1137,6 +1445,28 @@ class CamerasDialog(tk.Toplevel):
             self._say(TPL_RENAMED.format(role=role, old=old, new=new),
                       display=i18n.tf(TPL_RENAMED,
                                       role=role, old=old, new=new))
+        elif pruned or invalidated:
+            # 自动清理要显式说出来：用户下次找角色时才发现"没了"会以为是 bug。
+            roles_txt = "、".join(pruned)
+            caps_txt = "、".join(invalidated)
+            if pruned and invalidated:
+                self._say(
+                    f"已自动清理离线/换口角色：{roles_txt}；已清空位次漂移角色的采集索引：{caps_txt}｜{check}",
+                    display=i18n.tf(
+                        "已自动清理离线/换口角色：{roles}；已清空位次漂移角色的采集索引：{caps}｜{check}",
+                        roles=roles_txt, caps=caps_txt, check=i18n.t(check)))
+            elif pruned:
+                self._say(
+                    f"已自动清理离线/换口角色：{roles_txt}｜{check}",
+                    display=i18n.tf(
+                        "已自动清理离线/换口角色：{roles}｜{check}",
+                        roles=roles_txt, check=i18n.t(check)))
+            else:
+                self._say(
+                    f"已清空位次漂移角色的采集索引（需重新 identify）：{caps_txt}｜{check}",
+                    display=i18n.tf(
+                        "已清空位次漂移角色的采集索引（需重新 identify）：{caps}｜{check}",
+                        caps=caps_txt, check=i18n.t(check)))
         else:
             self._say(TPL_AUTO_REFRESH.format(n=len(self._devices), check=check),
                       display=i18n.tf(TPL_AUTO_REFRESH,
@@ -1412,12 +1742,20 @@ class CamerasDialog(tk.Toplevel):
             on_retry=lambda: self._retry_preview(entry),
             on_assign_capture=lambda role, idx=entry.order:
                 self._assign_capture_from_preview(idx, role),
-            identity=entry.identity)
+            identity=entry.identity,
+            on_reset_driver=lambda: self._reset_driver(entry))
         pane.status.bind(
             "<Double-1>",
             lambda _e, i=entry.order: self._show_full_error(i))
         self._previews[entry.order] = pane
         self._relayout()
+        # 每一路预览都是一次"真的执行了"的行动任务：开相机可能等 20 秒以上，
+        # 以前只在卡片上转圈，管理器里一片空白。handle 挂在 pane 上，worker
+        # 的 finally 统一写 end（出图 / 报错 / 被停 三种结局都有出口）。
+        pane.action = register_action_start(
+            f"预览 {pane.label_text}", owner="cameras", source="cameras",
+            meta={"device": entry.identity or str(entry.order),
+                  "kind": "camera_preview"})
         pane.thread = threading.Thread(
             target=self._preview_worker,
             args=(pane, pane.stop), daemon=True)
@@ -1460,9 +1798,130 @@ class CamerasDialog(tk.Toplevel):
                         entry.order,
                         "重试时旧采集线程 2 秒内没退出，仍按新会话重开")
             pane.frame.destroy()
+        # 旧卡片的状态原文也要一起丢掉：否则切语言时 `_i18n_refresh` 会拿着
+        # 上一轮的失败句去重画**新**卡片，看起来像"刚点重试就又失败了"。
+        self._pane_stage_zh.pop(entry.order, None)
         self._full_errors.pop(entry.order, None)
         self._relayout()
         self._open_preview(entry)
+
+    def _reset_driver(self, entry: cr.DeviceEntry) -> None:
+        """一键软重启这台 USB 相机的驱动，完成后自动重试预览。
+
+        停掉旧预览、等待旧采集线程释放相机、再在后台线程调用
+        `pnputil /restart-device`（`launcher.exe` 以管理员运行时可直接恢复
+        会话失效的相机，不必手动拔插）。Tk 主线程只做轻量的卡片清理与状态
+        更新，绝不阻塞。
+        """
+        index = int(getattr(entry, "order", -1))
+        resetting = getattr(self, "_resetting_orders", None)
+        if isinstance(resetting, set):
+            if index in resetting:
+                self._say(i18n.t("正在重置相机驱动，请稍候…"))
+                return
+            resetting.add(index)
+        previews = getattr(self, "_previews", None)
+        pane = previews.pop(index, None) if isinstance(previews, dict) else None
+        old_thread = None
+        if pane is not None:
+            stop = getattr(pane, "stop", None)
+            if stop is not None:
+                try:
+                    stop.set()
+                except Exception:                             # noqa: BLE001
+                    pass
+            old_thread = getattr(pane, "thread", None)
+            try:
+                pane.status.configure(
+                    text=i18n.t("正在重置相机驱动，请稍候…"))
+            except Exception:                                 # noqa: BLE001
+                pass
+            frame = getattr(pane, "frame", None)
+            if frame is not None:
+                try:
+                    frame.destroy()
+                except Exception:                             # noqa: BLE001
+                    pass
+        stage_cache = getattr(self, "_pane_stage_zh", None)
+        if isinstance(stage_cache, dict):
+            stage_cache.pop(index, None)
+        full_errors = getattr(self, "_full_errors", None)
+        if isinstance(full_errors, dict):
+            full_errors.pop(index, None)
+        relayout = getattr(self, "_relayout", None)
+        if callable(relayout):
+            try:
+                relayout()
+            except Exception:                                 # noqa: BLE001
+                pass
+        self._say(i18n.t("正在重置相机驱动，请稍候…"))
+        events = self._events
+        identity = str(getattr(entry, "identity", "") or "")
+
+        def _worker() -> None:
+            if old_thread is not None:
+                try:
+                    if old_thread.is_alive():
+                        old_thread.join(timeout=2.0)
+                except Exception:                             # noqa: BLE001
+                    pass
+            try:
+                ok, msg = restart_usb_camera_device(identity)
+            except BaseException as exc:                      # noqa: BLE001
+                ok, msg = False, i18n.tf("重置驱动失败：{exc}",
+                                         exc=_brief(exc, 100))
+            events.put(("reset_done", entry, bool(ok), str(msg)))
+
+        threading.Thread(target=_worker, daemon=True,
+                         name="camera-reset-driver").start()
+
+    def _on_reset_done(self, entry: cr.DeviceEntry, ok: bool,
+                       msg: str) -> None:
+        index = int(getattr(entry, "order", -1))
+        resetting = getattr(self, "_resetting_orders", None)
+        if isinstance(resetting, set):
+            resetting.discard(index)
+        try:
+            self._last_poll = time.monotonic()
+        except Exception:                                     # noqa: BLE001
+            pass
+        if ok:
+            self._say(msg)
+            cb = lambda: self._open_preview(entry)
+            schedule = getattr(self, "_schedule_timer", None)
+            if callable(schedule):
+                schedule(800, cb)
+            else:
+                after = getattr(self, "after", None)
+                if callable(after):
+                    after(800, cb)
+                else:
+                    self._open_preview(entry)
+            return
+        full_errors = getattr(self, "_full_errors", None)
+        if isinstance(full_errors, dict):
+            full_errors[index] = msg
+        previews = getattr(self, "_previews", None)
+        pane = previews.get(index) if isinstance(previews, dict) else None
+        if pane is not None:
+            try:
+                pane.failed = True
+            except Exception:                                 # noqa: BLE001
+                pass
+            try:
+                pane.stage = msg
+            except Exception:                                 # noqa: BLE001
+                pass
+            stage_cache = getattr(self, "_pane_stage_zh", None)
+            if isinstance(stage_cache, dict):
+                stage_cache[index] = msg
+            try:
+                pane.status.configure(text=_brief(i18n.t(msg)),
+                                      foreground="#b91c1c")
+                i18n.forget(pane.status)
+            except Exception:                                 # noqa: BLE001
+                pass
+        self._say(msg, error=True)
 
     def _relayout(self) -> None:
         for i, pane in enumerate(self._previews.values()):
@@ -1486,6 +1945,9 @@ class CamerasDialog(tk.Toplevel):
         # 后台 join，不卡界面：等它退出（含 release），期间界面照常响应。
         # 不 join 就没人保证相机真的放手了 —— 下次开同一台会撞会话。
         pane.frame.destroy()
+        # 卡片没了，它缓存的状态原文也必须没：停掉再开同一台时，切语言会把
+        # 旧句（"打不开…"）画到新卡片上 —— 见 `_i18n_refresh`。
+        self._pane_stage_zh.pop(index, None)
         self._relayout()
 
         def _wait() -> None:
@@ -1590,7 +2052,7 @@ class CamerasDialog(tk.Toplevel):
             time.sleep(0.05)
         return shown
 
-    def _diagnose_open_failure(self, wanted: int) -> str:
+    def _diagnose_open_failure(self, wanted: int, error=None) -> str:
         """打开失败时扫一遍编号空间，把**事实**写进日志（只 `isOpened`，不读帧）。
 
         为什么需要（2026-11-08）：同一个 `pythonw.exe`、同一份代码，
@@ -1620,6 +2082,21 @@ class CamerasDialog(tk.Toplevel):
                 f"argv={' '.join(sys.argv[:2])}")
         except BaseException:                                # noqa: BLE001
             pass
+        # 会话已失效 / 超时 / 能打开但读不到帧：再开一次只会继续开关设备、
+        # 把 MSMF 会话打得更坏（这台 aoni 的会话最怕反复开关）。
+        err_text = str(error or "")
+        no_frame = any(tok in err_text for tok in (
+            "读不到画面", "一帧都拿不到", "一帧都没有", "输出全黑",
+            "打开了但没画面"))
+        if (_is_invalidated(err_text)
+                or isinstance(error, TimeoutError)
+                or no_frame
+                or "超时" in err_text
+                or "timeout" in err_text.lower()
+                or "timed out" in err_text.lower()):
+            lines.append("  skip reopen: invalidated/timeout; "
+                         "avoid re-triggering MSMF session invalidation")
+            return "\n".join(lines)
         # 这次枚举到的编号（**只读枚举**，不开相机）：凡是"能打开但不在这张表里"
         # 的编号都是 phantom —— 它开出来的不是枚举到的物理相机。
         try:
@@ -1665,18 +2142,19 @@ class CamerasDialog(tk.Toplevel):
         return "\n".join(lines)
 
     def _preview_worker(self, pane: _PreviewPane, stop: threading.Event) -> None:
-        """一路预览：**只走 `CameraSource` 一条路**（逐档协商），失败就快速报错。
+        """一路预览：**只走 `CameraSource` 一条路**（优先硬件能力直选；查询不可用时回退逐档探测），失败就快速报错。
 
-        ⚠ 2026-11-08 第二次改：上一版加过"先直连默认分辨率（快路）再逐档"的两段式，
+        ⚠ 2026-11-08 第二次改：上一版加过"先直连默认分辨率（快路）再回退逐档"的两段式，
         **已撤回**。实测代价：
 
         * 相机处于坏态（`MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED`）时，
           `cap.read()` 每次阻塞 **10 秒**才返回失败，"4 秒快路"实际要等 10–20 秒，
-          再叠上逐档的 14 秒，用户对着"正在打开"干等 30 秒 —— 比只用逐档更糟；
+          再叠上回退逐档的 14 秒，用户对着"正在打开"干等 30 秒 —— 比只用回退逐档更糟；
         * 一次点击会**多开一次设备**。这台 aoni 的 MSMF 会话本来就容易被反复开关
           打成失效态，多一次开关就是多一次伤害。
 
-        所以回到项目实测过的那条路：`CameraSource`（分辨率梯度 + 首帧超时 + 预算）。
+        所以回到项目实测过的那条路：`CameraSource`（硬件能力直选 + 首帧超时 + 预算；
+        查询不到能力表时才回退候选队列逐档试开）。
         健康时它本来就 1–2 秒出图（本机实测 1.3 s），快路没有带来任何收益。
 
         **重试 4 次（1/2/3 秒退避）**：实测这两台 aoni 在上一路关闭后有几十秒的
@@ -1685,6 +2163,8 @@ class CamerasDialog(tk.Toplevel):
         多等几次比让人去拔插有效；只有 `DEVICE_INVALIDATED` 不重试（那种要拔插）。
         """
         index = pane.index
+        worker_key = _device_worker_key(pane, index)
+        _wait_and_register_worker(worker_key)
         src = None
         last: BaseException | None = None
         try:
@@ -1717,8 +2197,18 @@ class CamerasDialog(tk.Toplevel):
                         items="、".join(sorted(rejected.values())))))
                 self._events.put(("pstatus", index,
                                   i18n.t("已连接，等第一帧…")))
-                self._stream(lambda: src.read()[:2], pane, stop, None,
-                             tag="Harvester/GenTL")
+                shown = self._stream(lambda: src.read()[:2], pane, stop,
+                                     OPEN_FIRST_FRAME_S,
+                                     tag="Harvester/GenTL")
+                if not shown and not stop.is_set():
+                    label = str(getattr(pane, "label_text", "") or f"#{index}")
+                    last_err = str(getattr(src, "last_error", "") or "").strip()
+                    detail = (f"{label}: connected but delivered no valid "
+                              f"frame within {OPEN_FIRST_FRAME_S:g}s")
+                    if last_err:
+                        detail += f"\n{last_err}"
+                    self._events.put(("perror", index, REASON_NO_FRAME,
+                                      detail, _camera_hogs_text()))
                 return
 
             from sphere_tracker.sources import CameraSource, INDEX_BACKEND
@@ -1728,6 +2218,99 @@ class CamerasDialog(tk.Toplevel):
             # 悄悄换了一台设备（2026-11-11：点 #3 的 DSHOW 兜底，开出来的是
             # vivo 办公套件的虚拟摄像头）。
             backend = INDEX_BACKEND
+
+            # 2026-12-16：Windows 上对真实 USB 相机优先走**原生 Media Foundation**
+            # 直连（`MFCameraSource`）。原因：
+            #   * OpenCV 5.0 的 MSMF 后端不支持 OPEN_TIMEOUT/READ_TIMEOUT 属性
+            #     （can't set property 53），会话失效（-2147483638）时一次
+            #     grabFrame 同步阻塞 10 秒，叠加枚举/重试就是 11–13 秒；
+            #   * MFCameraSource 自带 read_timeout_s 看门狗（单次读最多等
+            #     MF_PREVIEW_TIMEOUT_S=8.0 s），并且按 USB identity 直接打开，
+            #     绕开 PnP 位次与 MF 枚举序号错位；
+            #   * 单测把 `sources.CameraSource` 换成替身时跳过本路径，仍可测旧分支。
+            if (sys.platform.startswith("win")
+                    and str(pane.identity or "").upper().startswith("USB\\")
+                    and _is_real_camera_source(CameraSource)
+                    and not stop.is_set()):
+                try:
+                    from sphere_tracker.mf_camera import (
+                        MFError,
+                        MFCameraSource,
+                    )
+                except BaseException:                         # noqa: BLE001
+                    pass                                      # 模块不可用 -> 回退 CameraSource
+                else:
+                    mf_src = None
+                    ok0 = False
+                    frame0 = None
+                    mf_err = ""
+                    mf_fallback = False
+                    with _MF_FIRST_FRAME_LOCK:
+                        try:
+                            mf_src = MFCameraSource(
+                                identity=pane.identity,
+                                width=1920, height=1080,
+                                fps=30.0,
+                                read_timeout_s=MF_PREVIEW_TIMEOUT_S)
+                            pane.capture_index = getattr(
+                                mf_src, "mf_index", None)
+                            src = mf_src
+                            ok0, frame0, _ts0 = mf_src.read()
+                        except MFError as exc:
+                            if "没有匹配到 MF 设备" in str(exc):
+                                mf_fallback = True
+                                if mf_src is not None:
+                                    try:
+                                        mf_src.release()
+                                    finally:
+                                        mf_src = None
+                                    src = None
+                            else:
+                                mf_err = str(exc)
+                        except BaseException as exc:          # noqa: BLE001
+                            mf_err = str(exc)
+                        else:
+                            if not ok0 or frame0 is None:
+                                mf_err = str(
+                                    getattr(mf_src, "last_error", "") or ""
+                                ).strip() or i18n.t("MF 原生预览没有返回画面")
+
+                    if mf_src is not None:
+                        if (not mf_err and ok0 and frame0 is not None
+                                and not stop.is_set()):
+                            self._events.put((
+                                "pstatus", index, i18n.t("已连接，等第一帧…")))
+                            first_holder = [frame0]
+
+                            def _native_read(_source=mf_src,
+                                             _first=first_holder):
+                                if _first:
+                                    return True, _first.pop()
+                                res = _source.read()
+                                if isinstance(res, tuple) and len(res) >= 2:
+                                    return bool(res[0]), res[1]
+                                return False, None
+
+                            self._stream(_native_read, pane, stop,
+                                         OPEN_FIRST_FRAME_S,
+                                         tag="原生 MF 直连")
+                        elif not stop.is_set():
+                            # 设备/会话类失败（超时 / -2147483638 / AccessDenied /
+                            # ReadSample）**绝不回落** OpenCV：那会再阻塞 10 秒。
+                            # 其它 MF 失败同样只报错（只有"没匹配到 MF 设备"或导入
+                            # 失败才允许回退 CameraSource）。
+                            self._events.put((
+                                "perror", index, _short_reason(mf_err),
+                                f"{pane.label_text}\n{mf_err}",
+                                _camera_hogs_text()))
+                        return
+                    if not mf_fallback and mf_err:
+                        if not stop.is_set():
+                            self._events.put((
+                                "perror", index, _short_reason(mf_err),
+                                f"{pane.label_text}\n{mf_err}",
+                                _camera_hogs_text()))
+                        return
 
             for attempt in (1, 2, 3, 4):
                 if stop.is_set():
@@ -1785,23 +2368,47 @@ class CamerasDialog(tk.Toplevel):
                     "perror", index,
                     _short_reason(detail if detail else "打不开"),
                     "\n\n".join(x for x in (
-                        detail, self._diagnose_open_failure(index),
+                        detail, self._diagnose_open_failure(index, last),
                         _NO_DSHOW_HELP, _OPEN_FIX_STEPS) if x),
                     _camera_hogs_text()))
                 return
 
             self._events.put(("pstatus", index, "已连接，等第一帧…"))
-            self._stream(lambda: src.read()[:2], pane, stop, None,
-                         tag="MF 能力直选")
+            shown = self._stream(lambda: src.read()[:2], pane, stop,
+                                 OPEN_FIRST_FRAME_S, tag="MF 能力直选")
+            if not shown and not stop.is_set():
+                label = str(getattr(pane, "label_text", "") or f"#{index}")
+                last_err = str(getattr(src, "last_error", "") or "").strip()
+                detail = (f"{label}: connected but delivered no valid "
+                          f"frame within {OPEN_FIRST_FRAME_S:g}s")
+                if last_err:
+                    detail += f"\n{last_err}"
+                self._events.put(("perror", index, REASON_NO_FRAME, detail,
+                                  _camera_hogs_text()))
         except BaseException as exc:                          # noqa: BLE001
             self._events.put(("perror", index, _short_reason(exc), str(exc),
                               _camera_hogs_text()))
         finally:
+            # 三种结局都写 end：出图（成功）、用户停止（stop_reason）、
+            # 打不开（exit_code=1）。绝不因为异常路径就让任务永远挂在"运行中"。
+            action = getattr(pane, "action", None)
+            if action is not None:
+                if stop.is_set():
+                    register_action_end(
+                        action, exit_code=0, stop_reason="用户停止",
+                        status="已停止")
+                elif pane.got:
+                    register_action_end(action, exit_code=0, status="出图")
+                else:
+                    register_action_end(
+                        action, exit_code=1, stop_reason="open_failed",
+                        status="失败")
             if src is not None:
                 try:
                     src.release()
                 except BaseException:                         # noqa: BLE001
                     pass
+            _unregister_worker(worker_key)
 
     def _show_frame(self, pane: _PreviewPane, img) -> None:
         try:
@@ -1903,7 +2510,9 @@ class CamerasDialog(tk.Toplevel):
                 reg.settings.pop("min_pair_fps", None)
             else:
                 reg.settings["min_pair_fps"] = pair_fps
-            path = cr.save_registry(reg)
+            with track_action("保存筛选门限", owner="cameras",
+                              source="cameras"):
+                path = cr.save_registry(reg)
         except (OSError, ValueError) as exc:
             self._say(TPL_LIMIT_NOT_SAVED.format(exc=exc),
                       display=i18n.tf(TPL_LIMIT_NOT_SAVED, exc=exc))
@@ -1939,9 +2548,16 @@ class CamerasDialog(tk.Toplevel):
             others = []
 
         pane = self._previews.get(entry.order)
-        live_cap = (int(entry.order)
+        # 只有这张卡片**确实属于这台物理设备**时才复用它的实测采集索引：
+        # 设备表刷新/换口后同一 order 可能换成另一台相机（或卡片还是旧身份），
+        # 拿着旧预览的 got=True 把 entry.order 写进 capture_index 等于张冠李戴。
+        pane_ident = str(getattr(pane, "identity", "") or "")
+        entry_ident = str(entry.identity or "")
+        pane_cap = getattr(pane, "capture_index", None)
+        live_cap = ((int(pane_cap) if pane_cap is not None else int(entry.order))
                     if pane is not None and getattr(pane, "got", False)
-                    and not str(pane.identity or "").lower().startswith("gentl:")
+                    and pane_ident.casefold() == entry_ident.casefold()
+                    and not pane_ident.lower().startswith("gentl:")
                     else None)
 
         def do(reg, entry):
@@ -1956,7 +2572,7 @@ class CamerasDialog(tk.Toplevel):
                 cr.set_role(reg, role, backend="gentl", serial=serial,
                             name=model, verified=True)
             else:
-                cr.set_role(reg, role, entry=entry,
+                cr.set_role(reg, role, entry=entry, index=entry.order,
                             verified=bool(entry.identity),
                             capture_index=live_cap)
 
@@ -1971,7 +2587,9 @@ class CamerasDialog(tk.Toplevel):
         if others:
             note += (f"；它原来是 {'、'.join(sorted(others))}，已一并摘掉"
                      f"（一台相机不能同时当两个角色）")
-        self._save(do, note=note)
+        with track_action(f"设置 {role} 相机角色", owner="cameras",
+                          source="cameras"):
+            self._save(do, note=note)
         # 先把选中行挪到下一台没绑的（用户下一步就是设右边）。
         self._select_next_unbound()
 
@@ -1999,18 +2617,16 @@ class CamerasDialog(tk.Toplevel):
 
             from apps._task_registry import register_end, register_start
 
-            flags = 0
-            if os.name == "nt":
-                flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            spawn_kw = no_window_kwargs(
+                extra_flags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
             rec = None
             rc = 1
             out = err = ""
             try:
                 proc = subprocess.Popen(
                     argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, encoding="utf-8", errors="replace",
-                    creationflags=flags)
+                    text=True, encoding="utf-8", errors="replace", **spawn_kw)
+                self._autobind_proc = proc
                 rec = SimpleNamespace(
                     proc=proc, tid=1, title="自动绑定左右相机", owner="cameras",
                     ended=None, exit_code=None, stop_reason="")
@@ -2026,6 +2642,7 @@ class CamerasDialog(tk.Toplevel):
             except Exception as exc:                          # noqa: BLE001
                 err = str(exc)
             finally:
+                self._autobind_proc = None
                 if rec is not None:
                     rec.exit_code = rc
                     rec.stop_reason = ""
@@ -2048,12 +2665,12 @@ class CamerasDialog(tk.Toplevel):
                 except ValueError:
                     pass
         try:
-            # 必须走唯一的枚举口（含 Hikrobot/GenTL）。退回 `cr.list_devices()`
-            # 会把 GenTL 行整批删掉 —— 自动绑定刚结束、工业相机就从表里消失
-            # （与"首次刷新绑了、1.5s 轮询又没了"是同一个坑）。
-            self._devices = self._list_all_devices()
-            self._device_sig = cr.device_signature(self._devices)
+            # 设备表重画用现有快照即可：自动绑定改的是**角色**，不是插着哪几台。
+            # 这里**不许**同步调 `_list_all_devices()`（2026-12-14 实测本机 1.6 s：
+            # PnP 子进程 + GenTL 导入）：它跑在 `_pump` 的主线程里，窗口会整片
+            # 空白、标题栏"未响应"。要补设备变化就把轮询提前一拍，由后台枚举。
             self._fill_tree()
+            self._last_poll = 0.0
         except Exception:                                     # noqa: BLE001
             pass
         if self.on_changed is not None:
@@ -2083,6 +2700,11 @@ class CamerasDialog(tk.Toplevel):
             self._say(i18n.t("还没拿到实时画面，不能确认采集索引；等画面出来后再点"),
                       error=True)
             return
+        # 原生 MF 直连时真正被打开的索引是 `pane.capture_index`（mf_index），
+        # 不是 PnP 位次 pane_index —— 两者可能不同（#0/#1 互换）。
+        measured_idx = (int(pane.capture_index)
+                        if getattr(pane, "capture_index", None) is not None
+                        else int(pane_index))
         if str(pane.identity or "").lower().startswith("gentl:"):
             serial = str(pane.identity).split(":", 1)[1].strip()
             if not serial:
@@ -2100,7 +2722,9 @@ class CamerasDialog(tk.Toplevel):
             cr.set_role(reg, role, backend="gentl", serial=serial,
                         name=model, verified=True)
             try:
-                path = cr.save_registry(reg)
+                with track_action("确认采集索引", owner="cameras",
+                                  source="cameras"):
+                    path = cr.save_registry(reg)
             except (OSError, ValueError) as exc:
                 self._say(TPL_NOT_SAVED.format(exc=exc), error=True,
                           display=i18n.tf(TPL_NOT_SAVED, exc=exc))
@@ -2121,10 +2745,12 @@ class CamerasDialog(tk.Toplevel):
         except Exception:                                     # noqa: BLE001
             reg = cr.Registry()
         entry = next((d for d in self._devices if d.order == pane_index), None)
-        spec = reg.roles.get(role)
-        # 如果该角色尚未绑定身份，则从枚举中按真实设备建角色；严格拦截虚拟/幽灵设备。
-        if spec is None or not spec.identity:
-            if entry is not None and cr.is_virtual(entry.name, reg.settings):
+        if entry is not None:
+            # 点的是哪张预览卡片，就把那台**物理相机**绑给这个角色 —— 不只是
+            # 回写 capture_index。旧实现只在角色尚未绑定身份时才建角色，否则把
+            # pane_index 写进旧身份的 spec；而旧身份可能早已换线/离线，于是用户
+            # 点 #1「画面是右」后 #1 仍是「未实测」，旧角色的设备反而被改写。
+            if cr.is_virtual(entry.name, reg.settings):
                 self._say(
                     TPL_VIRTUAL_ROLE.format(
                         index=pane_index, name=entry.name, role=role),
@@ -2132,25 +2758,40 @@ class CamerasDialog(tk.Toplevel):
                     display=i18n.tf(TPL_VIRTUAL_ROLE,
                                     index=pane_index, name=entry.name, role=role))
                 return
-            if entry is None or (not entry.identity and not entry.name):
+            if not entry.identity and not entry.name:
                 msg = cr.phantom_index_warning(pane_index)
                 self._say(msg, error=True, display=msg)
                 return
             cr.unmark_ignored(reg, entry=entry)
-            cr.set_role(reg, role, entry=entry, index=pane_index,
-                        verified=bool(entry.identity), capture_index=pane_index)
+            # `set_role()` 负责：更新 identity/port/name、PnP index=entry.order、
+            # verified、capture_index=measured_idx，摘掉同一台设备上的旧角色，
+            # 并清空对侧 left/right 撞号的 capture_index（离线设备也一样）。
+            cr.set_role(reg, role, entry=entry, index=entry.order,
+                        verified=bool(entry.identity),
+                        capture_index=measured_idx)
         else:
-            # 保留既有 PnP/serial 绑定，仅把实测可出图的 OpenCV 索引写入 capture_index。
-            # 左右双目互排（同一物理索引不能同时当 left 和 right）；main 是单目主相机，不清空 left/right。
-            if role in ("left", "right"):
-                other = "right" if role == "left" else "left"
-                other_spec = reg.roles.get(other)
-                if other_spec is not None and other_spec.capture_index == pane_index:
-                    other_spec.capture_index = None
-            spec.capture_index = int(pane_index)
-            spec.verified = True
+            spec = reg.roles.get(role)
+            # 预览编号不在当前 PnP 枚举里：只有当该角色已绑定的身份仍能在枚举
+            # 中找到对应设备时，才允许把实测索引写回它；否则这就是幽灵索引。
+            if (spec is not None and spec.identity
+                    and any(cr._spec_matches_device(spec, d)
+                            for d in self._devices)):
+                if role in ("left", "right"):
+                    other_role = "right" if role == "left" else "left"
+                    other_spec = reg.roles.get(other_role)
+                    if (other_spec is not None
+                            and other_spec.capture_index == measured_idx):
+                        other_spec.capture_index = None
+                spec.capture_index = measured_idx
+                spec.verified = True
+            else:
+                msg = cr.phantom_index_warning(pane_index)
+                self._say(msg, error=True, display=msg)
+                return
         try:
-            path = cr.save_registry(reg)
+            with track_action("确认采集索引", owner="cameras",
+                              source="cameras"):
+                path = cr.save_registry(reg)
         except (OSError, ValueError) as exc:
             self._say(TPL_NOT_SAVED.format(exc=exc), error=True,
                       display=i18n.tf(TPL_NOT_SAVED, exc=exc))
@@ -2161,10 +2802,16 @@ class CamerasDialog(tk.Toplevel):
                 self.on_changed()
             except Exception:                                 # noqa: BLE001
                 pass
-        self._say(
-            f"已实测确认 {role} 采集索引 = #{pane_index}（写入 {path}）",
-            display=i18n.tf("已实测确认 {role} 采集索引 = #{index}（写入 {path}）",
-                            role=role, index=pane_index, path=path))
+        conflict = self._role_conflict()
+        if conflict:
+            self._say(conflict, error=True)
+        else:
+            self._say(
+                f"已实测确认 {role} 采集索引 = #{measured_idx}（写入 {path}）",
+                display=i18n.tf("已实测确认 {role} 采集索引 = #{index}（写入 {path}）",
+                                role=role, index=measured_idx, path=path))
+        if role in ("left", "right"):
+            self._select_next_unbound()
 
     def _select_next_unbound(self) -> None:
         """绑完一个角色，自动把选中行挪到「还没绑角色的外接相机」。
@@ -2191,16 +2838,32 @@ class CamerasDialog(tk.Toplevel):
             return
 
     def _mark_ignored(self) -> None:
-        self._save(lambda reg, entry: cr.mark_ignored(
-            reg, entry=entry, verified=bool(entry.identity)))
+        with track_action("标记相机无关", owner="cameras", source="cameras"):
+            self._save(lambda reg, entry: cr.mark_ignored(
+                reg, entry=entry, verified=bool(entry.identity)))
 
     def _unmark_ignored(self) -> None:
-        self._save(lambda reg, entry: cr.unmark_ignored(reg, entry=entry))
+        with track_action("取消相机无关", owner="cameras", source="cameras"):
+            self._save(lambda reg, entry: cr.unmark_ignored(reg, entry=entry))
 
     # ------------------------------------------------------------------ #
     def _close(self) -> None:
         if _SINGLETON.get("win") is self:
             _SINGLETON["win"] = None
+        self._closed = True
+        cancel_timers = getattr(self, "_cancel_timers", None)
+        if callable(cancel_timers):
+            cancel_timers()
+        proc = getattr(self, "_autobind_proc", None)
+        if proc is not None and proc.poll() is None:
+            # 自动绑定是独立子进程（最长 120 秒、会独占相机）。关窗后界面上已经
+            # 没有它了，不能让它继续在后台占着设备 —— 用户下次打开会以为"相机
+            # 又坏了"。worker 的 finally 会写账本 end，这里只负责结束进程。
+            try:
+                proc.kill()
+            except Exception:                                # noqa: BLE001
+                pass
+            self._autobind_proc = None
         panes = list(self._previews.values())
         for pane in panes:
             pane.stop.set()
@@ -2218,12 +2881,12 @@ class CamerasDialog(tk.Toplevel):
             # 只是信息，不是故障：线程是 daemon，进程退出时一定回收；这里记下来
             # 是为了下次排查"重开同一台撞会话"时能看到上一路是什么时候放手的。
             self._log_line(f"关窗时这些采集线程还在退出：{stuck}")
-        if self._after_id is not None:
-            try:
-                self.after_cancel(self._after_id)
-            except tk.TclError:
-                pass
-        self.destroy()
+        if callable(cancel_timers):
+            cancel_timers()
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
 
 #: 进程级单例：整个程序**只能有一个**相机管理窗口。

@@ -71,10 +71,13 @@
 from __future__ import annotations
 
 import math
+import threading
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
+from .. import _native_core
 from ..config import DetectorConfig
 from ..geometry import (
     circle_edge_support,
@@ -167,17 +170,199 @@ TRACK_GATE_PX = 120.0
 #: 连续多少帧稳定命中同一个位置后，才把 ``stability`` 写进 parts。
 STABLE_FRAMES = 3
 
+# ---- 光照自适应（Wave 14 / Wave 15）：降噪增强核 + 高光/环形灵敏度适配 ----
+_CLAHE_TLS = threading.local()
+#: 纹理分支最多处理的候选高光团（按面积取前 N）：极端杂波下把环形搜索延迟钉牢。
+_MAX_HIGHLIGHT_SPOTS = 12
+
+
+def _clahe_apply(gray: np.ndarray, clip_limit: float = 2.0) -> np.ndarray:
+    """线程安全 CLAHE（DLL 缺失时的回退；每线程缓存实例，ROI 4x4、大图 8x8）。"""
+    try:
+        h, w = int(gray.shape[0]), int(gray.shape[1])
+        tiles = 4 if min(h, w) < 480 else 8
+        cache = getattr(_CLAHE_TLS, "cache", None)
+        if cache is None:
+            cache = {}
+            _CLAHE_TLS.cache = cache
+        key = (round(float(clip_limit), 2), int(tiles))
+        clahe = cache.get(key)
+        if clahe is None:
+            clahe = cv2.createCLAHE(clipLimit=float(clip_limit),
+                                     tileGridSize=(tiles, tiles))
+            cache[key] = clahe
+        return clahe.apply(gray)
+    except Exception:                                            # noqa: BLE001
+        return gray
+
+
+def _enhance_gray(gray: np.ndarray, noise_sigma: float = 0.0,
+                  max_gain: float = 2.4) -> np.ndarray:
+    """v11 降噪 + 噪声门控局部对比增强（Rust）；不支持时回退 CLAHE。"""
+    try:
+        native = _native_core.denoise_enhance_gray_u8(
+            gray, float(noise_sigma), 48.0, float(max_gain))
+    except Exception:                                            # noqa: BLE001
+        native = None
+    if native is not None:
+        return native
+    return _clahe_apply(gray, 2.0)
+
+
+def _finite_light(value, default=None):
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def _heuristic_lighting(gray: np.ndarray):
+    """无 ctx.lighting 时的 1/8 抽样启发式（~0.02 ms，保守：仅明显异常才触发）。"""
+    try:
+        s = gray[::8, ::8]
+        if s.size == 0:
+            return None
+        mean_arr, std_arr = cv2.meanStdDev(s)
+        mean = float(mean_arr[0, 0])
+        std = float(std_arr[0, 0])
+        clip = float(np.count_nonzero(s >= 250)) / float(s.size)
+        dark = float(np.count_nonzero(s <= 25)) / float(s.size)
+        h, w = s.shape
+        if h >= 2 and w >= 2:
+            hh, ww = max(1, h // 2), max(1, w // 2)
+            blocks = (float(s[:hh, :ww].mean()), float(s[:hh, ww:].mean()),
+                      float(s[hh:, :ww].mean()), float(s[hh:, ww:].mean()))
+            uneven = max(blocks) - min(blocks)
+        else:
+            uneven = 0.0
+    except Exception:                                            # noqa: BLE001
+        return None
+    regime = "normal"
+    if mean >= 225.0 or clip >= 0.33:
+        regime = "overexposed"
+    elif mean <= 36.0:
+        regime = "low_light"
+    elif std >= 75.0 or uneven >= 90.0:
+        regime = "high_contrast"
+    if regime == "normal":
+        return None
+    return SimpleNamespace(
+        regime=regime, mean_luma=mean, std_luma=std, dark_ratio=dark,
+        clip_ratio=clip, unevenness=uneven, delta_luma=0.0,
+        contrast_scale=1.0, gain_scale=1.0)
+
+
+def _lighting_state(ctx, cfg, gray: np.ndarray):
+    if not bool(getattr(cfg, "adaptive_lighting", True)):
+        return None
+    light = getattr(ctx, "lighting", None) if ctx is not None else None
+    if light is not None:
+        return light
+    return _heuristic_lighting(gray)
+
+
+def _needs_lighting_enhance(light) -> bool:
+    """只有 ``low_light`` / ``high_contrast`` 才增强；normal / overexposed 不动。"""
+    if light is None:
+        return False
+    regime = str(getattr(light, "regime", "normal") or "normal")
+    return regime in ("low_light", "high_contrast")
+
+
+def _threshold_scale(light) -> float:
+    """边缘/环形梯度门限乘子（0.30~1.0），暗场与过曝场景平滑下调。"""
+    regime = str(getattr(light, "regime", "normal") or "normal")
+    mean = _finite_light(getattr(light, "mean_luma", None), 110.0)
+    std = _finite_light(getattr(light, "std_luma", None), 50.0)
+    if regime == "low_light":
+        ratio = max(0.0, min(1.0, mean / 110.0))
+        scale = 0.45 + 0.50 * ratio
+    elif regime == "overexposed":
+        scale = 0.68
+    elif regime == "high_contrast":
+        scale = 0.85
+    else:
+        scale = 0.85
+    if std < 28.0:
+        scale = min(scale, 0.55 + 0.45 * max(0.0, std) / 28.0)
+    cs = _finite_light(getattr(light, "contrast_scale", None), None)
+    if cs is not None and cs > 0.0:
+        # LightingProfile.contrast_scale = clamp(std_luma / 48, 0.35, 2.0)
+        scale *= max(0.55, min(1.12, cs))
+    return float(max(0.30, min(1.0, scale)))
+
+
+def _adapted_solid_threshold(light, adapt: bool) -> float:
+    if not adapt:
+        return float(SOLID_DIFF_MIN)
+    regime = str(getattr(light, "regime", "normal") or "normal")
+    mean = _finite_light(getattr(light, "mean_luma", None), 110.0)
+    noise = _finite_light(getattr(light, "noise_sigma", None), 0.0) or 0.0
+    if regime == "low_light":
+        scale = max(0.38, min(1.0, mean / 110.0))
+        thr = max(10.0, SOLID_DIFF_MIN * scale)
+    elif regime == "overexposed":
+        thr = max(12.0, SOLID_DIFF_MIN * 0.65)
+    else:
+        thr = max(14.0, SOLID_DIFF_MIN * 0.80)
+    if noise >= 2.5:
+        # 暗场 BGR 色差掩膜会被传感器噪声灌满（阈值 ~10 时整帧 >50% 变白 →
+        # findContours 拖到十几毫秒）。按亮度噪声标准差托底（L2 通道差 ~6σ）。
+        thr = max(thr, min(120.0, 6.0 * noise))
+    return float(thr)
+
+
+def _adapted_textured_params(light, adapt: bool):
+    """返回 (highlight_floor, ring_min_score, ring_min_magnitude)。"""
+    if not adapt:
+        return (float(HIGHLIGHT_FLOOR), float(TEXTURED_MIN_RING_SCORE),
+                float(GRAD_MIN_MAGNITUDE))
+    regime = str(getattr(light, "regime", "normal") or "normal")
+    mean = _finite_light(getattr(light, "mean_luma", None), 110.0)
+    scale = _threshold_scale(light)
+    if regime == "low_light":
+        floor = max(70.0, HIGHLIGHT_FLOOR
+                    * max(0.42, min(1.0, mean / 110.0 * 1.15)))
+    elif regime == "overexposed":
+        floor = max(110.0, HIGHLIGHT_FLOOR * 0.82)
+    elif regime == "high_contrast":
+        floor = max(105.0, HIGHLIGHT_FLOOR * 0.78)
+    else:
+        floor = HIGHLIGHT_FLOOR * 0.85
+    ring_score = max(0.065, TEXTURED_MIN_RING_SCORE * max(0.6, scale))
+    ring_mag = max(11.0, GRAD_MIN_MAGNITUDE * max(0.55, scale))
+    return float(floor), float(ring_score), float(ring_mag)
+
 
 def _ring_scores(gx: np.ndarray, gy: np.ndarray, edges: np.ndarray,
                 centers: np.ndarray, radius: float,
-                n_angles: int = 72) -> np.ndarray:
+                n_angles: int = 72, *,
+                min_magnitude: float | None = None,
+                min_alignment: float | None = None) -> np.ndarray:
     """一批圆心在**同一个半径**上的环形评分（向量化，一次算完）。
 
     为什么不用 `geometry.circle_radial_gradient_stats`：那个函数逐角度
     Python 循环，联合搜索要算上千个候选，用它会把检测拖到几百毫秒。
     这里对同一半径的 N 个圆心一次性采样，语义与它一致：
     沿半径方向的梯度比例 × 符号一致性 × 边缘支持。
+
+    v6：优先走 Rust `sm_circle_ring_scores`（同一组判据、同样 f32 运算顺序）。
+    实测 1280x720 纹理帧上 `_search_ring` 每次调用含 16 批 × 121 圆心，
+    NumPy 版 21.9 ms → Rust 约 3 ms —— 纹理背景分支原本几乎全部时间花在这里。
     """
+    grad_min = (GRAD_MIN_MAGNITUDE if min_magnitude is None
+                else float(min_magnitude))
+    align_min = (GRAD_MIN_ALIGNMENT if min_alignment is None
+                 else float(min_alignment))
+    if centers.shape[0] and _native_core.available() and radius > 2.0:
+        native = _native_core.circle_ring_scores(
+            gx, gy, edges, centers, radius,
+            n_angles=int(n_angles),
+            min_magnitude=grad_min,
+            min_alignment=align_min)
+        if native is not None:
+            return native
     h, w = gx.shape[:2]
     n = centers.shape[0]
     out = np.zeros(n, dtype=np.float32)
@@ -198,8 +383,8 @@ def _ring_scores(gx: np.ndarray, gy: np.ndarray, edges: np.ndarray,
     gys = gy[yi_c, xi_c] * safe
     mag = np.hypot(gxs, gys)
     radial = gxs * ca[None, :] + gys * sa[None, :]
-    aligned = (mag >= GRAD_MIN_MAGNITUDE) & (
-        np.abs(radial) / (mag + 1e-6) >= GRAD_MIN_ALIGNMENT) & valid
+    aligned = (mag >= grad_min) & (
+        np.abs(radial) / (mag + 1e-6) >= align_min) & valid
     n_hit = aligned.sum(axis=1).astype(np.float32)
     support = np.divide(n_hit, n_valid, out=np.zeros(n, np.float32),
                         where=n_valid > 0)
@@ -223,6 +408,37 @@ def _ring_scores(gx: np.ndarray, gy: np.ndarray, edges: np.ndarray,
     return out.astype(np.float32)
 
 
+def _interior_energy(gray: np.ndarray) -> np.ndarray:
+    """球内/外环平滑度判据用的整帧高频能量 |Laplacian(Gaussian(gray))|。
+
+    能量图只取决于 `gray`，与候选 (cx, cy, r) 无关 —— 同一帧内多档搜索
+    复用一次即可（旧实现每个候选重算一遍整帧 blur+Laplacian，720p 每算
+    一次 ~3 ms）。
+    """
+    lap = cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0), cv2.CV_32F)
+    return np.abs(lap)
+
+
+def _interior_smoothness_from_energy(gray: np.ndarray, energy: np.ndarray,
+                                     cx: float, cy: float,
+                                     radius: float) -> float:
+    """用预先算好的 `energy` 求球内/外环高频能量比。"""
+    if _native_core.available() and energy.flags["C_CONTIGUOUS"]:
+        native = _native_core.ring_energy_ratio(energy, cx, cy, radius)
+        if native is not None:
+            return float(native)
+    h, w = gray.shape[:2]
+    ys = np.arange(h, dtype=np.float32)[:, None]
+    xs = np.arange(w, dtype=np.float32)[None, :]
+    d2 = (xs - float(cx)) ** 2 + (ys - float(cy)) ** 2
+    inner = d2 <= (0.82 * radius) ** 2
+    outer = (d2 >= (1.15 * radius) ** 2) & (d2 <= (1.6 * radius) ** 2)
+    n_in, n_out = int(inner.sum()), int(outer.sum())
+    if n_in < 20 or n_out < 20:
+        return 1.0                      # 采样不足 -> 按"不平滑"处理，宁可拒
+    return float(energy[inner].mean()) / float(energy[outer].mean() + 1e-6)
+
+
 def _interior_smoothness(gray: np.ndarray, cx: float, cy: float,
                          radius: float) -> float:
     """球内高频能量 / 球外环高频能量。
@@ -242,19 +458,14 @@ def _interior_smoothness(gray: np.ndarray, cx: float, cy: float,
     纯色底上 ratio > 1 是因为球自己有一圈亮边（边界能量落在"内圈"里），
     所以判据只在**纹理分支**里用，且上限取 0.80 —— 两个场景的真球都过、
     纹理块都不过。
+
+    v6：`Laplacian` 之后那两个整帧布尔掩膜与两次 fancy-index 求均值交给
+    Rust `sm_ring_energy_ratio`（同一组半径判据、同一 `+1e-6`），
+    1280x720 实测 2.4 ms → 约 0.25 ms。`_from_textured_background` 会把
+    能量图缓存一次复用给同帧所有候选。
     """
-    h, w = gray.shape[:2]
-    lap = cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0), cv2.CV_32F)
-    energy = np.abs(lap)
-    ys = np.arange(h, dtype=np.float32)[:, None]
-    xs = np.arange(w, dtype=np.float32)[None, :]
-    d2 = (xs - float(cx)) ** 2 + (ys - float(cy)) ** 2
-    inner = d2 <= (0.82 * radius) ** 2
-    outer = (d2 >= (1.15 * radius) ** 2) & (d2 <= (1.6 * radius) ** 2)
-    n_in, n_out = int(inner.sum()), int(outer.sum())
-    if n_in < 20 or n_out < 20:
-        return 1.0                      # 采样不足 -> 按"不平滑"处理，宁可拒
-    return float(energy[inner].mean()) / float(energy[outer].mean() + 1e-6)
+    return _interior_smoothness_from_energy(
+        gray, _interior_energy(gray), cx, cy, radius)
 
 
 def edge_density(gray: np.ndarray, edges: np.ndarray | None = None) -> float:
@@ -275,11 +486,20 @@ def edge_density(gray: np.ndarray, edges: np.ndarray | None = None) -> float:
 
 
 def _background_color(frame: np.ndarray) -> np.ndarray:
-    """边带像素的中位色（BGR）。"""
+    """边带像素的中位色（BGR）。
+
+    v6：优先走 Rust `sm_bg_median_bgr`（256 桶直方图求两个中间序值再平均，
+    与 `np.median` 对偶数个样本的语义逐位相同，角点被两条边带重复计数也照抄）。
+    1280x720 实测 3.6 ms → 0.35 ms。
+    """
     img = frame if frame.ndim == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
     h, w = img.shape[:2]
     band = max(4, int(round(min(h, w) * BG_BORDER_RATIO)))
     band = min(band, h // 3, w // 3)
+    if _native_core.available():
+        native = _native_core.bg_median_bgr(img, band)
+        if native is not None:
+            return native.astype(np.float32)
     chunks = [
         img[:band, :].reshape(-1, 3),
         img[-band:, :].reshape(-1, 3),
@@ -291,8 +511,11 @@ def _background_color(frame: np.ndarray) -> np.ndarray:
 
 
 def _shape_gate(det: "MetalBallDetector", gray: np.ndarray, edges: np.ndarray,
-                cnt: np.ndarray) -> tuple[float, float, float, float, float,
-                                          np.ndarray] | None:
+                cnt: np.ndarray, *,
+                grad_min_magnitude: float | None = None,
+                grad_min_alignment: float | None = None
+                ) -> tuple[float, float, float, float, float,
+                           np.ndarray] | None:
     """共用的形状门：返回 (cx, cy, r, circ, radial, pts) 或 None。"""
     if len(cnt) < 12:
         return None
@@ -316,9 +539,13 @@ def _shape_gate(det: "MetalBallDetector", gray: np.ndarray, edges: np.ndarray,
         ratio = min(d1, d2) / max(d1, d2)
         if not (ELLIPSE_RATIO_LO <= ratio <= ELLIPSE_RATIO_HI):
             return None
+    mag_min = (GRAD_MIN_MAGNITUDE if grad_min_magnitude is None
+               else float(grad_min_magnitude))
+    align_min = (GRAD_MIN_ALIGNMENT if grad_min_alignment is None
+                 else float(grad_min_alignment))
     support, consistency = circle_radial_gradient_stats(
         gray, cx, cy, r,
-        min_magnitude=GRAD_MIN_MAGNITUDE, min_alignment=GRAD_MIN_ALIGNMENT)
+        min_magnitude=mag_min, min_alignment=align_min)
     if support < MIN_GRADIENT_SUPPORT or consistency < MIN_SIGN_CONSISTENCY:
         return None
     edge_sup = circle_edge_support(edges, cx, cy, r)
@@ -346,27 +573,64 @@ class MetalBallDetector(BaseDetector):
         self.last_error = ""
         self.last_mode = ""
 
+    def requires_full_gray(self, need_mask: bool = False) -> bool:
+        """不需要整帧灰度：给 ROI 裁片时只转裁片（与 HoughDetector 同口径）。
+
+        ``SpherePipeline`` 的自适应 ROI 跟踪据此跳过 1080p 整帧 ``BGR2GRAY``；
+        ``detect()`` 在 ``ctx.gray`` 为 None 时只转换自己拿到的帧（整帧 / ROI
+        裁片 / 降采样后的工作图）。``need_mask`` 不影响本检测器的灰度需求
+        （它的 ``mask`` 是检测结果字段，不是 ``viz.show_mask`` 预览）。
+        """
+        return False
+
     # ------------------------------------------------------------------
-    def _refine(self, gray: np.ndarray, cx: float, cy: float, r: float):
+    def _refine(self, gray: np.ndarray, cx: float, cy: float, r: float,
+                min_gradient: float | None = None):
+        kw = {}
+        if min_gradient is not None:
+            kw["min_gradient"] = float(min_gradient)
         fx, fy, fr, ok = refine_circle_subpixel_checked(
-            gray, cx, cy, r, n_rays=self.cfg.subpixel_rays)
+            gray, cx, cy, r, n_rays=self.cfg.subpixel_rays, **kw)
         if ok and REFINE_MIN_RATIO * r <= fr <= REFINE_MAX_RATIO * r:
             return fx, fy, fr
         return cx, cy, r
 
     def _from_solid_background(self, frame: np.ndarray, gray: np.ndarray,
-                               edges: np.ndarray) -> list[Detection]:
-        """纯色背景：与背景色的色差就是前景，再按形状筛。"""
+                               edges: np.ndarray, *,
+                               solid_threshold: float | None = None,
+                               grad_min_magnitude: float | None = None,
+                               grad_min_alignment: float | None = None,
+                               refine_min_gradient: float | None = None
+                               ) -> list[Detection]:
+        """纯色背景：与背景色的色差就是前景，再按形状筛。
+
+        v6：前景掩膜优先走 Rust `sm_solid_diff_mask`（单遍 L2 距离，无临时数组；
+        原 NumPy 版要建 int16 / float32 / 求和 / sqrt 四份整帧临时数组，
+        1280x720 实测 20+ ms → 约 2 ms），数值口径逐位对齐。
+        """
         bg = _background_color(frame)
-        img = frame.astype(np.int16)
-        diff = np.abs(img - np.rint(bg).astype(np.int16))
-        dist = np.sqrt((diff.astype(np.float32) ** 2).sum(axis=2))
-        mask = (dist > SOLID_DIFF_MIN).astype(np.uint8) * 255
+        thr = float(SOLID_DIFF_MIN if solid_threshold is None
+                    else solid_threshold)
+        mask = None
+        if _native_core.available():
+            mask = _native_core.solid_diff_mask(frame, bg, thr)
+        if mask is None:
+            img = frame.astype(np.int16)
+            diff = np.abs(img - np.rint(bg).astype(np.int16))
+            dist = np.sqrt((diff.astype(np.float32) ** 2).sum(axis=2))
+            mask = (dist > thr).astype(np.uint8) * 255
         radius_hint = max(3, int(round(min(gray.shape[:2]) * 0.02)))
         ksize = max(3, int(round(radius_hint * SOLID_KERNEL_RATIO)) | 1)
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        # v8 融合核：ELLIPSE 开 + 闭一次过（与 OpenCV 两次 morphologyEx 逐位相同），
+        # 不支持时回退 OpenCV。
+        native = _native_core.binary_morph_open_close(
+            mask, _native_core.MORPH_SHAPE_ELLIPSE, ksize, ksize)
+        if native is not None:
+            mask = native
+        else:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_NONE)
         frame_area = float(gray.shape[0] * gray.shape[1])
@@ -377,11 +641,15 @@ class MetalBallDetector(BaseDetector):
                 continue
             if area > MAX_BLOB_AREA_RATIO * frame_area:
                 continue
-            gated = _shape_gate(self, gray, edges, cnt)
+            gated = _shape_gate(
+                self, gray, edges, cnt,
+                grad_min_magnitude=grad_min_magnitude,
+                grad_min_alignment=grad_min_alignment)
             if gated is None:
                 continue
             cx, cy, r, circ, radial, pts = gated
-            cx, cy, r = self._refine(gray, cx, cy, r)
+            cx, cy, r = self._refine(gray, cx, cy, r,
+                                     min_gradient=refine_min_gradient)
             fill = area / (math.pi * r * r) if r > 0 else 0.0
             score = self._score_candidate(
                 r, circularity=circ, fill_ratio=min(1.0, fill), radial=radial,
@@ -397,7 +665,17 @@ class MetalBallDetector(BaseDetector):
         return out
 
     def _from_textured_background(self, frame: np.ndarray, gray: np.ndarray,
-                                 edges: np.ndarray) -> list[Detection]:
+                                 edges: np.ndarray, *,
+                                 raw_gray: np.ndarray | None = None,
+                                 refine_gray: np.ndarray | None = None,
+                                 highlight_floor: float | None = None,
+                                 ring_min_score: float | None = None,
+                                 ring_min_magnitude: float | None = None,
+                                 grad_min_magnitude: float | None = None,
+                                 grad_min_alignment: float | None = None,
+                                 refine_min_gradient: float | None = None,
+                                 coarse_steps: int = 8
+                                 ) -> list[Detection]:
         """纹理背景：以高光团为锚点，**联合搜索**圆心与半径。
 
         为什么不能用"闭合轮廓"这条路：金属球的高光会把 Canny 链打断。
@@ -410,9 +688,34 @@ class MetalBallDetector(BaseDetector):
         评分口径与 `geometry.circle_radial_gradient_stats` 一致：
         沿半径梯度比例 × 符号一致性 × 边缘支持。
         """
-        pct = float(np.percentile(gray, HIGHLIGHT_PCT))
-        thr = max(pct, HIGHLIGHT_FLOOR)
-        hot = (gray >= thr).astype(np.uint8) * 255
+        mask_gray = (raw_gray if isinstance(raw_gray, np.ndarray)
+                     and raw_gray.ndim == 2 and raw_gray.shape[:2] == gray.shape[:2]
+                     else gray)
+        refine_base = (refine_gray if isinstance(refine_gray, np.ndarray)
+                       and refine_gray.ndim == 2
+                       and refine_gray.shape[:2] == gray.shape[:2]
+                       else gray)
+        floor = float(HIGHLIGHT_FLOOR if highlight_floor is None
+                      else highlight_floor)
+        ring_min = float(TEXTURED_MIN_RING_SCORE if ring_min_score is None
+                         else ring_min_score)
+        # v6: 99.5 分位改走 Rust 的 256 桶直方图求序值（uint8 数据是整数，
+        # 与 np.percentile 的线性插值逐位相同），1280x720 实测 1.0 ms → 约 0.1 ms。
+        pct = None
+        if _native_core.available():
+            pct = _native_core.u8_percentile(mask_gray, HIGHLIGHT_PCT)
+        if pct is None:
+            pct = float(np.percentile(mask_gray, HIGHLIGHT_PCT))
+        thr = max(float(pct), floor)
+        # `(mask_gray >= thr).astype(uint8) * 255` 的等价单遍 C++ 写法：
+        # uint8 灰度下 >= thr 等价于严格大于 ceil(thr)-1（THRESH_BINARY）。
+        # 旧写法要建 bool / uint8 / 乘法三份整帧临时数组（720p ~1.1 ms）。
+        if mask_gray.dtype == np.uint8:
+            thresh_u8 = int(math.ceil(float(thr))) - 1
+            hot = cv2.threshold(mask_gray, thresh_u8, 255,
+                                cv2.THRESH_BINARY)[1]
+        else:
+            hot = (mask_gray >= thr).astype(np.uint8) * 255
         k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         hot = cv2.morphologyEx(hot, cv2.MORPH_OPEN, k3)
         spots, _ = cv2.findContours(hot, cv2.RETR_EXTERNAL,
@@ -420,15 +723,24 @@ class MetalBallDetector(BaseDetector):
         if not spots:
             return []
         frame_area = float(gray.shape[0] * gray.shape[1])
+        if len(spots) > _MAX_HIGHLIGHT_SPOTS:
+            spots = sorted(
+                spots, key=lambda c: float(cv2.contourArea(c)),
+                reverse=True)[:_MAX_HIGHLIGHT_SPOTS]
+        spot_areas = [(s, float(cv2.contourArea(s))) for s in spots]
+        spot_areas = [
+            (s, a) for s, a in spot_areas
+            if HIGHLIGHT_MIN_AREA_PX <= a
+            <= HIGHLIGHT_MAX_AREA_RATIO * frame_area
+        ]
+        if not spot_areas:
+            # 没有面积合格的高光团时不必再算两张整帧 Sobel（720p ~1.7 ms）。
+            return []
         gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
         out: list[Detection] = []
-        for spot in spots:
-            area = float(cv2.contourArea(spot))
-            if area < HIGHLIGHT_MIN_AREA_PX:
-                continue
-            if area > HIGHLIGHT_MAX_AREA_RATIO * frame_area:
-                continue
+        energy: np.ndarray | None = None
+        for spot, area in spot_areas:
             (sx, sy), sr = cv2.minEnclosingCircle(spot)
             # 金属球的高光通常只有球的 1/5 左右，但镜面反射也可能很大；
             # 搜索范围以高光半径为基准，夹在常量区间里（见文件头注释）。
@@ -455,13 +767,19 @@ class MetalBallDetector(BaseDetector):
                     HIGHLIGHT_SEARCH_MAX_PX, factor * r_hi))
                 step = max(2.0, reach / 9.0)
                 score, cx, cy, r = self._search_ring(
-                    gx, gy, edges, sx, sy, r_lo, r_hi, reach, step)
-                if score < TEXTURED_MIN_RING_SCORE:
+                    gx, gy, edges, sx, sy, r_lo, r_hi, reach, step,
+                    min_magnitude=ring_min_magnitude,
+                    min_alignment=grad_min_alignment,
+                    coarse_steps=coarse_steps)
+                if score < ring_min:
                     continue
                 if not (self.cfg.min_radius <= r <= self.cfg.max_radius):
                     continue
                 # 最后一道：球内必须比球外**平滑得多**，否则就是纹理块凑出来的圆。
-                smooth = _interior_smoothness(gray, cx, cy, r)
+                if energy is None:
+                    energy = _interior_energy(mask_gray)
+                smooth = _interior_smoothness_from_energy(
+                    mask_gray, energy, cx, cy, r)
                 if smooth > TEXTURED_MAX_INTERIOR_RATIO:
                     continue
                 best = Detection(
@@ -475,7 +793,8 @@ class MetalBallDetector(BaseDetector):
                 break
             if best is None:
                 continue
-            fx, fy, fr = self._refine(gray, best.x, best.y, best.radius)
+            fx, fy, fr = self._refine(refine_base, best.x, best.y, best.radius,
+                                      min_gradient=refine_min_gradient)
             best.x, best.y, best.radius = float(fx), float(fy), float(fr)
             out.append(best)
         return out
@@ -483,7 +802,11 @@ class MetalBallDetector(BaseDetector):
     @staticmethod
     def _search_ring(gx: np.ndarray, gy: np.ndarray, edges: np.ndarray,
                      cx: float, cy: float, r_lo: float, r_hi: float,
-                     reach: float, step: float) -> tuple[float, float, float, float]:
+                     reach: float, step: float, *,
+                     min_magnitude: float | None = None,
+                     min_alignment: float | None = None,
+                     coarse_steps: int = 8
+                     ) -> tuple[float, float, float, float]:
         """在 (圆心 ± reach, 半径 [r_lo, r_hi]) 上找环形评分最高的组合。
 
         返回 ``(score, cx, cy, r)``；无有效候选时 score = 0。
@@ -505,14 +828,20 @@ class MetalBallDetector(BaseDetector):
         centers = np.stack([grid_x.ravel(), grid_y.ravel()], axis=1)
         step_count = offs.size
 
-        coarse_step = max(3.0, (r_hi - r_lo) / 8.0)
+        try:
+            n_steps = max(1, int(coarse_steps))
+        except (TypeError, ValueError, OverflowError):
+            n_steps = 8
+        coarse_step = max(3.0, (r_hi - r_lo) / float(n_steps))
         coarse_radii = np.arange(r_lo, r_hi + 1e-6, coarse_step, dtype=np.float32)
         # 先在**粗圆心网格**上定位（圆心对分数的影响是平滑的），再在最好
         # 圆心附近用细网格复核。反过来（每个半径都扫全细网格）实测 100 ms+。
         coarse_centers = centers[:: max(1, step_count // 9)]
         coarse: list[tuple[float, float, float, float]] = []
         for radius in coarse_radii:
-            scores = _ring_scores(gx, gy, edges, coarse_centers, float(radius))
+            scores = _ring_scores(
+                gx, gy, edges, coarse_centers, float(radius),
+                min_magnitude=min_magnitude, min_alignment=min_alignment)
             idx = int(np.argmax(scores))
             coarse.append((float(scores[idx]),
                            float(coarse_centers[idx][0]),
@@ -535,7 +864,9 @@ class MetalBallDetector(BaseDetector):
         fine_step = coarse_step / 4.0
         for radius in np.arange(fine_lo, fine_hi + 1e-6, fine_step,
                                 dtype=np.float32):
-            scores = _ring_scores(gx, gy, edges, fine_centers, float(radius))
+            scores = _ring_scores(
+                gx, gy, edges, fine_centers, float(radius),
+                min_magnitude=min_magnitude, min_alignment=min_alignment)
             idx = int(np.argmax(scores))
             candidate = (float(scores[idx]), float(fine_centers[idx][0]),
                          float(fine_centers[idx][1]), float(radius))
@@ -580,33 +911,94 @@ class MetalBallDetector(BaseDetector):
         self.last_error = ""
         # 内部降采样：只影响本插件的工作分辨率，返回的坐标/半径已换算回原图。
         src_h, src_w = frame.shape[:2]
+        ctx_gray = getattr(ctx, "gray", None) if ctx is not None else None
+        gray_in = None
+        if (isinstance(ctx_gray, np.ndarray) and ctx_gray.ndim == 2
+                and ctx_gray.dtype == np.uint8
+                and ctx_gray.shape[:2] == (src_h, src_w)):
+            gray_in = ctx_gray
         scale = 1.0
         short = min(src_h, src_w)
         if short > WORK_SHORT_SIDE:
             scale = WORK_SHORT_SIDE / float(short)
             frame = cv2.resize(frame, None, fx=scale, fy=scale,
                                interpolation=cv2.INTER_AREA)
-        gray = getattr(ctx, "gray", None) if ctx is not None else None
+            if gray_in is not None:
+                # ctx.gray 已是原图尺寸的灰度：直接缩 1 通道（比缩 3 通道 BGR
+                # 再 BGR2GRAY 少 ~2/3 内存带宽），结果与在缩后 BGR 上转换的灰度
+                # 只在 INTER_AREA 舍入上有亚像素级差异，检出精度一致。
+                gray = cv2.resize(gray_in, None, fx=scale, fy=scale,
+                                  interpolation=cv2.INTER_AREA)
+            else:
+                gray = None
+        else:
+            gray = gray_in
         if gray is None or gray.shape[:2] != frame.shape[:2]:
             gray = (frame if frame.ndim == 2
                     else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        elif gray is not None and scale != 1.0:
-            # ctx.gray 是原图尺寸：这里要的是工作图上的灰度
-            gray = (frame if frame.ndim == 2
-                    else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        blur = cv2.GaussianBlur(gray, (BLUR_KSIZE, BLUR_KSIZE), 0)
-        edges = cv2.Canny(blur, CANNY_LOW, CANNY_HIGH)
+        # ---- 光照自适应（normal / overexposed 逐字节走原快路径）----
+        light = _lighting_state(ctx, self.cfg, gray)
+        adapt = _needs_lighting_enhance(light)
+        work_gray = gray
+        if adapt:
+            noise_sigma = _finite_light(
+                getattr(light, "noise_sigma", None), 0.0) or 0.0
+            work_gray = _enhance_gray(
+                gray, noise_sigma=noise_sigma, max_gain=2.4)
+            tscale = _threshold_scale(light)
+            if noise_sigma >= 2.5:
+                noise_boost = 1.0 + 0.25 * min(3.0, noise_sigma - 2.5)
+                tscale = min(1.0, tscale * noise_boost)
+            canny_low = int(round(max(12.0, CANNY_LOW * tscale)))
+            canny_high = int(round(max(canny_low + 5.0, CANNY_HIGH * tscale)))
+            grad_min_mag = max(10.0, GRAD_MIN_MAGNITUDE * max(0.55, tscale))
+            grad_min_align = max(0.40, GRAD_MIN_ALIGNMENT * max(0.85, tscale))
+            refine_min_grad = max(6.0, 15.0 * max(0.45, tscale))
+        else:
+            canny_low = CANNY_LOW
+            canny_high = CANNY_HIGH
+            grad_min_mag = None
+            grad_min_align = None
+            refine_min_grad = None
+        blur = cv2.GaussianBlur(work_gray, (BLUR_KSIZE, BLUR_KSIZE), 0)
+        edges = cv2.Canny(blur, canny_low, canny_high)
 
-        density = edge_density(gray, edges)
+        density = edge_density(work_gray, edges)
         self.last_edge_density = density
 
         if density < BG_EDGE_DENSITY_MAX:
             self.last_mode = "solid-background"
-            out = self._from_solid_background(frame, gray, edges)
+            out = self._from_solid_background(
+                frame, work_gray, edges,
+                solid_threshold=_adapted_solid_threshold(light, adapt),
+                grad_min_magnitude=grad_min_mag,
+                grad_min_alignment=grad_min_align,
+                refine_min_gradient=refine_min_grad)
             route = (f"纯色背景分支（边缘密度 {density:.3f} < {BG_EDGE_DENSITY_MAX}）")
         else:
             self.last_mode = "textured-background"
-            out = self._from_textured_background(frame, gray, edges)
+            floor, ring_min, ring_mag = _adapted_textured_params(light, adapt)
+            if adapt:
+                # 纹理分支暗场：v11 降噪增强核已做噪声门控（平墙不放大），
+                # 直接作为主搜索工作图，避免再算一份 raw blur/edges；粗扫保持 8 步。
+                out = self._from_textured_background(
+                    frame, work_gray, edges,
+                    refine_gray=work_gray,
+                    highlight_floor=floor, ring_min_score=ring_min,
+                    ring_min_magnitude=ring_mag,
+                    grad_min_magnitude=grad_min_mag,
+                    grad_min_alignment=grad_min_align,
+                    refine_min_gradient=refine_min_grad,
+                    coarse_steps=8)
+            else:
+                out = self._from_textured_background(
+                    frame, work_gray, edges,
+                    raw_gray=None,
+                    highlight_floor=floor, ring_min_score=ring_min,
+                    ring_min_magnitude=ring_mag,
+                    grad_min_magnitude=grad_min_mag,
+                    grad_min_alignment=grad_min_align,
+                    refine_min_gradient=refine_min_grad)
             route = (f"纹理背景分支（边缘密度 {density:.3f} ≥ {BG_EDGE_DENSITY_MAX}）："
                      f"要求高光团 + 围住它的径向边界")
 

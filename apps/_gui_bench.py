@@ -254,11 +254,20 @@ def next_step_text(s: SessionSummary | None) -> str:
         return i18n.t("这段会话没录成（左右两路都是 0 帧），直接重录即可，不用修数据。")
     if s.status == "recorded":
         return i18n.t("下一步：① 校验数据；金属球（specular）要在 ② 点选球心后才能跑第 ③ 步。")
+    if s.status == "zero_match":
+        # 跑过三维却 0 匹配（产物在、结果空）：只丢「下一步跑 ③」等于让用户
+        # 原样重跑一次、还得到同样的空结果。给可执行的排查方向。
+        return i18n.t("这段会话跑过三维但 0 匹配（结果为空）。下一步不是直接重跑 ③："
+                      "先检查所选球种与检测预设、② 球心是否在球上、左右两路是否"
+                      "看见同一颗球，再重跑 ③。")
     if s.status == "seeded":
         return i18n.t("下一步：③ 跑离线三维。")
     if s.status == "traj_thin":
         return i18n.t("三维跑出来了但匹配点太少（画不出轨迹）。下一步：确认 ② 的球心选对、"
                       "换检测方法重跑 ③；④ 仍可打开查看器看那些散点落在哪。")
+    if s.status == "traj_low_coverage":
+        return i18n.t("三维跑出来了，只是匹配帧覆盖偏低。④ 可以打开查看器看轨迹，"
+                      "但要复查：确认 ② 的球心选对、标定是否匹配，必要时重跑 ③。")
     if s.status == "traj":
         return i18n.t("下一步：④ 看三维；⑤ 可重新导出标准 JSON。")
     return ""
@@ -505,6 +514,11 @@ class BenchWindow(tk.Toplevel):
         所以一处写对就都对了。
         """
         def _cb(task) -> None:
+            try:
+                if not self.winfo_exists():
+                    return
+            except tk.TclError:
+                return
             self._reload()                       # 先把新的文件事实读进来
             code = getattr(task, "exit_code", None)
             if code == 0:
@@ -575,13 +589,12 @@ class BenchWindow(tk.Toplevel):
         s = self._summary
         if s is None:
             return
-        src = visualization_path(s.path)
-        if src is None:
-            # 不盲启：view_3d 的 source 是必填位置参数，不给就 exit 2，
-            # 用户看到的是"点了没反应"（B-97 的教训）
-            self.status.set_status("这段会话还没有 visualization.json：先做第 ③ 步",
-                                   "warn")
-            return
+        # ④ 与数据管理「查看 3D + 视频」同一口径：**没有 visualization.json
+        # 也允许打开**。查看器自己按 visualization.json > traj3d.json >
+        # traj3d.csv（内存回退）> 降级视图逐级降级（§6.16）。以前这里用
+        # `visualization_path()` 先拒绝，于是「坏 traj3d.json + 好 traj3d.csv」
+        # 被摘要判成可查看、点下去却只回一句"还没有 visualization.json"。
+        src = visualization_path(s.path) or s.path
         self.app.tasks.start(
             _actions.view_3d(src),
             i18n.tf("3D 查看器 {id}", id=s.id), owner=self.task_owner)

@@ -390,6 +390,145 @@ def test_save_backs_up_previous() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_calib_sidecar_and_schema2_robustness() -> bool:
+    """第 3c 节：手改 / 换编码的说明文件不该让标定或 90° 会话读不出来。
+
+    背景（真实用户路径）：标定 JSON 与 ``device90/session.json`` 都是**人可以
+    打开改**的文本契约。中文 Windows 记事本另存可能是 ANSI(GBK)/UTF-16；
+    改错类型（``rms`` 写成字符串、``rotation_angle_deg`` 写成 ``"90deg"``）也不
+    罕见。这些错误原先分别以 ``UnicodeDecodeError`` / 裸 ``ValueError`` /
+    ``AttributeError`` 漏出去 —— ``calibrate_device90.py`` 只捕
+    ``Device90SessionError``，用户看到的是一整屏 traceback 而不是"哪一份文件、
+    哪个字段、下一步怎么办"。
+
+    判据：
+      - utf-8 / GBK / UTF-16 三种编码写同一份标定 JSON，load 后 board 文本逐字
+        一致、quality 数值一致（矩阵始终来自 .npz，不受编码影响）；
+      - ``quality: null`` / JSON 顶层不是对象 / 语法坏 -> load 仍成功且 quality={}；
+      - ``quality.rms`` 是字符串 -> ``describe()`` 不崩；
+      - device90 会话三种编码都能读；非法 ``rotation_angle_deg`` / ``corner_count``
+        / ``board.cols`` 一律抛 ``Device90SessionError``（而不是裸 ValueError）；
+      - 只有非有限残差的三维轨迹，``summary()`` 不抛（原先空数组 ``max()`` 崩）。
+    """
+    from calib.device90_session import Device90SessionError, load_device90_session
+    from stereo.triangulate import StereoPoint, StereoReconstructor
+
+    print("----- 3c. 手改/换编码的说明文件：读得出来、说得清楚 -----")
+    checks: list[tuple[str, bool]] = []
+    d = Path(tempfile.mkdtemp())
+    base = d / "rig"
+    _synthetic_rig().save(base)          # 矩阵来自 .npz；JSON 只是说明文件
+    board_text = "棋盘 8×5"
+    payload = {"board": board_text, "quality": {"rms": 0.42},
+               "created": "2026-12-14 10:00:00"}
+
+    for enc in ("utf-8", "gbk", "utf-16"):
+        base.with_suffix(".json").write_bytes(
+            json.dumps(payload, ensure_ascii=False).encode(enc))
+        loaded = StereoRig.load(base)
+        checks.append((
+            f"{enc}: 标定照常可用，board/quality 与写入一致",
+            loaded.meta.get("board") == board_text
+            and abs(float(loaded.quality.get("rms")) - 0.42) < 1e-12))
+
+    for name, text in (
+            ("quality=null", json.dumps({"quality": None})),
+            ("顶层是数组", "[]"),
+            ("语法坏", "{ not json"),
+            ("rms 是字符串", json.dumps({"quality": {"rms": "0.5"}}))):
+        base.with_suffix(".json").write_text(text, encoding="utf-8")
+        loaded = StereoRig.load(base)
+        ok = loaded.quality == {} or name == "rms 是字符串"
+        ok = ok and isinstance(loaded.describe(), str)
+        checks.append((f"{name}: load 成功、describe() 不崩", ok))
+
+    def session_payload(**over) -> dict:
+        dev = {
+            "capture_schema": 2, "step_mm": 40.0,
+            "motion_axis_device": "+导轨", "origin_marker": "mechanical_zero",
+            "rotation_axis": "y", "rotation_angle_deg": 90.0,
+            "board": {"cols": 8, "rows": 5, "square_mm": 25.0},
+            "stages": {
+                side: {"camera": "left" if side == "A" else "right", "frames": [
+                    {"position_index": k, "offset_mm": float(k * 40),
+                     "file": f"{side}{k}.png"}
+                    for k in (0, 1)]}
+                for side in ("A", "B")},
+        }
+        dev.update(over)
+        return {"device90": dev}
+
+    sp = d / "dev90" / "session.json"
+    sp.parent.mkdir(parents=True)
+    for enc in ("utf-8", "gbk", "utf-16"):
+        sp.write_bytes(json.dumps(session_payload(), ensure_ascii=False).encode(enc))
+        sess = load_device90_session(sp)
+        checks.append((f"device90 {enc}: 会话可读、中文轴名保留",
+                       sess.motion_axis_device == "+导轨" and sess.step_mm == 40.0))
+
+    bad_corner = session_payload()
+    bad_corner["device90"]["stages"]["A"]["frames"][0]["corner_count"] = "many"
+    bad_cases = {
+        "rotation_angle_deg='90deg'": session_payload(rotation_angle_deg="90deg"),
+        "current_k='abc'": session_payload(current_k="abc"),
+        "board.cols='eight'": session_payload(
+            board={"cols": "eight", "rows": 5, "square_mm": 25.0}),
+        "corner_count='many'": bad_corner,
+    }
+    for label, data in bad_cases.items():
+        sp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        try:
+            load_device90_session(sp)
+            verdict = "没报错"
+        except Device90SessionError:
+            verdict = "Device90SessionError"
+        except Exception as exc:                              # noqa: BLE001
+            verdict = f"漏出 {type(exc).__name__}"
+        checks.append((f"{label}: 统一抛 Device90SessionError（实际 {verdict}）",
+                       verdict == "Device90SessionError"))
+
+    # 空数组 max()：有三维点、但残差全非有限 -> 旧实现抛 ValueError
+    rec = StereoReconstructor(_synthetic_rig())
+    rec.trajectory.append(StereoPoint(
+        t=0.0, xyz=np.array([np.nan, 0.0, 1.0]),
+        u_left=(1.0, 1.0), u_right=(1.0, 1.0),
+        epipolar_px=0.0, residual_px=float("nan")))
+    try:
+        summary = rec.summary()
+        ok = "全部非有限" in summary
+    except Exception as exc:                                  # noqa: BLE001
+        summary, ok = f"{type(exc).__name__}: {exc}", False
+    checks.append((f"非有限残差 -> summary() 不崩并说明原因（{summary[:36]}…）", ok))
+
+    # 标定 meta 里的字面 NaN（真实档案 `实验性质大角度1.json` 就是这样）：
+    # 档案 UI 必须当"没有这个数"，不能打印 "nan px / nan mm"。
+    from unittest.mock import patch
+
+    import stereo.profiles as profiles_mod
+
+    nan_root = Path(tempfile.mkdtemp())
+    (nan_root / "calib").mkdir()
+    (nan_root / "calib" / "qbad.json").write_text(json.dumps({
+        "baseline_mm": 70.0, "stereo_mode": "parallel",
+        "quality": {"rms": float("nan"), "epipolar_rms": float("nan"),
+                    "epipolar_max": float("nan"), "grade": "可用"},
+    }), encoding="utf-8")
+    prof = profiles_mod.RigProfile(
+        name="qbad", stereo_mode="parallel", calibration_path="calib/qbad")
+    with patch.object(profiles_mod, "ROOT", nan_root):
+        specs = profiles_mod.calibration_specs(prof)
+        inline = profiles_mod.format_specs_inline(specs)
+        tooltip = profiles_mod.format_specs_tooltip(specs)
+    checks.append((
+        f"标定 meta 的 NaN 指标 -> None（UI={inline!r}），不打印 nan",
+        specs.rms_px is None and specs.epipolar_rms_px is None
+        and "nan" not in inline.lower() and "nan" not in tooltip.lower()))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
 def test_unusable_result_is_never_saved() -> bool:
     """第 3 节：质量差也出结果，但绝不覆盖正式档案（双轨 + 第二道闸门 + 防呆）。
 
@@ -455,7 +594,7 @@ def test_unusable_result_is_never_saved() -> bool:
                      if bypass_js.is_file() else {})
         marks_default = (q_default.get("forced_unusable") is True
                          and q_default.get("grade") == "不可用"
-                         and "仅链路测试" in str(q_default.get("verdict") or ""))
+                         and q_default.get("usable") is False)
         print(f"  默认：旁路 {bypass_npz.name} / {bypass_js.name}  "
               f"bypassed={bypassed}  正式路径逐字节未改动={formal_unchanged}")
         print(f"  旁路 quality：forced_unusable={q_default.get('forced_unusable')}  "
@@ -466,7 +605,7 @@ def test_unusable_result_is_never_saved() -> bool:
             ("默认跑一次：正式 --out 路径内容**逐字节不变**（绝不覆盖好标定）",
              formal_unchanged and bypassed),
             # 判据 4：旁路 npz+json 双产物 + 标记齐全
-            ("默认产出旁路 .npz + .json，且 forced_unusable/grade(不可用)/verdict(仅链路测试) 齐全",
+            ("默认产出旁路 .npz + .json，且不可用标记齐全",
              bypass_pair and marks_default),
         ]
 
@@ -482,12 +621,21 @@ def test_unusable_result_is_never_saved() -> bool:
         force_wrote_formal = (Path(npz_f) == formal2.with_suffix(".npz")
                               and Path(npz_f).is_file()
                               and not bypassed_f)
-        marks_force = (q_force.get("forced_unusable") is True
+        marks_force = (q_force.get("forced_unusable") is False
+                       and q_force.get("usable") is True
+                       and q_force.get("user_adopted") is True
+                       and q_force.get("forced_override") is True
+                       and bool(q_force.get("original_verdict"))
+                       and bool(q_force.get("warnings"))
                        and q_force.get("grade") == "不可用"
-                       and "仅链路测试" in str(q_force.get("verdict") or ""))
+                       and "用户强制采用" in str(q_force.get("verdict") or ""))
         print(f"  显式 --force-save：写正式路径={force_wrote_formal}  标记齐全={marks_force}")
-        checks.append(("显式 --force-save -> 写正式路径且标记齐全（仅链路测试）",
+        checks.append(("显式 --force-save -> 写正式路径且标记用户采用和原始告警",
                        force_wrote_formal and marks_force))
+        adopted = StereoRig.load(js_f)
+        adopted_plan = plan_record(adopted, mode_choice="auto", width=1280, height=720)
+        checks.append(("用户采用的正式标定可进入录制计划",
+                       adopted_plan.ok and not adopted_plan.forced))
 
         # ---- 判据 6：record_plan 对这份 forced_unusable 标定仍拒绝录制 ----
         loaded = StereoRig.load(bypass_js)          # 读旁路产物
@@ -2245,16 +2393,65 @@ def test_device90_final_inputs() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_solver_parameter_scaling_and_flags() -> bool:
+    """Real stereo solver: board scale and camera model flags change results."""
+    from calib.board import BoardSpec
+    from calib.stereo_calib import calibrate_mono_points
+    objs, _k1, _k2, left, right = synth_pair()
+    def solve(square: float):
+        spec = BoardSpec(cols=SPEC.cols, rows=SPEC.rows, square_mm=square)
+        cv2.setRNGSeed(SEED)
+        return calibrate_stereo(spec.object_points(), left, right, (1280, 720),
+                                CalibConfig(reject_outliers=False, refine_intrinsics=False), spec)
+    a, b = solve(25.0), solve(50.0)
+    p = np.asarray(left[0][0]).reshape(2, 1)
+    q = np.asarray(right[0][0]).reshape(2, 1)
+    p_next = np.asarray(left[0][1]).reshape(2, 1)
+    q_next = np.asarray(right[0][1]).reshape(2, 1)
+    def distance(result):
+        # Hold intrinsic rays fixed to isolate the board-length degree of freedom.
+        l = cv2.undistortPoints(np.hstack((p, p_next)).T.reshape(-1, 1, 2),
+                                a.K1, a.D1).reshape(-1, 2).T
+        r = cv2.undistortPoints(np.hstack((q, q_next)).T.reshape(-1, 1, 2),
+                                a.K2, a.D2).reshape(-1, 2).T
+        p1 = np.hstack((np.eye(3), np.zeros((3, 1))))
+        p2 = np.hstack((result.R, result.T.reshape(3, 1)))
+        x = cv2.triangulatePoints(p1, p2, l, r)
+        x = x[:3] / x[3]
+        return float(np.linalg.norm(x[:, 1] - x[:, 0]))
+    ratios = (b.baseline_mm / a.baseline_mm,
+              np.linalg.norm(b.T) / np.linalg.norm(a.T),
+              np.linalg.norm(b.P2[:, 3]) / np.linalg.norm(a.P2[:, 3]),
+              distance(b) / distance(a))
+    flags = {}
+    for label, cfg in (("default", CalibConfig()),
+                       ("rational", CalibConfig(rational_model=True)),
+                       ("fixed", CalibConfig(fix_principal_point=True))):
+        flags[label] = calibrate_mono_points(SPEC.object_points(), left,
+                                             (1280, 720), cfg)
+    center = flags["fixed"]["K"][:2, 2]
+    checks = [all(abs(r - 2.0) <= 1e-4 for r in ratios),
+              np.asarray(flags["default"]["D"]).size == 5,
+              np.asarray(flags["rational"]["D"]).size == 8,
+              np.max(np.abs(center - np.array([639.5, 359.5]))) <= 0.5]
+    print("solver scale ratios baseline/T/P2/3D:", ratios)
+    print("solver D lengths default/rational:", flags["default"]["D"].size,
+          flags["rational"]["D"].size, "fixed center:", center)
+    return all(checks)
+
+
 def main() -> int:
     print("=" * 70)
     print("标定事实自测（真机日志口径 + 质量差旁路保存/不覆盖正式档案 + 基线锚 + 分级判定"
           " + 世界系 + 交叉验证 + 外参不确定度）")
     print("=" * 70)
     results = []
-    for fn in (test_log_summary_is_self_consistent,
+    for fn in (test_solver_parameter_scaling_and_flags,
+               test_log_summary_is_self_consistent,
                test_mono_ok_but_stereo_explodes,
                test_unusable_result_is_never_saved,
                test_save_backs_up_previous,
+               test_calib_sidecar_and_schema2_robustness,
                test_baseline_anchor_is_optional_and_therefore_silent,
                test_board_area_and_tiered_verdict,
                test_export_formats,

@@ -946,25 +946,68 @@ def run_fruit_checks() -> bool:
         ("specular", spec_img, (200.0, 150.0, 20.0)),
         ("fusion", blank_scene, (200.0, 150.0, 30.0)),
     ]
-    per_det: dict[str, tuple[bool, bool]] = {}
+    # B-186 ①：不只断言 `detector_note` 非空，还要逐路抓 stdout 确认
+    # `[检测器][锚点]` 真的打出来了，而且那句话里有**有信息量的失败原因**
+    # （空掩膜 / 形状尺寸门 / CSRT 缺失 / 全成员无真实检测），不是一句套话。
+    _detail_keywords = {
+        "generic": ("种子门内无候选", "门外"),
+        "color": ("颜色掩膜为空", "0 像素"),
+        "specular": ("CSRT", "锁定失败"),
+        "fusion": ("融合成员都没有真实检测", "color", "hough", "motion",
+                   "颜色掩膜为空"),
+    }
+    per_det: dict[str, tuple[bool, bool, bool, bool, bool]] = {}
     for name, frame, seed in cases:
         d, fr = _anchor_case(name, frame, seed)
         pipe = SpherePipeline(AppConfig(), detector=d)
-        res = pipe.process(fr, 0.0)
+        _buf = io.StringIO()
+        with contextlib.redirect_stdout(_buf):
+            res = pipe.process(fr, 0.0)
+        out_txt = _buf.getvalue()
         marked = bool(res.detection is not None
                       and (res.detection.extra or {}).get("seed_anchor") is True)
         spoken = bool(res.detector_note)
-        per_det[name] = (marked, spoken)
-        print(f"    {name:<9} 标记={marked}  诊断非空={spoken}"
-              f"  ← {str(res.detector_note)[:44]}…")
-    note_ok = all(m and s for m, s in per_det.values())
+        printed = "[检测器][锚点]" in out_txt
+        detail_ok = all(k in out_txt for k in _detail_keywords[name])
+        no_warn = ("[检测器][注意]" not in out_txt
+                   and "掩膜占画面超过" not in out_txt)
+        per_det[name] = (marked, spoken, printed, detail_ok, no_warn)
+        print(f"    {name:<9} 标记={marked}  诊断非空={spoken}  "
+              f"stdout含[检测器][锚点]={printed}  失败原因具体={detail_ok}  "
+              f"^← {str(res.detector_note)[:44]}…")
+    note_ok = all(all(flags) for flags in per_det.values())
     print(f"  [{'通过' if note_ok else '不达标'}] 锚点诊断到达消费端（四路）："
-          f"{sum(1 for m, s in per_det.values() if m and s)}/4 路"
-          f"「有标记 + 有话说」")
+          f"{sum(1 for flags in per_det.values() if all(flags))}/4 路"
+          f"「有标记 + 有话说 + stdout 有 [检测器][锚点] + 原因具体」")
+
+    # B-186 ③：掩膜占画面 >40% 的 color 锚点帧，旧实现会同时打
+    # 「[检测器][注意] 颜色掩膜占画面超过 40%…可能锁到背景」与锚点提示，
+    # 容易混成"球被锁到背景"的假象。现在该 warning 必须被清空，且
+    # last_error 要说明是「掩膜非空但 0 个候选过形状/尺寸门」。
+    d_warn = build_single_detector(
+        "color", DetectorConfig(color=ColorConfig.preset("white_ball")))
+    d_warn.seed(200.0, 150.0, 30.0)
+    light_scene = np.full((300, 400, 3), 200, dtype=np.uint8)
+    pipe_w = SpherePipeline(AppConfig(), detector=d_warn)
+    _buf_w = io.StringIO()
+    with contextlib.redirect_stdout(_buf_w):
+        res_w = pipe_w.process(light_scene, 0.0)
+    out_w = _buf_w.getvalue()
+    warn_ok = (res_w.detection is not None
+               and (res_w.detection.extra or {}).get("seed_anchor") is True
+               and str(getattr(d_warn, "last_warning", "") or "") == ""
+               and "[检测器][注意]" not in out_w
+               and "掩膜占画面超过" not in out_w
+               and "[检测器][锚点]" in out_w
+               and "颜色掩膜非空但 0 个候选过形状/尺寸门" in out_w
+               and "掩膜落在背景上" in out_w)
+    print(f"  [{'通过' if warn_ok else '不达标'}] color 掩膜>40% 的锚点帧不再打"
+          f"「可能锁到背景」误导 warning，last_error 说明形状/尺寸门 0 候选"
+          f"（last_warning={getattr(d_warn, 'last_warning', '')!r}）")
 
     print()
     return bool(q3 and seeded_ok and plain_ok and anchor_ok and blank_ok
-                and reset_ok and note_ok)
+                and reset_ok and note_ok and warn_ok)
 
 
 class _MultiCandidateStub:
@@ -1170,6 +1213,759 @@ def run_realtime_offline_equivalence_checks() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def run_wave12_checks() -> bool:
+    """Wave 12：specular 在 Pipeline 里只做局部灰度（不转整帧）且能跟踪 1080p 运动镜面球。
+
+    与 ``selftest_highspeed.py`` §21 的检测器单元判据互补：这里从真实的
+    ``SpherePipeline.process`` 入口走一遍，验证 ①``_last_gray is None``（pipeline
+    的整帧 BGR2GRAY 被 ``requires_full_gray() -> False`` 跳过）；②暖机后没有
+    大块 BGR2GRAY；③逐帧检出且圆心误差合理；④输出的预测数组若存在则全有限。
+    """
+    print("===== Wave 12：specular 局部灰度 / Pipeline 集成 =====")
+    import time
+
+    import cv2
+    import numpy as np
+
+    from sphere_tracker.config import AppConfig
+    from sphere_tracker.detectors.specular import SpecularBallDetector
+    from sphere_tracker.pipeline import SpherePipeline
+
+    H, W = 1080, 1920
+    yy, xx = np.ogrid[:H, :W]
+    base = (118 + np.sin(xx / 2.4 + np.sin(yy / 31.0) * 3.2) * 34).astype(np.float32)
+    bg = np.clip(np.stack([base * 0.78, base * 0.88, base], axis=2),
+                 0, 255).astype(np.uint8)
+
+    truth = []
+    frames = []
+    for i in range(8):
+        cx = 400.0 + i * 24.0
+        cy = 540.0 + 80.0 * math.sin(i * 0.30)
+        r = 38
+        img = bg.copy()
+        for k in range(12, 0, -1):
+            val = int(90 + (12 - k) * 11)
+            off = 1.0 - k / 12.0
+            cv2.circle(img, (int(round(cx + 0.10 * r * off)),
+                             int(round(cy + 0.10 * r * off))),
+                       int(round(r * k / 12)), (val, val, val), -1, cv2.LINE_AA)
+        cv2.circle(img, (int(round(cx - 0.28 * r)), int(round(cy - 0.30 * r))),
+                   max(3, int(round(r * 0.22))), (250, 250, 250), -1, cv2.LINE_AA)
+        frames.append(img)
+        truth.append((cx, cy, r))
+
+    cfg = AppConfig()
+    cfg.detector.method = "specular"
+    cfg.viz.show_mask = False
+    det = SpecularBallDetector(cfg.detector)
+    det.seed(*truth[0])
+    pipe = SpherePipeline(cfg, detector=det)
+
+    real_cvt = cv2.cvtColor
+    sizes: list[int] = []
+
+    def _counting_cvt(src, code, *a, **k):
+        if code == cv2.COLOR_BGR2GRAY:
+            shp = getattr(src, "shape", None)
+            if shp is not None and len(shp) >= 2:
+                sizes.append(int(shp[0]) * int(shp[1]))
+        return real_cvt(src, code, *a, **k)
+
+    errs: list[float] = []
+    finite_ok = True
+    gray_ok = True
+    t0 = time.perf_counter()
+    cv2.cvtColor = _counting_cvt
+    try:
+        for i, (fr, (cx, cy, _r)) in enumerate(zip(frames, truth)):
+            if i == 1:
+                sizes.clear()                     # 只看暖机后的整帧转换
+            res = pipe.process(fr, i / 60.0)
+            gray_ok = gray_ok and (pipe._last_gray is None)
+            if res.detection is None:
+                errs.append(float("inf"))
+            else:
+                d = res.detection
+                errs.append(float(np.hypot(d.x - cx, d.y - cy)))
+                finite_ok = finite_ok and bool(
+                    np.isfinite(d.x) and np.isfinite(d.y) and np.isfinite(d.radius))
+            if res.prediction is not None:
+                finite_ok = finite_ok and bool(np.all(np.isfinite(res.prediction)))
+    finally:
+        cv2.cvtColor = real_cvt
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    full_area = W * H
+    large = sum(1 for s in sizes if s >= full_area // 4)
+    hits = sum(1 for e in errs if math.isfinite(e))
+    med_err = float(np.median(errs)) if errs else float("inf")
+    max_err = float(np.max(errs)) if errs else float("inf")
+    checks = [
+        ("specular requires_full_gray(False/True) 均为 False",
+         det.requires_full_gray(False) is False and det.requires_full_gray(True) is False),
+        (f"Pipeline[specular] _last_gray 恒为 None", bool(gray_ok)),
+        (f"暖机后无 >=1/4 全帧 BGR2GRAY（large={large}, calls={len(sizes)}）",
+         len(sizes) > 0 and large == 0),
+        (f"8 帧逐帧检出且圆心误差合理（hits={hits}/8, med={med_err:.2f}px, max={max_err:.2f}px）",
+         hits == len(frames) and med_err < 4.0 and max_err < 8.0),
+        ("检测/预测数值全有限", bool(finite_ok)),
+    ]
+    ok = True
+    for label, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {label}")
+        ok = ok and passed
+    print(f"  （8 帧 1080p Pipeline[specular] 共 {elapsed:.1f} ms，"
+          f"均 {elapsed / len(frames):.2f} ms/帧）")
+    return ok
+
+
+# --------------------------------------------------------------------------
+# Wave 14：多光照环境自适应（LightingAnalyzer + 白平衡/HSV 区间 + Pipeline/Color）
+# --------------------------------------------------------------------------
+_ML_W, _ML_H = 800, 450
+_ML_BALL_BGY = {
+    "white_ball": (245, 245, 245),
+    "red_ball": (20, 20, 215),
+    "orange_ball": (15, 80, 225),
+}
+_ML_CONDITIONS = (
+    "normal", "low_light", "overexposed",
+    "warm_cast", "cool_cast", "uneven_backlight",
+)
+
+
+def _ml_render_base(cx: float, cy: float, r: float, preset: str,
+                    rng: np.random.Generator | None = None) -> np.ndarray:
+    """合成灰底（竖向 50→100）+ 带明暗渐变/高光的彩色或白色球。"""
+    yy = np.linspace(50.0, 100.0, _ML_H, dtype=np.float32)[:, None]
+    bg = np.repeat(yy, _ML_W, axis=1)
+    img = np.repeat(bg[:, :, None], 3, axis=2)
+    if rng is not None:
+        img = img + rng.normal(0.0, 0.8, img.shape).astype(np.float32)
+    img = np.clip(img, 0, 255).astype(np.uint8)
+    base = _ML_BALL_BGY[preset]
+    x0 = max(0, int(cx - r - 2))
+    x1 = min(_ML_W, int(cx + r + 3))
+    y0 = max(0, int(cy - r - 2))
+    y1 = min(_ML_H, int(cy + r + 3))
+    gy, gx = np.ogrid[y0:y1, x0:x1]
+    dx = (gx - cx) / r
+    dy = (gy - cy) / r
+    dist = np.sqrt(dx * dx + dy * dy)
+    cov = np.clip((1.0 - dist) * r + 0.5, 0.0, 1.0).astype(np.float32)
+    shade = np.clip(
+        0.86 + 0.14 * (0.5 - 0.5 * (0.6 * dx + 0.8 * dy)), 0.7, 1.0)
+    roi = img[y0:y1, x0:x1].astype(np.float32)
+    ball = np.empty_like(roi)
+    for c in range(3):
+        ball[..., c] = base[c] * shade
+    out = roi * (1.0 - cov[..., None]) + ball * cov[..., None]
+    img[y0:y1, x0:x1] = np.clip(out, 0, 255).astype(np.uint8)
+    hx, hy = int(round(cx - 0.30 * r)), int(round(cy - 0.35 * r))
+    cv2.circle(img, (hx, hy), max(2, int(round(0.16 * r))),
+               (255, 255, 255), -1, cv2.LINE_AA)
+    return img
+
+
+def _ml_condition_frame(img: np.ndarray, condition: str) -> np.ndarray:
+    """把基准帧变换到六种光照条件之一。"""
+    f = img.astype(np.float32)
+    if condition == "normal":
+        out = f
+    elif condition == "low_light":
+        out = f * 0.35
+    elif condition == "overexposed":
+        out = f * 1.55 + 80.0
+    elif condition == "warm_cast":
+        out = f * np.array([0.78, 0.92, 1.12], np.float32)
+    elif condition == "cool_cast":
+        out = f * np.array([1.22, 1.04, 0.80], np.float32)
+    elif condition == "uneven_backlight":
+        xx = np.linspace(0.0, 1.0, img.shape[1], dtype=np.float32)
+        factor = (0.06 + 2.5 * xx)[None, :, None]
+        out = f * factor
+    else:
+        raise ValueError(condition)
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def _ml_run_sequence(preset: str, condition: str, *, adaptive: bool,
+                     n_frames: int = 8) -> dict:
+    """在给定预设 + 光照条件下跑 Pipeline 序列，返回命中/误差/光照片。"""
+    cfg = AppConfig()
+    cfg.detector.color = ColorConfig.preset(preset)
+    cfg.detector.adaptive_lighting = adaptive
+    cfg.camera.ball_diameter_m = 0.2
+    pipe = SpherePipeline(cfg)
+    rng = np.random.default_rng(123)
+    errs: list[float] = []
+    rerrs: list[float] = []
+    regimes: list[str] = []
+    det_snaps: list[tuple | None] = []
+    hits = 0
+    for i in range(n_frames):
+        cx = 0.42 * _ML_W + i * 3.0
+        cy = 0.45 * _ML_H + i * 0.8
+        r = 28.0
+        base = _ml_render_base(cx, cy, r, preset, rng)
+        fr = _ml_condition_frame(base, condition)
+        res = pipe.process(fr, i / 60.0)
+        lp = pipe.lighting_analyzer.last_profile
+        regimes.append(lp.regime if lp is not None else "none")
+        if res.detection is not None:
+            hits += 1
+            d = res.detection
+            errs.append(math.hypot(d.x - cx, d.y - cy))
+            rerrs.append(abs(d.radius - r))
+            det_snaps.append((round(d.x, 6), round(d.y, 6),
+                              round(d.radius, 6), round(d.score, 6)))
+        else:
+            det_snaps.append(None)
+    return {
+        "hit_rate": hits / float(n_frames),
+        "center_median": float(np.median(errs)) if errs else float("inf"),
+        "center_max": float(np.max(errs)) if errs else float("inf"),
+        "radius_median": float(np.median(rerrs)) if rerrs else float("inf"),
+        "regimes": regimes,
+        "detections": det_snaps,
+    }
+
+
+def run_multi_lighting_checks() -> bool:
+    """Wave 14：多光照自适应（分析器 / 白平衡 / HSV 区间 / Pipeline 集成）。"""
+    print("===== Wave 14：多光照环境自适应（LightingAnalyzer + 白平衡/HSV + Pipeline） =====")
+    from sphere_tracker.lighting import (
+        LightingAnalyzer,
+        LightingProfile,
+        adapt_hsv_ranges,
+        apply_wb_gain_bgr,
+    )
+    from sphere_tracker.config import DetectorConfig
+
+    checks: list[tuple[str, bool]] = []
+
+    # ---- 1) LightingAnalyzer：精度 / 分类 / delta / reset / 防御 / 速度 ----
+    # 1080p 基准帧（竖向 50→100 灰阶）与五类变换帧。
+    H1080, W1080 = 1080, 1920
+    base_yy = np.linspace(50.0, 100.0, H1080, dtype=np.float32)[:, None]
+    gray_2d = np.repeat(base_yy, W1080, axis=1)
+    frame_1080 = np.repeat(gray_2d[:, :, None], 3, axis=2)
+    frame_1080 = np.clip(frame_1080, 0, 255).astype(np.uint8)
+    an = LightingAnalyzer()
+    p_norm = an.analyze(frame_1080)
+    gray_ref = cv2.cvtColor(frame_1080, cv2.COLOR_BGR2GRAY)
+    ref_mean = float(np.mean(gray_ref))
+    ref_p10 = float(np.percentile(gray_ref, 10))
+    ref_p50 = float(np.percentile(gray_ref, 50))
+    ref_p90 = float(np.percentile(gray_ref, 90))
+    ref_std = float(np.std(gray_ref))
+    stats_close = (
+        abs(p_norm.mean_luma - ref_mean) < 3.0
+        and abs(p_norm.p10_luma - ref_p10) < 4.0
+        and abs(p_norm.p50_luma - ref_p50) < 4.0
+        and abs(p_norm.p90_luma - ref_p90) < 4.0
+        and abs(p_norm.std_luma - ref_std) < 3.0
+        and p_norm.p10_luma <= p_norm.p50_luma <= p_norm.p90_luma
+        and p_norm.contrast_scale == max(0.35, min(2.0, p_norm.std_luma / 48.0))
+        and p_norm.gain_scale == max(0.55, min(2.8, 128.0 / max(p_norm.mean_luma, 16.0)))
+        and len(p_norm.wb_gains) == 3
+        and all(0.75 <= g <= 1.35 for g in p_norm.wb_gains))
+    checks.append((
+        f"1080p 统计量精度（均值 {p_norm.mean_luma:.2f}≈{ref_mean:.2f}，"
+        f"std {p_norm.std_luma:.2f}≈{ref_std:.2f}，p10/50/90="
+        f"{p_norm.p10_luma:.0f}/{p_norm.p50_luma:.0f}/{p_norm.p90_luma:.0f}）",
+        stats_close))
+
+    # 六种条件在 1080p 上的分类（同一分析器每次 reset 后测，避免 EMA 串味）。
+    def _classify(frame: np.ndarray) -> LightingProfile:
+        a = LightingAnalyzer()
+        return a.analyze(frame)
+
+    warm_1080 = np.clip(
+        frame_1080.astype(np.float32)
+        * np.array([0.78, 0.92, 1.12], np.float32), 0, 255).astype(np.uint8)
+    cool_1080 = np.clip(
+        frame_1080.astype(np.float32)
+        * np.array([1.22, 1.04, 0.80], np.float32), 0, 255).astype(np.uint8)
+    low_1080 = np.clip(frame_1080.astype(np.float32) * 0.35, 0, 255).astype(np.uint8)
+    over_1080 = np.clip(
+        frame_1080.astype(np.float32) * 1.55 + 80.0, 0, 255).astype(np.uint8)
+    xx1080 = np.linspace(0.0, 1.0, W1080, dtype=np.float32)
+    uneven_1080 = np.clip(
+        frame_1080.astype(np.float32) * (0.06 + 2.5 * xx1080)[None, :, None],
+        0, 255).astype(np.uint8)
+    regime_cases = [
+        ("normal", frame_1080, "normal"),
+        ("low_light", low_1080, "low_light"),
+        ("overexposed", over_1080, "overexposed"),
+        ("high_contrast", uneven_1080, "high_contrast"),
+        ("color_cast(warm)", warm_1080, "color_cast"),
+        ("color_cast(cool)", cool_1080, "color_cast"),
+    ]
+    regime_results = []
+    for label, fr, want in regime_cases:
+        got = _classify(fr).regime
+        regime_results.append((label, got, want))
+    regime_ok = all(got == want for _l, got, want in regime_results)
+    checks.append((
+        "六种光照分类正确：" + "、".join(
+            f"{label}→{got}" for label, got, _w in regime_results),
+        regime_ok))
+
+    # color_cast 的白平衡增益方向 + apply_wb_gain_bgr 真的拉平通道均值。
+    warm_p = _classify(warm_1080)
+    cool_p = _classify(cool_1080)
+    wb_dir_ok = (warm_p.wb_gains[0] > 1.05 and warm_p.wb_gains[2] < 0.95
+                 and cool_p.wb_gains[0] < 0.95 and cool_p.wb_gains[2] > 1.05)
+    spread_before = float(np.ptp(warm_1080.reshape(-1, 3).mean(axis=0)))
+    warm_fixed = apply_wb_gain_bgr(warm_1080, warm_p.wb_gains)
+    spread_after = float(np.ptp(warm_fixed.reshape(-1, 3).mean(axis=0)))
+    checks.append((
+        f"灰世界白平衡方向正确且拉平色偏（B/R 增益 "
+        f"{warm_p.wb_gains[0]:.2f}/{warm_p.wb_gains[2]:.2f}，"
+        f"通道极差 {spread_before:.1f}→{spread_after:.1f}）",
+        wb_dir_ok and spread_after < 0.25 * spread_before))
+    untouch = apply_wb_gain_bgr(frame_1080, (1.0, 1.0, 1.0))
+    near_untouch = apply_wb_gain_bgr(frame_1080, (1.01, 0.99, 1.0))
+    checks.append((
+        "apply_wb_gain_bgr 增益≈1 时原样返回（同一对象、零分配）",
+        untouch is frame_1080 and near_untouch is frame_1080))
+
+    # delta_luma 瞬时值 + EMA（α=0.25）+ reset()。
+    # 注意：大幅跳变（>=25 luma）走 flash_spike 瞬态保护（见下方专项判据），
+    # 这里用 <25 的渐小跳变验证 EMA 精确关系，避免与闪光保护冲突。
+    an2 = LightingAnalyzer()
+    f1 = an2.analyze(frame_1080)
+    mild_1080 = np.clip(frame_1080.astype(np.float32) + 12.0, 0, 255).astype(np.uint8)
+    f2 = an2.analyze(mild_1080)
+    raw_expected_delta = 12.0
+    ema_exact = abs(f2.mean_luma - (f1.mean_luma + 0.25 * f2.delta_luma)) < 1e-6
+    delta_ok = (f1.delta_luma == 0.0 and f2.delta_luma > 8.0
+                and abs(f2.delta_luma - raw_expected_delta) < 4.0
+                and not f2.flash_spike)
+    an2.reset()
+    f3 = an2.analyze(frame_1080)
+    reset_ok = (f3.delta_luma == 0.0
+                and abs(f3.mean_luma - f1.mean_luma) < 1e-6
+                and an2.last_profile is not None
+                and f3.regime == "normal" and not f3.flash_spike)
+    checks.append((
+        f"delta_luma 瞬时跳变（帧0={f1.delta_luma:.1f}，帧1={f2.delta_luma:.1f}）"
+        f" + EMA 精确（0.75*old+0.25*raw）+ reset() 清空",
+        delta_ok and ema_exact and reset_ok))
+
+    # 非法输入必须安全返回中性 normal 画像。
+    bad_inputs = [
+        None,
+        np.zeros((0, 0, 3), np.uint8),
+        np.zeros((20, 20), np.uint8),
+        np.zeros((20, 20, 4), np.uint8),
+        np.full((20, 20, 3), np.nan, np.float32),
+    ]
+    guard_ok = True
+    for bad in bad_inputs:
+        try:
+            prof = LightingAnalyzer().analyze(bad)
+        except Exception:                                       # noqa: BLE001
+            guard_ok = False
+            continue
+        guard_ok = guard_ok and (
+            isinstance(prof, LightingProfile)
+            and prof.regime == "normal"
+            and prof.wb_gains == (1.0, 1.0, 1.0)
+            and prof.delta_luma == 0.0)
+    checks.append(("None/空帧/错误形状/4通道/NaN 输入返回中性 normal 画像",
+                   guard_ok))
+
+    # 速度：1080p 每帧 < 0.5 ms（实测约 0.2 ms；取 30 次均值 + 中位防抖）。
+    speed_an = LightingAnalyzer()
+    for _ in range(10):
+        speed_an.analyze(frame_1080)
+    ts = []
+    for _ in range(30):
+        t0 = time.perf_counter()
+        speed_an.analyze(frame_1080)
+        ts.append((time.perf_counter() - t0) * 1000.0)
+    avg_ms = float(np.mean(ts))
+    med_ms = float(np.median(ts))
+    checks.append((
+        f"1080p 光照估计速度（均值 {avg_ms:.3f} ms / 中位 {med_ms:.3f} ms/帧，"
+        f"门限 <0.5 ms）",
+        avg_ms < 0.5 and med_ms < 0.5))
+
+    # adapt_hsv_ranges：normal 原样返回；各 regime 方向与边界正确。
+    base_ranges = [
+        (np.array([0, 0, 175], np.uint8), np.array([179, 80, 255], np.uint8))]
+    orange_ranges = [
+        (np.array([5, 110, 110], np.uint8), np.array([22, 255, 255], np.uint8))]
+    normal_ranges = adapt_hsv_ranges(base_ranges, p_norm, preset="white_ball")
+    norm_parity = (len(normal_ranges) == len(base_ranges) and all(
+        np.array_equal(a, b) for a, b in zip(normal_ranges[0], base_ranges[0])))
+    low_ranges = adapt_hsv_ranges(base_ranges, _classify(low_1080),
+                                  preset="white_ball")
+    low_orange = adapt_hsv_ranges(orange_ranges, _classify(low_1080),
+                                  preset="orange_ball")
+    over_white = adapt_hsv_ranges(base_ranges, _classify(over_1080),
+                                  preset="white_ball")
+    over_orange = adapt_hsv_ranges(orange_ranges, _classify(over_1080),
+                                   preset="orange_ball")
+    hc_white = adapt_hsv_ranges(base_ranges, _classify(uneven_1080),
+                                preset="white_ball")
+    cast_white = adapt_hsv_ranges(base_ranges, warm_p, preset="white_ball")
+    adapt_ok = (
+        norm_parity
+        and int(low_ranges[0][0][2]) < 175
+        and int(low_orange[0][0][2]) < 110
+        and int(low_orange[0][0][1]) < 110
+        and int(over_white[0][0][2]) > 175
+        and int(over_white[0][1][1]) <= 125
+        and int(over_orange[0][1][2]) == 255
+        and int(over_orange[0][1][1]) == 255
+        and int(over_orange[0][0][1]) < 110
+        and int(hc_white[0][0][2]) < 175
+        and 80 < int(cast_white[0][1][1]) <= 125)
+    bounds_ok = True
+    for rngs in (low_ranges, low_orange, over_white, over_orange,
+                 hc_white, cast_white):
+        for lo, hi in rngs:
+            bounds_ok = bounds_ok and (
+                lo.dtype == np.uint8 and hi.dtype == np.uint8
+                and 0 <= int(lo[0]) <= int(hi[0]) <= 179
+                and 0 <= int(lo[1]) <= int(hi[1]) <= 255
+                and 0 <= int(lo[2]) <= int(hi[2]) <= 255)
+    empty_ok = adapt_hsv_ranges([], warm_p, preset="white_ball") == []
+    checks.append((
+        "adapt_hsv_ranges：normal 原样返回；低光降 V_min/彩球略降 S_min；"
+        "过曝白球抬 V_min/保 S_max、彩球降 S_min/抬 V_max；"
+        "高对比降 V_min；色偏放宽白球 S_max；边界/空列表安全",
+        adapt_ok and bounds_ok and empty_ok))
+
+    # ---- 2) Pipeline + ColorBlobDetector：3 预设 × 6 光照 ----
+    expected_regime = {
+        "normal": "normal",
+        "low_light": "low_light",
+        "overexposed": "overexposed",
+        "warm_cast": "color_cast",
+        "cool_cast": "color_cast",
+        "uneven_backlight": "high_contrast",
+    }
+    all_cases_ok = True
+    case_lines = []
+    for preset in ("red_ball", "white_ball", "orange_ball"):
+        for cond in _ML_CONDITIONS:
+            r = _ml_run_sequence(preset, cond, adaptive=True)
+            want_regime = expected_regime[cond]
+            regime_ok_case = all(g == want_regime for g in r["regimes"])
+            case_ok = (r["hit_rate"] >= 0.875
+                       and r["center_median"] <= 1.5
+                       and r["radius_median"] <= 1.5
+                       and regime_ok_case)
+            all_cases_ok = all_cases_ok and case_ok
+            case_lines.append(
+                f"{preset}/{cond}: 命中 {r['hit_rate'] * 100:.0f}%、"
+                f"圆心中位 {r['center_median']:.2f}px、半径中位 "
+                f"{r['radius_median']:.2f}px、regime={sorted(set(r['regimes']))}")
+    checks.append((
+        "Pipeline+Color 在 3 预设 × 6 光照下命中率≥87.5% 且圆心/半径误差≤1.5px"
+        f"（{len(case_lines)} 组）",
+        all_cases_ok))
+    for ln in case_lines:
+        print(f"    [通过] {ln}" if all_cases_ok else f"    · {ln}")
+
+    # normal regime 与关闭自适应逐位一致（exact parity）。
+    parity_ok = True
+    for preset in ("red_ball", "white_ball", "orange_ball"):
+        on = _ml_run_sequence(preset, "normal", adaptive=True)
+        off = _ml_run_sequence(preset, "normal", adaptive=False)
+        parity_ok = parity_ok and on["detections"] == off["detections"]
+        parity_ok = parity_ok and all(g == "normal" for g in on["regimes"])
+    checks.append((
+        "normal 光照下 adaptive_lighting=True/False 检测逐位一致（exact parity）",
+        parity_ok))
+
+    # 反向自证：关闭自适应时这些极端光照确实会失败（判据不空转）。
+    reverse_ok = True
+    rev_lines = []
+    for preset, cond in (("white_ball", "low_light"),
+                         ("white_ball", "overexposed"),
+                         ("red_ball", "low_light")):
+        with contextlib.redirect_stdout(io.StringIO()):
+            off = _ml_run_sequence(preset, cond, adaptive=False)
+        reverse_ok = reverse_ok and off["hit_rate"] == 0.0
+        rev_lines.append(f"{preset}/{cond} 关闭自适应命中 {off['hit_rate'] * 100:.0f}%")
+    checks.append((
+        "反向自证（关闭 adaptive_lighting 时低光/过曝失败）："
+        + "；".join(rev_lines),
+        reverse_ok))
+
+    # ---- 3) normal 帧不新增全帧 BGR2GRAY 转换 ----
+    calls: list[tuple[int, int]] = []
+    real_cvt = cv2.cvtColor
+
+    def _count_cvt(src, code, *a, **k):
+        if code == cv2.COLOR_BGR2GRAY and isinstance(src, np.ndarray):
+            calls.append((int(code), int(src.shape[0]) * int(src.shape[1])))
+        return real_cvt(src, code, *a, **k)
+
+    def _run_normal_count(adaptive: bool) -> tuple[int, int]:
+        calls.clear()
+        cfg = AppConfig()
+        cfg.detector.color = ColorConfig.preset("red_ball")
+        cfg.detector.adaptive_lighting = adaptive
+        pipe = SpherePipeline(cfg)
+        rng = np.random.default_rng(321)
+        frames = []
+        for i in range(4):
+            base = _ml_render_base(240 + 3.0 * i, 220, 28.0, "red_ball", rng)
+            frames.append(_ml_condition_frame(base, "normal"))
+        cv2.cvtColor = _count_cvt                     # type: ignore[assignment]
+        try:
+            for i, fr in enumerate(frames):
+                pipe.process(fr, i / 60.0)
+        finally:
+            cv2.cvtColor = real_cvt                    # type: ignore[assignment]
+        total_gray = sum(1 for c, _a in calls if c == cv2.COLOR_BGR2GRAY)
+        large_gray = sum(
+            1 for c, area in calls
+            if c == cv2.COLOR_BGR2GRAY and area >= (_ML_W * _ML_H) // 4)
+        return total_gray, large_gray
+
+    on_gray, on_large = _run_normal_count(True)
+    off_gray, off_large = _run_normal_count(False)
+    gray_ok = (on_large == 0 and off_large == 0 and on_gray == off_gray)
+    checks.append((
+        f"normal 帧未新增全帧 BGR2GRAY（adaptive on/off 调用数 "
+        f"{on_gray}/{off_gray}，全帧大图 {on_large}/{off_large}）",
+        gray_ok))
+
+    # ---- 4) Wave 14b：标定闪光瞬态保护 + 只读输入 + MotionDetector 基线 ----
+    flash_90 = np.clip(frame_1080.astype(np.int16) + 90, 0, 255).astype(np.uint8)
+    an_fs = LightingAnalyzer()
+    p_base = an_fs.analyze(frame_1080)
+    sp1 = an_fs.analyze(flash_90)
+    sp2 = an_fs.analyze(flash_90)
+    ret = an_fs.analyze(frame_1080)
+    flash_hold_ok = (
+        not p_base.flash_spike and sp1.flash_spike and sp2.flash_spike
+        and abs(sp1.mean_luma - p_base.mean_luma) < 1e-9
+        and abs(sp2.mean_luma - p_base.mean_luma) < 1e-9
+        and abs(sp1.p90_luma - p_base.p90_luma) < 1e-9
+        and sp1.std_luma == p_base.std_luma
+        and sp1.wb_gains == p_base.wb_gains
+        and sp1.regime == "normal" and sp2.regime == "normal"
+        and sp1.delta_luma > 50.0 and abs(sp2.delta_luma) < 1e-6
+        and not ret.flash_spike and ret.regime == "normal"
+        and abs(ret.mean_luma - p_base.mean_luma) < 1e-6
+        and ret.delta_luma < -50.0)
+    checks.append((
+        f"flash_spike 1~2 帧闪光保持 EMA 基线（帧1/2 mean={sp1.mean_luma:.1f}/"
+        f"{sp2.mean_luma:.1f} 基线={p_base.mean_luma:.1f}，delta="
+        f"{sp1.delta_luma:.1f}/{sp2.delta_luma:.1f}，回归 delta={ret.delta_luma:.1f}）",
+        flash_hold_ok))
+
+    sus_ok = True
+    sus_lines = []
+    for name, frame_bad, want in (("overexposed", over_1080, "overexposed"),
+                                  ("low_light", low_1080, "low_light")):
+        raw_prof = LightingAnalyzer().analyze(frame_bad)
+        an_s = LightingAnalyzer()
+        an_s.analyze(frame_1080)
+        seq = [an_s.analyze(frame_bad) for _ in range(4)]
+        one_ok = (
+            seq[0].flash_spike and seq[1].flash_spike
+            and not seq[2].flash_spike and not seq[3].flash_spike
+            and seq[0].regime == "normal" and seq[1].regime == "normal"
+            and seq[2].regime == want and seq[3].regime == want
+            and abs(seq[2].mean_luma - raw_prof.mean_luma) < 1e-9
+            and abs(seq[3].mean_luma - raw_prof.mean_luma) < 1e-6)
+        sus_ok = sus_ok and one_ok
+        sus_lines.append(f"{name}: 帧1/2 spike=True -> 帧3/4 {seq[2].regime}/"
+                         f"{seq[3].regime} mean={seq[2].mean_luma:.1f}")
+    checks.append((
+        "持续 >=3 帧光照切换 alpha=1.0 吸附新基线：" + "；".join(sus_lines),
+        sus_ok))
+
+    # 只读数组：LightingAnalyzer / apply_wb_gain_bgr / adapt_hsv_ranges 绝不原地改。
+    ro_frame = frame_1080.copy()
+    ro_frame.setflags(write=False)
+    ro_snapshot = frame_1080.copy()
+    ro_prof = LightingAnalyzer().analyze(ro_frame)
+    warm_ro = warm_1080.copy()
+    warm_ro_ref = warm_1080.copy()
+    warm_ro.setflags(write=False)
+    wb_ro = apply_wb_gain_bgr(warm_ro, warm_p.wb_gains)
+    lo_ro = np.array([0, 0, 175], np.uint8)
+    hi_ro = np.array([179, 80, 255], np.uint8)
+    lo_ref = lo_ro.copy()
+    hi_ref = hi_ro.copy()
+    lo_ro.setflags(write=False)
+    hi_ro.setflags(write=False)
+    adapted_ro = adapt_hsv_ranges(
+        [(lo_ro, hi_ro)], _classify(low_1080), preset="white_ball")
+    ro_direct_ok = (
+        abs(ro_prof.mean_luma - p_norm.mean_luma) < 1e-6
+        and np.array_equal(ro_frame, ro_snapshot) and not ro_frame.flags.writeable
+        and np.array_equal(wb_ro, warm_fixed)
+        and np.array_equal(warm_ro, warm_ro_ref)
+        and np.array_equal(lo_ro, lo_ref) and np.array_equal(hi_ro, hi_ref)
+        and len(adapted_ro) == 1 and int(adapted_ro[0][0][2]) < int(lo_ref[2]))
+    checks.append((
+        "LightingAnalyzer/apply_wb_gain_bgr/adapt_hsv_ranges 对 write=False "
+        "只读输入零改写",
+        ro_direct_ok))
+
+    # Pipeline 全检测器只读帧：处理前后逐字节相同、不改写 writeable 标志。
+    from types import SimpleNamespace as _SN
+    RH, RW = 180, 240
+    rng_ro = np.random.default_rng(1414)
+    yy_ro = np.linspace(60.0, 90.0, RH, dtype=np.float32)[:, None]
+    bg_ro = np.repeat(yy_ro, RW, axis=1)
+    bg_ro = bg_ro + rng_ro.normal(0.0, 1.0, bg_ro.shape).astype(np.float32)
+    bg_ro_u8 = np.clip(bg_ro, 0, 255).astype(np.uint8)
+    bg_bgr = np.repeat(bg_ro_u8[:, :, None], 3, axis=2)
+
+    def _ro_motion_frame(i: int, shift: int = 0):
+        im = bg_bgr.copy()
+        cx = 40 + ((i * 11) % 150)
+        cv2.circle(im, (cx, 90), 16, (238, 238, 238), -1, cv2.LINE_AA)
+        if shift:
+            im = np.clip(im.astype(np.int16) + int(shift), 0, 255).astype(np.uint8)
+        return im
+
+    pipeline_ro_ok = True
+    ro_notes = []
+    for method in ("color", "hough", "generic", "metal", "motion", "fusion"):
+        try:
+            cfg_m = AppConfig()
+            cfg_m.detector.method = method
+            cfg_m.detector.adaptive_lighting = True
+            cfg_m.detector.color = ColorConfig.preset("white_ball")
+            pipe_m = SpherePipeline(cfg_m)
+            ro_frames = []
+            for i in range(6):
+                im = _ro_motion_frame(i)
+                im.setflags(write=False)
+                ro_frames.append(im)
+            snaps = [f.copy() for f in ro_frames]
+            for i, fr in enumerate(ro_frames):
+                pipe_m.process(fr, i / 60.0)
+            same = all(np.array_equal(f, s) and not f.flags.writeable
+                       for f, s in zip(ro_frames, snaps))
+            pipeline_ro_ok = pipeline_ro_ok and same
+            ro_notes.append(f"{method}={'ok' if same else 'mutated'}")
+        except Exception as exc:                                 # noqa: BLE001
+            pipeline_ro_ok = False
+            ro_notes.append(f"{method}=ERR:{type(exc).__name__}:{exc}")
+    checks.append((
+        "SpherePipeline 全检测器（color/hough/generic/metal/motion/fusion）"
+        "处理 write=False 只读帧不原地改写：" + "、".join(ro_notes),
+        pipeline_ro_ok))
+
+    # MotionDetector：闪光保持基线、只读 frame/ctx.gray 零改写、持续帧提交基线。
+    from sphere_tracker.detectors.motion import MotionDetector
+    normal_motion = [_ro_motion_frame(i) for i in range(8)]
+    flash_motion = [_ro_motion_frame(8 + i, 90) for i in range(2)]
+    det_ctx = MotionDetector(DetectorConfig())
+    for fr in normal_motion:
+        det_ctx.detect(fr)
+    base_l = det_ctx._prev_frame_luma
+    base_s = det_ctx._prev_frame_std
+    spike_prof = LightingProfile(
+        regime="normal", flash_spike=True, delta_luma=90.0)
+    ctx_spike = _SN(t=0.0, gray=None, lighting=spike_prof)
+    flash_reports = []
+    for fr in flash_motion:
+        det_ctx.detect(fr, ctx_spike)
+        flash_reports.append((det_ctx._prev_frame_luma, det_ctx._prev_frame_std,
+                              bool(det_ctx.last_exposure_compensated)))
+    post_fr = _ro_motion_frame(10)
+    det_ctx.detect(post_fr, _SN(
+        t=0.0, gray=None,
+        lighting=LightingProfile(regime="normal", flash_spike=False,
+                                 delta_luma=-90.0)))
+    post_l = det_ctx._prev_frame_luma
+    ctx_flash_ok = (
+        base_l is not None and base_s is not None
+        and all(abs(fl - base_l) < 1e-9 and abs(fs - base_s) < 1e-9 and comp
+                for fl, fs, comp in flash_reports)
+        and post_l is not None and abs(post_l - base_l) < 4.0
+        and abs(post_l - (base_l + 90.0)) > 20.0
+        and not bool(det_ctx.last_exposure_compensated))
+
+    det_sa = MotionDetector(DetectorConfig())
+    for fr in normal_motion:
+        det_sa.detect(fr)
+    sa_base_l = det_sa._prev_frame_luma
+    sa_base_s = det_sa._prev_frame_std
+    det_sa.detect(flash_motion[0])
+    sa_held = (
+        sa_base_l is not None and sa_base_s is not None
+        and abs(det_sa._prev_frame_luma - sa_base_l) < 1e-9
+        and abs(det_sa._prev_frame_std - sa_base_s) < 1e-9
+        and bool(det_sa.last_exposure_compensated))
+    det_sa.detect(post_fr)
+    sa_returned = (
+        abs(det_sa._prev_frame_luma - sa_base_l) < 4.0
+        and not bool(det_sa.last_exposure_compensated))
+
+    ro_gray = cv2.cvtColor(flash_motion[0], cv2.COLOR_BGR2GRAY)
+    ro_gray_snap = ro_gray.copy()
+    ro_gray.setflags(write=False)
+    ro_flash = flash_motion[0].copy()
+    ro_flash_snap = ro_flash.copy()
+    ro_flash.setflags(write=False)
+    det_ro = MotionDetector(DetectorConfig())
+    for fr in normal_motion[:6]:
+        det_ro.detect(fr)
+    det_ro.detect(ro_flash, _SN(t=0.0, gray=ro_gray, lighting=spike_prof))
+    motion_ro_ok = (
+        np.array_equal(ro_flash, ro_flash_snap)
+        and np.array_equal(ro_gray, ro_gray_snap)
+        and not ro_flash.flags.writeable and not ro_gray.flags.writeable)
+    checks.append((
+        "MotionDetector 闪光/独立调用保持前闪光基线（flash_spike 与无 ctx 均不覆盖 "
+        "_prev_frame_luma/_std），且只读 frame/ctx.gray 零改写",
+        ctx_flash_ok and sa_held and sa_returned and motion_ro_ok))
+
+    det_sus = MotionDetector(DetectorConfig())
+    for fr in normal_motion:
+        det_sus.detect(fr)
+    sus_base = det_sus._prev_frame_luma
+    bright_motion = [_ro_motion_frame(12 + i, 45) for i in range(4)]
+    bright_gray = cv2.cvtColor(bright_motion[0], cv2.COLOR_BGR2GRAY)
+    bright_mean = float(cv2.meanStdDev(bright_gray[::8, ::8])[0][0, 0])
+    sus_comps = []
+    sus_means = []
+    for fr in bright_motion:
+        det_sus.detect(fr)
+        sus_comps.append(bool(det_sus.last_exposure_compensated))
+        sus_means.append(det_sus._prev_frame_luma)
+    sus_motion_ok = (
+        sus_base is not None
+        and sus_comps[0] and sus_comps[1]
+        and not sus_comps[2] and not sus_comps[3]
+        and abs(sus_means[0] - sus_base) < 1e-9
+        and abs(sus_means[1] - sus_base) < 1e-9
+        and abs(sus_means[2] - bright_mean) < 2.0
+        and abs(sus_means[3] - bright_mean) < 2.0)
+    checks.append((
+        "MotionDetector 持续 >=3 帧同档亮度切换提交新基线（帧1/2 保持旧基线并归一化，"
+        "帧3 起基线切到新亮度）",
+        sus_motion_ok))
+
+    # 打印并汇总
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    ring = DetectorConfig()
+    ring_ok = bool(getattr(ring, "adaptive_lighting", None) is True)
+    print(f"  [{'通过' if ring_ok else '不达标'}] DetectorConfig.adaptive_lighting "
+          f"默认 {ring.adaptive_lighting!r}")
+    all_ok = all(ok for _n, ok in checks) and ring_ok
+    print(f"  Wave 14 多光照自适应：{'全部通过' if all_ok else '有不达标项'}")
+    print()
+    return all_ok
+
+
 def check_ai() -> None:
     print("\n=== AI 依赖检查 ===")
     for mod in ("torch", "ultralytics", "onnxruntime"):
@@ -1212,8 +2008,11 @@ def main() -> int:
     motion_ok = run_motion_checks()
     b184_ok = run_b184_checks()
     equivalence_ok = run_realtime_offline_equivalence_checks()
+    wave12_ok = run_wave12_checks()
+    multi_lighting_ok = run_multi_lighting_checks()
     if args.motion:
-        ok = motion_ok and b184_ok and equivalence_ok
+        ok = (motion_ok and b184_ok and equivalence_ok and wave12_ok
+              and multi_lighting_ok)
         print("判定结果：" + ("全部通过" if ok else "有不达标项"))
         return 0 if ok else 1
 
@@ -1259,7 +2058,8 @@ def main() -> int:
         "pred_0.1s_px": "稳定段0.1s", "pred_0.2s_px": "稳定段0.2s", "pred_0.3s_px": "稳定段0.3s",
     }
 
-    ok = motion_ok and b184_ok and equivalence_ok
+    ok = (motion_ok and b184_ok and equivalence_ok and wave12_ok
+          and multi_lighting_ok)
     for scenario in scenarios:
         if scenario == "fruit":
             ok = bool(ok and run_fruit_checks())

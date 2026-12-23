@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import json
+import math
 import queue
 import threading
 import time
@@ -31,16 +32,20 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 
+from apps._bg import Background
 from apps._collapsible import CollapsibleSection
 from apps import _stale
-from apps._gui_widgets import (BALL_METAL, BALL_PLASTIC, PRESET_NONE, BG, INK,
-                               MUTED, OK, PARAM_HINT_WRAP, WARN, BallSettings,
+from apps._gui_widgets import (ACCENT, BALL_METAL, BALL_PLASTIC, PRESET_NONE,
+                               BG, FONT_FAMILY, INK, MUTED, OK,
+                               PARAM_HINT_WRAP, WARN, BallSettings,
                                ScrollPage, StatusBar, Surface, kind_key)
 from apps._mono_sessions import (DEFAULT_ROOT as MONO_SESSIONS_ROOT,
                                  MonoSession, create_mono_session,
                                  delete_mono_session, find_clip,
                                  scan_mono_sessions, sync_from_take)
 from apps._task_runner import ROOT
+from apps._task_registry import (register_action_end, register_action_start,
+                                 track_action)
 from apps import _actions, i18n
 from apps._actions import CALIBRATE_MONO as MONO_CALIB_APP
 from sphere_tracker.config import AUTO_PRESET, ColorConfig
@@ -52,6 +57,21 @@ __all__ = ["MonoWindow", "MonoSessionPicker", "preset_choices"]
 MONO_CALIB_JSON = ROOT / "config" / "mono_calibration.json"
 
 CALIB_FRAME_DIR = ROOT / "outputs" / "mono_calib_frames"
+
+
+def _cancel_after(widget, attr: str) -> None:
+    """取消防护到 ``tk.TclError`` 的 after 回调，并清空属性（幂等）。"""
+    aid = getattr(widget, attr, None)
+    if aid is None:
+        return
+    try:
+        widget.after_cancel(aid)
+    except (tk.TclError, AttributeError):
+        pass
+    try:
+        setattr(widget, attr, None)
+    except Exception:                                      # noqa: BLE001
+        pass
 
 
 def _restore_session_root(text: str) -> Path:
@@ -82,6 +102,30 @@ def _store_session_root(p: Path) -> str:
         return p.resolve().relative_to(ROOT.resolve()).as_posix()
     except (ValueError, OSError):
         return str(p)
+
+
+def _ensure_primary_style(widget) -> None:
+    """把 ``Primary.TButton`` 配成与 Surface.primary 的 ``Go.TButton`` 同款蓝色。"""
+    try:
+        style = ttk.Style(widget)
+        style.configure("Primary.TButton", font=(FONT_FAMILY, 11, "bold"),
+                        padding=(14, 8), background=ACCENT, foreground="white")
+        style.map("Primary.TButton",
+                  background=[("active", "#1d4ed8"), ("disabled", "#93a4bf")],
+                  foreground=[("disabled", "#eef2f8")])
+    except tk.TclError:
+        pass
+
+
+def _set_button_label(btn, orig_text: str) -> None:
+    """更新按钮文案，并同步 i18n 原文记账，避免切语言时被改回旧文字。"""
+    try:
+        btn.configure(text=i18n.t(orig_text))
+    except tk.TclError:
+        return
+    if hasattr(btn, "_i18n_orig"):
+        btn._i18n_orig["text"] = orig_text
+        btn._i18n_orig["text:shown"] = i18n.t(orig_text)
 
 
 # 误差预算的假设（写在界面上，不许藏起来）
@@ -197,6 +241,8 @@ def detector_choices() -> tuple[str, ...]:
     **每次调用都重读注册表**（而不是 import 时算一次）：插件是各模块 import 时
     自己登记的，算早了就会漏掉后登记的检测器 —— 那种漏法在界面上看不出来。
     """
+    if not plugin_names("detector"):
+        import sphere_tracker.detectors  # noqa: F401
     return tuple(plugin_names("detector")) + (SMART,)
 
 
@@ -497,7 +543,13 @@ class MonoSessionPicker(tk.Toplevel):
         self.minsize(680, 400)
         self.configure(bg=BG)
         self.surface = Surface(self)
-        self._rows = scan_mono_sessions(self.root_dir)
+        self._rows: list[MonoSession] = []
+        # 扫描放后台：会话多/目录在网络盘时主线程不能被整窗冻住。
+        self._scan_job = Background(self)
+        self._scan_gen = 0
+        self._scan_pending = False
+        self._current_iid = (str(Path(current)) if current is not None else "")
+        self._loading_text = i18n.t("正在扫描会话…")
 
         box = self.surface.card(
             self, "会话",
@@ -505,7 +557,7 @@ class MonoSessionPicker(tk.Toplevel):
                     "「已录，未检测」表示视频在、还没跑过离线检测；"
                     "坏目录（红字）是元数据读不了的，可以先移进回收站再看要不要恢复。",
                     root=self._short(self.root_dir)))
-        self.lbl_note = self.surface.hint(box, "")
+        self.lbl_note = self.surface.hint(box, self._loading_text)
 
         frame = ttk.Frame(self)
         frame.pack(fill="both", expand=True, padx=16, pady=(8, 0))
@@ -546,16 +598,55 @@ class MonoSessionPicker(tk.Toplevel):
             "才用它把上面的列表指到新位置。它只改「以后再录的存哪」，"
             "不搬动已有会话，也不修复已经丢了的目录。")
 
-        self._refresh()
-        if current is not None:
-            iid = str(Path(current))
-            try:
-                self.tree.selection_set(iid)
-                self.tree.see(iid)
-            except tk.TclError:
-                pass
+        self._start_scan()
 
     # ---------- 内部 ----------
+    def _alive(self) -> bool:
+        try:
+            return bool(self.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _start_scan(self) -> None:
+        """后台重扫会话；单飞 + 世代号丢弃过期结果（窗口销毁时 Background 自行停止）。"""
+        if self._scan_job.busy:
+            self._scan_pending = True
+            self._scan_gen += 1
+            return
+        self._scan_pending = False
+        self._scan_gen += 1
+        gen = self._scan_gen
+        root = self.root_dir
+
+        def work():
+            return scan_mono_sessions(root)
+
+        def done(rows) -> None:
+            self._scan_done(rows, gen)
+
+        if not self._scan_job.start(work, on_done=done, name="mono-session-scan"):
+            self._scan_pending = True
+
+    def _scan_done(self, rows, gen: int) -> None:
+        if not self._alive():
+            return
+        if gen == self._scan_gen:
+            self._rows = list(rows)
+            self._refresh()
+            if self._current_iid:
+                try:
+                    self.tree.selection_set(self._current_iid)
+                    self.tree.see(self._current_iid)
+                except tk.TclError:
+                    pass
+            try:
+                if str(self.lbl_note.cget("text")) == str(self._loading_text):
+                    self.lbl_note.configure(text="")
+            except tk.TclError:
+                pass
+        if self._scan_pending:
+            self._scan_pending = False
+            self._start_scan()
     @staticmethod
     def _short(p: Path) -> str:
         try:
@@ -584,6 +675,7 @@ class MonoSessionPicker(tk.Toplevel):
         if not self._rows:
             self.tree.insert("", "end", iid="__none__", tags=("idle",),
                              values=("（这个目录下还没有会话）", "", "", "", "", ""))
+        i18n.apply(self.tree)
 
     def _selected(self) -> MonoSession | None:
         sel = self.tree.selection()
@@ -592,8 +684,7 @@ class MonoSessionPicker(tk.Toplevel):
         return next((r for r in self._rows if str(r.path) == sel[0]), None)
 
     def _rescan(self) -> None:
-        self._rows = scan_mono_sessions(self.root_dir)
-        self._refresh()
+        self._start_scan()
 
     def _change_root(self) -> None:
         """换会话根目录（兜底）：默认自动生成 data/mono/<时间戳>/，正常不用点。
@@ -681,6 +772,8 @@ class MonoWindow(tk.Toplevel):
         # 这里只读 30 秒内的缓存；冷的就先用"角色"开局，后台线程补设备。
         self._devices, self._device_note = self._initial_devices()
         self._enum_queue: queue.Queue = queue.Queue()
+        self._enum_poll_id: str | None = None
+        self._closed = False
         #: 用户还没自己动过相机下拉 → 设备枚举回来后可以替他换成更靠谱的默认值。
         self._autopick = True
         #: 原始保存值（可能是角色名）。自动回退到在线设备是**派生结果**，
@@ -722,6 +815,9 @@ class MonoWindow(tk.Toplevel):
         self.var_cols = tk.StringVar(value=prefs.get_str("board.cols", "8"))
         self.var_rows = tk.StringVar(value=prefs.get_str("board.rows", "5"))
         self.var_square = tk.StringVar(value=prefs.get_str("board.square_mm", "25"))
+        self.var_wide_angle = tk.BooleanVar(value=prefs.get_str("mono.wide_angle", "0") == "1")
+        self.var_fix_principal_point = tk.BooleanVar(
+            value=prefs.get_str("mono.fix_principal_point", "0") == "1")
         self.var_target = tk.StringVar(value=prefs.get_str("mono.target", "15"))
         # **没有默认值（2026-11-03 改）**：测试球会从几毫米到几十毫米变化，
         # "有效直径 21.6" 只对那颗 25 mm 镜面球成立（它还把高光半径偏小 13.6%
@@ -755,6 +851,7 @@ class MonoWindow(tk.Toplevel):
         #: 会落盘成 ``mono.detector``，写回等于把用户选的 auto 永久改成 hough
         #: （B-150 第三处，2026-11-07 Critic 75b 抓出）。
         self._retry_method_override: str | None = None
+        self._last_vis_json: Path | None = None
 
         # 会话：**只记用户显式换过的根目录**（默认 data/mono）。
         # 不记"上次选中的会话"—— 那是磁盘现状，属于派生值，抄进界面状态就又多
@@ -791,6 +888,9 @@ class MonoWindow(tk.Toplevel):
         # 统一结束回调：本窗所有按钮的"结局"都从这里出去（见 _task_runner 的
         # ``add_finish_listener``）。注册放在建完控件之后 —— 回调会碰状态条。
         self.app.tasks.add_finish_listener(self._on_task_finished)
+        # 父窗/根窗销毁（不一定走 on_close）时也要取消 after 与退订回调，避免
+        # 之后触发 `invalid command name ...` 或把结局写到已销毁的窗口。
+        self.bind("<Destroy>", self._on_destroy, add="+")
         # 相机枚举：冷的缓存才去起线程，暖的直接用（二次进窗秒开）。
         if self._enum_pending:
             self._start_device_enum()
@@ -903,6 +1003,12 @@ class MonoWindow(tk.Toplevel):
         ttk.Label(line, text="方格边长 mm").pack(side="left")
         ttk.Entry(line, textvariable=self.var_square, width=6).pack(
             side="left", padx=(8, 0))
+        options = ttk.Frame(adv.content)
+        options.pack(anchor="w", pady=(0, 4))
+        ttk.Checkbutton(options, text="广角镜头（8 参数畸变）",
+                        variable=self.var_wide_angle).pack(side="left")
+        ttk.Checkbutton(options, text="固定主点（图像中心）",
+                        variable=self.var_fix_principal_point).pack(side="left", padx=(12, 0))
         self._hint_pack(adv.content, "内角点 = 棋盘格内部交叉点个数，不是格子数。"
                                      "手上那张纸写着 8×5 就填 8 和 5；方格边长按实际量。")
         # 替代方案的按钮跟它的说明在一起（原来按钮在首屏、说明却折叠着）。
@@ -991,8 +1097,8 @@ class MonoWindow(tk.Toplevel):
     def _build_step3(self, parent) -> None:
         box = self.surface.card(
             parent, "③ 录制与识别",
-            "先录一段（只写原图，录完可换参数反复检测）：每段自动建一个会话目录，"
-            "结果写进 derived/。录完点「开始识别」处理当前会话；"
+            "实时：选「实时（相机）」后直接点「开始实时识别」（不先走离线录制）；"
+            "离线：选「离线（当前会话）」先「录制视频」存进会话目录，再点「开始识别」写进 derived/。"
             "没有内参时焦距按 60° 视场估算，那种结果只能看趋势。")
         # 检测器与识别来源合成一行：它们一起回答"用什么、跑在哪"，
         # 拆成两行只会把第③步撑长（首屏装不下三步是 2026-10-28 的问题）。
@@ -1006,43 +1112,49 @@ class MonoWindow(tk.Toplevel):
         pick.grid(row=self.surface._next_row(box), column=0, columnspan=9,
                   sticky="w", pady=(0, 0))
         ttk.Label(pick, text="识别来源").pack(side="left")
-        ttk.Combobox(pick, values=list(SOURCE_CHOICES), width=16,
-                     state="readonly",
-                     textvariable=self.var_source).pack(side="left", padx=(8, 0))
+        self.cb_source = ttk.Combobox(pick, values=list(SOURCE_CHOICES), width=16,
+                                      state="readonly",
+                                      textvariable=self.var_source)
+        self.cb_source.pack(side="left", padx=(8, 0))
+        self.cb_source.bind("<<ComboboxSelected>>", self._on_source_changed)
 
         # 会话目录行（对齐双目第④步）：只读输入框显示当前会话 + 「选择…」按钮。
         # 之前只有「历史会话…」按钮（弹窗选），现在把"当前会话"摆到首屏一眼可见，
         # 选择动作由「选择…」承担，「历史会话…」按钮撤掉（按钮预算 5 已满）。
-        sess_line = ttk.Frame(box)
+        self.sess_line = ttk.Frame(box)
         # 上沿 4 → 0 px（与上面「识别来源」同一轮压缩，2026-12-02）。
-        sess_line.grid(row=self.surface._next_row(box), column=0, columnspan=9,
-                       sticky="we", pady=(0, 0))
-        ttk.Label(sess_line, text="会话目录").pack(side="left")
-        ttk.Entry(sess_line, textvariable=self.var_session_dir, width=38,
+        self.sess_line.grid(row=self.surface._next_row(box), column=0,
+                            columnspan=9, sticky="we", pady=(0, 0))
+        ttk.Label(self.sess_line, text="会话目录").pack(side="left")
+        ttk.Entry(self.sess_line, textvariable=self.var_session_dir, width=38,
                   state="readonly").pack(side="left", padx=(8, 8), fill="x",
                                          expand=True)
-        ttk.Button(sess_line, text="选择…", command=self._pick_session).pack(
-            side="left")
+        ttk.Button(self.sess_line, text="选择…",
+                   command=self._pick_session).pack(side="left")
 
         # 会话摘要：录完 / 跑完检测后状态会变，必须一眼看出"录了但还没检测"。
         # 它在首屏（不在折叠里）—— 这是用户判断"下一步该点什么"的唯一依据。
         self.lbl_session = self.surface.hint(box, "")
 
         actions = self.surface.action_row(box)
+        self.actions_step3 = actions
         # 按钮行上沿 10 → 0 px（2026-12-02）：第③步下沿 838 > 视口 825（差 +13）。
         # 会话摘要行自带 4 px 下沿留白，按钮本身也高 27 px，10 px 的上沿是
         # 第①步那种"按钮组单独一段"的间距，第③步这里没有分组语义。
         actions.grid_configure(pady=(0, 2))
-        self.surface.primary(actions, "录制视频", self._start_record)
+        self.btn_record = self.surface.primary(actions, "录制视频",
+                                               self._start_record)
         # 实时/离线合成**一个**主操作：第③步按钮预算是 5（selftest_gui_budget 会数），
         # 而"看 3D"是单目唯一的可视化入口，必须挤进来 —— 它比多一个并列按钮值。
-        self.surface.secondary(actions, "开始识别", self._start_by_source)
+        self.btn_start = self.surface.secondary(actions, "开始识别",
+                                                self._start_by_source)
         self.btn_view3d = self.surface.secondary(actions, "看 3D", self._open_3d)
         # 镜面球没有可靠的自动初始化（实测 color 0/288 落在球上、hough 只有 1.4%，
         # 半径中位 69.5 px vs 真值 91 px），所以"点一下球"是这类录像的唯一正路。
         # 「历史会话…」已并入上面的「会话目录 + 选择…」行，这里不再单独占一个按钮。
         self.btn_seed = self.surface.secondary(actions, "点选球心", self._pick_seed)
         self.btn_seed.state(["disabled"])       # 没会话/没视频时不可点，见 _sync_seed_button
+        self.var_source.trace_add("write", self._on_source_changed)
 
         # 折叠区：录制时长 + 三段落说明 + 会话路径。
         # 为什么这些可以让位（2026-10-31 走查第 8 条）：首屏比视口高 382 px，
@@ -1113,6 +1225,48 @@ class MonoWindow(tk.Toplevel):
         except tk.TclError:
             pass                                    # 窗口已销毁：标题没人看得到
 
+    def _on_source_changed(self, *_args) -> None:
+        """识别来源变了：立即切换第③步的实时/离线控件与会话摘要。"""
+        if not self._alive():
+            return
+        self._refresh_session()
+
+    def _sync_source_ui(self) -> None:
+        """按当前识别来源切换第③步：实时模式只留「开始实时识别」主按钮。"""
+        if not self._alive():
+            return
+        _ensure_primary_style(self)
+        if self.var_source.get() == SOURCE_REALTIME:
+            # 实时不碰会话录像：隐藏离线专属控件，避免用户以为要先录一段。
+            self.sess_line.grid_remove()
+            self.btn_record.pack_forget()
+            self.btn_view3d.pack_forget()
+            self.btn_seed.pack_forget()
+            self.btn_record.configure(style="TButton")
+            _set_button_label(self.btn_start, "开始实时识别")
+            self.btn_start.configure(style="Primary.TButton")
+            self.btn_start.pack(side="left", padx=(0, 8))
+            self.lbl_session.configure(
+                text=i18n.t(
+                    "实时模式：点「开始实时识别」直接开相机检测与预测"
+                    "（不走离线录制）；画面窗口内按 v 可录标注视频、"
+                    "按 c 切检测器、按 q 退出。"),
+                style="Hint.TLabel")
+            return
+        # 离线：恢复会话目录行与 4 个按钮，主按钮回到「录制视频」。
+        self.sess_line.grid()
+        for btn in (self.btn_record, self.btn_start, self.btn_view3d,
+                    self.btn_seed):
+            btn.pack_forget()
+        _set_button_label(self.btn_record, "录制视频")
+        self.btn_record.configure(style="Primary.TButton")
+        self.btn_record.pack(side="left", padx=(0, 8))
+        _set_button_label(self.btn_start, "开始识别")
+        self.btn_start.configure(style="TButton")
+        self.btn_start.pack(side="left", padx=(0, 8))
+        self.btn_view3d.pack(side="left", padx=(0, 8))
+        self.btn_seed.pack(side="left", padx=(0, 8))
+
     def _start_by_source(self) -> None:
         """「开始识别」：按上面的下拉决定走实时还是离线。
 
@@ -1133,7 +1287,23 @@ class MonoWindow(tk.Toplevel):
         一件事（开相机、写视频、写自证元数据），两个文件的职责不会互相渗。
         """
         secs = self.var_record_secs.get().strip() or "10"
+        try:
+            secs_val = float(secs)
+        except ValueError:
+            secs_val = float("nan")
+        if not math.isfinite(secs_val) or secs_val < 0:
+            self.status.set_status(
+                i18n.tf("录制时长「{secs}」无效：请填大于或等于 0 的数字（秒）",
+                        secs=secs),
+                "warn")
+            return
         cam_label = self.var_camera.get().strip()
+        try:
+            cam_args = self._common_camera_args()
+        except ValueError as exc:
+            self.status.set_status(str(exc), "warn")
+            return
+        cam_arg = cam_args[1]
         try:
             # 会话里记**下拉显示的那一串**（角色名或 "#0 设备名"）：一周后
             # 看到 "left" / "#0 aoni webcam A25 left" 才知道这段是谁录的，
@@ -1149,13 +1319,6 @@ class MonoWindow(tk.Toplevel):
             self.status.set_status(
                 f"建不了会话目录（{self._short(self._session_root)}）：{exc}", "warn")
             return
-        cam_arg = self._camera_arg(cam_label)
-        if not cam_arg:
-            try:
-                self._common_camera_args()
-            except ValueError as exc:
-                self.status.set_status(str(exc), "warn")
-                return
         out = sess_dir / "clip.mkv"
         cmd = _actions.record_mono(cam_arg, secs, out)
         self._start(cmd, f"单目录制 {secs}s",
@@ -1221,10 +1384,26 @@ class MonoWindow(tk.Toplevel):
     # ------------------------------------------------------------------ #
     def _alive(self) -> bool:
         """窗口还在不在：任务回调可能在用户关窗之后才到（那时碰控件会抛 TclError）。"""
+        if getattr(self, "_closed", False):
+            return False
         try:
             return bool(self.winfo_exists())
         except tk.TclError:
             return False
+
+    def _on_destroy(self, event=None) -> None:
+        """任何销毁路径（on_close→destroy / 父窗销毁）都收干净定时器与监听。"""
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._closed = True
+        self._enum_pending = False
+        _cancel_after(self, "_enum_poll_id")
+        tasks = getattr(getattr(self, "app", None), "tasks", None)
+        if tasks is not None:
+            try:
+                tasks.remove_finish_listener(self._on_task_finished)
+            except Exception:                              # noqa: BLE001
+                pass
 
     @staticmethod
     def _short(p: Path) -> str:
@@ -1341,37 +1520,42 @@ class MonoWindow(tk.Toplevel):
         # 种子路径每次都从磁盘重取（不是输入，是派生事实）：用户删掉 seed.json
         # 之后界面若还在说"会用种子跟踪"，就是第二份会和磁盘分叉的真相。
         self._seed_json = self._seed_path()
+        realtime = self.var_source.get() == SOURCE_REALTIME
         if cur is None:
             self.lbl_session_dir.configure(text=self._preview_dir())
             self.var_session_dir.set("")   # 会话目录输入框：空 = 尚无当前会话
-            self.lbl_session.configure(
-                text=i18n.t("还没有当前会话：按「录制视频」会自动新建一个目录；"
-                            "要接着看以前录的，点「选择…」挑一段。"),
-                style="Hint.TLabel")
+            if not realtime:
+                self.lbl_session.configure(
+                    text=i18n.t("还没有当前会话：按「录制视频」会自动新建一个目录；"
+                                "要接着看以前录的，点「选择…」挑一段。"),
+                    style="Hint.TLabel")
+            self._sync_source_ui()
             return
         self.lbl_session_dir.configure(text=self._short(cur.path) + "/")
         self.var_session_dir.set(str(cur.path))   # 回填当前会话目录（只读展示）
-        if cur.error:
-            self.lbl_session.configure(
-                text=i18n.tf("当前会话 {id} 有问题：{error}",
-                             id=cur.id, error=cur.error),
-                style="Warn.TLabel")
-        elif not cur.video:
-            self.lbl_session.configure(
-                text=i18n.tf("当前会话 {id}：目录已就绪，还没录到视频"
-                             "（录制会写 clip.mkv）", id=cur.id),
-                style="Warn.TLabel")
-        elif cur.has_result:
-            self.lbl_session.configure(
-                text=i18n.tf("当前会话 {summary}；结果在 derived/，重新检测会覆盖同名文件",
-                             summary=self._session_line(cur)),
-                style="Ok.TLabel")
-        else:
-            self.lbl_session.configure(
-                text=i18n.tf("当前会话 {summary}；点「开始识别」（来源「离线」）"
-                             "开始检测（结果写进 derived/）",
-                             summary=self._session_line(cur)),
-                style="Warn.TLabel")
+        if not realtime:
+            if cur.error:
+                self.lbl_session.configure(
+                    text=i18n.tf("当前会话 {id} 有问题：{error}",
+                                 id=cur.id, error=cur.error),
+                    style="Warn.TLabel")
+            elif not cur.video:
+                self.lbl_session.configure(
+                    text=i18n.tf("当前会话 {id}：目录已就绪，还没录到视频"
+                                 "（录制会写 clip.mkv）", id=cur.id),
+                    style="Warn.TLabel")
+            elif cur.has_result:
+                self.lbl_session.configure(
+                    text=i18n.tf("当前会话 {summary}；结果在 derived/，重新检测会覆盖同名文件",
+                                 summary=self._session_line(cur)),
+                    style="Ok.TLabel")
+            else:
+                self.lbl_session.configure(
+                    text=i18n.tf("当前会话 {summary}；点「开始识别」（来源「离线」）"
+                                 "开始检测（结果写进 derived/）",
+                                 summary=self._session_line(cur)),
+                    style="Warn.TLabel")
+        self._sync_source_ui()
 
     def _vis_path(self) -> Path | None:
         """当前会话的三维可视化文件（没有就 ``None``）。"""
@@ -1446,50 +1630,54 @@ class MonoWindow(tk.Toplevel):
         为什么是进程内（照 `apps/_gui_stereo.pick_seeds`）：``seed_picker.py``
         只有类、没有 ``__main__``，``python apps/seed_picker.py`` 会立刻以 0
         退出、什么窗口都不开 —— 那正是"点了没反应"的形状。
-        """
-        clip = self._clip_path()
-        if clip is None:
-            self.status.set_status(
-                "当前会话里没有视频：先「录制视频」，或点「选择…」挑一段已录好的",
-                "warn")
-            return
-        from apps.seed_picker import MonoSeedPicker
 
-        # 这里要的是 **mm**（点选窗显示的是"球直径 21.6 mm"），而
-        # ``_diameter_arg`` 已经是米了 —— 直接 float 它会把球当成 0.0216 mm，
-        # 那一行 Z 估计会离谱到没人信。所以取框里的原值再解析。
-        diameter = diameter_mm_or_none(self.var_diameter.get())
-        picker = MonoSeedPicker(self, clip.parent, fx=self._current_fx(),
-                                diameter_mm=diameter,
-                                ball_kind=kind_key(self.ball.kind()))
-        self.wait_window(picker)
-        if not self._alive():
-            return
-        if picker.result is None:
+        这个动作整段在 GUI 进程内做（没有子进程），以前任务管理器一个字都
+        看不到 —— 用 ``track_action`` 把开始/结束都写进跨进程账本。
+        """
+        with track_action("点选单目种子球心", owner="mono", source="mono"):
+            clip = self._clip_path()
+            if clip is None:
+                self.status.set_status(
+                    "当前会话里没有视频：先「录制视频」，或点「选择…」挑一段已录好的",
+                    "warn")
+                return
+            from apps.seed_picker import MonoSeedPicker
+
+            # 这里要的是 **mm**（点选窗显示的是"球直径 21.6 mm"），而
+            # ``_diameter_arg`` 已经是米了 —— 直接 float 它会把球当成 0.0216 mm，
+            # 那一行 Z 估计会离谱到没人信。所以取框里的原值再解析。
+            diameter = diameter_mm_or_none(self.var_diameter.get())
+            picker = MonoSeedPicker(self, clip.parent, fx=self._current_fx(),
+                                    diameter_mm=diameter,
+                                    ball_kind=kind_key(self.ball.kind()))
+            self.wait_window(picker)
+            if not self._alive():
+                return
+            if picker.result is None:
+                self.status.set_status(
+                    "没有保存种子：这段录像仍按自动检测跑（这颗球大概率检不出）", "info")
+                return
+            self._refresh_session()
+            value, note = seed_arg_from_file(picker.result,
+                                             image_size=(self._image_size()))
+            if not value:
+                self.status.set_status(f"种子存了但用不上：{note}", "warn")
+                return
+            det = self._seed_detector_for_current()
+            # B-150 同型（2026-11-07 Critic 抓出：上一轮只修了 `_start_video` 里那一处
+            # 写回下拉框的语句，漏了这里）。**不写回 `var_detector`** ——
+            # 那是用户的持久化偏好，`on_close` 会 `prefs.save()`；存一次种子就把
+            # 偏好永久改掉，正是 B-150 要根治的静默改写。本次跟踪用哪个检测器由
+            # `_start_video` 自己再算（`_seed_detector_for_current()`），不 set 也不会跑错。
+            # 注：判据按字面量扫全文，所以上面这段注释**不能**写出那行完整语句。
+            pref = self.var_detector.get()
+            pref_note = ("" if pref == det
+                         else f"；你的偏好 {pref} 不变，下次打开仍按偏好")
+            how = ("种子用于初始化 CSRT" if det == "specular"
+                   else "种子用于从点击处取色并锚定半径")
             self.status.set_status(
-                "没有保存种子：这段录像仍按自动检测跑（这颗球大概率检不出）", "info")
-            return
-        self._refresh_session()
-        value, note = seed_arg_from_file(picker.result,
-                                         image_size=(self._image_size()))
-        if not value:
-            self.status.set_status(f"种子存了但用不上：{note}", "warn")
-            return
-        det = self._seed_detector_for_current()
-        # B-150 同型（2026-11-07 Critic 抓出：上一轮只修了 `_start_video` 里那一处
-        # 写回下拉框的语句，漏了这里）。**不写回 `var_detector`** ——
-        # 那是用户的持久化偏好，`on_close` 会 `prefs.save()`；存一次种子就把
-        # 偏好永久改掉，正是 B-150 要根治的静默改写。本次跟踪用哪个检测器由
-        # `_start_video` 自己再算（`_seed_detector_for_current()`），不 set 也不会跑错。
-        # 注：判据按字面量扫全文，所以上面这段注释**不能**写出那行完整语句。
-        pref = self.var_detector.get()
-        pref_note = ("" if pref == det
-                     else f"；你的偏好 {pref} 不变，下次打开仍按偏好")
-        how = ("种子用于初始化 CSRT" if det == "specular"
-               else "种子用于从点击处取色并锚定半径")
-        self.status.set_status(
-            f"种子已存：{self._short(Path(picker.result))}（球心 x,y 半径 = {value}）。"
-            f"点「开始识别」就按它跟踪，本次用检测器 {det}（{how}）{pref_note}", "ok")
+                f"种子已存：{self._short(Path(picker.result))}（球心 x,y 半径 = {value}）。"
+                f"点「开始识别」就按它跟踪，本次用检测器 {det}（{how}）{pref_note}", "ok")
 
     def _image_size(self) -> tuple[int, int] | None:
         """当前会话的宽高（用来核对种子坐标是不是同一套画布）。读不到 → None。"""
@@ -1570,13 +1758,16 @@ class MonoWindow(tk.Toplevel):
 
         和双目/门厅同一个对话框：不再起控制台子进程逐台开相机，
         预览只开选中的一台，绑角色按设备身份直接落盘。
-        """
-        from apps.cameras_dialog import open_cameras
 
-        open_cameras(self, on_changed=self._refresh_state)
-        self.status.set_status(
-            "相机管理已打开：选一台点「预览这台」看画面；"
-            "或直接「设为左 / 设为右」按身份绑定，关掉对话框即生效", "info")
+        打开对话框本身也是一次用户行动（没有子进程），登记进账本。
+        """
+        with track_action("相机管理（单目）", owner="mono", source="mono"):
+            from apps.cameras_dialog import open_cameras
+
+            open_cameras(self, on_changed=self._refresh_state)
+            self.status.set_status(
+                "相机管理已打开：选一台点「预览这台」看画面；"
+                "或直接「设为左 / 设为右」按身份绑定，关掉对话框即生效", "info")
 
     def _i18n_refresh(self) -> None:
         """切语言时重生成动态状态/会话句（apply() 的约定钩子）。"""
@@ -1586,6 +1777,7 @@ class MonoWindow(tk.Toplevel):
         finally:
             i18n.apply_self(self)
             i18n.apply_children(self)
+            self._sync_source_ui()
 
     def _refresh_state(self) -> None:
         st = self.app.state
@@ -1695,24 +1887,50 @@ class MonoWindow(tk.Toplevel):
         tkinter 的控件只能在**主线程**碰：工作线程只把结果丢进队列，主线程用
         ``after`` 轮询取出。直接在工作线程里调 ``after`` 也能跑，但那依赖实现
         细节；队列这条路在窗口被关掉时也不会往已销毁的窗口回调。
+
+        枚举在后台线程里跑、也没有子进程，以前任务管理器完全看不见 —— 主线程
+        写 start、工作线程收尾写 end（异常也收尾），两行都在同一份账本里。
         """
         self._enum_pending = True
+        if getattr(self, "_closed", False):
+            return
+        handle = register_action_start(
+            "后台枚举相机（单目）", owner="mono", source="mono",
+            meta={"kind": "camera_enum"})
 
         def work() -> None:
-            devices, note = enumerate_devices()
-            store_devices_cache(devices, note)     # 缓存与窗口无关：关窗也留着
-            self._enum_queue.put((devices, note))
+            try:
+                devices, note = enumerate_devices()
+                store_devices_cache(devices, note)  # 缓存与窗口无关：关窗也留着
+                self._enum_queue.put((devices, note))
+            except BaseException as exc:            # noqa: BLE001
+                register_action_end(
+                    handle, exit_code=1, stop_reason="exception",
+                    status=f"失败：{type(exc).__name__}")
+                raise
+            else:
+                register_action_end(handle, status="完成")
 
         threading.Thread(target=work, daemon=True,
                          name="mono-enumerate-cameras").start()
-        self.after(120, self._poll_device_enum)
+        _cancel_after(self, "_enum_poll_id")
+        try:
+            self._enum_poll_id = self.after(120, self._poll_device_enum)
+        except (tk.TclError, AttributeError):
+            self._enum_poll_id = None
 
     def _poll_device_enum(self) -> None:
+        self._enum_poll_id = None
+        if not self._alive():
+            return
         try:
             devices, note = self._enum_queue.get_nowait()
         except queue.Empty:
             if self._enum_pending and self._alive():
-                self.after(120, self._poll_device_enum)
+                try:
+                    self._enum_poll_id = self.after(120, self._poll_device_enum)
+                except (tk.TclError, AttributeError):
+                    self._enum_poll_id = None
             return
         self._apply_devices(devices, note)
 
@@ -1723,26 +1941,29 @@ class MonoWindow(tk.Toplevel):
         self._device_note = note
         if not self._alive():
             return                                  # 窗口先关了：缓存仍然有效
-        values = self._camera_values()
         try:
-            self.cb_camera.configure(values=values)
-            self.lbl_devices.configure(text=camera_hint_text(note))
+            values = self._camera_values()
+            try:
+                self.cb_camera.configure(values=values)
+                self.lbl_devices.configure(text=camera_hint_text(note))
+            except tk.TclError:
+                return
+            cur = self.var_camera.get().strip()
+            if values and (self._autopick or (cur and cur not in values)):
+                # 进窗时设备还没枚举到，默认值是按角色挑的（可能开不出画面）；
+                # 现在知道哪台在线了，替用户换上更靠谱的那个。上次存的值已经被
+                # 过滤掉（相机拔了）也要纠正 —— `"main"` 总在 values 里，用户
+                # 明确选过 main 时不会被误改。
+                self.var_camera.set(self._default_camera(values))
+            self._refresh_state()
+            online = sum(1 for d in self._devices if getattr(d, "present", True))
+            self.status.set_status(
+                i18n.tf(
+                    "相机枚举完成：{online} 台在线{note}；「#编号」只在采集索引实测后"
+                    "出现，没实测先跑 cameras.py identify",
+                    online=online, note=f"（{note}）" if note else ""), "info")
         except tk.TclError:
             return
-        cur = self.var_camera.get().strip()
-        if values and (self._autopick or (cur and cur not in values)):
-            # 进窗时设备还没枚举到，默认值是按角色挑的（可能开不出画面）；
-            # 现在知道哪台在线了，替用户换上更靠谱的那个。上次存的值已经被
-            # 过滤掉（相机拔了）也要纠正 —— `"main"` 总在 values 里，用户
-            # 明确选过 main 时不会被误改。
-            self.var_camera.set(self._default_camera(values))
-        self._refresh_state()
-        online = sum(1 for d in self._devices if getattr(d, "present", True))
-        self.status.set_status(
-            i18n.tf(
-                "相机枚举完成：{online} 台在线{note}；「#编号」只在采集索引实测后"
-                "出现，没实测先跑 cameras.py identify",
-                online=online, note=f"（{note}）" if note else ""), "info")
 
     def _on_camera_selected(self, _event=None) -> None:
         """用户亲自换了相机：从现在起当前值就是他的输入，可以持久化。
@@ -1996,30 +2217,31 @@ class MonoWindow(tk.Toplevel):
 
     def _load_mono_calib_file(self) -> None:
         """从磁盘选择一份单目内参 JSON（如 config/calib/工业相机_左_mono.json）并切换。"""
-        from tkinter import filedialog
+        with track_action("加载单目内参文件", owner="mono", source="mono"):
+            from tkinter import filedialog
 
-        calib_dir = ROOT / "config" / "calib"
-        init_dir = calib_dir if calib_dir.is_dir() else (ROOT / "config")
-        chosen = filedialog.askopenfilename(
-            title=i18n.t("选择单目内参文件（JSON）"),
-            initialdir=str(init_dir),
-            filetypes=[("JSON", "*.json"), ("All files", "*.*")],
-        )
-        if not chosen:
-            return
-        try:
-            data = self.app.state.set_mono_calib_path(chosen)
-        except Exception as exc:                              # noqa: BLE001
+            calib_dir = ROOT / "config" / "calib"
+            init_dir = calib_dir if calib_dir.is_dir() else (ROOT / "config")
+            chosen = filedialog.askopenfilename(
+                title=i18n.t("选择单目内参文件（JSON）"),
+                initialdir=str(init_dir),
+                filetypes=[("JSON", "*.json"), ("All files", "*.*")],
+            )
+            if not chosen:
+                return
+            try:
+                data = self.app.state.set_mono_calib_path(chosen)
+            except Exception as exc:                          # noqa: BLE001
+                self.status.set_status(
+                    i18n.tf("加载单目内参失败：{exc}", exc=exc), "warn")
+                return
+            self._refresh_state()
+            size = data.get("image_size") or []
+            size_txt = f"{size[0]}×{size[1]}" if len(size) == 2 else "—"
             self.status.set_status(
-                i18n.tf("加载单目内参失败：{exc}", exc=exc), "warn")
-            return
-        self._refresh_state()
-        size = data.get("image_size") or []
-        size_txt = f"{size[0]}×{size[1]}" if len(size) == 2 else "—"
-        self.status.set_status(
-            i18n.tf("已加载单目内参 {name}（{size}，fx={fx:.1f} px）",
-                    name=Path(chosen).name, size=size_txt,
-                    fx=float(data["fx"])), "ok")
+                i18n.tf("已加载单目内参 {name}（{size}，fx={fx:.1f} px）",
+                        name=Path(chosen).name, size=size_txt,
+                        fx=float(data["fx"])), "ok")
 
     def _start_capture(self) -> None:
         # 先解析相机再建会话目录：解析失败时不该留下一个空会话
@@ -2064,7 +2286,9 @@ class MonoWindow(tk.Toplevel):
             frames_dir=d,
             cols=self.var_cols.get().strip() or "8",
             rows=self.var_rows.get().strip() or "5",
-            square=self.var_square.get().strip() or "25")
+            square=self.var_square.get().strip() or "25",
+            wide_angle=self.var_wide_angle.get(),
+            fix_principal_point=self.var_fix_principal_point.get())
         self._start(cmd, "单目内参标定", on_done=self._on_calibrated)
         self.status.set_status("正在标定内参…", "info")
 
@@ -2174,6 +2398,12 @@ class MonoWindow(tk.Toplevel):
         直接错一个比例（换球后 30 / 21.6 = 1.39 倍）—— 那不是误差项叠加，
         是拿错了输入。
         """
+        # 球径没填/写坏时不能起子进程：calibrate_focal 的 f = 2·r·Z/D 对 D 1:1，
+        # 而且空串会被 argparse 的 float 直接拒掉（用户只看到参数错误）。
+        problem = diameter_problem(self.var_diameter.get())
+        if problem:
+            self.status.set_status(problem + " —— 已取消启动", "error")
+            return
         try:
             cam_args = self._common_camera_args()
         except ValueError as exc:
@@ -2191,15 +2421,16 @@ class MonoWindow(tk.Toplevel):
             + (f"。注意：{note}" if note else ""), "warn")
 
     def _open_frames_dir(self) -> None:
-        try:
-            # 打开「当前会话」；还没有会话时打开根层让人看到它是空的。
-            # 这里回落根层只是**打开文件夹**，不涉及读图，不会把历史图混进标定。
-            d = _actions.current_mono_dir() or CALIB_FRAME_DIR
-            d.mkdir(parents=True, exist_ok=True)
-            import os
-            os.startfile(str(d))                        # noqa: S606
-        except Exception as exc:                        # noqa: BLE001
-            self.status.set_status(f"打不开文件夹：{exc}", "warn")
+        with track_action("打开帧文件夹（单目）", owner="mono", source="mono"):
+            try:
+                # 打开「当前会话」；还没有会话时打开根层让人看到它是空的。
+                # 这里回落根层只是**打开文件夹**，不涉及读图，不会把历史图混进标定。
+                d = _actions.current_mono_dir() or CALIB_FRAME_DIR
+                d.mkdir(parents=True, exist_ok=True)
+                import os
+                os.startfile(str(d))                    # noqa: S606
+            except Exception as exc:                    # noqa: BLE001
+                self.status.set_status(f"打不开文件夹：{exc}", "warn")
 
     def _diameter_arg(self) -> str:
         """框里的球径 → 命令行值（**米**；留空/写坏退回有效直径）。
@@ -2380,6 +2611,7 @@ class MonoWindow(tk.Toplevel):
                 # 与实时那边同口径：框里填了就传，不许静默不生效。
                 cmd += ["--focal", str(fx)]
             self._auto_retry_pending = auto
+            self._last_vis_json = derived / "visualization.json"
             self._start(cmd, f"离线单目：{clip.parent.name}（{method}）",
                         on_done=self._on_detected)
             d_note = diameter_problem(self.var_diameter.get())
@@ -2415,8 +2647,8 @@ class MonoWindow(tk.Toplevel):
         # 兜底走文件选择框：run_video.py 的 path 是必填位置参数，它自己不会弹
         # 选择框 —— 盲启的结果是 exit 2、点了没反应（2026-10-28 踩过）。
         from tkinter import filedialog
-        start = self.root_dir if getattr(self, "root_dir", None) and \
-            Path(self.root_dir).is_dir() else ROOT
+        start = self._session_root if getattr(self, "_session_root", None) and \
+            Path(self._session_root).is_dir() else ROOT
         path = filedialog.askopenfilename(
             title="选择要处理的视频", parent=self,
             initialdir=str(start),
@@ -2435,6 +2667,7 @@ class MonoWindow(tk.Toplevel):
         side = Path(path).with_name("visualization.json")
         cmd += ["--vis-json", str(side)]
         self._auto_retry_pending = auto
+        self._last_vis_json = side
         self._start(cmd, f"离线单目：{Path(path).name}（{method}）",
                     on_done=self._on_detected)
         d_note = diameter_problem(self.var_diameter.get())
@@ -2445,18 +2678,43 @@ class MonoWindow(tk.Toplevel):
             + (f"。注意：{d_note}" if d_note else ""),
             "warn" if (fx_note or d_note) else "info")
 
-    def _on_detected(self, task=None) -> None:
-        """离线检测结束：按退出码说话，再重读会话摘要。
+    @staticmethod
+    def _vis_is_degraded(vis_path: Path | None) -> bool:
+        """``visualization.json`` 是否存在且标记为降级或空轨迹（0 检出）。"""
+        if vis_path is None or not vis_path.is_file():
+            return False
+        try:
+            data = json.loads(vis_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        quality = data.get("quality")
+        if isinstance(quality, dict) and quality.get("degraded") is True:
+            return True
+        if data.get("degraded") is True:
+            return True
+        traj = data.get("trajectory")
+        if isinstance(traj, list) and len(traj) == 0:
+            return True
+        return False
 
-        **退出码是这段唯一的结论**：``run_video`` 在 0 检出时返回 2（并且不写
-        CSV/可视化/标注视频）。以前这里不看退出码，于是"0 检出"被报成
-        "derived/ 里没看到结果，去看日志" —— 用户得自己翻日志才知道
-        是检测器选错了。现在当场说清楚，并（auto 时）自动换 hough 重跑。
+    def _on_detected(self, task=None) -> None:
+        """离线检测结束：结合退出码与 ``visualization.json`` 判读 0 检出或真错误。
+
+        ``run_video`` 在 0 有效帧时返回退出码 0 并写出带 ``quality.degraded=True``
+        与空 ``trajectory`` 的 ``visualization.json``；退出码 2 现在表示一帧都没读到
+        或参数错误（旧测试桩仍可能传无 ``tail_text`` 的 ``exit_code=2``）。
         """
         if not self._alive():
             return
         code = getattr(task, "exit_code", None)
-        if self._auto_retry_pending and code == 2:
+        vis_path = getattr(self, "_last_vis_json", None)
+        if vis_path is None and self._session is not None:
+            vis_path = Path(self._session.path) / "derived" / "visualization.json"
+        zero_hit = code == 0 and self._vis_is_degraded(vis_path)
+        legacy_stub_retry = code == 2 and not hasattr(task, "tail_text")
+        if self._auto_retry_pending and (zero_hit or legacy_stub_retry):
             # auto 的全部意义就在这里：用户不知道"这颗球 color 看不见"，
             # 界面替他试一次 hough，而不是让他自己去读那段诊断。
             self._auto_retry_pending = False
@@ -2465,25 +2723,35 @@ class MonoWindow(tk.Toplevel):
             # auto，跑一次零检出之后偏好就被永久改成 hough，下次开窗都不再 auto）。
             self._retry_method_override = "hough"
             self.status.set_status(
-                "color 一帧都没检出（退出码 2），已用 hough 重试一遍"
-                "（你的偏好 auto 不变，下次打开仍按 auto）…", "warn")
+                i18n.t("color 一帧都没检出，已用 hough 重试一遍"
+                       "（你的偏好 auto 不变，下次打开仍按 auto）…"), "warn")
             self._start_video()
             return
         self._auto_retry_pending = False
         # 正常收尾时把一次性覆盖清掉：进程被中途停掉也不会把 hough 漏给下一次
         self._retry_method_override = None
+        self._last_vis_json = None
         self._refresh_session()
         cur = self._session
-        if cur is not None and cur.has_result:
+        if zero_hit:
+            self.status.set_status(
+                i18n.t("一帧都没检出（结果为空，已写降级标记）：检测器不适合这颗球。"
+                       "把「检测器」换成 hough 或 fusion 再跑一次，或先「点选球心」"),
+                "warn")
+        elif cur is not None and cur.has_result and code in (0, None):
             self.status.set_status(
                 f"{cur.id}：结果已写进 derived/"
                 f"（annotated.mp4 + traj.csv + visualization.json）；"
                 f"点「看 3D」看图", "ok")
         elif code == 2:
-            self.status.set_status(
-                "一帧都没检出（退出码 2）：检测器不适合这颗球。"
-                "把「检测器」换成 hough（本机实测 95%）或 fusion 再跑一次；"
-                "csv/可视化/标注视频都没有写，别把它们当成结果", "warn")
+            tail = task.tail_text(2)[:110].strip() if hasattr(task, "tail_text") else ""
+            hint = self._log_hint(task) if hasattr(task, "log_path") else ""
+            msg = i18n.t("离线检测未跑成功（退出码 2）：视频打不开、为空帧或参数有误")
+            if tail:
+                msg += f"：{tail}"
+            if hint:
+                msg += f" —— {hint}"
+            self.status.set_status(msg, "warn")
         elif code not in (0, None):
             # 非 0 也不是 2：程序自己报错了。**要说清原因和日志在哪** ——
             # 只写"去看日志"等于把排查的第一步也交给用户。
@@ -2497,10 +2765,13 @@ class MonoWindow(tk.Toplevel):
                 "换 hough 再跑一次最省事", "warn")
 
     def on_close(self) -> None:
-        """关窗时记住输入，并**退订统一结束回调**。"""
+        """关窗时记住输入，并**退订统一结束回调 / 取消所有 after**。"""
         # 先退订：任务跑得比窗口久（录制 10 秒、检测几十秒），关窗后回调还会来，
         # 那时碰控件就是对着已销毁的窗口调 Tcl（回调里虽有 _alive 兜着，
         # 但"该退订就退订"比"靠每个回调自己记得检查"可靠）。
+        self._closed = True
+        self._enum_pending = False
+        _cancel_after(self, "_enum_poll_id")
         self.app.tasks.remove_finish_listener(self._on_task_finished)
         p = self.app.prefs
         # 只有用户亲自动过相机下拉，当前值才算"输入"；自动回退（保存的角色
@@ -2513,6 +2784,8 @@ class MonoWindow(tk.Toplevel):
         p.set("board.cols", self.var_cols.get().strip())
         p.set("board.rows", self.var_rows.get().strip())
         p.set("board.square_mm", self.var_square.get().strip())
+        p.set("mono.wide_angle", "1" if self.var_wide_angle.get() else "0")
+        p.set("mono.fix_principal_point", "1" if self.var_fix_principal_point.get() else "0")
         p.set("mono.target", self.var_target.get().strip())
         p.set("mono.diameter_mm", self.var_diameter.get().strip())
         p.set("mono.focal_override", self.var_focal.get().strip())

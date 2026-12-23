@@ -1337,6 +1337,9 @@ def _main_impl() -> int:
     # ---- 15. 平行 / 大角度双目模式窗互斥 ----
     _stereo_window_exclusive_checks(ck)
 
+    # ---- 15b. 快速开关窗：after / 后台任务清理 ----
+    _window_timer_cleanup_checks(ck)
+
     # ---- 16. 测试自己必须是"无人值守"的（2026-12-02 用户反馈）----
     _unattended_guard(ck)
 
@@ -1349,6 +1352,219 @@ def _main_impl() -> int:
             print(f"  · {n}")
     print("\n判定结果：" + ("全部通过" if ok else "有不达标项"))
     return 0 if ok else 1
+
+
+def _window_timer_cleanup_checks(ck) -> None:
+    """§15b：快速开关窗时 after / 后台扫描 / 监听器必须收干净。
+
+    覆盖 `_gui_mono`（后台枚举轮询）、`_gui_stereo`（after_idle fit 与后台
+    会话扫描）、`_gui_device90_capture`（预览 tick 与质检轮询），同时验
+    `on_close()` 与直接 `destroy()` / 父窗销毁两条销毁路径。判据不只看
+    属性被置 None，还用 Tk 的 `after info` 确认定时器真的从事件队列撤掉了。
+    """
+    import tempfile
+    import time
+    from unittest.mock import patch
+
+    print("----- 15b. 快速开关窗：after / 后台任务清理（无 TclError 残留）-----")
+    try:
+        import tkinter as tk
+        from _tksafe import install
+        from apps._gui_app import App
+        app = install(App())
+        app.update_idletasks()
+    except Exception as exc:                                # noqa: BLE001
+        print(f"  [跳过] Tk 起不来（{type(exc).__name__}: {exc}）")
+        return
+
+    errors: list[str] = []
+    old_report = app.report_callback_exception
+
+    def _report(exc, val, tb) -> None:
+        errors.append(f"{getattr(exc, '__name__', exc)}: {val}")
+
+    app.report_callback_exception = _report
+
+    def _pending(root, aid) -> bool:
+        if aid is None:
+            return False
+        try:
+            info = root.tk.call("after", "info")
+        except tk.TclError:
+            return False
+        ids = ({str(x) for x in info} if isinstance(info, tuple)
+               else ({str(info)} if info else set()))
+        return str(aid) in ids
+
+    import apps._gui_mono as mono_mod
+
+    try:
+        # ---------- 单目窗：on_close 路径 ----------
+        with patch.object(mono_mod, "cached_devices", return_value=None), \
+                patch.object(mono_mod, "enumerate_devices",
+                             return_value=([], "stub")):
+            win = app.open_mono()
+            app.update_idletasks()
+            enum_id = getattr(win, "_enum_poll_id", None)
+            listener_before = win._on_task_finished in app.tasks._finish_listeners
+            app.close_window("mono")
+            app.update()
+            app.update_idletasks()
+            ck("单目窗 on_close：枚举 after 已取消（不在 after info）、监听已退订",
+               enum_id is not None and listener_before
+               and getattr(win, "_closed", False) is True
+               and getattr(win, "_enum_poll_id", None) is None
+               and not _pending(app, enum_id)
+               and win._on_task_finished not in app.tasks._finish_listeners)
+
+            # ---------- 单目窗：直接 destroy（不经过 on_close） ----------
+            win2 = app.open_mono()
+            app.update_idletasks()
+            enum_id2 = getattr(win2, "_enum_poll_id", None)
+            win2.destroy()
+            app.update()
+            app._windows.pop("mono", None)
+            ck("单目窗直接 destroy：<Destroy> 取消枚举 after 并退订监听",
+               enum_id2 is not None
+               and getattr(win2, "_closed", False) is True
+               and getattr(win2, "_enum_poll_id", None) is None
+               and not _pending(app, enum_id2)
+               and win2._on_task_finished not in app.tasks._finish_listeners)
+
+            # ---------- 快速开关 3 轮 ----------
+            for _ in range(3):
+                w = app.open_mono()
+                app.update_idletasks()
+                app.close_window("mono")
+                app.update()
+
+        # ---------- 双目窗：after_idle fit 的 id 跟踪与取消 ----------
+        win_s = app.open_stereo("parallel")
+        win_s._sync_method_layout(win_s._method_key())
+        fit_id = getattr(win_s, "_fit_after_id", None)
+        app.close_window("stereo_parallel")
+        app.update()
+        ck("双目窗 on_close：after_idle(_fit_after_idle) 已取消且不在 after info",
+           fit_id is not None
+           and getattr(win_s, "_closed", False) is True
+           and getattr(win_s, "_fit_after_id", None) is None
+           and not _pending(app, fit_id))
+
+        win_s2 = app.open_stereo("angled")
+        win_s2._sync_method_layout(win_s2._method_key())
+        fit_id2 = getattr(win_s2, "_fit_after_id", None)
+        win_s2.destroy()
+        app.update()
+        app._windows.pop("stereo_angled", None)
+        ck("双目窗直接 destroy：<Destroy> 取消 after_idle fit",
+           fit_id2 is not None
+           and getattr(win_s2, "_closed", False) is True
+           and getattr(win_s2, "_fit_after_id", None) is None
+           and not _pending(app, fit_id2))
+
+        # 双目窗后台会话查询：触发后立刻关窗，不许回调碰已销毁窗口。
+        with tempfile.TemporaryDirectory(prefix="winclean_") as tmp_dir:
+            win_s3 = app.open_stereo("parallel")
+            app.update_idletasks()
+            win_s3.var_session.set(tmp_dir)
+            win_s3._on_sessions_changed()
+            app.close_window("stereo_parallel")
+            app.update()
+        win_s3b = app.open_stereo("parallel")
+        app.close_window("stereo_parallel")
+        app.update()
+        ck("双目窗后台会话查找在关窗后静默丢弃（不抛 TclError）", not errors)
+
+        # ---------- Device90 采集窗：预览 tick + 质检轮询 ----------
+        import apps._gui_device90_capture as d90
+
+        class _DummySrc:
+            def __init__(self):
+                self.released = False
+
+            def read(self):
+                return False, None
+
+            def release(self):
+                self.released = True
+
+        def _make_src(*_a, **_k):
+            return _DummySrc()
+
+        with tempfile.TemporaryDirectory(prefix="winclean_d90_",
+                                         ignore_cleanup_errors=True) as td:
+            with patch.object(d90, "open_camera_arg", side_effect=_make_src), \
+                    patch.object(d90.camera_registry, "list_devices",
+                                 return_value=[]):
+                dlg = d90.Device90CaptureDialog(app, td)
+                app.update_idletasks()
+                preview_id = getattr(dlg, "_preview_timer", None)
+                dlg._check_one = lambda *a, **k: None
+                dlg._start_check({"file": "left/shot_0.png",
+                                  "status": "pending_check",
+                                  "detection_mode": "pending"})
+                check_id = getattr(dlg, "_check_timer", None)
+                dlg.destroy()
+                time.sleep(0.08)
+                app.update()
+                ck("Device90 采集窗 destroy：预览/质检 after 都取消，0.08s 后无回调错误",
+                   preview_id is not None and check_id is not None
+                   and getattr(dlg, "_closed", False) is True
+                   and getattr(dlg, "_preview_timer", None) is None
+                   and getattr(dlg, "_check_timer", None) is None
+                   and not _pending(app, preview_id)
+                   and not _pending(app, check_id))
+
+                # 父窗销毁（非 on_close）也要走 <Destroy> 清理。
+                dlg2 = d90.Device90CaptureDialog(app, td)
+                app.update_idletasks()
+                p2 = getattr(dlg2, "_preview_timer", None)
+                host = tk.Toplevel(app)
+                dlg3 = d90.Device90CaptureDialog(host, td)
+                app.update_idletasks()
+                p3 = getattr(dlg3, "_preview_timer", None)
+                dlg3._check_one = lambda *a, **k: None
+                dlg3._start_check({"file": "left/x.png",
+                                   "status": "pending_check",
+                                   "detection_mode": "pending"})
+                c3 = getattr(dlg3, "_check_timer", None)
+                host.destroy()
+                time.sleep(0.08)
+                app.update()
+                ck("Device90 采集窗父窗销毁：<Destroy> 仍取消预览/质检定时器",
+                   p2 is not None and p3 is not None and c3 is not None
+                   and getattr(dlg3, "_closed", False) is True
+                   and getattr(dlg3, "_preview_timer", None) is None
+                   and getattr(dlg3, "_check_timer", None) is None
+                   and not _pending(app, p3) and not _pending(app, c3))
+                dlg2.destroy()
+                err_before2 = len(errors)
+
+                # 快速开关 3 轮 Device90 对话框
+                for _ in range(3):
+                    d = d90.Device90CaptureDialog(app, td)
+                    app.update_idletasks()
+                    d.destroy()
+                    app.update()
+                ck("Device90 采集窗快速开关 3 轮无 Tk 回调异常",
+                   len(errors) == err_before2)
+
+        # 总账：前面所有窗口操作没有触发 Tk 回调异常。
+        ck("快速开/关期间 Tk 回调异常计数为 0（无 invalid command name）",
+           not errors)
+        if errors:
+            for item in errors[:5]:
+                print(f"    ! {item}")
+    except Exception as exc:                                # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        ck(f"快速开关窗清理判据没跑起来（{type(exc).__name__}: {exc}）", False)
+    finally:
+        app.report_callback_exception = old_report
+        try:
+            app.destroy()
+        except Exception:                                  # noqa: BLE001
+            pass
 
 
 def _unattended_guard(ck) -> None:

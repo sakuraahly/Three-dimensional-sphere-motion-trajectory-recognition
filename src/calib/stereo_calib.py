@@ -222,6 +222,10 @@ class StereoCalibrationResult:
     extrinsic_sigma: dict | None = None
     # 交叉验证结果（`calib.validation.cross_validate` 的输出），或 `{"skipped": 原因}`。
     cv: dict | None = None
+    # 交叉验证「泛化闸门」的判定（`apply_cv_gate` 的唯一产物）。
+    # 形状见 `apply_cv_gate` 的返回值；未运行 CV 时为 None。
+    # 落盘到 `StereoRig.quality["cv_gate"]`（见 params.py），让旁路/正式文件自证。
+    cv_gate: dict | None = None
     # "parallel" / "angled"：深度公式 `Z=f·B/d` 只在平行装置成立，
     # 报告必须知道这件事才能决定要不要印 σ_Z（见 `depth_sigma_mm`）。
     stereo_mode: str = "parallel"
@@ -502,9 +506,211 @@ class StereoCalibrationResult:
 
 
 # --------------------------------------------------------------------------
+# 交叉验证「泛化闸门」——唯一判定入口
+# --------------------------------------------------------------------------
+#
+# 位置上的硬约束（见 apps/calibrate_stereo.py）：必须在 **CV 算完之后、
+# `res.report()` / `quality_bad` / 构造 StereoRig 之前**调用，且**只调用一次**。
+# 这样报告、旁路保存、正式采用三条路径看到的是同一份判定，不会出现
+# 「报告说过了、保存却照旧正式采用」这种静默分歧（§6.9 的源码风险 ②）。
+#
+# 它与 `calib.validation` 的关系：**只消费它的既有门限与结论，不重写 CV 算法**。
+# ratio 门限 `GOOD_RATIO_MAX` / `WARN_RATIO_MAX` 由 validation 定义，这里 import 复用，
+# 不另造像素阈值。chain 不跑 CV（`res.cv is None`），闸门对它零作用。
+def apply_cv_gate(res: StereoCalibrationResult) -> dict:
+    """把 4 折交叉验证的结论并入标定判定（唯一的 CV 泛化闸门）。
+
+    只读 `res.cv`，写回 `res.ok` / `grade` / `verdict` / `warnings` / `cv_gate`。
+    不改 CV 算法、不改任何成功求解的数值参数。
+
+    返回 `res.cv_gate`（同一份字典也写回结果对象），键：
+        ``status``  —— 见下表；
+        ``forced``  —— True 表示因此判 ``res.ok=False``（默认旁路保存）；
+        ``evidence``—— 供报告/审计的原始数字（ratio、训练/测试中位、折数、错误原文）。
+
+    ``status`` 与 ``forced`` 的对应：
+
+    | status                  | forced | 含义                                                    |
+    | ----------------------- | ------ | ------------------------------------------------------- |
+    | not_run                 | False  | 没跑 CV（chain / 库调用方）→ 不表态                     |
+    | error                   | True   | CV 自身抛异常，泛化无法评估 → 不可正式采用              |
+    | all_folds_failed        | True   | 全部折抛异常，没有任何折成功 → 无法评估                 |
+    | partial_folds_failed    | True   | 只有部分折成功：成功折比值不足以证明泛化 → 保守旁路     |
+    | overfit                 | True   | ratio > WARN_RATIO_MAX：模型在记噪声 → 不可用于测量     |
+    | unverifiable            | True   | ratio 非有限，无法判明显/轻度过拟合 → 无证据，不采用    |
+    | unverified_no_cv        | True   | `--no-cv` 主动跳过：未验证 → 无泛化证据，旁路           |
+    | unverified_insufficient | True   | 有效对 < 12 拆不开折：未验证 → 无泛化证据，旁路         |
+    | unverified_leak         | True   | CV 未报告拟合索引、无法排除泄漏：未验证 → 旁路          |
+    | degenerate              | True   | 退化成训练集自评：不构成泛化证据 → 旁路                 |
+    | mild_overfit            | False  | GOOD < ratio <= WARN：轻度过拟合，仅警告，仍可用        |
+    | good                    | False  | ratio <= GOOD：泛化良好                                 |
+
+    「未验证 / 部分折失败」与「过拟合 / 无法评估」一样判 ``ok=False``：没有泛化
+    证据就不能正式采用激活档案，默认旁路保存供复核。这是 2026-12-13 的修正 ——
+    以前这些状态 ``forced=False``，于是"没有泛化证据"的结果仍被自动写入正式
+    标定，与"可靠判断"相悖。
+
+    强制采用（`--force-save`）**不在这里决定**：闸门只如实判 ``ok=False``，
+    默认旁路保存、激活档案不动；用户显式 ``--force-save`` 走既有备份/最告警路径
+    （见 `apps/calibrate_stereo.finalize_and_save`），原始告警被保留。
+    """
+    from calib.validation import GOOD_RATIO_MAX, WARN_RATIO_MAX
+
+    cv = res.cv
+    decision: dict = {"status": "not_run", "forced": False, "evidence": {}}
+    res.cv_gate = decision
+    if cv is None:
+        return decision
+
+    def _set(status: str, forced: bool, message: str, *, suffix: str,
+             evidence: dict, grade: str | None = None) -> dict:
+        decision.update({"status": status, "forced": forced,
+                         "message": message, "evidence": evidence})
+        if forced:
+            # 写明证据 + 可执行建议；leading「不可用」保证报告/落盘一眼可读。
+            # 若之前就已判不可用（如求解发散），保留其首要原因，只追加闸门证据，
+            # 不让次要原因盖掉主因。
+            prior_unusable = not res.ok
+            decision["prior_unusable"] = prior_unusable
+            if not prior_unusable:
+                res.grade = grade or "不可用"
+                res.verdict = f"不可用 —— 泛化闸门：{message}"
+            else:
+                res.verdict = f"{res.verdict}；泛化闸门：{message}"
+            res.ok = False
+            res.warnings.append(message)
+        else:
+            # 未验证/轻度过拟合：不改 ok/grade，但要让 verdict 与 warnings 都可见，
+            # 绝不能只留一个漂亮的「优秀」让人以为泛化已经验证过。
+            # 泛化良好只给一句顶行后缀，不往 warnings 里塞「!」破坏可读性。
+            if status != "good":
+                res.warnings.append(message)
+            res.verdict = f"{res.verdict}；{suffix}"
+        return decision
+
+    if not isinstance(cv, dict):
+        return _set(
+            "error", True,
+            f"交叉验证自身出错：res.cv 应是 dict，实际是 {type(cv).__name__}。"
+            f"泛化能力无法评估，本次结果不应作为测量依据；请保留日志原文排障后重拍重跑。",
+            suffix="交叉验证出错", evidence={"error": f"res.cv 类型 {type(cv).__name__}"})
+
+    if "skipped" in cv:
+        if cv.get("reason") == "no_cv":
+            return _set(
+                "unverified_no_cv", True,
+                "泛化未验证：`--no-cv` 主动跳过了交叉验证，本次结果没有被证明"
+                "「换一批照片还能复现」。无泛化证据，默认旁路保存；要正式采用请"
+                "去掉 `--no-cv` 重跑，或显式 `--force-save` 自行承担。",
+                suffix="泛化未验证（--no-cv）", evidence={"skipped": cv.get("skipped")})
+        return _set(
+            "unverified_insufficient", True,
+            f"泛化未验证：{cv.get('skipped')}。有效对不足以拆 4 折交叉验证，"
+            f"本次结果没有被证明可复现；无泛化证据，默认旁路保存。建议补到"
+            f"≥12 对有效（正式档 ≥20）后重跑。",
+            suffix="泛化未验证（有效对不足）", evidence={"skipped": cv.get("skipped")})
+
+    if "error" in cv:
+        return _set(
+            "error", True,
+            f"交叉验证自身出错：{cv.get('error')}。泛化能力无法评估，"
+            f"本次结果不应作为测量依据；请保留日志原文排障后重拍重跑。",
+            suffix="交叉验证出错", evidence={"error": cv.get("error")})
+
+    k = cv.get("k")
+    n_ok = cv.get("n_folds_ok")
+    failed = cv.get("failed_folds") or []
+    ratio = cv.get("ratio")
+    tr = cv.get("train_rms_median")
+    te = cv.get("test_rms_median")
+
+    def _num(v) -> str:
+        # 只用于文案：缺字段时不 crash 整个标定收尾（真正的判定看 ratio）。
+        return f"{v:.3f}" if isinstance(v, (int, float)) else "?"
+
+    evidence = {"ratio": ratio, "train_rms_median": tr, "test_rms_median": te,
+                "k": k, "n_folds_ok": n_ok, "n_failed_folds": len(failed),
+                "leak_check": cv.get("leak_check"), "verdict": cv.get("verdict")}
+
+    if n_ok is not None and n_ok == 0:
+        return _set(
+            "all_folds_failed", True,
+            f"交叉验证全部折失败（{len(failed)}/{k} 折抛异常）：没有任何折成功，"
+            f"泛化无法评估。请检查未检出的图、左右尺寸一致性与同步后补拍重跑。",
+            suffix="CV 全部折失败", evidence=evidence)
+    # 部分折失败：成功折的比值再好看，也不构成"换一批照片还能复现"的完整证据。
+    # 不发明新的比例门限，只按"是否所有折成功"这条确定性事实保守旁路；
+    # 要正式采用需修好失败折后重跑（或显式 --force-save 自行承担）。
+    if n_ok is not None and k is not None and 0 < int(n_ok) < int(k):
+        return _set(
+            "partial_folds_failed", True,
+            f"泛化未验证：交叉验证部分折失败（{len(failed)}/{k} 折抛异常，"
+            f"仅 {n_ok}/{k} 折成功）—— 成功折的判定「{cv.get('verdict')}」不足以"
+            f"证明泛化，保守起见本次不自动采用，旁路保存供复核。请检查未检出的图、"
+            f"左右尺寸一致性与同步后补拍重跑，让全部 {k} 折都成功。",
+            suffix="CV 部分折失败", evidence=evidence)
+    if cv.get("leak_check") == "unverified":
+        return _set(
+            "unverified_leak", True,
+            "泛化未验证：交叉验证未报告实际参与拟合的索引，无法排除训练/测试泄漏，"
+            "按比值即使好看也不可采信。无泛化证据，默认旁路保存。",
+            suffix="泛化未验证（可能泄漏）", evidence=evidence)
+    if cv.get("degenerate"):
+        return _set(
+            "degenerate", True,
+            "泛化未验证：交叉验证退化为训练集自评，不构成任何泛化证据。"
+            "无泛化证据，默认旁路保存。",
+            suffix="泛化未验证（退化）", evidence=evidence)
+    if ratio is None or not np.isfinite(ratio):
+        return _set(
+            "unverifiable", True,
+            "交叉验证无法评估：训练/测试 RMS 比值非有限（训练 RMS 可能为 0），"
+            "不能据此判泛化良好。请检查数据后重拍重跑；本次不自动采用。",
+            suffix="泛化无法评估", evidence=evidence)
+    if ratio > WARN_RATIO_MAX:
+        return _set(
+            "overfit", True,
+            f"泛化失效（过拟合）：训练 {_num(tr)} px → 测试 {_num(te)} px，"
+            f"比值 {ratio:.2f} > {WARN_RATIO_MAX}，模型在记住噪声，结果不可用于测量。"
+            f"建议重拍：让板覆盖画面四角、增加不同倾角与距离（正式档 ≥20 对有效），"
+            f"再重标；仍 >{WARN_RATIO_MAX} 说明位姿不足以约束参数。",
+            suffix="过拟合", evidence=evidence)
+    if ratio > GOOD_RATIO_MAX:
+        return _set(
+            "mild_overfit", False,
+            f"轻度过拟合：训练 {_num(tr)} → 测试 {_num(te)} px，比值 {ratio:.2f}"
+            f"（{GOOD_RATIO_MAX}~{WARN_RATIO_MAX} 之间）：样本偏少或位姿单一，"
+            f"仍可用于三维但不建议高精度测量；建议补拍更多位姿后重标。",
+            suffix=f"轻度过拟合（比值 {ratio:.2f}）", evidence=evidence)
+    return _set(
+        "good", False,
+        f"泛化良好：训练 {_num(tr)} → 测试 {_num(te)} px，比值 {ratio:.2f} "
+        f"≤ {GOOD_RATIO_MAX}。",
+        suffix=f"泛化良好（比值 {ratio:.2f}）", evidence=evidence)
+
+
 def _rms(x: np.ndarray) -> float:
     x = np.asarray(x, dtype=np.float64).ravel()
     return float(np.sqrt(np.mean(x * x))) if x.size else float("nan")
+
+
+def _parallel_map(fn, items, *, max_workers: int = 4):
+    """保序线程池：cv2 的标定/投影内核在 C++ 侧释放 GIL，独立标定可并行。
+
+    结果按 ``items`` 的顺序返回（``pool.map``），异常也按输入顺序抛出 ——
+    与串行循环的语义、数值、报错顺序逐位一致。只有 0/1 项时直接串行，
+    不付线程池开销。测试可临时把这个函数替换成串行基线做对拍。
+    """
+    items = list(items)
+    if len(items) <= 1:
+        return [fn(it) for it in items]
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = max(1, min(int(max_workers), len(items)))
+    if workers == 1:
+        return [fn(it) for it in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(fn, items))
 
 
 def _calibrate_one(objp, imgp, size, cfg: CalibConfig):
@@ -523,6 +729,8 @@ def _calibrate_one(objp, imgp, size, cfg: CalibConfig):
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-7)
     out = cv2.calibrateCameraExtended(objp, imgp, size, None, None, criteria=criteria, flags=flags)
     _ret, K, D, _rv, _tv, sdi, _sde, per_view = out
+    if cfg.rational_model:
+        D = D.reshape(-1)[:8].reshape(-1, 1).copy()  # Drop inactive prism/tilt terms.
     return (K, D, np.asarray(per_view, dtype=np.float64).ravel(),
             np.asarray(sdi, dtype=np.float64).ravel())
 
@@ -549,6 +757,9 @@ def _stereo_once(objp, ip1, ip2, K1, D1, K2, D2, size, cfg: CalibConfig):
         # 精化不一定总是更好，取更小的那个
         if np.isfinite(rms2) and rms2 <= rms:
             rms, K1, D1, K2, D2, R, T, E, F = rms2, K1b, D1b, K2b, D2b, R2, T2, E2, F2
+    if cfg.rational_model:
+        D1 = np.asarray(D1).reshape(-1)[:8].reshape(-1, 1).copy()
+        D2 = np.asarray(D2).reshape(-1)[:8].reshape(-1, 1).copy()
     return rms, K1, D1, K2, D2, R, T, E, F
 
 
@@ -610,29 +821,41 @@ def reprojection_rms_px(objp, imgpoints1, imgpoints2, K1, D1, K2, D2, R, T,
     （判「轻度过拟合」）—— 差一个档，方向正是"报喜不报忧"。
     所以：判外参泛化用 `camera="right"`；`camera="left"` 用来看内参；`"both"` 只作参考。
     """
+    if camera not in ("both", "left", "right"):
+        raise ValueError(f'camera 只能是 both/left/right，收到 {camera!r}')
+    if len(imgpoints1) != len(imgpoints2):
+        raise ValueError(
+            f"交叉验证打分：左右视图数量不一致（{len(imgpoints1)} vs {len(imgpoints2)}）")
     obj_list = _as_objpoints(objp, len(imgpoints1))
     p1s = _as_imgpoints(list(imgpoints1))
     p2s = _as_imgpoints(list(imgpoints2))
     R = np.asarray(R, np.float64).reshape(3, 3)
     T = np.asarray(T, np.float64).reshape(3)
+    K1a, D1a = np.asarray(K1, np.float64), np.asarray(D1, np.float64)
+    K2a, D2a = np.asarray(K2, np.float64), np.asarray(D2, np.float64)
+    for nm, arr in (("R", R), ("T", T), ("K1", K1a), ("D1", D1a),
+                    ("K2", K2a), ("D2", D2a)):
+        if arr.size == 0 or not np.all(np.isfinite(arr)):
+            raise ValueError(f"交叉验证打分：{nm} 为空或含 NaN/Inf，无法评分")
     errs = []
-    for obj, q1, q2 in zip(obj_list, p1s, p2s):
-        ok, rvec, tvec = cv2.solvePnP(obj, q1, np.asarray(K1, np.float64),
-                                      np.asarray(D1, np.float64))
+    for vi, (obj, q1, q2) in enumerate(zip(obj_list, p1s, p2s)):
+        if (obj.size == 0 or q1.size == 0 or q2.size == 0
+                or not (np.all(np.isfinite(obj)) and np.all(np.isfinite(q1))
+                        and np.all(np.isfinite(q2)))):
+            raise ValueError(
+                f"交叉验证打分：第 {vi} 个视图的角点为空或含 NaN/Inf，无法评分")
+        ok, rvec, tvec = cv2.solvePnP(obj, q1, K1a, D1a)
         if not ok:
             raise ValueError("交叉验证打分：测试集某视图 solvePnP 失败（角点/板模型不匹配）")
-        uv1, _ = cv2.projectPoints(obj, rvec, tvec, np.asarray(K1, np.float64),
-                                   np.asarray(D1, np.float64))
+        uv1, _ = cv2.projectPoints(obj, rvec, tvec, K1a, D1a)
         Rb = cv2.Rodrigues(rvec)[0]
         tb = np.asarray(tvec, np.float64).reshape(3, 1)
         uv2, _ = cv2.projectPoints(obj, cv2.Rodrigues(R @ Rb)[0], R @ tb + T.reshape(3, 1),
-                                   np.asarray(K2, np.float64), np.asarray(D2, np.float64))
+                                   K2a, D2a)
         if camera in ("both", "left"):
             errs.append((uv1.reshape(-1, 2) - q1.reshape(-1, 2)).ravel())
         if camera in ("both", "right"):
             errs.append((uv2.reshape(-1, 2) - q2.reshape(-1, 2)).ravel())
-    if camera not in ("both", "left", "right"):
-        raise ValueError(f'camera 只能是 both/left/right，收到 {camera!r}')
     if not errs:
         return float("nan")
     e = np.concatenate(errs)
@@ -648,15 +871,68 @@ def _as_objpoints(objp, n: int) -> list[np.ndarray]:
     """
     if isinstance(objp, np.ndarray) and objp.ndim == 2:
         a = objp.astype(np.float32, copy=False)
+        if a.size and not np.isfinite(a).all():
+            raise ValueError("物体点含 NaN/Inf，无法标定（检查 BoardSpec 或输入矩阵）")
         return [a] * n
     out = [np.asarray(o, np.float32).reshape(-1, 3) for o in objp]
     if len(out) != n:
         raise ValueError(f"物体点数量 {len(out)} 与视图数量 {n} 不一致")
+    for i, o in enumerate(out):
+        if o.size and not np.isfinite(o).all():
+            raise ValueError(f"物体点第 {i} 个视图含 NaN/Inf，无法标定")
     return out
 
 
 def _as_imgpoints(pts: list[np.ndarray]) -> list[np.ndarray]:
     return [np.asarray(p, np.float32).reshape(-1, 1, 2) for p in pts]
+
+
+def _check_image_size(image_size, what: str) -> tuple[int, int]:
+    """`image_size=(w,h)` 必须是两个正整数。
+
+    `cv2.calibrateCamera*` / `stereoCalibrate` 收到 0/负数会抛一句
+    OpenCV 断言（`!image.empty()` 一类），与"你给的分辨率不对"毫无对应关系。
+    """
+    try:
+        w, h = (int(image_size[0]), int(image_size[1]))
+    except (TypeError, ValueError, IndexError, OverflowError) as exc:
+        raise ValueError(
+            f"{what}: image_size 要写成 (宽, 高) 两个整数，收到 {image_size!r}") from exc
+    if w <= 0 or h <= 0:
+        raise ValueError(f"{what}: image_size 必须是正数，收到 {(w, h)}")
+    return w, h
+
+
+def _check_view_points(obj, pts, what: str) -> None:
+    """逐视图校验"物体点个数 == 像点个数"与有限性。
+
+    OpenCV 对不上时抛的是 C++ 断言（`objectPoints.size() == imagePoints.size()`），
+    用户既不知道是哪一张图、也不知道该改什么。标定图来自外部目录，漏检/多检与
+    "板规格写错"都现实存在，所以在这里点名**第几张、差几个**。
+    角落含 NaN/Inf（检测失败/上游算坏）同样在这里点名，而不是丢给 cv2 断言。
+    """
+    if len(obj) != len(pts):
+        raise ValueError(
+            f"{what}: 物体点组数 {len(obj)} 与像点组数 {len(pts)} 不一致")
+    for i, (o, p) in enumerate(zip(obj, pts)):
+        o_arr = np.asarray(o)
+        p_arr = np.asarray(p)
+        n_obj = int(o_arr.reshape(-1, 3).shape[0])
+        n_img = int(p_arr.reshape(-1, 2).shape[0])
+        if n_obj != n_img:
+            raise ValueError(
+                f"{what}第 {i} 个视图：物体点 {n_obj} 个、像点 {n_img} 个，数量不一致。\n"
+                "  常见原因：该图漏检/多检了角点，或 BoardSpec 的 cols/rows 与实际板不符。\n"
+                "  处置：丢弃这一张，或按实际板改规格后重拍；不要截断后硬算。")
+        if n_obj == 0:
+            raise ValueError(
+                f"{what}第 {i} 个视图：物体点与像点都是 0 个，无法标定")
+        if not np.isfinite(np.asarray(o, dtype=np.float64)).all():
+            raise ValueError(
+                f"{what}第 {i} 个视图：物体点含 NaN/Inf，无法标定")
+        if not np.isfinite(np.asarray(p, dtype=np.float64)).all():
+            raise ValueError(
+                f"{what}第 {i} 个视图：像点含 NaN/Inf（角点检测异常），无法标定")
 
 
 def calibrate_mono_points(objp, imgpoints, image_size, cfg: CalibConfig | None = None) -> dict:
@@ -671,6 +947,8 @@ def calibrate_mono_points(objp, imgpoints, image_size, cfg: CalibConfig | None =
         raise ValueError(f"单目标定至少要 3 个姿态，实际只有 {n} 个")
     obj = _as_objpoints(objp, n)
     pts = _as_imgpoints(imgpoints)
+    _check_image_size(image_size, "calibrate_mono_points")
+    _check_view_points(obj, pts, "calibrate_mono_points：")
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-7)
     flags = 0
     if cfg.rational_model:
@@ -680,6 +958,12 @@ def calibrate_mono_points(objp, imgpoints, image_size, cfg: CalibConfig | None =
     out = cv2.calibrateCameraExtended(obj, pts, image_size, None, None,
                                       criteria=criteria, flags=flags)
     _ret, K, D, rvecs, tvecs, sdi, _sde, per_view = out
+    if cfg.rational_model:
+        D = D.reshape(-1)[:8].reshape(-1, 1).copy()
+    if not (np.all(np.isfinite(np.asarray(K, dtype=np.float64)))
+            and np.all(np.isfinite(np.asarray(D, dtype=np.float64)))):
+        raise ValueError(
+            "单目标定得到非有限内参（NaN/Inf）：角点退化、全共线或输入数据不一致")
     per_view = np.asarray(per_view, np.float64).ravel()
     return {
         "K": K, "D": D,
@@ -770,18 +1054,42 @@ def _refine_chain_cross_path(
     from scipy.optimize import least_squares                 # 延迟导入，缺失也只降级本段
 
     obj = np.asarray(objp, dtype=np.float64).reshape(-1, 3)
-    frames = [(np.asarray(a, dtype=np.float64).reshape(-1, 2),
-               np.asarray(b, dtype=np.float64).reshape(-1, 2))
-              for a, b in pair_boards]
+    if obj.size == 0 or not np.all(np.isfinite(obj)):
+        raise ValueError("跨路精化：物体点为空或含 NaN/Inf，无法求解")
+    if not pair_boards:
+        raise ValueError("跨路精化：没有任何同框图（pair_boards 为空）")
+    frames: list[tuple[np.ndarray, np.ndarray]] = []
+    for fi, (a, b) in enumerate(pair_boards):
+        ca = np.asarray(a, dtype=np.float64).reshape(-1, 2)
+        cb = np.asarray(b, dtype=np.float64).reshape(-1, 2)
+        if ca.shape[0] == 0 or cb.shape[0] == 0:
+            raise ValueError(f"跨路精化：第 {fi} 帧的 A/B 角点为空")
+        if not (np.all(np.isfinite(ca)) and np.all(np.isfinite(cb))):
+            raise ValueError(f"跨路精化：第 {fi} 帧的 A/B 角点含 NaN/Inf")
+        if ca.shape[0] != obj.shape[0] or cb.shape[0] != obj.shape[0]:
+            raise ValueError(
+                f"跨路精化：第 {fi} 帧 A/B 角点数（{ca.shape[0]}/{cb.shape[0]}）"
+                f"与物体点 {obj.shape[0]} 不一致")
+        frames.append((ca, cb))
+    T_camL_A = relative_pose._as_T(T_camL_A, "T_camL_A")
+    T_camR_B_arr = relative_pose._as_T(T_camR_B, "T_camR_B")
+    K1 = np.asarray(K1, dtype=np.float64).reshape(3, 3)
+    D1 = np.asarray(D1, dtype=np.float64).ravel()
+    if not (np.all(np.isfinite(K1)) and np.all(np.isfinite(D1))):
+        raise ValueError("跨路精化：内参 K1/D1 含 NaN/Inf，无法求解")
 
     # A 板残差：左相机位姿冻结 -> 整段是常数，预计算一次即可。
-    rvec_a = cv2.Rodrigues(np.asarray(T_camL_A)[:3, :3])[0]
-    tvec_a = np.asarray(T_camL_A)[:3, 3]
+    rvec_a = cv2.Rodrigues(T_camL_A[:3, :3])[0]
+    tvec_a = T_camL_A[:3, 3]
     proj_a = cv2.projectPoints(obj, rvec_a, tvec_a, K1, D1)[0].reshape(-1, 2)
-    res_a = [(proj_a - ca).ravel() for ca, _cb in frames]
+    res_a_flat = np.concatenate([(proj_a - ca).ravel() for ca, _cb in frames])
+    # 每帧 B 板角点叠成 (n_frames, N, 2)：残差里一次广播相减，不再逐帧拼列表。
+    cb_stack = np.stack([cb for _ca, cb in frames], axis=0)
 
     R0 = np.asarray(R_init, dtype=np.float64).reshape(3, 3)
     t0 = np.asarray(T_init, dtype=np.float64).reshape(3)
+    if not (np.all(np.isfinite(R0)) and np.all(np.isfinite(t0))):
+        raise ValueError("跨路精化：初值 R_init/T_init 含 NaN/Inf，无法求解")
 
     def _residual(p: np.ndarray) -> np.ndarray:
         dR = cv2.Rodrigues(np.asarray(p[:3], dtype=np.float64).reshape(3, 1))[0]
@@ -789,10 +1097,10 @@ def _refine_chain_cross_path(
         T = t0 + np.asarray(p[3:], dtype=np.float64)
         T_cr_cl = relative_pose.rt_to_T(R, T)
         # 用候选外参把右相机看到的 B 搬到左相机系（跨路这一步是 R/T 唯一的入口）。
-        T_cl_b = relative_pose.invert(T_cr_cl) @ np.asarray(T_camR_B, dtype=np.float64)
+        T_cl_b = relative_pose.invert(T_cr_cl) @ T_camR_B_arr
         proj_b = cv2.projectPoints(obj, cv2.Rodrigues(T_cl_b[:3, :3])[0],
                                    T_cl_b[:3, 3], K1, D1)[0].reshape(-1, 2)
-        return np.concatenate(res_a + [(proj_b - cb).ravel() for _ca, cb in frames])
+        return np.concatenate((res_a_flat, (proj_b[None, :, :] - cb_stack).ravel()))
 
     x0 = np.zeros(6)
     r_before = _residual(x0)
@@ -800,15 +1108,24 @@ def _refine_chain_cross_path(
     p = np.asarray(sol.x, dtype=np.float64)
     R_opt = cv2.Rodrigues(p[:3].reshape(3, 1))[0] @ R0
     T_opt = (t0 + p[3:]).reshape(3, 1)
+    rms_before = (float(np.sqrt(np.mean(r_before ** 2)))
+                  if r_before.size else float("nan"))
+    rms_after = (float(np.sqrt(np.mean(sol.fun ** 2)))
+                 if np.size(sol.fun) else float("nan"))
+    ok_finite = bool(np.all(np.isfinite(p)) and np.all(np.isfinite(R_opt))
+                     and np.all(np.isfinite(T_opt)) and np.isfinite(rms_after))
     diag = {
         "n_frames": int(len(frames)),
         "n_corners": int(sum(len(cb) for _ca, cb in frames)),
-        "rms_before": float(np.sqrt(np.mean(r_before ** 2))) if r_before.size else float("nan"),
-        "rms_after": float(np.sqrt(np.mean(sol.fun ** 2))) if sol.fun.size else float("nan"),
-        "delta_rot_deg": relative_pose.rotation_angle_deg(R_opt, R0),
-        "delta_trans_mm": float(np.linalg.norm(T_opt.ravel() - t0)) * 1000.0,
-        "success": bool(sol.success),
-        "message": str(sol.message),
+        "rms_before": rms_before,
+        "rms_after": rms_after,
+        "delta_rot_deg": (relative_pose.rotation_angle_deg(R_opt, R0)
+                          if ok_finite else float("nan")),
+        "delta_trans_mm": (float(np.linalg.norm(T_opt.ravel() - t0)) * 1000.0
+                           if ok_finite else float("nan")),
+        "success": bool(sol.success) and ok_finite,
+        "message": (str(sol.message) if ok_finite
+                    else "最小二乘得到非有限结果（NaN/Inf）"),
     }
     return R_opt, T_opt, diag
 
@@ -935,6 +1252,15 @@ def _calibrate_chain(
     那是物理事实，不是数学可检的量。下面的 `None` 兜底只留给合成判据等
     **显式构造位姿**的调用方，实际标定链路不会走到。
     """
+    if int(spec.cols) == int(spec.rows):
+        raise ValueError(
+            f"chain 方法不支持正方形（对称）棋盘格 {spec.cols}x{spec.rows}："
+            "正方形内角点阵在 90° 旋转下自同构，不同视角的检测器可能把角点编号整体"
+            "转 90°；现有 180° 等价解纠错只覆盖 180°，链式外参会静默错约 30~60° "
+            "却仍可能判「优秀/可用」（合成 6x6 实测：R 误差 55.3° / T 误差 919 mm，"
+            "仍判优秀）。请改用非正方形棋盘格（cols ≠ rows，如 8x5）重拍，"
+            "或改用两路共视的 joint 标定。")
+
     if T_AB is None:
         raise ValueError(
             "chain 方法缺少 T_AB（两板刚性相对位姿）：这台装置的外参在数学上不可解。\n"
@@ -975,8 +1301,9 @@ def _calibrate_chain(
         res.verdict = "数据不足：左/右路至少各需要 3 个姿态"
         return res
 
-    left = calibrate_mono_points(objp, imgpoints1, image_size, cfg)
-    right = calibrate_mono_points(objp, imgpoints2, image_size, cfg)
+    left, right = _parallel_map(
+        lambda pts: calibrate_mono_points(objp, pts, image_size, cfg),
+        (imgpoints1, imgpoints2), max_workers=2)
     res.K1, res.D1, res.K2, res.D2 = left["K"], left["D"], right["K"], right["D"]
     res.err_left, res.err_right = left["rms"], right["rms"]
     res.std1, res.std2 = left["std"], right["std"]
@@ -1282,6 +1609,9 @@ def calibrate_stereo(
     obj_all = _as_objpoints(objp, len(imgpoints1))
     imgpoints1 = _as_imgpoints(imgpoints1)
     imgpoints2 = _as_imgpoints(imgpoints2)
+    _check_image_size(image_size, "calibrate_stereo")
+    _check_view_points(obj_all, imgpoints1, "calibrate_stereo 左路：")
+    _check_view_points(obj_all, imgpoints2, "calibrate_stereo 右路：")
 
     idx = list(range(len(imgpoints1)))
     best = None
@@ -1290,8 +1620,9 @@ def calibrate_stereo(
         p1 = [imgpoints1[i] for i in idx]
         p2 = [imgpoints2[i] for i in idx]
 
-        K1, D1, e1, sdi1 = _calibrate_one(o, p1, image_size, cfg)
-        K2, D2, e2, sdi2 = _calibrate_one(o, p2, image_size, cfg)
+        (K1, D1, e1, sdi1), (K2, D2, e2, sdi2) = _parallel_map(
+            lambda pts: _calibrate_one(o, pts, image_size, cfg),
+            (p1, p2), max_workers=2)
         rms, K1, D1, K2, D2, R, T, E, F = _stereo_once(o, p1, p2, K1, D1, K2, D2, image_size, cfg)
         R1, R2, P1, P2, Q, roi1, roi2 = _rectify(K1, D1, K2, D2, image_size, R, T, cfg.alpha)
         epi = _epipolar_errors(p1, p2, K1, D1, K2, D2, R1, R2, P1, P2)
@@ -1413,8 +1744,12 @@ def calibrate_stereo(
         sugg.append("下次加上 --baseline-mm <两镜头中心距>："
                     "不填的话基线核对这道护栏是关着的，错了也不会有人告诉你。")
 
-    # 数值发散：RMS 到了"像素级垃圾"的程度（实测整份反序会到几百 px）
-    diverged = not np.isfinite(res.rms) or res.rms > 5.0
+    # 数值发散：RMS 到了"像素级垃圾"的程度（实测整份反序会到几百 px）。
+    # 参数出现 NaN/Inf 同样按发散处理（绝不能让 NaN 静默落盘成"可用"）。
+    params_finite = all(
+        np.all(np.isfinite(np.asarray(x, dtype=np.float64)))
+        for x in (res.K1, res.D1, res.K2, res.D2, res.R, res.T))
+    diverged = (not np.isfinite(res.rms) or res.rms > 5.0 or not params_finite)
 
     # ---- 可执行建议：把"换更多角度"换成能照着做的动作 ----
     #
@@ -1459,7 +1794,9 @@ def calibrate_stereo(
 
     if diverged or baseline_bad or res.n_pairs_used < 8:
         # 只有"物理上错了"才不可用
-        if diverged:
+        if diverged and not params_finite:
+            why = "求解发散（内参/外参出现非有限值 NaN/Inf）"
+        elif diverged:
             why = f"求解发散（整体 RMS {res.rms:.1f} px）"
         elif baseline_bad:
             why = "基线对不上"

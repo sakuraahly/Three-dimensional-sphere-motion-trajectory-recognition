@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -31,7 +32,9 @@ for _p in (ROOT / "src",):
 # 分辨率写成 1920x1080 / 60fps，与真实默认（color / 2560x1440 / 24）长期不一致 ——
 # 用户在不同入口看到的行为不同，却没有任何提示。插件化之后没有理由再抄一份。
 from sphere_tracker import detectors as _detectors        # noqa: E402,F401  import 即注册
-from sphere_tracker.plugins import default as _plugin_default  # noqa: E402
+from sphere_tracker.config import ColorConfig as _ColorConfig      # noqa: E402
+from sphere_tracker.plugins import default as _plugin_default      # noqa: E402
+from sphere_tracker.plugins import names as _plugin_names          # noqa: E402
 from sphere_tracker.video_profiles import (              # noqa: E402
     DEFAULT as _DEFAULT_PROFILE,
     DEFAULT_FPS as _DEFAULT_FPS,
@@ -176,6 +179,33 @@ def ask(prompt: str, current: str) -> str:
     return value or current
 
 
+def parse_resolution(text: str) -> tuple[int, int] | None:
+    """``1920x1080`` → ``(1920, 1080)``；其它写法返回 None（绝不抛异常）。
+
+    以前三处 ``CFG["resolution"].split("x")`` 直接解包：用户在「修改参数」里
+    把分辨率打成 ``1920``（漏了 x）后，点标定/复检/前置检查会 ValueError，
+    整个 CLI 启动器当场退出 —— 一个手滑把程序弄崩，而不是"这个值不对"。
+    """
+    try:
+        width_s, height_s = str(text).lower().split("x")
+        width, height = int(width_s), int(height_s)
+    except (AttributeError, ValueError):
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def _positive_float_text(text: str) -> bool:
+    """是否有限的 > 0 数字（空白不算）。CLI 参数在启动子进程前先校验。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    try:
+        val = float(raw)
+    except ValueError:
+        return False
+    return math.isfinite(val) and val > 0
+
+
 def edit_config() -> None:
     clear()
     banner()
@@ -183,23 +213,67 @@ def edit_config() -> None:
     print(f"{C.DIM}摄像头编号可填 auto（自动挑最优）/ 具体编号；"
           f"左/右建议填角色名 left / right（按身份绑定，换 USB 口也不漂）{C.RESET}")
     CFG["camera"] = ask("摄像头编号 (auto/0/1/2)", CFG["camera"])
-    CFG["diameter"] = ask("球直径(米)", CFG["diameter"])
-    print(f"{C.DIM}检测方法可选：fusion / color / hough / motion / yolo / yolo_sam{C.RESET}")
-    CFG["method"] = ask("检测方法", CFG["method"])
-    print(f"{C.DIM}颜色预设可选：不使用 / white_ball / orange_ball / green_ball / "
-          f"blue_ball / red_ball / yellow_ball{C.RESET}")
-    CFG["preset"] = ask("颜色预设", CFG["preset"])
-    CFG["horizon"] = ask("预测视野(秒)", CFG["horizon"])
-    CFG["focal"] = ask("焦距fx（留空=自动）", CFG["focal"])
+    new = ask("球直径(米)", CFG["diameter"])
+    if _positive_float_text(new):
+        CFG["diameter"] = new
+    else:
+        print(f"{C.RED}球直径必须是正有限数（米）；{new!r} 不合法，保持 "
+              f"{CFG['diameter']}{C.RESET}")
+    allowed_methods = _plugin_names("detector")
+    print(f"{C.DIM}检测方法可选：{' / '.join(allowed_methods)}{C.RESET}")
+    new = ask("检测方法", CFG["method"])
+    if new in allowed_methods:
+        CFG["method"] = new
+    else:
+        print(f"{C.RED}检测方法 {new!r} 不在注册表里，保持 {CFG['method']}{C.RESET}")
+    preset_choices = _ColorConfig.preset_choices()
+    print(f"{C.DIM}颜色预设可选：不使用 / {' / '.join(preset_choices)}{C.RESET}")
+    new = ask("颜色预设", CFG["preset"])
+    if new == "不使用" or new in preset_choices:
+        CFG["preset"] = new
+    else:
+        print(f"{C.RED}颜色预设 {new!r} 不认识，保持 {CFG['preset']}{C.RESET}")
+    new = ask("预测视野(秒)", CFG["horizon"])
+    if _positive_float_text(new):
+        CFG["horizon"] = new
+    else:
+        print(f"{C.RED}预测视野必须是正有限数（秒）；{new!r} 不合法，保持 "
+              f"{CFG['horizon']}{C.RESET}")
+    new = ask("焦距fx（留空=自动）", CFG["focal"])
+    if not str(new or "").strip() or _positive_float_text(new):
+        CFG["focal"] = str(new or "").strip()
+    else:
+        print(f"{C.RED}焦距必须是正有限数（或留空）；{new!r} 不合法，保持 "
+              f"{CFG['focal'] or '自动'}{C.RESET}")
     print(f"{C.DIM}相机的编号会随插口漂移；写 left / right 角色名最稳"
           f"（需先跑『相机设备管理』固定）{C.RESET}")
     CFG["calib_left"] = ask("标定用左相机 (left/编号)", CFG["calib_left"])
     CFG["calib_right"] = ask("标定用右相机 (right/编号)", CFG["calib_right"])
     print(f"{C.DIM}分辨率可选：{' / '.join(_profile_options())}{C.RESET}")
-    CFG["resolution"] = ask("两路统一分辨率", CFG["resolution"])
-    CFG["fps"] = ask("帧率", CFG["fps"])
+    new_res = ask("两路统一分辨率", CFG["resolution"])
+    if parse_resolution(new_res) is None:
+        print(f"{C.RED}分辨率要写成 宽x高（如 1920x1080）；{new_res!r} 不合法，"
+              f"保持 {CFG['resolution']}{C.RESET}")
+    else:
+        CFG["resolution"] = new_res
+    new_fps = ask("帧率", CFG["fps"])
+    if _positive_float_text(new_fps):
+        CFG["fps"] = new_fps
+    else:
+        print(f"{C.RED}帧率必须是正有限数；{new_fps!r} 不合法，保持 "
+              f"{CFG['fps']}{C.RESET}")
     print(f"\n{C.GREEN}参数已更新{C.RESET}")
     input(f"{C.DIM}按回车返回主菜单…{C.RESET}")
+
+
+def _resolution_pair_or_report() -> tuple[int, int] | None:
+    """读当前分辨率；不合法就**说清怎么改**并返回 None（不崩启动器）。"""
+    pair = parse_resolution(CFG["resolution"])
+    if pair is None:
+        print(f"{C.RED}当前分辨率 {CFG['resolution']!r} 不合法（要写成 宽x高，"
+              f"如 1920x1080）。先在「7 修改参数」里改对再运行。{C.RESET}")
+        input(f"{C.DIM}按回车返回主菜单…{C.RESET}")
+    return pair
 
 
 def action_realtime() -> None:
@@ -232,7 +306,10 @@ def action_video() -> None:
 def action_calibrate() -> None:
     if not confirm_stereo_cameras():
         return
-    width, height = CFG["resolution"].split("x")
+    pair = _resolution_pair_or_report()
+    if pair is None:
+        return
+    width, height = str(pair[0]), str(pair[1])
     cmd = [PY, str(ROOT / "apps" / "calibrate_stereo.py"),
            "--left", CFG["calib_left"], "--right", CFG["calib_right"],
            "--cols", "8", "--rows", "5", "--square", "25",
@@ -259,7 +336,10 @@ def action_verify() -> None:
         return
     if not confirm_stereo_cameras():
         return
-    width, height = CFG["resolution"].split("x")
+    pair = _resolution_pair_or_report()
+    if pair is None:
+        return
+    width, height = str(pair[0]), str(pair[1])
     cmd = [PY, str(ROOT / "apps" / "verify_stereo.py"),
            "--calib", str(calib),
            "--left", CFG["calib_left"], "--right", CFG["calib_right"],
@@ -302,7 +382,10 @@ def confirm_stereo_cameras() -> bool:
 def action_precheck() -> None:
     if not confirm_stereo_cameras():
         return
-    width, height = CFG["resolution"].split("x")
+    pair = _resolution_pair_or_report()
+    if pair is None:
+        return
+    width, height = str(pair[0]), str(pair[1])
     cmd = [PY, str(ROOT / "apps" / "tools" / "check_stereo_setup.py"),
            "--left", CFG["calib_left"], "--right", CFG["calib_right"],
            "--width", width, "--height", height, "--fps", CFG["fps"]]
@@ -430,6 +513,8 @@ ACTIONS = {
 
 
 def main() -> int:
+    from apps._common import ensure_utf8_stdio
+    ensure_utf8_stdio()
     enable_ansi()
     while True:
         clear()

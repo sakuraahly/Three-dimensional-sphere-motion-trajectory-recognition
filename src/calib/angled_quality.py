@@ -141,14 +141,14 @@ def _import_geometry():
         epipolar_line,
         fundamental_from_pose,
         point_line_distance,
-        triangulate_pixels,
+        triangulate_pixels_batch,
     )
 
     return (
         epipolar_line,
         fundamental_from_pose,
         point_line_distance,
-        triangulate_pixels,
+        triangulate_pixels_batch,
     )
 
 
@@ -196,8 +196,10 @@ def evaluate_angled(
     The fundamental matrix is built once with
     :func:`stereo.angled_geometry.fundamental_from_pose`; every pair then
     contributes one epipolar point-line distance (left pixel -> right
-    image) and, if triangulation succeeds, one ray crossing angle from
-    :func:`stereo.angled_geometry.triangulate_pixels`.
+    image), and the ray crossing angles come from **one batch**
+    :func:`stereo.angled_geometry.triangulate_pixels_batch` call (the
+    per-pair equal-weight contract is identical; the batch call is simply
+    N pairs per FFI visit instead of N visits).
 
     Parameters
     ----------
@@ -259,15 +261,13 @@ def evaluate_angled(
         epipolar_line,
         fundamental_from_pose,
         point_line_distance,
-        triangulate_pixels,
+        triangulate_pixels_batch,
     ) = _import_geometry()
 
     F = fundamental_from_pose(K1, D1, K2, D2, R, T)
 
     line_distances: list[float] = []
     line_degenerate = 0
-    angles: list[float] = []
-    triangulation_failed = 0
 
     for p_left, p_right in zip(left, right):
         try:
@@ -282,13 +282,21 @@ def evaluate_angled(
             else:
                 line_degenerate += 1
 
-        triangulation = triangulate_pixels(
-            K1, D1, K2, D2, R, T, p_left, p_right
-        )
-        if triangulation is None:
-            triangulation_failed += 1
-        else:
-            angles.append(float(triangulation.angle_deg))
+    # ---- 三角化：**一次批量**调用（2026-12-14）-------------------------------
+    # 本函数是逐对等权（不传 sigma / 不等权重），Exactly 对应
+    # ``triangulate_pixels_batch`` 的热路径：一次去畸变 + 一次原生 FFI 吃 N 对
+    # + 向量化过滤/重投影，而不是 N 次 Python 级调用（每次 ~55 us）。
+    # 分类（哪些对返回 None）与逐对 ``triangulate_pixels`` **完全一致** ——
+    # 契约写在 ``stereo.angled_geometry.triangulate_pixels_batch`` 的 docstring，
+    # 对拍在 ``tests/selftest_stereo_branch.py::test_batch_triangulation_parity``。
+    # DLL 不可用时批量函数内部自动回退到逐对实现，结果不变（只是没加速）。
+    triangulations = triangulate_pixels_batch(
+        K1, D1, K2, D2, R, T, left, right
+    )
+    angles: list[float] = [
+        float(tri.angle_deg) for tri in triangulations if tri is not None
+    ]
+    triangulation_failed = sum(1 for tri in triangulations if tri is None)
 
     if line_degenerate:
         warnings.append(

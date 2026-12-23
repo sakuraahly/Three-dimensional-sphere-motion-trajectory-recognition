@@ -35,6 +35,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 __all__ = [
@@ -47,6 +49,30 @@ __all__ = [
 #: 一段之内允许的最大相邻时间差（秒）。超过它就算"断开了"。
 #: 默认 0.1 s ≈ 30 fps 下的 3 帧；`run_stereo_video` 的配对缺口通常是 1~13 帧。
 DEFAULT_MAX_GAP_S = 0.10
+
+
+def _as_curve(t: np.ndarray, P: np.ndarray, what: str) -> tuple[np.ndarray, np.ndarray]:
+    """把 `(t, P)` 规整成 `(1-D 时间, (N,d) 位置)`，长度必须一致。
+
+    ## 为什么要在这里拦（2026-12-14）
+
+    以前三处都默认"调用方一定给 (N,3) 且长度相等"：长度不等时 `np.gradient`
+    或布尔索引会抛出**与真实原因无关**的异常（或是静默算错），一维输入则在
+    `P.shape[1]` 上抛 IndexError。轨迹 CSV 是外部文件，列缺一个、空行少一行
+    都现实存在，所以把"形状/长度"这类**程序性错误**换成一句点名的话。
+    """
+    t_arr = np.asarray(t, dtype=float).ravel()
+    P_arr = np.asarray(P, dtype=float)
+    if P_arr.ndim == 1:
+        P_arr = P_arr.reshape(-1, 1)
+    if P_arr.ndim != 2:
+        raise ValueError(
+            f"{what}: 位置必须是 (N,3)（或 (N,d)）二维数组，实际 shape={P_arr.shape}")
+    if t_arr.size != P_arr.shape[0]:
+        raise ValueError(
+            f"{what}: 时间戳 {t_arr.size} 个、位置 {P_arr.shape[0]} 个，长度不一致 —— "
+            "差一行就会让所有差分错位；请先对齐（缺的时间戳没有可信替代）")
+    return t_arr, P_arr
 
 
 def split_segments(t: np.ndarray, max_gap_s: float = DEFAULT_MAX_GAP_S) -> list[np.ndarray]:
@@ -64,6 +90,9 @@ def split_segments(t: np.ndarray, max_gap_s: float = DEFAULT_MAX_GAP_S) -> list[
         return []
     if n == 1:
         return [np.array([0], dtype=int)]
+    if not math.isfinite(float(max_gap_s)) or float(max_gap_s) < 0.0:
+        raise ValueError(
+            f"split_segments: max_gap_s 必须是有限非负数，收到 {max_gap_s!r}")
     breaks = np.where(np.diff(t) > float(max_gap_s))[0] + 1
     return [seg for seg in np.split(np.arange(n, dtype=int), breaks) if seg.size]
 
@@ -77,12 +106,25 @@ def resample_uniform(t: np.ndarray, P: np.ndarray, dt: float) -> tuple[np.ndarra
 
     ``dt`` 取该段的中位间隔即可（调用方一般传 `np.median(np.diff(t))`）。
     区间取 `[t[0], t[-1]]`，不外推。
+
+    ``dt`` 不是有限正数时（NaN/Inf/0）原样返回：以前 `int(np.floor(nan))`
+    会抛 ValueError（"cannot convert float NaN to integer"）—— 一句与时间戳
+    毫无关系的报错。这里把它交给调用方按"这一段没处理"处理。
+
+    时间戳非有限 / 不严格递增（重复或倒流）或坐标含 NaN/Inf 时同样原样返回：
+    ``np.interp`` 要求递增的 xp，硬插只会得到一条看起来正常、实际错位的曲线。
     """
-    t = np.asarray(t, dtype=float).ravel()
-    P = np.asarray(P, dtype=float)
-    if t.size < 2 or dt <= 0:
+    t, P = _as_curve(t, P, "resample_uniform")
+    if t.size < 2 or not math.isfinite(dt) or dt <= 0:
         return t.copy(), P.copy()
-    n = int(np.floor((t[-1] - t[0]) / dt)) + 1
+    if not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0.0):
+        return t.copy(), P.copy()
+    if not np.all(np.isfinite(P)):
+        return t.copy(), P.copy()
+    span = (t[-1] - t[0]) / dt
+    if not math.isfinite(float(span)) or span < 0.0:
+        return t.copy(), P.copy()
+    n = int(np.floor(span)) + 1
     tu = t[0] + dt * np.arange(n)
     Pu = np.column_stack([np.interp(tu, t, P[:, k]) for k in range(P.shape[1])])
     return tu, Pu
@@ -104,12 +146,20 @@ def smooth_positions(
     窗口按**时间**给（`window_s`），不是按点数：采样率一变，按点数给的窗口
     就换了个物理尺度（本项目踩过：同一段视频抽帧后窗口等效变成 2 倍长）。
     """
-    t = np.asarray(t, dtype=float).ravel()
-    P = np.asarray(P, dtype=float)
+    t, P = _as_curve(t, P, "smooth_positions")
     out = P.copy()
     valid = np.zeros(t.size, dtype=bool)
     if t.size == 0:
         return out, valid
+    # 参数错误 = 编程错误，直接说清；**数据**问题（时间戳 NaN/重复/倒退）走下面的
+    # "这一段不处理"，与"段太短"同一条语义（valid=False），不抛异常。
+    if not math.isfinite(window_s) or window_s <= 0.0:
+        raise ValueError(f"smooth_positions: window_s 必须是有限正数，收到 {window_s!r}")
+    if int(poly) != poly or int(poly) < 1:
+        raise ValueError(f"smooth_positions: poly 必须是 >=1 的整数，收到 {poly!r}")
+    if not math.isfinite(max_gap_s) or max_gap_s < 0.0:
+        raise ValueError(
+            f"smooth_positions: max_gap_s 必须是有限非负数，收到 {max_gap_s!r}")
 
     try:
         from scipy.signal import savgol_filter
@@ -119,8 +169,22 @@ def smooth_positions(
     for seg in split_segments(t, max_gap_s):
         if seg.size < poly + 2:
             continue
-        dt = float(np.median(np.diff(t[seg]))) if seg.size > 1 else 0.0
-        if dt <= 0:
+        ts = t[seg]
+        if not np.all(np.isfinite(ts)):
+            continue
+        d_ts = np.diff(ts)
+        if np.any(d_ts <= 0.0):
+            # 时间倒流或重复时间戳：np.interp / savgol 都假定严格递增的时间基，
+            # 硬插只会得到一条错曲线，必须整段标 valid=False。
+            continue
+        if not np.all(np.isfinite(P[seg])):
+            # 坐标含 NaN/Inf：savgol 会把坏值扩散到整段，不能标成 valid=True。
+            continue
+        dt = float(np.median(d_ts)) if seg.size > 1 else 0.0
+        # NaN/Inf 时间戳与重复时间戳（dt==0）一样是"这一段没有可信时间基"。
+        # 以前这里 `int(round(window_s / nan))` 直接抛 ValueError，报错文本
+        # 完全看不出与时间戳有关。
+        if not math.isfinite(dt) or dt <= 0.0:
             continue
         win = int(round(window_s / dt))
         win = max(poly + 2, win | 1)              # 必须是奇数且 > poly
@@ -160,8 +224,7 @@ def kinematics(
     **段首尾的差分永远是单边**，精度比中间低一档；需要严格一致的精度时，
     调用方应当把段首尾若干点丢掉（本函数不替你做这个决定，只如实标出来）。
     """
-    t = np.asarray(t, dtype=float).ravel()
-    P = np.asarray(P, dtype=float)
+    t, P = _as_curve(t, P, "kinematics")
     n = t.size
     if smooth:
         P_used, valid = smooth_positions(t, P, window_s=window_s, poly=poly,
@@ -176,8 +239,17 @@ def kinematics(
     for k, seg in enumerate(split_segments(t, max_gap_s)):
         if seg.size < 2:
             continue
-        seg_id[seg] = k
         ts, Ps = t[seg], P_used[seg]
+        # 时间基不可用（NaN/Inf/重复/倒退）→ 这一段的速度/加速度**留 NaN**。
+        # 以前 np.gradient 在这里给出 inf 或一整段 NaN，而且看不出"是数据坏了
+        # 还是球真的没动"；NaN 的文档语义是"未参与计算"，至少能分得开。
+        if not np.all(np.isfinite(ts)) or np.any(np.diff(ts) <= 0.0):
+            continue
+        # 坐标含 NaN/Inf 同样整段不参与求导：np.gradient 会把它传到邻点，
+        # 还会在 inf−inf 时抛出/产生 RuntimeWarning，而不是干净地留 NaN。
+        if not np.all(np.isfinite(Ps)):
+            continue
+        seg_id[seg] = k
         # 中心差分（内部）/ 单边（端点）
         V[seg] = np.gradient(Ps, ts, axis=0, edge_order=2 if seg.size > 2 else 1)
         if seg.size >= 3:

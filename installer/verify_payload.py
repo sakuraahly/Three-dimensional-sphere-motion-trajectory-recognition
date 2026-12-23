@@ -20,17 +20,38 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import json
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+INSTALLER_DIR = Path(__file__).resolve().parent
+if str(INSTALLER_DIR) not in sys.path:
+    sys.path.insert(0, str(INSTALLER_DIR))
+# 版本/依赖的**唯一产地**是 build_runtime.py；这里再抄一份字面量，
+# 升级 Python/OpenCV 时就会一边改、一边漏，manifest 永远对不上。
+import build_runtime  # noqa: E402
+
 STAGE = ROOT / "outputs" / "release_stage"
-ISS = ROOT / "installer" / "sphere_motion.iss"
+ISS = INSTALLER_DIR / "sphere_motion.iss"
 
 REQUIRED = (
     "run.bat", "install.bat", "uninstall.bat", "launcher.exe",
     "installer/stop_app.ps1",
     "runtime/python/SphereMotion.exe",
+    "runtime/python/python.exe",
+    "runtime/python/pythonw.exe",
+    # 2026-12-16：Tk 9.0 + Python 3.14 运行时的关键文件。缺任何一个都会在
+    # 目标机表现为 "No module named 'tkinter'" / "_tkinter 导入失败" / 缺 VC 运行库，
+    # 而旧清单只查了 python.exe，打包漏文件也一路绿灯。
+    "runtime/python/DLLs/_tkinter.pyd",
+    "runtime/python/DLLs/tcl90.dll",
+    "runtime/python/DLLs/tcl9tk90.dll",
+    "runtime/python/vcruntime140.dll",
+    "runtime/python/vcruntime140_1.dll",
+    "native/core_rs/target/x86_64-pc-windows-gnu/release/sphere_core.dll",
     "pyproject.toml",
     "src/sphere_tracker/__init__.py",
     "src/calib/__init__.py",
@@ -67,6 +88,67 @@ def main() -> int:
                 problems.append(f"launcher.exe PE 偏移非法：{pe}")
         if exe.stat().st_size < 100_000:
             problems.append("launcher.exe 体积异常小，可能是占位文件")
+        if not (ROOT / "launcher.exe").is_file():
+            problems.append("缺少开发版 launcher.exe，无法校验 SHA256")
+        elif _sha(exe) != _sha(ROOT / "launcher.exe"):
+            problems.append("launcher.exe 与开发版 SHA256 不同")
+    # 2026-12-16：过期的 launcher.exe（源码改了没重编）会把旧启动逻辑打进安装包。
+    # 允许 1 秒误差避免文件系统时间戳精度抖动。
+    dev_exe = ROOT / "launcher.exe"
+    if dev_exe.is_file():
+        try:
+            exe_mtime = dev_exe.stat().st_mtime
+            stale: list[str] = []
+            for rel in ("native/launcher/main.go", "native/launcher/splash_windows.go"):
+                src = ROOT / rel
+                if src.is_file() and src.stat().st_mtime > exe_mtime + 1.0:
+                    stale.append(rel)
+            if stale:
+                problems.append(
+                    "launcher.exe 已过期（比 " + "、".join(stale) +
+                    " 旧），请先运行 native\\launcher\\build.bat 重建后再打包")
+        except OSError as exc:
+            problems.append(f"无法检查 launcher.exe 是否过期：{exc}")
+    dll_rel = "native/core_rs/target/x86_64-pc-windows-gnu/release/sphere_core.dll"
+    dll = ROOT / dll_rel
+    staged_dll = STAGE / dll_rel
+    if dll.is_file() and staged_dll.is_file() and _sha(dll) != _sha(staged_dll):
+        problems.append("sphere_core.dll 与开发版 SHA256 不同")
+    py = STAGE / "runtime/python/python.exe"
+    runtime = py.parent
+    for package in ("cv2", "numpy", "scipy", "matplotlib", "PIL", "yaml"):
+        if not (runtime / "Lib" / "site-packages" / package).exists():
+            problems.append(f"内嵌运行时缺少包：{package}")
+    manifest = runtime / "_runtime_manifest.json"
+    manifest_ok = False
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            expected_sha = _sha(ROOT / "requirements.txt")
+            manifest_ok = (data.get("py_version") == build_runtime.PY_VERSION
+                           and data.get("expected_cv2") == build_runtime.EXPECTED_CV2
+                           and data.get("requirements_sha256") == expected_sha
+                           and data.get("probe_ok") is True)
+        except (OSError, ValueError, TypeError):
+            pass
+        if not manifest_ok:
+            problems.append("内嵌运行时 manifest 无效或依赖已变化")
+    else:
+        # 以前这里整个 if 跳过后不记问题：manifest 文件**不存在**时
+        # manifest_ok 一直是 False，却没有任何 problem，payload 自检照样通过。
+        # 那份 manifest 是"这套运行时确实 import 过 cv2/numpy/scipy"的唯一证据。
+        problems.append("内嵌运行时缺少 _runtime_manifest.json（无法证明版本与依赖）")
+    if py.is_file() and staged_dll.is_file():
+        probe = subprocess.run([str(py), "-c",
+            "import sys; from pathlib import Path; sys.path.insert(0,str(Path.cwd()/'src')); "
+            "from sphere_tracker import _native_core as n; assert n.available() and n.version()>=5"],
+            cwd=STAGE, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        restricted = (probe.returncode == 3228369022 or
+                      "DLL load failed" in (probe.stderr + probe.stdout))
+        if probe.returncode and not (restricted and manifest_ok):
+            problems.append("staging Rust DLL 加载/version>=5 检查失败：" + probe.stderr[-300:])
+        elif restricted and manifest_ok:
+            print("staging 位于受限目录；使用已在临时目录通过 import 的运行时 manifest")
 
     if not ISS.is_file():
         problems.append(f"找不到安装脚本：{ISS}")
@@ -100,6 +182,11 @@ def _fail(problems: list[str]) -> int:
     for p in problems:
         print("  - " + p, file=sys.stderr)
     return 1
+
+
+def _sha(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 if __name__ == "__main__":

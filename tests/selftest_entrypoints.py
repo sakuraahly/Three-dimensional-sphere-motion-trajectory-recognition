@@ -1819,6 +1819,112 @@ def test_export_ball_dataset() -> bool:
     return all(good for _label, good in checks)
 
 
+def test_cli_package_routes() -> bool:
+    """第 12 节：`apps/cli/__init__.py` 的每条路由都指向存在的脚本。"""
+    print("----- 12. apps/cli 路由完整性 -----")
+    from apps import cli as cli_pkg
+
+    routes = cli_pkg.CLI_ENTRYPOINTS
+    missing = []
+    outside = []
+    for name, value in routes.items():
+        rel, desc = value
+        p = cli_pkg.resolve_entrypoint(name)
+        if not p.is_file():
+            missing.append(f"{name}:{rel}")
+        try:
+            p.resolve().relative_to(ROOT.resolve())
+        except ValueError:
+            outside.append(f"{name}:{p}")
+    required = {
+        "run-realtime", "run-video", "record-mono", "calibrate-mono",
+        "record-stereo", "calibrate-stereo", "calibrate-axial",
+        "calibrate-device90", "run-stereo-video", "run-realtime-stereo",
+        "run-all", "view-3d", "capture-board", "cameras",
+    }
+    unknown_raises = False
+    try:
+        cli_pkg.resolve_entrypoint("__no_such_cli__")
+    except KeyError:
+        unknown_raises = True
+    checks = [
+        (f"CLI_ENTRYPOINTS 非空且每项都有路径+职责（{len(routes)} 条）",
+         bool(routes) and all(len(v) == 2 and v[0] and v[1]
+                              for v in routes.values())),
+        ("全部路由文件存在", not missing),
+        ("全部路由落在仓库内", not outside),
+        ("主线 / 标定 / 查看器关键路由齐全", required <= set(routes)),
+        ("未知路由抛 KeyError（不静默返回路径）", unknown_raises),
+    ]
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}"
+              + (f"（缺失：{missing[:3]} 越界：{outside[:3]}）"
+                 if not ok and (missing or outside) else ""))
+    return all(ok for _n, ok in checks)
+
+
+def test_cli_bad_inputs_clean() -> bool:
+    """第 13 节：CLI 缺/坏参数必须非零退出 + 中文错误 + 无未捕获 traceback。"""
+    print("----- 13. CLI 缺/坏参数：干净非零退出 + 中文错误 -----")
+    import tempfile
+
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", SM_LANG="zh-CN")
+    with tempfile.TemporaryDirectory(prefix="entry_bad_inputs_") as td:
+        missing = Path(td) / "nope"
+        cases = [
+            ("calibrate_mono.py", ["--dir", str(missing)], "缺目录"),
+            ("calibrate_axial.py", [], "缺 --root"),
+            ("calibrate_axial.py", ["--root", str(missing)], "缺目录"),
+            ("calibrate_axial.py",
+             ["--root", str(missing), "--baseline-tolerance", "nan"],
+             "非法基线容差"),
+            ("calibrate_device90.py", [], "缺内参/目录"),
+            ("calibrate_device90.py", ["--session", str(missing)], "缺会话"),
+            ("calibrate_device90.py", ["--rot-angle", "nan"], "非法旋转角"),
+            ("run_video.py", [], "缺 path"),
+            ("run_video.py",
+             [str(missing), "--ball-diameter", "0.025", "--no-show"],
+             "缺视频文件"),
+            ("run_stereo_video.py", [], "缺 session"),
+            ("run_stereo_video.py", [str(missing)], "缺会话目录"),
+            ("run_stereo_video.py", ["--min-radius", "nan", str(missing)],
+             "非法半径"),
+            ("run_stereo_video.py",
+             ["--timestamp-tolerance", "0", str(missing)], "非法时间容差"),
+            ("record_mono.py", ["--bogus"], "未知参数"),
+            ("record_mono.py", ["--duration", "-1"], "负时长"),
+            ("record_stereo.py", ["--bogus"], "未知参数"),
+            ("record_stereo.py", ["--duration", "-1"], "负时长"),
+            ("record_stereo.py", ["--calib", str(missing)], "缺标定"),
+            ("view_3d.py", [str(missing)], "缺文件"),
+            ("view_3d.py", ["--video-source", "bad", str(missing)],
+             "非法 --video-source"),
+        ]
+        failures = []
+        for rel, args, label in cases:
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(ROOT / "apps" / rel), *args],
+                    cwd=str(ROOT), capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", env=env, timeout=90)
+            except subprocess.TimeoutExpired:
+                failures.append(f"{rel} {label}: 超时")
+                continue
+            out = (proc.stdout or "") + (proc.stderr or "")
+            has_cn = any("\u4e00" <= ch <= "\u9fff" for ch in out)
+            if (proc.returncode == 0 or "Traceback (most recent call last)" in out
+                    or not has_cn):
+                failures.append(
+                    f"{rel} {label}: rc={proc.returncode} cn={has_cn} "
+                    f"tail={out.strip().splitlines()[-1] if out.strip() else ''}")
+    for f in failures[:6]:
+        print(f"    [不达标] {f}")
+    ok = not failures
+    print(f"  [{'通过' if ok else '不达标'}] {len(cases)} 条坏/缺参数路径都非零退出、"
+          f"含中文错误且无 traceback")
+    return ok
+
+
 def main() -> int:
     print("=" * 70)
     print("入口一致性自测（三个入口 -> 同一个测试运行器 / 规范检查器）")
@@ -1838,7 +1944,9 @@ def main() -> int:
                test_shared_arg_blocks,
                test_annotated_video_atomic_write,
                test_run_all_orchestrator,
-               test_export_ball_dataset):
+               test_export_ball_dataset,
+               test_cli_package_routes,
+               test_cli_bad_inputs_clean):
         results.append(fn())
         print()
     ok = all(results)

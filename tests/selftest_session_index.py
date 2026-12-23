@@ -137,18 +137,35 @@ from apps._stereo_layout import candidate_session_dirs
 
 def _mk_session(parent: Path, name: str, sid: str | None = None, *,
                 mode: str = "parallel", frames_l: int = 3,
-                frames_r: int = 3) -> Path:
-    """造一段最小但**合法**的会话目录（字段参照 selftest_launcher_params 第 13 节）。"""
+                frames_r: int = 3, fps_l: float | None = None,
+                fps_r: float | None = None, source: str | None = None) -> Path:
+    """造一段最小但**合法**的会话目录（字段参照 selftest_launcher_params 第 13 节）。
+
+    ``fps_l`` / ``fps_r`` 给定时写入 ``fps_measured``，用于验证“左右采样率不同
+    但采集时长一致”不被误判成掉帧（2026-12-09 实测根因）。
+    ``source`` 给定时写入 ``session.json`` 的 ``source``（``"realtime"`` = 实时
+    双目退出时自动落的会话），用于验证实时自动会话的独立状态与过滤口径。
+    """
     d = Path(parent) / name
     d.mkdir(parents=True, exist_ok=True)
-    (d / "session.json").write_text(json.dumps({
+    left = {"frame_count": frames_l}
+    right = {"frame_count": frames_r}
+    if fps_l is not None:
+        left["fps_measured"] = fps_l
+    if fps_r is not None:
+        right["fps_measured"] = fps_r
+    payload = {
         "schema": "sphere-stereo-session", "version": 1,
         "id": sid if sid is not None else name,
         "created": "2026-01-01 12:00:00",
         "stereo_mode": mode,
-        "left": {"frame_count": frames_l},
-        "right": {"frame_count": frames_r},
-    }, ensure_ascii=False), encoding="utf-8")
+        "left": left,
+        "right": right,
+    }
+    if source is not None:
+        payload["source"] = source
+    (d / "session.json").write_text(json.dumps(payload, ensure_ascii=False),
+                                    encoding="utf-8")
     return d
 
 
@@ -879,7 +896,7 @@ def _check_workbench_summary(ck) -> None:
     from apps._workbench import button_states, scan_sessions, summarize_session
 
     def _traj(sess: Path, n_samples: int, n_matched: int,
-              verdict: str = "") -> None:
+              verdict: str = "", coverage: dict | None = None) -> None:
         (sess / "derived").mkdir(exist_ok=True)
         samples = [
             ({"matched": True, "xyz": [0.1, 0.05, 0.25], "residual_px": 1.5}
@@ -888,8 +905,14 @@ def _check_workbench_summary(ck) -> None:
         ]
         payload = {"schema": "sphere-stereo-trajectory", "version": 1,
                    "samples": samples}
+        quality: dict = {}
         if verdict:
-            payload["quality"] = {"verdict": verdict, "note": "测试用"}
+            quality["verdict"] = verdict
+            quality["note"] = "测试用"
+        if coverage is not None:
+            quality["coverage"] = coverage
+        if quality:
+            payload["quality"] = quality
         (sess / "derived" / "traj3d.json").write_text(
             json.dumps(payload), encoding="utf-8")
 
@@ -919,6 +942,8 @@ def _check_workbench_summary(ck) -> None:
         (good / "derived").mkdir(exist_ok=True)
         (good / "derived" / "seeds.json").write_text("{}", encoding="utf-8")
         _traj(good, 300, 100)
+        # 同目录再放一份点数不同的 CSV：好 JSON 必须优先，点数不能被 CSV 覆盖。
+        _csv(good, 300, 250)
         s_good = summarize_session(good)
 
         bad = _mk_session(root, "parallel/20260102-120000", "wb-bad",
@@ -953,10 +978,119 @@ def _check_workbench_summary(ck) -> None:
         _traj(geom, 300, 290, verdict="geometry_mismatch")
         s_geom = summarize_session(geom)
 
-        ck("好会话（302/303，100/300 匹配）-> traj ✓，按钮 seed/run/view 全开",
-           s_good.status == "traj" and s_good.symbol == "✓"
-           and s_good.can_view
-           and all(button_states(s_good, True)[k] for k in ("seed", "run", "view")))
+        cov = _mk_session(root, "parallel/20260109-120000", "wb-cov",
+                          frames_l=300, frames_r=300)
+        _traj(cov, 40, 10, coverage={
+            "status": "low", "n_matched": 10,
+            "effective_frames": 40, "match_rate": 0.25})
+        s_cov = summarize_session(cov)
+
+        # 左右帧数差 98（≈26%）判坏，同时旧格式覆盖 127/476（≈26.7%）偏低：
+        # 硬告警优先仍是 bad ✗，但覆盖估算也要**追加**进 problems（别因 bad 就吞掉）。
+        over = _mk_session(root, "parallel/20251231-120000", "wb-over",
+                           frames_l=380, frames_r=478)
+        _traj(over, 476, 127)
+        s_over = summarize_session(over)
+
+        # bad + zero_match：掉帧判坏，同时 traj3d 质检结论是零匹配。
+        bad_zero = _mk_session(root, "parallel/20251230-120000", "wb-bad-zero",
+                               frames_l=380, frames_r=478)
+        _traj(bad_zero, 476, 0, verdict="zero_match")
+        s_bad_zero = summarize_session(bad_zero)
+
+        # bad + geometry_mismatch：掉帧判坏，同时质检结论说几何对不上。
+        bad_geom = _mk_session(root, "parallel/20251229-120000", "wb-bad-geom",
+                               frames_l=300, frames_r=380)
+        _traj(bad_geom, 300, 290, verdict="geometry_mismatch")
+        s_bad_geom = summarize_session(bad_geom)
+
+        # 20261209 三段实测根因：左 ≈30 fps / 右 ≈25 fps，帧数差 ~98，但两路
+        # 都拍了约 20 秒。有可信 fps_measured 时必须按时长判，不能判掉帧。
+        sampling = _mk_session(root, "parallel/20251228-120000", "wb-sampling",
+                               frames_l=601, frames_r=503,
+                               fps_l=30.0, fps_r=25.0)
+        s_sampling = summarize_session(sampling)
+
+        # 合成对照：与真实 20261209-174525 同形（602@29.99 / 504@25.11 均 ~20s，
+        # 旧格式 127/476 覆盖偏低）—— 只给采样率提示，不判掉帧，质量判 ◒。
+        sampling_lowcov = _mk_session(
+            root, "parallel/20251217-120000", "wb-sampling-lowcov",
+            frames_l=602, frames_r=504, fps_l=29.99, fps_r=25.11)
+        _traj(sampling_lowcov, 476, 127)
+        s_sampling_lowcov = summarize_session(sampling_lowcov)
+
+        # 合成对照：与真实 20261209-171257 同形（601@29.97 / 503@25.08 均 ~20s，
+        # 质检 zero_match 整段 0 配对）—— 不判掉帧，判 zero_match ○ / 0 匹配 / 禁看。
+        sampling_zero = _mk_session(
+            root, "parallel/20251216-120000", "wb-sampling-zero",
+            frames_l=601, frames_r=503, fps_l=29.97, fps_r=25.08)
+        _traj(sampling_zero, 463, 0, verdict="zero_match")
+        s_sampling_zero = summarize_session(sampling_zero)
+
+        # 同 fps 却掉 98 帧（601@30 vs 503@30）：时长差 ~3.3 秒，是真的掉帧。
+        dropped = _mk_session(root, "parallel/20251227-120000", "wb-dropped",
+                              frames_l=601, frames_r=503,
+                              fps_l=30.0, fps_r=30.0)
+        s_dropped = summarize_session(dropped)
+
+        # 缺可信 fps_measured：保留旧帧数规则（差 98 帧 -> bad）。
+        nofps = _mk_session(root, "parallel/20251226-120000", "wb-nofps",
+                            frames_l=380, frames_r=478)
+        s_nofps = summarize_session(nofps)
+
+        # 卡5：实时双目自动落盘（source=realtime），有 traj、无 seeds。
+        # 三维已由实时链路算出，应给独立状态，而不是「未点选球心」。
+        # 时间戳刻意早于 wb-cov（20260109），不干扰本函数末尾“最新在前”的排序判据。
+        rt = _mk_session(root, "parallel/20251220-120000", "wb-rt",
+                         frames_l=300, frames_r=300, source="realtime")
+        _traj(rt, 300, 200)
+        s_rt = summarize_session(rt)
+
+        # 同一份 traj 但离线（无 source）：不得冒充实时自动，仍判普通 traj。
+        off = _mk_session(root, "parallel/20251221-120000", "wb-off",
+                          frames_l=300, frames_r=300)
+        _traj(off, 300, 200)
+        s_off = summarize_session(off)
+
+        # 实时但没有任何三维产物 -> recorded（不能因 source=realtime 就谎称有三维）。
+        rt_empty = _mk_session(root, "parallel/20251222-120000", "wb-rt-empty",
+                               frames_l=300, frames_r=300, source="realtime")
+        s_rt_empty = summarize_session(rt_empty)
+
+        # 实时 traj 但 0 匹配 -> zero_match（产物在、结果空），不得冒充可用三维。
+        rt_zero = _mk_session(root, "parallel/20251223-120000", "wb-rt-zero",
+                              frames_l=300, frames_r=300, source="realtime")
+        _traj(rt_zero, 300, 0)
+        s_rt_zero = summarize_session(rt_zero)
+
+        # 卡6：traj3d.json 在但解析失败，同目录有合法 CSV —— 必须回退 CSV，
+        # 不能因为 JSON 文件在就判 recorded。时间戳早于 wb-cov（20260109），
+        # 不影响本函数末尾“最新在前”的排序判据。
+        broken = _mk_session(root, "parallel/20251219-120000", "wb-broken",
+                             frames_l=300, frames_r=300)
+        (broken / "derived").mkdir(exist_ok=True)
+        (broken / "derived" / "traj3d.json").write_text(
+            "{ this is not json", encoding="utf-8")
+        _csv(broken, 300, 250)
+        broken_json_before = (broken / "derived" / "traj3d.json").read_bytes()
+        broken_csv_before = (broken / "derived" / "traj3d.csv").read_bytes()
+        s_broken = summarize_session(broken)
+
+        # 坏 JSON + 坏 CSV（同名文件在，但缺表头、也不是轨迹数据）：绝不冒充成功。
+        broken_both = _mk_session(root, "parallel/20251218-120000", "wb-broken2",
+                                  frames_l=300, frames_r=300)
+        (broken_both / "derived").mkdir(exist_ok=True)
+        (broken_both / "derived" / "traj3d.json").write_text(
+            "{ this is not json", encoding="utf-8")
+        (broken_both / "derived" / "traj3d.csv").write_text(
+            "not,a,trajectory\n1,2,3\n", encoding="utf-8")
+        s_broken_both = summarize_session(broken_both)
+
+        ck("好会话（302/303，100/300 旧格式无 coverage 块）-> traj_low_coverage ◒，"
+           "写「旧格式样本占比估算」，view 仍可开",
+           s_good.status == "traj_low_coverage" and s_good.symbol == "◒"
+           and s_good.can_view and button_states(s_good, True)["view"]
+           and any("旧格式样本占比估算" in p for p in s_good.problems))
         ck("左右帧数差 78（≈26%）-> bad ✗，并写明「明显掉帧」",
            s_bad.status == "bad"
            and any("明显掉帧" in p for p in s_bad.problems))
@@ -970,25 +1104,237 @@ def _check_workbench_summary(ck) -> None:
         ck("903 帧仅 1 个匹配点（0.1%）-> traj_thin ◑，并说明匹配点过少",
            s_thin.status == "traj_thin" and s_thin.symbol == "◑"
            and any("匹配点过少" in p for p in s_thin.problems))
-        ck("跑过三维但零匹配 -> seeded ◐（产物在、结果空）",
-           s_zero.status == "seeded" and s_zero.symbol == "◐")
+        ck("跑过三维但零匹配 -> zero_match ◎（产物在、结果空），明确写「0 匹配」且禁看",
+           s_zero.status == "zero_match" and s_zero.symbol == "◎"
+           and any("0 匹配" in p for p in s_zero.problems)
+           and s_zero.can_view is False)
         ck("老会话只有 traj3d.csv（276/304）-> 仍判 traj ✓，n_matched=276",
            s_legacy.status == "traj" and s_legacy.symbol == "✓"
            and s_legacy.n_matched == 276 and s_legacy.n_samples == 304)
         ck("质检结论 geometry_mismatch：96% 匹配也判 traj_thin ◑ 并写原因",
            s_geom.status == "traj_thin"
            and any("geometry_mismatch" in p for p in s_geom.problems))
+        ck("新格式 coverage.status=low（10/40 有效帧）-> traj_low_coverage ◒，"
+           "问题写「匹配帧覆盖偏低：10/40」",
+           s_cov.status == "traj_low_coverage" and s_cov.symbol == "◒"
+           and any("匹配帧覆盖偏低" in p and "10/40" in p
+                   for p in s_cov.problems))
+        ck("坏会话（左右差 98 帧 + 旧格式 127/476 覆盖偏低）-> 仍 bad ✗，"
+           "problems 同时有「明显掉帧」和「旧格式样本占比估算」",
+           s_over.status == "bad" and s_over.symbol == "✗"
+           and any("明显掉帧" in p for p in s_over.problems)
+           and any("旧格式样本占比估算" in p and "127/476" in p
+                   for p in s_over.problems))
+        # bad 硬告警不能被质量告警遮住（也不能反过来吞掉质量告警）：两者并存。
+        ck("坏会话（左右差 98 帧 + 质检 zero_match）-> 仍 bad ✗，"
+           "硬告警与质检告警并存，且「0 匹配」文案明确出现、只出现一次",
+           s_bad_zero.status == "bad" and s_bad_zero.symbol == "✗"
+           and any("明显掉帧" in p for p in s_bad_zero.problems)
+           and any("zero_match" in p and "0 匹配" in p
+                   for p in s_bad_zero.problems)
+           and sum("zero_match" in p for p in s_bad_zero.problems) == 1)
+        ck("坏会话（左右差 80 帧 + 质检 geometry_mismatch）-> 仍 bad ✗，"
+           "硬告警与「geometry_mismatch」质量告警并存、不重复",
+           s_bad_geom.status == "bad" and s_bad_geom.symbol == "✗"
+           and any("明显掉帧" in p for p in s_bad_geom.problems)
+           and any("geometry_mismatch" in p for p in s_bad_geom.problems)
+           and sum("geometry_mismatch" in p for p in s_bad_geom.problems) == 1
+           and s_bad_geom.can_view)
         ck("坏会话在 specular 下禁用 seed/run/view（别让它白点）",
            not any(button_states(s_bad, True)[k]
                    for k in ("seed", "run", "view")))
 
+        # 采样率不同 ≠ 掉帧：601@30 与 503@25 都是 ~20 秒，有可信 fps_measured
+        # 时必须按时长判，不判 bad，只给中性提示。
+        ck("左右采样率不同（601@30 / 503@25，均 ~20s）-> 不判 bad，"
+           "只提示「左右采样帧率不同，按真实时间戳配对」",
+           s_sampling.status != "bad"
+           and any("左右采样帧率不同，按真实时间戳配对" in p
+                   for p in s_sampling.problems)
+           and not any("明显掉帧" in p for p in s_sampling.problems))
+        ck("同 fps 却掉 98 帧（601@30 / 503@30，时长差 ~3.3s）-> bad ✗，"
+           "写「明显掉帧」",
+           s_dropped.status == "bad"
+           and any("明显掉帧" in p for p in s_dropped.problems)
+           and not any("左右采样帧率不同" in p for p in s_dropped.problems))
+        ck("缺可信 fps_measured（380/478 无测量帧率）-> 保留旧帧数规则判 bad ✗",
+           s_nofps.status == "bad"
+           and any("明显掉帧" in p for p in s_nofps.problems))
+        ck("合成 wb-sampling-lowcov（602@29.99 / 504@25.11 均 ~20s + 127/476）"
+           "-> 不判明显掉帧，显示 traj_low_coverage ◒ 且带「覆盖」提示",
+           s_sampling_lowcov.status == "traj_low_coverage"
+           and s_sampling_lowcov.symbol == "◒"
+           and not any("明显掉帧" in p for p in s_sampling_lowcov.problems)
+           and any("覆盖" in p for p in s_sampling_lowcov.problems))
+        ck("合成 wb-sampling-zero（601@29.97 / 503@25.08 均 ~20s + zero_match）"
+           "-> 不判明显掉帧，显示 zero_match ◎、0 匹配且禁看",
+           s_sampling_zero.status == "zero_match"
+           and s_sampling_zero.symbol == "◎"
+           and not any("明显掉帧" in p for p in s_sampling_zero.problems)
+           and any("0 匹配" in p for p in s_sampling_zero.problems)
+           and s_sampling_zero.can_view is False)
+
+        # 卡5：实时自动会话的状态区分。有 traj、无 seeds -> 独立 ✦，且可查看、带说明。
+        ck("实时自动会话（source=realtime、有 traj、无 seeds）-> traj_realtime ✦，"
+           "可查看并说明「无需手动点选球心」",
+           s_rt.status == "traj_realtime" and s_rt.symbol == "✦"
+           and s_rt.can_view and button_states(s_rt, True)["view"]
+           and any("实时自动采集" in p and "无需手动点选" in p
+                   for p in s_rt.problems))
+        ck("同一份 traj 但离线（无 source）-> 仍判 traj ✓，不冒充实时自动",
+           s_off.status == "traj" and s_off.symbol == "✓")
+        ck("实时会话没有任何三维产物 -> recorded ○，不谎称有三维",
+           s_rt_empty.status == "recorded" and s_rt_empty.symbol == "○"
+           and not s_rt_empty.can_view)
+        ck("实时会话 traj 但 0 匹配 -> zero_match ◎（禁看），不冒充可用三维",
+           s_rt_zero.status == "zero_match" and s_rt_zero.symbol == "◎"
+           and s_rt_zero.can_view is False)
+
+        # 卡6：坏 JSON 不得再让同目录的合法 CSV 失去作用。
+        ck("坏 json + 好 csv -> 回退 CSV：点数 300/250、status=traj ✓、可查看",
+           s_broken.has_traj and s_broken.n_samples == 300
+           and s_broken.n_matched == 250 and s_broken.status == "traj"
+           and s_broken.can_view
+           and any("改用 traj3d.csv" in p for p in s_broken.problems))
+        ck("坏 json + 好 csv：工作台 view/export 可点（3D 路径可进入）",
+           button_states(s_broken, True)["view"]
+           and button_states(s_broken, True)["export"])
+        ck("坏 json + 坏 csv -> 不误判成功（has_traj=False、不可查看、非三维成功态）",
+           (not s_broken_both.has_traj) and s_broken_both.can_view is False
+           and s_broken_both.status not in
+           ("traj", "traj_realtime", "traj_low_coverage", "traj_thin")
+           and any("不能作为轨迹证据" in p for p in s_broken_both.problems))
+        ck("好 JSON 优先：同目录另一份 CSV（250）不覆盖 JSON 的 100 个匹配点",
+           s_good.n_matched == 100 and s_good.n_samples == 300)
+        ck("只读：坏 json / csv 的字节在 summarize_session 前后逐字节一致",
+           (broken / "derived" / "traj3d.json").read_bytes() == broken_json_before
+           and (broken / "derived" / "traj3d.csv").read_bytes() == broken_csv_before)
+
+        # 数据管理真实路径：扫描产出的 SessionItem 必须带上 CSV 回退后的状态与点数。
+        from apps._data_export import scan_items
+        by_id = {it.id: it for it in scan_items(root)}
+        it_broken = by_id.get("wb-broken")
+        ck("数据管理扫描：坏 json + 好 csv -> status=traj、n_matched=250（不再 recorded）",
+           it_broken is not None and it_broken.status == "traj"
+           and it_broken.n_matched == 250)
+
+        # 入口「查看 3D + 视频」：实时自动会话打开时补一句说明；离线会话不补。
+        from apps._data_export import SessionItem as _SI
+        from apps.data_manager import realtime_viewer_note
+        rt_item = _SI(path=rt, id="wb-rt", created="", frames_left=300,
+                      frames_right=300, n_matched=200, status="traj_realtime",
+                      size_bytes=0, source="realtime")
+        off_item = _SI(path=off, id="wb-off", created="", frames_left=300,
+                       frames_right=300, n_matched=200, status="traj",
+                       size_bytes=0, source="")
+        ck("「查看 3D + 视频」入口：实时自动会话追加一句「无需手动点选」说明",
+           "无需手动点选" in realtime_viewer_note(rt_item))
+        ck("入口说明：离线会话不追加实时说明",
+           realtime_viewer_note(off_item) == "")
+
         # 默认会话按目录名里的时间戳倒序，不被 mtime 带跑（用户看到"打开最新一段"）。
+        # wb-good 的 mtime 最新，但目录名时间戳最旧；按名排的话最新是 wb-cov（20260109）。
         now = datetime.now().timestamp()
         os.utime(root / "parallel" / "20260101-120000", (now, now))
         os.utime(root / "parallel" / "20260108-120000", (now - 86400, now - 86400))
         order = [s.id for s in scan_sessions(root, limit=1)]
         ck("默认会话按时间名倒序（最新在前），不被 mtime 带跑",
-           order == ["wb-geom"])
+           order == ["wb-cov"])
+
+    # 真实 2026-12-09 三段只读验收：174525 左 602@29.99 / 右 504@25.11，
+    # 两路都约 20 秒 —— 必须只给采样率提示，而不是“明显掉帧”。只读，不改文件。
+    real = ROOT / "data" / "stereo" / "parallel" / "20261209-174525"
+    if real.is_dir():
+        s_real = summarize_session(real)
+        ck("真实 20261209-174525（602@29.99 / 504@25.11 均 ~20s）"
+           "-> 不判掉帧，提示「左右采样帧率不同，按真实时间戳配对」",
+           not any("明显掉帧" in p for p in s_real.problems)
+           and any("左右采样帧率不同，按真实时间戳配对" in p
+                   for p in s_real.problems))
+        if s_real.status == "traj":
+            ck("真实 20261209-174525（重分析后 ≥50% 覆盖）-> traj ✓，"
+               "匹配点 ≥200 且可查看",
+               s_real.symbol == "✓" and s_real.n_matched >= 200
+               and s_real.can_view is True)
+        else:
+            ck("真实 20261209-174525（旧版未重分析）-> 不判掉帧，"
+               "显示「覆盖偏低」◒",
+               s_real.status == "traj_low_coverage"
+               and s_real.symbol == "◒"
+               and not any("明显掉帧" in p for p in s_real.problems)
+               and any("覆盖" in p for p in s_real.problems))
+    else:
+        print("    [跳过] 真实会话 data/stereo/parallel/20261209-174525 不存在")
+
+    # 真实 20261209-171257 只读验收：601@29.97 / 503@25.08 两路都约 20 秒；
+    # 旧版 traj3d.json 的 quality.verdict=zero_match（整段 0 配对）→ zero_match ◎ 禁看；
+    # Wave 20 重分析后为 traj ✓（412/463）。不判掉帧，只读，不改文件。
+    real_zero = ROOT / "data" / "stereo" / "parallel" / "20261209-171257"
+    if real_zero.is_dir():
+        s_rz = summarize_session(real_zero)
+        ck("真实 20261209-171257（601@29.97 / 503@25.08 均 ~20s）"
+           "-> 不报掉帧，提示「左右采样帧率不同，按真实时间戳配对」",
+           not any("明显掉帧" in p for p in s_rz.problems)
+           and any("左右采样帧率不同，按真实时间戳配对" in p
+                   for p in s_rz.problems))
+        if s_rz.status == "traj":
+            ck("真实 20261209-171257（重分析后 ≥50% 覆盖）-> traj ✓，"
+               "匹配点 ≥200 且可查看",
+               s_rz.symbol == "✓" and s_rz.n_matched >= 200
+               and s_rz.can_view is True)
+        else:
+            ck("真实 20261209-171257（旧版 zero_match）-> 不报掉帧，"
+               "明确 0 匹配且禁看",
+               s_rz.status == "zero_match" and s_rz.symbol == "◎"
+               and s_rz.n_matched == 0
+               and not any("明显掉帧" in p for p in s_rz.problems)
+               and any("0 匹配" in p for p in s_rz.problems)
+               and s_rz.can_view is False)
+    else:
+        print("    [跳过] 真实会话 data/stereo/parallel/20261209-171257 不存在")
+
+
+# ----------------------------------------------------------------------
+# 21. 数据管理的状态过滤（卡5）：按 status 键比较，覆盖 traj_realtime
+# ----------------------------------------------------------------------
+def _check_status_filter(ck) -> None:
+    """数据管理「状态」下拉按 **status 键** 过滤，并覆盖实时自动会话。
+
+    旧实现拿 ``it.symbol``（字形 ✓/◒/…）去和 status 键（``"traj"``…）比，
+    二者永不相等 —— 任何下拉项都返回 0 行，过滤整体失效（静默）。这里直接调
+    过滤口径的唯一产地 ``visible_session_items``，用合成 ``SessionItem`` 验证：
+    状态筛选、搜索与状态是「与」关系、「✓ 有3D」同时覆盖 traj 与 traj_realtime。
+    """
+    print("----- 21. 数据管理状态过滤 vs 实时自动会话（卡5）-----")
+    from apps._data_export import SessionItem
+    from apps.data_manager import status_keys_for_filter, visible_session_items
+
+    def item(sid: str, status: str, *, source: str = "", group: str = ""):
+        return SessionItem(path=Path(sid), id=sid, created="", frames_left=10,
+                           frames_right=10, n_matched=5, status=status,
+                           size_bytes=0, source=source, group=group)
+
+    real = item("rt", "traj_realtime", source="realtime")
+    traj = item("tr", "traj")
+    rec = item("rc", "recorded")
+    items = [real, traj, rec]
+
+    def ids(label: str, query: str = "") -> set[str]:
+        return {it.id for it in visible_session_items(items, label, query, None)}
+
+    ck("「✓ 有3D」同时包含 traj 与 traj_realtime（不含 recorded）",
+       ids("✓ 有3D") == {"rt", "tr"})
+    ck("「✦ 实时自动」只含 traj_realtime",
+       ids("✦ 实时自动") == {"rt"})
+    ck("「○ 已录制」按 status 键过滤（旧债：字形比较永远 0 行）",
+       ids("○ 已录制") == {"rc"})
+    ck("「全部」不过滤状态，三项都在",
+       ids("全部") == {"rt", "tr", "rc"})
+    ck("搜索「实时」命中实时会话（屏幕前缀可搜），与状态过滤是「与」关系",
+       ids("全部", "实时") == {"rt"} and ids("✓ 有3D", "实时") == {"rt"})
+    ck("「全部」映射为 None（不过滤）而不是空集",
+       status_keys_for_filter("全部") is None and
+       status_keys_for_filter("✓ 有3D") == {"traj", "traj_realtime"})
 
 
 # ----------------------------------------------------------------------
@@ -1337,6 +1683,574 @@ def _check_query_view(ck) -> None:
            and bad_json.read_bytes() == bad_bytes)
 
 
+def _check_malformed_session_and_export_guards(ck) -> None:
+    """F-D05 & F-D09：畸形 session.json 降级 + 空轨迹导出不留孤儿 _raw.csv + estimate_bytes 抗 OSError。"""
+    print("----- 21. 畸形 session.json 降级与导出边界守卫（F-D05 / F-D09）-----")
+    from unittest.mock import patch
+
+    from apps._data_export import (
+        ExportOptions, estimate_bytes, export_motion_pair, scan_items,
+    )
+    from apps._workbench import summarize_session
+
+    with tempfile.TemporaryDirectory(prefix="si_fd05_09_") as td:
+        root = Path(td) / "stereo"
+
+        # F-D05: left/right/sync 为标量，checks 为字符串，数值字段为非数字字符串
+        bad_types = root / "parallel" / "20260101-120000"
+        bad_types.mkdir(parents=True)
+        (bad_types / "session.json").write_text(json.dumps({
+            "schema": "sphere-stereo-session", "version": 1,
+            "id": "malformed-types",
+            "left": "ok", "right": 123, "sync": "bad",
+            "checks": "not-a-list",
+        }), encoding="utf-8")
+        s1 = summarize_session(bad_types)
+        ck("F-D05：left/right/sync/checks 类型异常时不崩",
+           s1.frames_left == 0 and s1.frames_right == 0
+           and s1.sync_method == "none" and s1.status == "empty")
+
+        bad_nums = root / "parallel" / "20260102-120000"
+        bad_nums.mkdir(parents=True)
+        (bad_nums / "session.json").write_text(json.dumps({
+            "schema": "sphere-stereo-session", "version": 1,
+            "id": "malformed-nums",
+            "left": {"frame_count": "abc", "fps_measured": "bad"},
+            "right": {"frame_count": None},
+            "sync": {"method": "audio", "offset": "nan", "confidence": "oops"},
+            "checks": [1, 2],
+        }), encoding="utf-8")
+        s2 = summarize_session(bad_nums)
+        ck("F-D05：非数字 frame_count/offset/confidence 安全回落 0",
+           s2.frames_left == 0 and s2.frames_right == 0
+           and s2.sync_offset == 0 and s2.sync_confidence == 0.0)
+
+        # F-D09a: 空轨迹 CSV（只有表头）导出 motion pair 不留孤儿 _raw.csv
+        empty_sess = root / "parallel" / "20260103-120000"
+        (empty_sess / "derived").mkdir(parents=True)
+        (empty_sess / "session.json").write_text(
+            json.dumps({"id": "empty-traj"}), encoding="utf-8")
+        header = ("frame,t,matched,X,Y,Z,u_left,v_left,u_right,v_right,"
+                  "epipolar_px,residual_px,confident,method_left,method_right\n")
+        (empty_sess / "derived" / "traj3d.csv").write_text(header, encoding="utf-8")
+        out_dir = Path(td) / "motion_out"
+        pair = export_motion_pair(empty_sess, out_dir)
+        ck("F-D09：空 traj3d.csv 导出返回 None 且不留孤儿 _raw.csv",
+           pair is None and not (out_dir / f"{empty_sess.name}_raw.csv").exists())
+
+        # F-D09b: estimate_bytes 在 metadata .stat() 抛 OSError 时不崩
+        items = scan_items(root)
+        real_stat = Path.stat
+
+        def _flaky_stat(self, *args, **kwargs):
+            if self.name in ("session.json", "left_times.csv", "right_times.csv"):
+                raise OSError("vanished")
+            return real_stat(self, *args, **kwargs)
+
+        est_ok = False
+        try:
+            with patch.object(Path, "stat", _flaky_stat):
+                total = estimate_bytes(
+                    items, ExportOptions(categories=frozenset({"metadata"})))
+            est_ok = total == 0
+        except OSError:
+            est_ok = False
+        ck("F-D09：estimate_bytes 在 metadata stat 抛 OSError 时安全跳过", est_ok)
+
+
+def _check_git_head_and_session_robustness(ck) -> None:
+    """§22 git_short_head 纯 Python 对拍 + validate_session 损坏输入/探测合并健壮性。"""
+    print("----- 22. git_short_head 纯 Python + validate_session 健壮性 -----")
+    import shutil
+    import subprocess
+    from unittest.mock import patch
+
+    from stereo import sessions as ss
+
+    # ---- 1) git_short_head：与真实 git 输出对拍（本仓库）+ 各种 .git 形态 ----
+    ref = None
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT),
+            capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0:
+            ref = proc.stdout.strip()
+    except Exception:                       # noqa: BLE001
+        ref = None
+    got = ss.git_short_head(ROOT)
+    if ref:
+        ck("本仓库 git_short_head == git rev-parse --short HEAD（7 位小写）",
+           got == ref and re.fullmatch(r"[0-9a-f]{7,}", got) is not None)
+        ck("_git_commit 保持既有值（不是 unknown）",
+           ss._git_commit() == ref)
+    else:
+        ck("本仓库 git_short_head 为 7 位十六进制",
+           re.fullmatch(r"[0-9a-f]{7,}", got) is not None)
+
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    with tempfile.TemporaryDirectory(prefix="si_git_") as td:
+        root = Path(td)
+        repo = root / "plain"
+        (repo / ".git" / "refs" / "heads").mkdir(parents=True)
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (repo / ".git" / "refs" / "heads" / "main").write_text(
+            sha_a + "\n", encoding="utf-8")
+        ck("git_short_head：普通仓库 loose ref -> 前 7 位",
+           ss.git_short_head(repo) == sha_a[:7])
+
+        (repo / ".git" / "refs" / "heads" / "main").unlink()
+        (repo / ".git" / "packed-refs").write_text(
+            "# pack-refs with: peeled fully-peeled sorted\n"
+            f"{sha_b} refs/heads/main\n^{'c' * 40}\n", encoding="utf-8")
+        ck("git_short_head：无 loose ref 时回落 packed-refs（跳过 peeled 行）",
+           ss.git_short_head(repo) == sha_b[:7])
+
+        (repo / ".git" / "HEAD").write_text(f"{sha_a}\n", encoding="utf-8")
+        ck("git_short_head：detached HEAD（40 hex）-> 前 7 位",
+           ss.git_short_head(repo) == sha_a[:7])
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        ck("git_short_head：缓存随 HEAD 改动失效（回 packed-refs 值）",
+           ss.git_short_head(repo) == sha_b[:7])
+
+        main_git = root / "main" / ".git"
+        wt_meta = main_git / "worktrees" / "wt1"
+        (wt_meta / "refs").mkdir(parents=True)
+        (wt_meta / "HEAD").write_text("ref: refs/heads/feature/x\n", encoding="utf-8")
+        (wt_meta / "commondir").write_text("../..\n", encoding="utf-8")
+        (main_git / "refs" / "heads" / "feature").mkdir(parents=True)
+        (main_git / "refs" / "heads" / "feature" / "x").write_text(
+            sha_a + "\n", encoding="utf-8")
+        wt = root / "wt1"
+        wt.mkdir()
+        (wt / ".git").write_text(f"gitdir: {wt_meta}\n", encoding="utf-8")
+        ck("git_short_head：.git 文件 + commondir（linked worktree）",
+           ss.git_short_head(wt) == sha_a[:7])
+        (main_git / "refs" / "heads" / "feature" / "x").unlink()
+        (main_git / "packed-refs").write_text(
+            f"{sha_b} refs/heads/feature/x\n", encoding="utf-8")
+        ck("git_short_head：worktree commondir 的 packed-refs 回落",
+           ss.git_short_head(wt) == sha_b[:7])
+
+        empty = root / "empty"
+        empty.mkdir()
+        bad = root / "bad"
+        (bad / ".git").mkdir(parents=True)
+        (bad / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+
+        class _Proc:
+            returncode = 0
+            stdout = "deadbee\n"
+
+        with patch.object(ss.subprocess, "run", side_effect=OSError("no git")):
+            ck("git_short_head：无 .git 且无 git -> unknown（可定制哨兵）",
+               ss.git_short_head(empty, unknown="SENTINEL") == "SENTINEL")
+            ck("git_short_head：损坏 HEAD 且无 git -> unknown",
+               ss.git_short_head(bad, unknown="SENTINEL") == "SENTINEL")
+        with patch.object(ss.subprocess, "run", return_value=_Proc()):
+            ck("git_short_head：纯读失败时回退 git 子进程（取回其输出）",
+               ss.git_short_head(bad) == "deadbee")
+
+    # ---- 2) _probe_video 单开 + 与三个单函数逐项对拍 ----
+    import cv2
+    import numpy as np
+
+    with tempfile.TemporaryDirectory(prefix="si_probe_") as td:
+        base = Path(td)
+        vid = base / "clip.avi"
+        W, H, N = 320, 240, 60
+        yy, xx = np.mgrid[:H, :W]
+        frames: list[np.ndarray] = []
+        for i in range(N):
+            lum = (30 + ((xx // 7 + yy // 5 + i) % 6) * 35).astype(np.uint8)
+            frame = np.repeat(lum[:, :, None], 3, axis=2)
+            cv2.circle(frame, (40 + i * 3, 120), 18, (20, 30, 240), -1, cv2.LINE_AA)
+            frames.append(frame)
+        wr = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"MJPG"), 30.0, (W, H))
+        assert wr.isOpened()
+        try:
+            for frame in frames:
+                wr.write(frame)
+        finally:
+            wr.release()
+
+        calls = {"n": 0}
+        real_vc = ss.cv2.VideoCapture
+
+        def counting_vc(*a, **kw):
+            calls["n"] += 1
+            return real_vc(*a, **kw)
+
+        with patch.object(ss.cv2, "VideoCapture", side_effect=counting_vc):
+            probe = ss._probe_video(vid)
+        facts = ss._video_facts(vid)
+        bright = ss._video_brightness_mean(vid)
+        sharp = ss._sharpness(vid)
+        ck("_probe_video：只打开 1 次 cv2.VideoCapture", calls["n"] == 1)
+        ck("_probe_video：facts 与 _video_facts 相同",
+           tuple(probe.facts) == tuple(facts))
+        ck("_probe_video：平均亮度与 _video_brightness_mean 一致（<1e-9）",
+           abs(probe.brightness_mean - bright) < 1e-9)
+        ck("_probe_video：清晰度/亮度与 _sharpness 一致（<1e-6）",
+           probe.sharpness is not None and sharp is not None
+           and abs(probe.sharpness[0] - sharp[0]) < 1e-6
+           and abs(probe.sharpness[1] - sharp[1]) < 1e-6)
+
+        # 自定义采样参数（短视频 n<warmup：亮度样本索引与清晰度帧重叠）
+        tiny = base / "tiny.avi"
+        wr = cv2.VideoWriter(str(tiny), cv2.VideoWriter_fourcc(*"MJPG"), 30.0, (W, H))
+        assert wr.isOpened()
+        try:
+            for frame in frames[:12]:
+                wr.write(frame)
+        finally:
+            wr.release()
+        p_t = ss._probe_video(tiny, samples=4, warmup=30, shots=8)
+        f_t = ss._video_facts(tiny)
+        b_t = ss._video_brightness_mean(tiny, samples=4)
+        s_t = ss._sharpness(tiny, warmup=30, shots=8)
+        ck("_probe_video：短视频（n<warmup，样本/清晰度帧重叠）逐项一致",
+           tuple(p_t.facts) == tuple(f_t)
+           and abs(p_t.brightness_mean - b_t) < 1e-9
+           and p_t.sharpness is not None and s_t is not None
+           and abs(p_t.sharpness[0] - s_t[0]) < 1e-6
+           and abs(p_t.sharpness[1] - s_t[1]) < 1e-6)
+
+        empty_vid = base / "zero.avi"
+        empty_vid.write_bytes(b"")
+        p_z = ss._probe_video(empty_vid)
+        ck("0 字节视频：_probe_video 返回失败且不抛",
+           p_z.facts[0] is False and p_z.brightness_mean == 0.0
+           and p_z.sharpness is None)
+        ck("0 字节视频：_video_facts / 亮度 / _sharpness 各自守约",
+           ss._video_facts(empty_vid)[0] is False
+           and ss._video_brightness_mean(empty_vid) == 0.0
+           and ss._sharpness(empty_vid) is None)
+
+        # ---- 3) validate_session 损坏输入（NaN/Inf/负值/字符串/目录/非 UTF-8 sidecar）----
+        sd = base / "sess"
+        sd.mkdir()
+        shutil.copyfile(vid, sd / "left.avi")
+        shutil.copyfile(vid, sd / "right.avi")
+        (sd / "calib").mkdir()
+        raw = {
+            "schema": "sphere-stereo-session", "version": 1,
+            "id": "corrupt", "created": "2026-01-01 00:00:00",
+            "left": {"role": "left", "video": "left.avi", "width": 1920,
+                     "height": 1080, "frame_count": float("inf"),
+                     "fps_requested": -1, "fps_measured": -5},
+            "right": {"role": "right", "video": "right.avi", "width": -1,
+                      "height": float("nan"), "frame_count": -5,
+                      "fps_requested": float("nan"), "fps_measured": "bad"},
+            "calibration": {"path": "calib", "sha256": 123,
+                            "image_size": "bad",
+                            "baseline_mm": float("nan"),
+                            "baseline_measured_mm": float("inf")},
+            "sync": {"method": "flash", "offset": "bad",
+                     "confidence": float("nan")},
+            "stereo_mode": "parallel", "lossless": False,
+        }
+        (sd / "session.json").write_text(
+            json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        try:
+            e_c, w_c, _n_c = ss.validate_session(sd, with_notes=True)
+            crashed = False
+        except Exception:                   # noqa: BLE001
+            crashed = True
+            e_c, w_c = [], []
+        ck("损坏 session.json（NaN/Inf/负维度/负帧率/字符串数字）不抛异常",
+           not crashed)
+        ck("损坏元数据被逐项报出（分辨率/帧数/帧率/标定路径）",
+           any("分辨率" in x for x in e_c)
+           and any("帧数" in x for x in e_c)
+           and any("帧率" in x for x in w_c)
+           and any("标定文件不存在" in x for x in e_c))
+        try:
+            _sd, sess_obj = ss.load_session(sd)
+            desc = ss.describe(sess_obj)
+            ck("损坏元数据经 load_session 净化后 describe 不崩",
+               isinstance(desc, str) and "会话" in desc)
+        except Exception:                   # noqa: BLE001
+            ck("损坏元数据经 load_session 净化后 describe 不崩", False)
+
+        (sd / "left_times.csv").write_bytes(b"\xff\xfe\x00\x00bad\n")
+        try:
+            _e2, w2, _n2 = ss.validate_session(sd, with_notes=True)
+            crashed2 = False
+        except Exception:                   # noqa: BLE001
+            crashed2 = True
+            w2 = []
+        ck("非 UTF-8 sidecar 被独立警告且不抛",
+           not crashed2 and any("sidecar" in x for x in w2))
+
+        es = base / "empty_sess"
+        es.mkdir()
+        (es / "left.avi").write_bytes(b"")
+        (es / "right.avi").write_bytes(b"")
+        es_payload = {
+            "schema": "sphere-stereo-session", "version": 1,
+            "id": "empty", "created": "2026-01-01 00:00:00",
+            "left": {"role": "left", "video": "left.avi", "width": W,
+                     "height": H, "frame_count": 0},
+            "right": {"role": "right", "video": "right.avi", "width": W,
+                      "height": H, "frame_count": 0},
+        }
+        (es / "session.json").write_text(
+            json.dumps(es_payload), encoding="utf-8")
+        try:
+            e_e, _w_e = ss.validate_session(es)
+            crashed_e = False
+        except Exception:                   # noqa: BLE001
+            crashed_e = True
+            e_e = []
+        ck("0 字节视频会话：validate_session 报“OpenCV 打不开视频”且不抛",
+           not crashed_e and sum("OpenCV 打不开视频" in x for x in e_e) == 2)
+
+
+# ----------------------------------------------------------------------
+# 23. 会话摘要清晰度与极线/残差指标 + 数据管理右侧摘要
+# ----------------------------------------------------------------------
+def _check_session_detail_summary(ck) -> None:
+    """Wave 20：摘要读 traj3d 质量/标注分辨率、SessionItem 透传、右侧文案零 IO。"""
+    print("----- 23. 会话摘要清晰度 / 极线残差 / 数据管理右侧摘要 -----")
+    from unittest.mock import patch
+
+    from apps import i18n
+    from apps._data_export import SessionItem, scan_items
+    from apps._workbench import summarize_session
+
+    with tempfile.TemporaryDirectory(prefix="si_detail_") as td:
+        root = Path(td) / "stereo"
+
+        # 新格式 HD 会话：quality 带 epipolar/residual，annotated_video 带分辨率。
+        hd = _mk_session(root, "parallel/20260101-120000", "detail-hd")
+        hd_payload = json.loads((hd / "session.json").read_text(encoding="utf-8"))
+        hd_payload["sync"] = {"method": "flash"}
+        (hd / "session.json").write_text(
+            json.dumps(hd_payload, ensure_ascii=False), encoding="utf-8")
+        (hd / "derived").mkdir(exist_ok=True)
+        (hd / "derived" / "traj3d.json").write_text(json.dumps({
+            "schema": "sphere-stereo-trajectory", "version": 1,
+            "samples": [
+                {"matched": True, "xyz": [0.1, 0.0, 0.3]},
+                {"matched": True, "xyz": [0.2, 0.0, 0.4]},
+            ],
+            "quality": {"verdict": "ok",
+                        "epipolar_median_px": 0.45,
+                        "residual_median_px": 1.234},
+            "annotated_video": {"width": 1920, "height": 1080},
+        }), encoding="utf-8")
+        (hd / "derived" / "annotated.mp4").write_bytes(b"\x00" * 16)
+
+        # 无 quality 极线时：从 matched 样本的 epipolar_px 取中位数（忽略未匹配）。
+        fallback = _mk_session(root, "parallel/20260102-120000", "detail-fb")
+        (fallback / "derived").mkdir(exist_ok=True)
+        (fallback / "derived" / "traj3d.json").write_text(json.dumps({
+            "samples": [
+                {"matched": True, "xyz": [0, 0, 1], "epipolar_px": 0.2},
+                {"matched": True, "xyz": [0, 0, 1], "epipolar_px": 0.6},
+                {"matched": True, "xyz": [0, 0, 1], "epipolar_px": 0.4},
+                {"matched": False, "epipolar_px": 99.0},
+            ],
+        }), encoding="utf-8")
+
+        # 旧格式（缺新字段）：全部走默认值，不崩。
+        legacy = _mk_session(root, "parallel/20260103-120000", "detail-old")
+        (legacy / "derived").mkdir(exist_ok=True)
+        (legacy / "derived" / "traj3d.json").write_text(json.dumps({
+            "samples": [{"matched": True, "xyz": [0, 0, 1],
+                         "residual_px": 2.0}],
+        }), encoding="utf-8")
+
+        try:
+            import cv2
+        except Exception:                                   # noqa: BLE001
+            cv2 = None
+        vc_called = {"n": 0}
+        if cv2 is not None:
+            def _no_vc(*_a, **_k):
+                vc_called["n"] += 1
+                raise AssertionError("摘要读取不得打开视频")
+            with patch.object(cv2, "VideoCapture", side_effect=_no_vc):
+                s_hd = summarize_session(hd)
+                s_fb = summarize_session(fallback)
+                s_old = summarize_session(legacy)
+                items = scan_items(root)
+        else:
+            s_hd = summarize_session(hd)
+            s_fb = summarize_session(fallback)
+            s_old = summarize_session(legacy)
+            items = scan_items(root)
+
+        ck("traj3d.json quality.epipolar_median_px / residual_median_px 被读取",
+           s_hd.epipolar_median == 0.45 and s_hd.residual_median == 1.234)
+        ck("annotated_video 正整数分辨率记为 width×height",
+           s_hd.annotated_resolution == "1920×1080")
+        ck("缺 quality.epipolar_median_px 时从 matched 样本 epipolar_px 取中位数",
+           s_fb.epipolar_median == 0.4)
+        ck("旧格式缺新字段向后兼容（None / 空串，原残差仍可用）",
+           s_old.epipolar_median is None
+           and s_old.annotated_resolution == ""
+           and s_old.residual_median == 2.0)
+        ck("summarize_session / scan_items 不打开视频（cv2.VideoCapture 0 次）",
+           vc_called["n"] == 0)
+        by_id = {it.id: it for it in items}
+        it_hd = by_id.get("detail-hd")
+        it_old = by_id.get("detail-old")
+        ck("scan_items 透传 5 个摘要字段（n_samples / 残差 / 极线 / 分辨率 / 有标注）",
+           it_hd is not None
+           and it_hd.n_samples == 2
+           and it_hd.residual_median_px == 1.234
+           and it_hd.epipolar_median_px == 0.45
+           and it_hd.annotated_resolution == "1920×1080"
+           and it_hd.has_annotated is True
+           and it_old is not None
+           and it_old.n_samples == 1
+           and it_old.residual_median_px == 2.0
+           and it_old.epipolar_median_px is None
+           and it_old.annotated_resolution == ""
+           and it_old.has_annotated is False)
+
+        # 位置参数兼容性：source 是第 17 个位置参数，新字段追加在其后带默认值。
+        pos = SessionItem(
+            root, "pos", "", 1, 1, 1, "recorded", 0, "parallel", "",
+            "sid", "rel", "group", "label", "notes", (), "realtime")
+        ck("SessionItem 既有 17 个位置参数构造兼容（source 仍落到 source）",
+           pos.source == "realtime" and pos.n_samples == 0
+           and pos.residual_median_px is None
+           and pos.epipolar_median_px is None
+           and pos.annotated_resolution == ""
+           and pos.has_annotated is False)
+
+        # format_session_detail：全部字符串走 i18n.t/tf，中英文逐项核对。
+        from apps.data_manager import DataManager, format_session_detail
+
+        old_lang = i18n.language()
+        try:
+            i18n._current = "zh-CN"
+            zh_none = format_session_detail(None)
+            zh_hd = format_session_detail(it_hd)
+            item_na = SessionItem(
+                path=root / "x", id="na", created="", frames_left=1,
+                frames_right=1, n_matched=0, status="recorded", size_bytes=0)
+            zh_na = format_session_detail(item_na)
+            item_legacy = SessionItem(
+                path=root / "y", id="old", created="", frames_left=1,
+                frames_right=1, n_matched=3, status="recorded", size_bytes=0,
+                n_samples=4, residual_median_px=1.5, has_annotated=True)
+            zh_old = format_session_detail(item_legacy)
+            item_epi = SessionItem(
+                path=root / "e", id="epi", created="", frames_left=1,
+                frames_right=1, n_matched=3, status="traj_thin", size_bytes=0,
+                n_samples=4, epipolar_median_px=0.33,
+                problems=("未点选球心 seed",))
+            zh_both = format_session_detail(item_epi)
+            i18n._current = "en-US"
+            en_none = format_session_detail(None)
+            en_hd = format_session_detail(it_hd)
+            en_na = format_session_detail(item_na)
+            en_old = format_session_detail(item_legacy)
+            en_both = format_session_detail(item_epi)
+        finally:
+            i18n._current = old_lang
+
+        ck("format_session_detail(None)：中文占位 + 英文占位",
+           "在左侧选中一条会话" in zh_none
+           and "Select a session on the left" in en_none
+           and "选中" not in en_none)
+        ck("format_session_detail 新版 HD 三维会话：帧数/命中率/双精度/HD 抗锯齿/可用",
+           "识别帧数：2/2 (100.0%)" in zh_hd
+           and "定位精度：残差 1.23 px · 极线 0.45 px" in zh_hd
+           and "标注清晰度：1920×1080（HD 抗锯齿）" in zh_hd
+           and "轨迹可用：可打开 3D 查看器或导出" in zh_hd
+           and "Matched frames: 2/2 (100.0%)" in en_hd
+           and "Positioning precision: residual 1.23 px · epipolar 0.45 px" in en_hd
+           and "Annotation clarity: 1920×1080 (HD anti-aliased)" in en_hd
+           and "Trajectory available: open the 3D viewer or export" in en_hd)
+        ck("format_session_detail 未分析会话：尚未分析 / 精度 — / 无标注",
+           "识别帧数：尚未分析" in zh_na
+           and "定位精度：—" in zh_na
+           and "标注清晰度：暂无标注视频" in zh_na
+           and "Matched frames: not analyzed yet" in en_na
+           and "Positioning precision: —" in en_na
+           and "no annotated video" in en_na)
+        ck("format_session_detail 旧版已标注（无分辨率）：已生成（旧版）+ 仅残差",
+           "标注清晰度：已生成（旧版）" in zh_old
+           and "定位精度：残差 1.50 px" in zh_old
+           and "残差 1.50 px · 极线" not in zh_old
+           and "Annotation clarity: generated (legacy)" in en_old
+           and "Positioning precision: residual 1.50 px" in en_old)
+        ck("format_session_detail 仅极线精度 + 首条 problem（中英文，有 problem 不显示可用句）",
+           "定位精度：极线 0.33 px" in zh_both
+           and "未点选球心 seed" in zh_both
+           and "轨迹可用" not in zh_both
+           and "Positioning precision: epipolar 0.33 px" in en_both
+           and "Ball-centre seed not picked" in en_both
+           and "Trajectory available" not in en_both)
+
+        # 零磁盘 IO：format_session_detail 只读内存字段；路径不存在也照常出文案。
+        with patch.object(Path, "open", side_effect=AssertionError("不得读盘")), \
+                patch.object(Path, "read_text",
+                             side_effect=AssertionError("不得读盘")):
+            frozen = format_session_detail(it_hd)
+        ck("format_session_detail 严格零磁盘 IO（Path.open/read_text 抛错仍成功）",
+           "识别帧数：2/2" in frozen or "Matched frames: 2/2" in frozen)
+
+        # 真实 DataManager：detail_label 在选中与筛选后刷新，且刷新本身零磁盘 IO。
+        try:
+            import tkinter as tk
+        except Exception:                                   # noqa: BLE001
+            tk = None
+        if tk is None:
+            print("    [跳过] 没有 tkinter，DataManager 实例未验证（跳过 ≠ 验证过）")
+        else:
+            mgr = None
+            try:
+                import time as _time
+                mgr = DataManager(root)
+                deadline = _time.time() + 8.0
+                while _time.time() < deadline:
+                    mgr.update()
+                    if (not getattr(mgr, "_scan_job").busy
+                            and not getattr(mgr, "_scanning", True)
+                            and mgr.items):
+                        break
+                    _time.sleep(0.02)
+                initial = str(mgr.detail_label.cget("text"))
+                key = next(it.key for it in mgr.items if it.id == "detail-hd")
+                mgr.tree.focus(key)
+                mgr.tree.selection_set(key)
+                with patch.object(Path, "open",
+                                  side_effect=AssertionError("不得读盘")), \
+                        patch.object(Path, "read_text",
+                                     side_effect=AssertionError("不得读盘")):
+                    mgr._on_tree_select()
+                selected = str(mgr.detail_label.cget("text"))
+                mgr.search_var.set("no-such-session-xyz")
+                mgr.update()
+                filtered = str(mgr.detail_label.cget("text"))
+                ck("真实 DataManager：detail_label 初始占位、选中刷新、筛选后回占位",
+                   "在左侧选中一条会话" in initial
+                   and "识别帧数：2/2 (100.0%)" in selected
+                   and "1920×1080" in selected
+                   and "在左侧选中一条会话" in filtered)
+                ck("真实 DataManager：detail_label 刷新时零磁盘 IO",
+                   "识别帧数：2/2 (100.0%)" in selected)
+            except tk.TclError as exc:
+                print(f"    [跳过] Tk 无法启动（{type(exc).__name__}: {exc}）；"
+                      "DataManager 实例未验证（跳过 ≠ 验证过）")
+            finally:
+                if mgr is not None:
+                    try:
+                        mgr._stop_polling()
+                    except Exception:                       # noqa: BLE001
+                        pass
+                    try:
+                        mgr.destroy()
+                    except Exception:                       # noqa: BLE001
+                        pass
+
+
 def main() -> int:
     print("=" * 70)
     print("数据管理数据层自测（集合树 / 会话枚举 / 索引重建）")
@@ -1364,9 +2278,13 @@ def main() -> int:
     _check_mode_conflict_hint(ck)
     _check_index_scope(ck)
     _check_workbench_summary(ck)
+    _check_status_filter(ck)
     _check_export_package(ck)
     _check_session_rename_notes(ck)
     _check_query_view(ck)
+    _check_malformed_session_and_export_guards(ck)
+    _check_git_head_and_session_robustness(ck)
+    _check_session_detail_summary(ck)
 
     print()
     ok = all(v for _n, v in results)

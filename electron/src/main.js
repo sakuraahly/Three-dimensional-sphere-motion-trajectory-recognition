@@ -102,6 +102,39 @@ function readSetting(fileName, allowed, fallback) {
   }
 }
 
+// ---- S5.5-C：共享偏好（config/gui_state.json）的冒烟安全快照 ----
+// mono_view 的 #mono-cal-cols 在冒烟里被改成 9，350ms 防抖后经 daemon 的
+// prefs.set 写回 board.cols。不还原就会把用户真实偏好永久从 8 改成 9。
+// 进程启动时快照，冒烟结束前原子写回，保证冒烟幂等。
+const GUI_STATE_FILE = path.join(CONFIG_DIR, 'gui_state.json');
+function readGuiCols() {
+  try {
+    const data = JSON.parse(fs.readFileSync(GUI_STATE_FILE, 'utf8'));
+    return Object.prototype.hasOwnProperty.call(data, 'board.cols')
+      ? { present: true, value: data['board.cols'] }
+      : { present: false, value: null };
+  } catch {
+    return { present: false, value: null };
+  }
+}
+const SMOKE_COLS_SNAPSHOT = smokePath ? readGuiCols() : null;
+function restoreGuiCols() {
+  if (!smokePath || !SMOKE_COLS_SNAPSHOT || !SMOKE_COLS_SNAPSHOT.present) return false;
+  try {
+    const data = JSON.parse(fs.readFileSync(GUI_STATE_FILE, 'utf8'));
+    data['board.cols'] = SMOKE_COLS_SNAPSHOT.value;
+    const temp = `${GUI_STATE_FILE}.tmp`;
+    fs.writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    fs.renameSync(temp, GUI_STATE_FILE);
+    const after = readGuiCols();
+    return after.present
+      && JSON.stringify(after.value) === JSON.stringify(SMOKE_COLS_SNAPSHOT.value);
+  } catch (error) {
+    trace(`restoreGuiCols failed: ${error.message}`);
+    return false;
+  }
+}
+
 const PY_COMMANDS = new Set(['sessions', 'sessions-light', 'status', 'tasks', 'diagnostics']);
 const PY_SCRIPT = path.join(ROOT, 'apps', 'tools', 'query_app_state.py');
 
@@ -200,6 +233,103 @@ const UI_DEFAULT = {
   modules: [...UI_MODULES],
 };
 
+// ---- S10-A：外壳偏好 persistence（userData/shell_prefs.json）----
+// 只认 theme / preset / sidebarCollapsed / enabledModules 四个键，写盘落在
+// Electron 自己的 userData 下，绝不碰工作区的 config/。
+// 冒烟启动时快照原文件、结束前原子还原，保证反复跑烟雾不污染用户偏好。
+const SHELL_PREFS_FILE = path.join(userData, 'shell_prefs.json');
+const SHELL_PREFS_KEYS = ['theme', 'preset', 'sidebarCollapsed', 'enabledModules'];
+const SHELL_PREFS_THEMES = new Set(['dark', 'light']);
+const SHELL_PREFS_PRESETS = new Set(Object.keys(STYLE_PRESETS));
+let shellPrefsWriteSeq = 0;
+
+function defaultShellPrefs() {
+  return {
+    theme: STYLE_PRESETS[UI_DEFAULT.preset].theme,
+    preset: UI_DEFAULT.preset,
+    sidebarCollapsed: false,
+    enabledModules: [...UI_MODULES],
+  };
+}
+
+function sanitizeShellPrefs(raw) {
+  const clean = defaultShellPrefs();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
+  for (const key of SHELL_PREFS_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    const value = raw[key];
+    if (key === 'theme' && SHELL_PREFS_THEMES.has(value)) clean.theme = value;
+    else if (key === 'preset' && SHELL_PREFS_PRESETS.has(value)) clean.preset = value;
+    else if (key === 'sidebarCollapsed' && typeof value === 'boolean') clean.sidebarCollapsed = value;
+    else if (key === 'enabledModules' && Array.isArray(value)) {
+      const modules = value.filter((name) => typeof name === 'string' && UI_MODULES.includes(name));
+      if (modules.length) clean.enabledModules = modules;
+    }
+  }
+  return clean;
+}
+
+function readShellPrefs() {
+  let raw = null;
+  try {
+    raw = JSON.parse(fs.readFileSync(SHELL_PREFS_FILE, 'utf8'));
+  } catch {
+    raw = null;                       // 缺文件 / 坏 JSON 都回落安全默认
+  }
+  return sanitizeShellPrefs(raw);
+}
+
+function writeShellPrefs(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'prefs must be an object' };
+  }
+  // 白名单之外的键整体拒绝，绝不把渲染层塞进来的任意字段写盘。
+  const unknown = Object.keys(raw).filter((key) => !SHELL_PREFS_KEYS.includes(key));
+  if (unknown.length) {
+    return { ok: false, error: `unknown prefs keys: ${unknown.join(', ')}` };
+  }
+  const clean = sanitizeShellPrefs(raw);
+  try {
+    fs.mkdirSync(userData, { recursive: true });
+    // 同目录临时文件 + rename：要么旧值要么新值；带序号避免并发写互相踩。
+    const temp = `${SHELL_PREFS_FILE}.${process.pid}.${++shellPrefsWriteSeq}.tmp`;
+    fs.writeFileSync(temp, `${JSON.stringify(clean, null, 2)}\n`, 'utf8');
+    fs.renameSync(temp, SHELL_PREFS_FILE);
+    trace(`shell:writePrefs ${JSON.stringify(clean)}`);
+    return { ok: true, persisted: true, prefs: clean };
+  } catch (error) {
+    trace(`shell:writePrefs failed: ${error.message}`);
+    return { ok: false, error: error.message };
+  }
+}
+
+// 快照必须在渲染层 init() 之前取到"用户真实状态"。
+const SHELL_PREFS_SNAPSHOT = smokePath ? (() => {
+  try {
+    return fs.readFileSync(SHELL_PREFS_FILE, 'utf8');
+  } catch {
+    return null;                      // 文件原本不存在
+  }
+})() : null;
+
+function restoreShellPrefs() {
+  if (!smokePath) return false;
+  try {
+    if (SHELL_PREFS_SNAPSHOT === null) {
+      try { fs.unlinkSync(SHELL_PREFS_FILE); } catch { /* 原本就不存在 */ }
+    } else {
+      const temp = `${SHELL_PREFS_FILE}.${process.pid}.${++shellPrefsWriteSeq}.tmp`;
+      fs.writeFileSync(temp, SHELL_PREFS_SNAPSHOT, 'utf8');
+      fs.renameSync(temp, SHELL_PREFS_FILE);
+    }
+    trace('shell_prefs.json restored to pre-smoke snapshot');
+    return true;
+  } catch (error) {
+    trace(`restoreShellPrefs failed: ${error.message}`);
+    return false;
+  }
+}
+
 function readProfile() {
   let raw = {};
   try {
@@ -221,6 +351,10 @@ function readProfile() {
 }
 
 ipcMain.handle('ui:getProfile', () => readProfile());
+
+// S10-A：外壳偏好白名单通道。读/写都走主进程校验，渲染层没有 fs 权限。
+ipcMain.handle('shell:readPrefs', () => readShellPrefs());
+ipcMain.handle('shell:writePrefs', (_event, prefs) => writeShellPrefs(prefs));
 
 // 语言 / 模式的**写盘**通道（2026-11-28）。
 // 上一版只有 `readSetting()`，顶栏切了语言、切了模式，界面上是变了，
@@ -889,12 +1023,374 @@ async function captureShot() {
   app.exit(0);
 }
 
+// S5.5-C：app.js 的基础清单跑完后，在渲染层继续补跑新增视图的真实 E2E 检查。
+// 检查代码由主进程注入，严格保持"只改 main.js"的文件边界；结果并入 SMOKE_JSON。
+async function runExtraSmokeChecks(base) {
+  const checks = [];
+  const add = (name, ok) => checks.push([name, !!ok]);
+  const baseArg = JSON.stringify({
+    lang: (base && base.lang) || 'zh-CN',
+    theme: (base && base.theme) || 'dark',
+  });
+  const code = `
+(async (base) => {
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const out = [];
+  const ck = (name, ok) => out.push([name, !!ok]);
+  const wait = (fn, ms) => new Promise((resolve) => {
+    const t0 = Date.now();
+    const tick = () => { if (fn() || Date.now() - t0 >= ms) resolve(); else setTimeout(tick, 40); };
+    tick();
+  });
+  const nav = (name) => {
+    const el = $('.nav-item[data-nav="' + name + '"]');
+    if (el) el.click();
+    return !!el;
+  };
+  const origLang = base.lang, origTheme = base.theme;
+
+  // (1) FOV 管理面板（profiles_view.js）
+  nav('profiles');
+  await wait(() => !!$('#fov-panel'), 3000);
+  const fov = $('#fov-panel');
+  ck('S5.5-C FOV 管理面板在档案页可见',
+    !!fov && !!fov.offsetParent && !!fov.querySelector('h2'));
+  ck('S5.5-C FOV 状态与标定联动区域渲染',
+    !!fov && !!fov.querySelector('.profile-meta')
+    && $$('.profile-meta-row', fov).length >= 10);
+  const fovToggle = $('#fov-enabled');
+  ck('S5.5-C FOV 应用切换开关存在',
+    !!fovToggle && fovToggle.type === 'checkbox');
+  const fovSync = $('#fov-sync');
+  ck('S5.5-C FOV「从标定同步」按钮存在',
+    !!fovSync && /从标定同步|Sync from calibration/.test(fovSync.textContent));
+  ck('S5.5-C FOV 刷新/保存/清除按钮齐全',
+    !!$('#fov-refresh') && !!$('#fov-save') && !!$('#fov-reset'));
+
+  // (2) 3D 查看器快捷功能（viewer3d_view.js）
+  nav('viewer3d');
+  await wait(() => !!$('#cloud'), 3000);
+  const presets = ['xy', 'xz', 'yz'];
+  ck('S5.5-C 3D 预设视角按钮齐全（俯视XY/正视XZ/侧视YZ/重置）',
+    presets.every((p) => !!$('[data-v3d-preset="' + p + '"]')) && !!$('#v3d-reset'));
+  ck('S5.5-C CSV 导出按钮存在', !!$('[data-viewer-action="export-csv"]'));
+  for (const p of presets) {
+    const btn = $('[data-v3d-preset="' + p + '"]');
+    if (btn) btn.click();
+    await new Promise((r) => setTimeout(r, 70));
+    const canvas = $('#cloud');
+    ck('S5.5-C 点击 ' + p.toUpperCase() + ' 预设后视角生效且画布重绘',
+      !!btn && btn.classList.contains('active')
+      && !!canvas && canvas.width > 100 && canvas.height > 100);
+  }
+  const reset = $('#v3d-reset');
+  if (reset) reset.click();
+  await new Promise((r) => setTimeout(r, 70));
+  const perspective = $('[data-v3d-preset="perspective"]');
+  ck('S5.5-C 重置视角回到 3D 透视',
+    !!perspective && perspective.classList.contains('active'));
+  // 真点导出按钮，但临时拦掉 anchor.click，避免冒烟往下载目录写文件。
+  let downloadName = '';
+  const anchorClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () { downloadName = this.download || ''; };
+  try {
+    const exp = $('[data-viewer-action="export-csv"]');
+    if (exp) exp.click();
+  } finally {
+    HTMLAnchorElement.prototype.click = anchorClick;
+  }
+  await new Promise((r) => setTimeout(r, 90));
+  const canvasAfter = $('#cloud');
+  ck('S5.5-C CSV 导出按钮点击正常且画布无异常',
+    downloadName.toLowerCase().endsWith('.csv') && !!canvasAfter
+    && canvasAfter.width > 100 && canvasAfter.height > 100);
+
+  // S13-CAD：Blender/AutoCAD 风格 3D 视口冒烟断言（只读探测 + 幂等恢复）
+  // (a) 渲染引擎与后端徽章：WebGL2 或 Canvas2D 回退均视为就绪。
+  ck('S13-CAD 3D 渲染引擎与后端徽章就绪',
+    !!window.Viewer3DEngine && typeof window.Viewer3DEngine.createRenderer === 'function'
+    && !!$('#v3d-renderer-badge')
+    && ['WebGL2', 'Canvas2D'].indexOf(($('#v3d-renderer-badge').textContent || '').trim()) >= 0);
+  // (b) 右上角 3D 方向球（Gizmo）画布已就位。
+  const v3dGizmo = $('#v3d-gizmo');
+  ck('S13-CAD 右上角 3D 方向球（Gizmo）已渲染',
+    !!v3dGizmo && v3dGizmo.width >= 80 && v3dGizmo.height >= 80);
+  // (c) 透视/正交切换：aria-pressed 必须翻转，验后恢复原状。
+  const projToggle = $('#v3d-proj-toggle');
+  const projBefore = projToggle ? projToggle.getAttribute('aria-pressed') : null;
+  if (projToggle) projToggle.click();
+  await new Promise((r) => setTimeout(r, 50));
+  const projAfter = projToggle ? projToggle.getAttribute('aria-pressed') : null;
+  ck('S13-CAD 透视/正交投影切换生效',
+    !!projToggle && projBefore !== null && projAfter !== projBefore);
+  if (projToggle && projToggle.getAttribute('aria-pressed') !== projBefore) projToggle.click();
+  await new Promise((r) => setTimeout(r, 50));
+  // (d) 工具架 (T) / N-Panel (N)：折叠标记与 hidden 同步，验后双双展开。
+  const cadBody = $('.v3d-cad-body');
+  const toolsToggle = $('#v3d-toggle-tools');
+  const nPanelToggle = $('#v3d-toggle-npanel');
+  if (toolsToggle) toolsToggle.click();
+  if (nPanelToggle) nPanelToggle.click();
+  await new Promise((r) => setTimeout(r, 50));
+  const cadCollapsed = !!cadBody
+    && cadBody.classList.contains('tools-collapsed')
+    && cadBody.classList.contains('npanel-collapsed')
+    && !!$('#v3d-toolshelf') && $('#v3d-toolshelf').hidden
+    && !!$('#v3d-npanel') && $('#v3d-npanel').hidden;
+  if (toolsToggle) toolsToggle.click();
+  if (nPanelToggle) nPanelToggle.click();
+  await new Promise((r) => setTimeout(r, 50));
+  const cadExpanded = !!cadBody
+    && !cadBody.classList.contains('tools-collapsed')
+    && !cadBody.classList.contains('npanel-collapsed')
+    && !!$('#v3d-toolshelf') && !$('#v3d-toolshelf').hidden
+    && !!$('#v3d-npanel') && !$('#v3d-npanel').hidden;
+  ck('S13-CAD 工具架 (T) 与 N-Panel (N) 折叠/恢复正常', cadCollapsed && cadExpanded);
+  // (e) AutoCAD DIST 测距：DIST 高亮且 HUD 可见，验后回到 orbit。
+  const measureTool = $('[data-v3d-tool="measure"]');
+  if (measureTool) measureTool.click();
+  await new Promise((r) => setTimeout(r, 50));
+  const measureToolAfter = $('[data-v3d-tool="measure"]');
+  const measureHud = $('.v3d-measure-hud');
+  const distOn = !!measureToolAfter && measureToolAfter.classList.contains('active')
+    && !!measureHud && !measureHud.hidden;
+  const orbitTool = $('[data-v3d-tool="orbit"]');
+  if (orbitTool) orbitTool.click();
+  await new Promise((r) => setTimeout(r, 50));
+  const orbitToolAfter = $('[data-v3d-tool="orbit"]');
+  const measureHudAfter = $('.v3d-measure-hud');
+  const distRestored = !!orbitToolAfter && orbitToolAfter.classList.contains('active')
+    && !!measureHudAfter && measureHudAfter.hidden;
+  ck('S13-CAD AutoCAD DIST 测距模式切换正常', distOn && distRestored);
+  // (f) 时间线单帧步进：控件齐全，点击无异常，帧徽章保持 # 前缀。
+  const stepStart = $('#v3d-step-start');
+  const stepPrev = $('#v3d-step-prev');
+  const stepNext = $('#v3d-step-next');
+  const stepEnd = $('#v3d-step-end');
+  const frameBadge = $('#v3d-frame-badge');
+  const stepControlsOk = !!stepStart && !!stepPrev && !!stepNext && !!stepEnd && !!frameBadge;
+  let stepClickOk = true;
+  try { if (stepNext) stepNext.click(); } catch (e) { stepClickOk = false; }
+  await new Promise((r) => setTimeout(r, 50));
+  const frameText = frameBadge ? (frameBadge.textContent || '').trim() : '';
+  ck('S13-CAD 时间线单帧步进控件可用',
+    stepControlsOk && stepClickOk && frameText.charAt(0) === '#');
+  // (g) 底部时间线无裁切，且 3D stage 内零内联样式（CSP 纯净）。
+  const timelineDock = $('.v3d-timeline-dock');
+  const dockRect = timelineDock ? timelineDock.getBoundingClientRect() : null;
+  ck('S13-CAD 底部时间线无裁切且 3D 视图零 CSP 内联样式',
+    !!dockRect && dockRect.height >= 28
+    && $$('.stage[data-stage="viewer3d"] [style]').length === 0);
+
+  // (3) 浅色主题 + 英文界面切换闭环，退出前恢复原状（幂等）
+  const appEl = $('#app');
+  let guard = 0;
+  while (appEl && appEl.dataset.theme !== 'light' && guard++ < 2) {
+    const t = $('#top-theme'); if (t) t.click();
+  }
+  await new Promise((r) => setTimeout(r, 70));
+  const themeIcon = $('#top-theme use');
+  ck('S5.5-C 浅色主题切换生效（DOM 属性与图标同步）',
+    !!appEl && appEl.dataset.theme === 'light'
+    && !!themeIcon && themeIcon.getAttribute('href') === '#i-moon');
+  const enBtn = $('#lang-switch button[data-lang="en-US"]');
+  if (enBtn) enBtn.click();
+  await new Promise((r) => setTimeout(r, 90));
+  const quick = $('[data-i18n="quickStart"]');
+  const enActive = $('#lang-switch button[data-lang="en-US"]');
+  ck('S5.5-C 英文界面切换生效（译文与按钮状态更新）',
+    !!enActive && enActive.classList.contains('active')
+    && !!quick && /Quick start/i.test(quick.textContent)
+    && Array.from(quick.textContent).every((ch) => ch.charCodeAt(0) < 128));
+  const restoreBtn = $('#lang-switch button[data-lang="' + origLang + '"]');
+  if (restoreBtn) restoreBtn.click();
+  guard = 0;
+  while (appEl && appEl.dataset.theme !== origTheme && guard++ < 2) {
+    const t = $('#top-theme'); if (t) t.click();
+  }
+  await new Promise((r) => setTimeout(r, 90));
+  const backBtn = $('#lang-switch button[data-lang="' + origLang + '"]');
+  ck('S5.5-C 主题与语言恢复冒烟前状态（幂等）',
+    !!appEl && appEl.dataset.theme === origTheme
+    && !!backBtn && backBtn.classList.contains('active'));
+
+  // (4) S8-A：诊断卡 / 控制台 CSV 导出 / media.preview.status RPC。
+  // 只读断言 + 拦截下载，不改任何视图源码、不污染用户配置。
+  const dirty = (text) => text.indexOf('[object Object]') >= 0
+    || text.indexOf('undefined') >= 0 || text.indexOf('NaN') >= 0;
+
+  nav('mono');
+  await wait(() => !!$('#mono-diag-card'), 3000);
+  const monoCard = $('#mono-diag-card');
+  const monoText = monoCard ? (monoCard.textContent || '') : '';
+  const monoFields = monoCard ? $$('.diag-item', monoCard).length : 0;
+  ck('S8-A 单目诊断卡存在且渲染标定事实/诊断字段',
+    !!monoCard && monoText.trim().length > 0 && !dirty(monoText)
+    && (monoFields > 0 || !!monoCard.querySelector('.cam-note')));
+  const monoRefresh = $('#mono-diag-refresh');
+  ck('S8-A 单目诊断刷新按钮存在',
+    !!monoRefresh && /刷新|Refresh/i.test(monoRefresh.textContent || ''));
+  let monoClickOk = true;
+  try { if (monoRefresh) monoRefresh.click(); } catch (e) { monoClickOk = false; }
+  await new Promise((r) => setTimeout(r, 140));
+  const monoCardAfter = $('#mono-diag-card');
+  ck('S8-A 单目诊断刷新点击无异常且卡片持续渲染',
+    monoClickOk && !!monoCardAfter && (monoCardAfter.textContent || '').trim().length > 0);
+
+  nav('stereo');
+  await wait(() => !!$('#stereo-diag-card'), 3000);
+  const stereoCard = $('#stereo-diag-card');
+  const stereoText = stereoCard ? (stereoCard.textContent || '') : '';
+  const stereoFields = stereoCard ? $$('.diag-item', stereoCard).length : 0;
+  ck('S8-A 双目诊断卡存在且渲染不确定度/质量字段',
+    !!stereoCard && stereoText.trim().length > 0 && !dirty(stereoText)
+    && (stereoFields > 0 || !!stereoCard.querySelector('.cam-note')));
+  const stereoVerify = $('#stereo-diag-verify');
+  ck('S8-A 双目诊断复检按钮存在',
+    !!stereoVerify && /复检|verify/i.test(stereoVerify.textContent || ''));
+
+  nav('console');
+  await wait(() => !!$('#console-search'), 3000);
+  // 基础冒烟把筛选留在 failed；点回 all 才能看到含审计轨迹的全部任务。
+  const allConsoleFilter = $('[data-console-filter="all"]');
+  if (allConsoleFilter) allConsoleFilter.click();
+  // 基础冒烟在搜索框留了 __smoke__；清空后才保证有可导出的任务行。
+  const consoleSearch = $('#console-search');
+  if (consoleSearch) {
+    consoleSearch.value = '';
+    consoleSearch.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  await new Promise((r) => setTimeout(r, 90));
+  const exportBtn = $('[data-console-action="export-csv"]');
+  ck('S8-A 控制台 CSV 导出按钮存在', !!exportBtn);
+  // 拦掉 anchor.click，绝不往下载目录写文件；同时确认真的生成了 CSV Blob。
+  const origAnchorClick = HTMLAnchorElement.prototype.click;
+  const origCreateUrl = URL.createObjectURL;
+  let csvBlobMade = false;
+  let csvDownloadName = '';
+  let exportThrew = false;
+  HTMLAnchorElement.prototype.click = function () { csvDownloadName = this.download || ''; };
+  URL.createObjectURL = function (blob) {
+    if (blob && /csv/i.test(blob.type || '')) csvBlobMade = true;
+    return origCreateUrl.call(URL, blob);
+  };
+  try {
+    if (exportBtn) exportBtn.click();
+  } catch (e) {
+    exportThrew = true;
+  } finally {
+    HTMLAnchorElement.prototype.click = origAnchorClick;
+    URL.createObjectURL = origCreateUrl;
+  }
+  ck('S8-A 控制台 CSV 导出点击生成 CSV 且无异常（下载已拦截）',
+    !exportThrew && csvBlobMade && csvDownloadName.toLowerCase().slice(-4) === '.csv');
+
+  let previewStatus = null;
+  try {
+    previewStatus = await window.shell.daemonCall('media.preview.status', {});
+  } catch (e) {
+    previewStatus = null;
+  }
+  ck('S8-A media.preview.status RPC 返回 ok 且 active >= 0',
+    !!previewStatus && previewStatus.ok === true
+    && !!previewStatus.data && typeof previewStatus.data.active === 'number'
+    && previewStatus.data.active >= 0);
+
+  // (5) S10-A：外壳偏好白名单通道 roundtrip / 未知键拒绝 / 原值还原。
+  let prefsShapeOk = false, prefsRoundtripOk = false;
+  let prefsRejectOk = false, prefsRestoreOk = false;
+  if (window.shell && window.shell.readShellPrefs && window.shell.writeShellPrefs) {
+    const original = await window.shell.readShellPrefs();
+    prefsShapeOk = !!original && ['theme', 'preset', 'sidebarCollapsed', 'enabledModules']
+      .every((k) => Object.prototype.hasOwnProperty.call(original, k));
+    const probe = {
+      theme: 'light', preset: 'industrial', sidebarCollapsed: true,
+      enabledModules: ['overview', 'cameras', 'data'],
+    };
+    const written = await window.shell.writeShellPrefs(probe);
+    const readBack = await window.shell.readShellPrefs();
+    prefsRoundtripOk = !!(written && written.ok && written.persisted
+      && readBack && readBack.theme === 'light' && readBack.preset === 'industrial'
+      && readBack.sidebarCollapsed === true
+      && Array.isArray(readBack.enabledModules)
+      && readBack.enabledModules.join(',') === 'overview,cameras,data');
+    const rejected = await window.shell.writeShellPrefs({ theme: 'dark', unknownKey: 1 });
+    prefsRejectOk = !!(rejected && rejected.ok === false);
+    await window.shell.writeShellPrefs(original);
+    const restored = await window.shell.readShellPrefs();
+    prefsRestoreOk = !!restored && JSON.stringify(restored) === JSON.stringify(original);
+  }
+  ck('S10-A shell:readPrefs 返回四项白名单偏好', prefsShapeOk);
+  ck('S10-A shell:writePrefs/readPrefs roundtrip 生效', prefsRoundtripOk);
+  ck('S10-A shell:writePrefs 拒绝未知键', prefsRejectOk);
+  ck('S10-A shell:writePrefs 还原冒烟前偏好', prefsRestoreOk);
+
+  // (6) S10-A：总览 4 步快速上手就绪条 + 点击导航。
+  nav('overview');
+  await wait(() => !!$('#overview-qs-strip'), 2000);
+  const qsStrip = $('#overview-qs-strip');
+  const qsSteps = $$('.qs-step', qsStrip);
+  ck('S10-A 总览渲染 4 步快速上手就绪条',
+    !!qsStrip && qsSteps.length === 4
+    && qsSteps.every((el) => !!el.querySelector('.qs-step-num')
+      && !!el.querySelector('.qs-step-meta')));
+  const qsTargets = qsSteps.map((el) => el.dataset.qsView);
+  ck('S10-A 四步卡片绑定正确目标视图',
+    qsTargets[0] === 'cameras'
+    && (qsTargets[1] === 'stereo' || qsTargets[1] === 'mono')
+    && qsTargets[2] === 'data' && qsTargets[3] === 'viewer3d');
+  let qsNavOk = true;
+  for (let i = 0; i < qsSteps.length; i++) {
+    qsSteps[i].click();
+    await new Promise((r) => setTimeout(r, 60));
+    const active = $('.page.active');
+    if (!active || active.dataset.page !== qsTargets[i]) qsNavOk = false;
+  }
+  ck('S10-A 四步卡片点击分别导航到对应视图', qsNavOk);
+  ck('S10-A 就绪条无内联样式（CSP style-src self）',
+    !!qsStrip && !qsStrip.querySelector('[style]'));
+
+  // (7) S10-A：Ctrl+/ 打开帮助并聚焦 #help-search。
+  document.dispatchEvent(new KeyboardEvent('keydown', {
+    key: '/', ctrlKey: true, bubbles: true, cancelable: true,
+  }));
+  await new Promise((r) => setTimeout(r, 90));
+  const helpActive = $('.page.active');
+  ck('S10-A Ctrl+/ 打开操作指南', !!helpActive && helpActive.dataset.page === 'help');
+  ck('S10-A Ctrl+/ 聚焦 #help-search',
+    !!document.activeElement && document.activeElement.id === 'help-search');
+
+  return out;
+})(${baseArg})
+`;
+  try {
+    const extra = await mainWindow.webContents.executeJavaScript(code, true);
+    if (Array.isArray(extra)) {
+      for (const entry of extra) add(entry[0], entry[1]);
+    } else {
+      add('S5.5-C 扩展冒烟返回格式', false);
+    }
+  } catch (error) {
+    add('S5.5-C 扩展冒烟执行', false);
+    trace(`runExtraSmokeChecks failed: ${error && error.message ? error.message : error}`);
+  }
+  return checks;
+}
+
 async function runSmoke() {
   trace('runSmoke: start');
   // 60s：烟雾要真点 DOM 并等 Python 桥（相机枚举本机实测 ~3s/次，
   // 还要跑 preflight / trajectory）。原来的 15s 在相机多的机器上必超时，
   // 超时信息只有一句"判定超时"，看着像界面坏了 —— 2026-11-28 实测踩到。
-  const deadline = Date.now() + 60000;
+  const deadline = Date.now() + 90000;
+  // 渲染层 CSP / 未捕获异常必须为零：只收集 error 级消息，避免把 Python
+  // 桥的正常告警当成失败；证据一并写进 SMOKE_JSON 便于定位。
+  const consoleErrors = [];
+  const onConsoleMessage = (event) => {
+    if (event.level === 3) consoleErrors.push(String(event.message));
+  };
+  mainWindow.webContents.on('console-message', onConsoleMessage);
   let result = null;
   while (Date.now() < deadline) {
     try {
@@ -908,6 +1404,24 @@ async function runSmoke() {
   }
   if (!result) {
     result = { ok: false, results: [['smoke 判定超时', false]], reason: 'timeout' };
+  }
+  // S5.5-C：基础清单跑完后再补跑新增视图的 E2E 检查。console-message 监听
+  // 要留到扩展检查之后才摘，否则扩展动作里的 CSP / 未捕获错误会被漏掉。
+  const extraChecks = await runExtraSmokeChecks(result);
+  result.results.push(...extraChecks);
+  // mono 的 350ms 防抖 prefs.set 此时早已落盘；把 board.cols 还原成快照。
+  const colsRestored = restoreGuiCols();
+  result.results.push(['S5.5-C 共享偏好 board.cols 已恢复冒烟前值', colsRestored]);
+  // S10-A：外壳偏好在冒烟里被主题/侧栏/模块切换改写过，结束前原子还原快照。
+  const prefsRestored = restoreShellPrefs();
+  result.results.push(['S10-A 外壳偏好 shell_prefs.json 已恢复冒烟前值', prefsRestored]);
+  result.ok = !!result.ok && extraChecks.every((entry) => entry[1])
+    && colsRestored && prefsRestored;
+  mainWindow.webContents.off('console-message', onConsoleMessage);
+  if (consoleErrors.length) {
+    result.results.push([`渲染层控制台错误 ${consoleErrors.length} 条`, false]);
+    result.consoleErrors = consoleErrors;
+    result.ok = false;
   }
   trace(`runSmoke: result=${JSON.stringify(result)}`);
   // capturePage 拿的是最近一次合成帧；等最终状态真正画出来再截。

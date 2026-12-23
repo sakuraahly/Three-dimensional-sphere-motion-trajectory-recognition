@@ -39,12 +39,12 @@
   --text: #1b2740;
   --text-strong: #0d1830;
   --muted: #67748e;
-  --muted-2: #8b97ac;
+  --muted-2: #6f7d95;
   --accent: #4f63d8;
-  --accent-2: #0891b2;
-  --good: #0f9f6e;
-  --warn: #b7791f;
-  --danger: #dc4c4c;
+  --accent-2: #0b7c9b;
+  --good: #0a8559;
+  --warn: #9a6517;
+  --danger: #c63f3f;
   --shadow: 0 12px 30px rgba(30, 45, 80, .08);
 }
 
@@ -617,8 +617,8 @@ svg {
 .app[data-accent="cyan"] { --accent: #22d3ee; --accent-2: #5eead4; }
 .app[data-accent="amber"] { --accent: #f5a524; --accent-2: #fbbf24; }
 .app[data-theme="light"] { color-scheme: light; }
-.app[data-theme="light"][data-accent="indigo"] { --accent: #4f63d8; --accent-2: #0891b2; }
-.app[data-theme="light"][data-accent="cyan"] { --accent: #0e7490; --accent-2: #0d9488; }
+.app[data-theme="light"][data-accent="indigo"] { --accent: #4f63d8; --accent-2: #0b7c9b; }
+.app[data-theme="light"][data-accent="cyan"] { --accent: #0e7490; --accent-2: #0f766e; }
 .app[data-theme="light"][data-accent="amber"] { --accent: #a16207; --accent-2: #b45309; }
 .app[data-density="compact"] .panel { padding: 13px 14px; }
 .app[data-density="compact"] .stat-card { padding: 14px 15px; }
@@ -1429,4 +1429,1747 @@ svg {
   .top-search { width: 112px; }
   .top-search kbd { display: none; }
   .crumbs strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
+/* ---------- S1-B：交互式操作指南 + Phase 2–3 复用类 ----------
+   全部用 var(--*) 令牌，dark / light 两套主题都有对比度；
+   布局只靠 class 与 [hidden]，不含任何内联样式。 */
+
+/* 两栏帮助查看器 */
+.help-shell {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  gap: 16px;
+  align-items: stretch;
+  min-height: 520px;
+  max-height: calc(100vh - 230px);
+}
+.help-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  overflow-y: auto;
+}
+.help-sidebar-head {
+  padding: 6px 10px 10px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  color: var(--muted-2);
+}
+.help-cat-list { display: flex; flex-direction: column; gap: 3px; }
+.help-cat-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background .14s, color .14s;
+}
+.help-cat-btn:hover { background: var(--panel-2); color: var(--text); }
+.help-cat-btn.active {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 20%, transparent), transparent);
+  color: var(--text-strong);
+  box-shadow: inset 2px 0 var(--accent);
+}
+.help-cat-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.help-cat-count {
+  flex: none;
+  min-width: 22px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  color: var(--muted-2);
+  font-size: 10px;
+  text-align: center;
+}
+.help-cat-btn.active .help-cat-count {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.help-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.help-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.help-search-field {
+  flex: 1;
+  min-width: 200px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel);
+}
+.help-search-field:focus-within { border-color: var(--accent); }
+.help-search-field input {
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
+.help-search-field input::placeholder { color: var(--muted-2); }
+.help-clear-btn {
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.help-clear-btn:hover { color: var(--text); border-color: var(--accent); }
+.help-match-badge {
+  flex: none;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.help-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.help-card {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.help-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.help-card-title { margin: 0; font-size: 13px; font-weight: 650; color: var(--text-strong); }
+.help-card-count { flex: none; font-size: 10px; color: var(--muted-2); }
+.help-entry { border-bottom: 1px solid var(--border-soft); }
+.help-entry:last-child { border-bottom: 0; }
+.help-entry-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 2px;
+  cursor: pointer;
+  list-style: none;
+}
+.help-entry-summary::-webkit-details-marker { display: none; }
+.help-entry-summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1.6px solid var(--muted);
+  border-bottom: 1.6px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform .15s;
+}
+.help-entry[open] .help-entry-summary::before { transform: rotate(45deg); }
+.help-entry-title { font-size: 12.5px; font-weight: 550; color: var(--text); }
+.help-section-tag {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--panel-3);
+  color: var(--muted-2);
+  font-size: 10px;
+}
+.help-body {
+  padding: 2px 2px 14px 16px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.help-body strong { color: var(--text-strong); font-weight: 650; }
+.help-code-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 1px 4px 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent-2) 32%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent-2) 8%, var(--panel-2));
+}
+.help-code-pill code {
+  font: 11px "Cascadia Mono", Consolas, ui-monospace, monospace;
+  color: var(--accent-2);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.help-copy-btn {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--muted);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+.help-copy-btn:hover { color: var(--accent-2); border-color: var(--accent-2); }
+
+/* 方法感知网格 + 可折叠高级面板（供 stereo / mono / d90 / data 复用） */
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
+.form-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; }
+.form-grid-2 label, .form-grid-3 label {
+  display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--muted);
+}
+.form-grid-2 input, .form-grid-2 select, .form-grid-3 input, .form-grid-3 select {
+  height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel-2); color: var(--text); font-size: 12px; outline: none;
+}
+.form-grid-2 input:focus, .form-grid-2 select:focus,
+.form-grid-3 input:focus, .form-grid-3 select:focus { border-color: var(--accent); }
+.adv-details {
+  margin-top: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.adv-details > summary {
+  padding: 10px 12px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.adv-details > summary::-webkit-details-marker { display: none; }
+.adv-details > summary::before { content: "\25B8  "; color: var(--accent); }
+.adv-details[open] > summary::before { content: "\25BE  "; }
+.adv-details > summary:hover { color: var(--text); background: var(--panel-3); }
+.adv-details > .adv-body { padding: 0 12px 12px; }
+.is-hidden { display: none !important; }
+
+/* 自适应预览台 + Device90 站位徽标 */
+.preview-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 240px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background:
+    radial-gradient(circle at 50% 40%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 62%),
+    var(--panel-2);
+  overflow: hidden;
+}
+.preview-stage > img, .preview-stage > canvas {
+  display: block; max-width: 100%; max-height: 100%; object-fit: contain;
+}
+.station-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.station-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11px;
+}
+.station-chip .station-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted-2);
+}
+.station-chip.on { border-color: color-mix(in srgb, var(--good) 45%, var(--border)); color: var(--text-strong); }
+.station-chip.on .station-dot {
+  background: var(--good);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 16%, transparent);
+}
+
+/* 数据表 + 过滤标签条 + 状态徽标 */
+.tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  overflow-x: auto;
+}
+.tab-btn {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tab-btn:hover { color: var(--text); background: var(--panel-2); }
+.tab-btn.active {
+  background: var(--panel-3);
+  color: var(--text-strong);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .16);
+}
+.data-table {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.data-table .data-row { padding: 0 12px; }
+.badge-ok, .badge-warn, .badge-err {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.badge-ok { color: var(--good); background: color-mix(in srgb, var(--good) 14%, transparent); }
+.badge-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 15%, transparent); }
+.badge-err { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+
+@media (max-width: 980px) {
+  .help-shell { grid-template-columns: 1fr; max-height: none; }
+  .help-sidebar { max-height: 220px; }
+  .form-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 680px) {
+  .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }
+}
+
+/* ============================================================
+   Camera Manager（相机管理视图 cameras_view.js 专属补充类）
+   仅追加，不改写上方任何既有类。全部使用设计令牌变量。
+   ============================================================ */
+
+.cm-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* 顶部工具条：刷新 / 体检 + 计数与角色徽章 */
+.cm-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.cm-toolbar.is-loading { opacity: .75; }
+.cm-tool-btn { margin-top: 0; flex: none; }
+.cm-toolbar-spacer { flex: 1 1 auto; }
+.cm-count-badge {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
+  font: 600 11px "Cascadia Mono", Consolas, monospace;
+  letter-spacing: .8px;
+}
+.cm-role-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 4px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--panel-2);
+}
+.cm-role-chip.on {
+  border-color: color-mix(in srgb, var(--good) 45%, var(--border));
+  background: color-mix(in srgb, var(--good) 12%, var(--panel-2));
+}
+.cm-role-name { font-size: 10px; color: var(--muted-2); letter-spacing: .6px; }
+.cm-role-value {
+  max-width: 180px;
+  font: 500 11px "Cascadia Mono", Consolas, monospace;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 设备卡片网格 */
+.cm-device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+  gap: 12px;
+}
+.cm-device {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: linear-gradient(160deg, var(--panel-2), var(--panel));
+}
+.cm-device-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cm-device-index {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--accent);
+  letter-spacing: .4px;
+}
+.cm-backend-tag {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font: 600 10px "Cascadia Mono", Consolas, monospace;
+  letter-spacing: .8px;
+  color: var(--muted);
+  background: var(--panel-3);
+}
+.cm-backend-mf {
+  color: var(--accent-2);
+  background: color-mix(in srgb, var(--accent-2) 14%, transparent);
+}
+.cm-backend-dshow {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+.cm-backend-gentl {
+  color: #c084fc;
+  background: rgba(192, 132, 252, .14);
+}
+.cm-device-name {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cm-device-meta { display: flex; flex-direction: column; gap: 5px; }
+.cm-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cm-meta-label { flex: none; font-size: 10.5px; color: var(--muted-2); }
+.cm-meta-value {
+  font-size: 11px;
+  color: var(--text);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 角色绑定按钮组 */
+.cm-role-buttons {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.cm-pin-btn {
+  margin-top: 0;
+  height: 28px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+.cm-pin-btn.active {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel-3));
+  color: var(--text-strong);
+}
+.cm-device-foot { display: flex; justify-content: flex-end; }
+.cm-preview-btn { margin-top: 0; }
+
+/* 实时预览槽 */
+.cm-slot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+}
+.cm-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.cm-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cm-slot-title {
+  font-size: 11.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cm-slot-stop { margin-top: 0; height: 26px; padding: 0 10px; }
+.cm-slot-body {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: #070a11;
+  overflow: hidden;
+}
+.preview-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.cm-slot-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: var(--panel-2);
+}
+.cm-slot.is-live .cm-slot-overlay { display: none; }
+.cm-slot-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+  text-align: center;
+}
+.cm-slot.is-opening .cm-slot-state::before {
+  content: "";
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: cm-spin 0.9s linear infinite;
+}
+.cm-slot-error-state { color: var(--danger); }
+.cm-slot-error-text { line-height: 1.5; }
+@keyframes cm-spin { to { transform: rotate(360deg); } }
+
+/* 体检反馈区 */
+.cm-probe-body { display: flex; flex-direction: column; gap: 12px; }
+.cm-probe-entry {
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 11px;
+  background: var(--panel-2);
+}
+.cm-probe-entry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.cm-probe-time { font-size: 11px; color: var(--muted-2); }
+.cm-probe-console { margin-top: 0; height: 26px; padding: 0 10px; }
+.cm-probe-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 26px;
+}
+.cm-probe-label { flex: none; font-size: 10.5px; color: var(--muted-2); }
+.cm-probe-value {
+  font-size: 11px;
+  color: var(--text);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cm-probe-argv {
+  font-size: 10.5px;
+  color: var(--muted);
+  text-align: right;
+  white-space: normal;
+  word-break: break-all;
+}
+.cm-gentl-note { text-align: left; }
+.cm-error-banner { margin: 0; }
+
+@media (max-width: 680px) {
+  .cm-device-grid, .cm-slot-grid { grid-template-columns: 1fr; }
+  .cm-role-value { max-width: 120px; }
+}
+
+/* ============================================================
+   S5-C 全视图打磨（仅追加，不改动既有规则）
+   1) 键盘焦点环 :focus-visible —— 令牌驱动，深/浅主题自动适配
+   2) 视图已引用但此前未定义的结构类 / 状态类补齐
+   3) 窄屏（≤1100 / ≤980 / ≤680）折叠，防横向溢出与文字截断
+   ============================================================ */
+
+/* ---------- 键盘焦点环：环落在元素外侧的页面背景上，主色按钮同样清晰 ---------- */
+.app :where(button, input, select, textarea, a, summary, [role="button"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- 结构标记类：网格/弹性子项允许收缩，杜绝撑破容器 ---------- */
+.cm-device-panel, .cm-preview-panel, .cm-bound-panel, .cm-probe-panel, .cm-probe-toggle,
+.cm-gentl-row, .console-list-panel, .console-log-panel, .fov-panel, .device-list,
+.launcher-section, .side-title, .status-right {
+  min-width: 0;
+}
+
+/* ---------- 相机管理：序列号徽章与错误态 ---------- */
+.cm-serial-badge {
+  display: inline-block;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cm-slot.is-error .cm-slot-body {
+  border-color: color-mix(in srgb, var(--danger) 60%, var(--border));
+}
+
+/* ---------- D90 中轴标定：向导两栏 + 预览台 + 操作列 + 站点表 ---------- */
+.d90-panel { overflow-x: auto; }
+.d90-wizard {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.d90-preview-stage {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background:
+    radial-gradient(circle at 50% 28%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 62%),
+    var(--panel-2);
+}
+.d90-preview-stage canvas {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: #070a11;
+}
+.d90-preview-stage > div {
+  width: 100%;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+.d90-operator {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.d90-operator > label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.d90-operator input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.d90-operator input:focus { border-color: var(--accent); }
+.d90-schematic {
+  width: 100%;
+  height: auto;
+  color: var(--muted);
+}
+.d90-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.d90-actions .btn {
+  flex: 1 1 120px;
+  white-space: nowrap;
+}
+.d90-stations {
+  width: 100%;
+  min-width: 460px;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+.d90-stations th {
+  padding: 7px 9px;
+  text-align: left;
+  color: var(--muted-2);
+  font-size: 10px;
+  letter-spacing: 0.6px;
+  border-bottom: 1px solid var(--border);
+}
+.d90-stations td {
+  padding: 7px 9px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border-soft);
+}
+.d90-stations tbody tr:last-child td { border-bottom: 0; }
+.form-hint {
+  display: block;
+  margin-top: 4px;
+  color: var(--warn);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+/* ---------- 数据管理：检查器卡片 + 行选中态 ---------- */
+.stage[data-stage="data"] .card {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 17px 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.stage[data-stage="data"] .card input[type="text"] {
+  width: 100%;
+  height: 32px;
+  margin-bottom: 10px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.stage[data-stage="data"] .card input[type="text"]:focus { border-color: var(--accent); }
+.stage[data-stage="data"] .card p.mono {
+  color: var(--muted);
+  font-size: 11px;
+  word-break: break-all;
+}
+.data-table .data-row.selected {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.data-row > div:first-child strong { color: var(--text); }
+
+/* ---------- 装置档案：抽屉状态（idle 为默认，open 主色描边） ---------- */
+.profile-drawer.idle { border-color: var(--border); }
+.profile-drawer.open { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+
+/* ---------- 窄屏折叠 ---------- */
+@media (max-width: 1100px) {
+  .d90-wizard { grid-template-columns: 1fr; }
+}
+@media (max-width: 980px) {
+  .page-head { flex-direction: column; align-items: flex-start; gap: 12px; }
+  .page-actions { flex-wrap: wrap; }
+}
+@media (max-width: 680px) {
+  .d90-actions .btn { flex-basis: 100%; }
+  .stage[data-stage="data"] .card { padding: 14px; }
+}
+
+/* ============================================================
+   S5.5-B 3D 查看器交互打磨（仅追加，不改动既有规则）
+   1) CSV 导出按钮：令牌驱动，深/浅主题自适应
+   2) 浅色主题对比度微调（active chip / 速度数值 / 图例 / 导出按钮）
+   3) :focus-visible 在工具栏与时间线内的清晰焦点环
+   4) ≤1080px：双栏/网格折叠，工具栏与时间线换行，防横向溢出
+   ============================================================ */
+
+/* ---------- CSV 一键导出：次级按钮，主色描边与悬停反馈 ---------- */
+.v3d-export-btn {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  white-space: nowrap;
+}
+.v3d-export-btn:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+}
+.v3d-export-btn:active { transform: translateY(1px); }
+
+/* ---------- 工具栏按钮组：等高压齐，文字不换行 ---------- */
+.v3d-toolbar .v3d-export-btn,
+.v3d-toolbar .btn.small { margin-top: 0; }
+.v3d-toolbar .btn span { white-space: nowrap; }
+
+/* ---------- 浅色主题：active chip / 速度值 / 图例 / 导出按钮对比度 ---------- */
+.app[data-theme="light"] .v3d-presets .chip.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
+}
+.app[data-theme="light"] .v3d-readout .v-val { color: var(--accent-2); }
+.app[data-theme="light"] .v3d-export-btn {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+}
+.app[data-theme="light"] .v3d-legend {
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+}
+
+/* ---------- 焦点环：工具栏 / 时间线控件统一清晰落点 ---------- */
+.v3d-toolbar :where(button, select):focus-visible,
+.v3d-timeline :where(button, select, input):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- 通用防溢出：面板 / 画布 / 表格在窄容器内可收缩 ---------- */
+.stage .panel,
+.stage .panel.wide,
+.v3d-viewport { min-width: 0; }
+.v3d-viewport #cloud { max-width: 100%; }
+.d90-panel, .data-table { -webkit-overflow-scrolling: touch; }
+
+/* ---------- ≤1080px：双栏折单栏，工具栏与时间线换行，统计网格收窄 ---------- */
+@media (max-width: 1080px) {
+  .stage {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .v3d-toolbar { align-items: stretch; }
+  .v3d-presets {
+    width: 100%;
+    margin-left: 0;
+  }
+  .v3d-timeline { flex-wrap: wrap; }
+  .v3d-scrubber {
+    flex: 1 1 100%;
+    order: 3;
+    min-width: 0;
+  }
+  .v3d-speed-select { margin-left: auto; }
+  .v3d-viewport #cloud { height: 360px; }
+  .cloud-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* =====================================================================
+   S7-C 任务控制台：诊断卡 / 审计追踪 / CSV 导出
+   颜色全部取自设计令牌：深色为默认，浅色经 [data-theme="light"] 微调。
+   ===================================================================== */
+
+/* 诊断卡：承载结构化审计回溯与诊断指标 */
+.diag-card {
+  margin: 0 0 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel-2) 92%, var(--panel));
+  box-shadow: var(--shadow);
+}
+
+/* 审计徽章：声明这是进程内动作的合成日志，而非真实落盘日志 */
+.audit-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent-2) 45%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-2) 14%, var(--panel));
+  color: var(--accent-2);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .2px;
+  white-space: nowrap;
+}
+
+/* 指标网格：宽屏两列、窄屏单列，单元格可收缩不溢出 */
+.diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+}
+
+.diag-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel-3) 55%, var(--panel));
+}
+
+.audit-k {
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: .3px;
+}
+
+.audit-v {
+  color: var(--text);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+/* 警告盒：停止原因 / 异常诊断统一落点 */
+.diag-warn-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--border));
+  border-left: 3px solid var(--warn);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  color: var(--warn);
+  font-size: 12px;
+}
+
+/* CSV 导出按钮：与工具栏等高压齐，文字不换行 */
+.console-export-btn { white-space: nowrap; }
+.console-export-btn:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+}
+.console-export-btn:active { transform: translateY(1px); }
+.console-export-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 窄屏：诊断网格收单列，避免标签与值挤压 */
+@media (max-width: 1080px) {
+  .diag-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 浅色主题：卡片 / 徽章 / 警告盒 / 导出按钮对比度微调 */
+.app[data-theme="light"] .diag-card {
+  background: color-mix(in srgb, var(--panel-2) 80%, var(--panel));
+}
+.app[data-theme="light"] .diag-metric {
+  background: color-mix(in srgb, var(--panel-3) 45%, var(--panel));
+}
+.app[data-theme="light"] .audit-badge {
+  background: color-mix(in srgb, var(--accent-2) 10%, var(--panel));
+}
+.app[data-theme="light"] .diag-warn-box {
+  background: color-mix(in srgb, var(--warn) 10%, var(--panel));
+}
+.app[data-theme="light"] .console-export-btn {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+}
+
+/* ============================================================
+   S10-C 总览页：4 步快速就绪导航条 + 快捷键徽标
+   1) .qs-strip 四列响应式网格，窄屏自动折 2 列 / 1 列
+   2) .qs-step 可点击步骤卡片：边框 / hover 抬升 / active 下压 / :focus-visible 焦点环
+   3) .qs-step-num 序号圆标、.qs-step-meta 标题+副标题、.qs-kbd 快捷键徽标
+   4) 浅色主题 .app[data-theme="light"] 对比度微调
+   ============================================================ */
+
+.qs-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.qs-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel-2) 70%, var(--panel));
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: transform .15s, border-color .15s, background .15s, box-shadow .15s;
+}
+
+.qs-step:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  box-shadow: var(--shadow);
+}
+
+.qs-step:active {
+  transform: translateY(0);
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+}
+
+.qs-step:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 完成态：边框与序号圆标切换为就绪色（本仓库就绪色变量为 --good） */
+.qs-step.is-done {
+  border-color: color-mix(in srgb, var(--good) 55%, var(--border));
+}
+
+.qs-step-num {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 20%, var(--panel-3));
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.qs-step.is-done .qs-step-num {
+  background: color-mix(in srgb, var(--good) 22%, var(--panel-3));
+  color: var(--good);
+}
+
+.qs-step-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.qs-step-title {
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.qs-step-sub {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.qs-kbd {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--muted-2);
+  font: 10px "Cascadia Mono", Consolas, monospace;
+  white-space: nowrap;
+}
+
+/* 浅色主题：卡片底色 / 序号圆标 / 快捷键徽标对比度微调 */
+.app[data-theme="light"] .qs-step {
+  background: color-mix(in srgb, var(--panel-2) 60%, var(--panel));
+}
+.app[data-theme="light"] .qs-step:hover {
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+.app[data-theme="light"] .qs-step:active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+}
+.app[data-theme="light"] .qs-step-num {
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel-3));
+}
+.app[data-theme="light"] .qs-kbd {
+  background: var(--panel-3);
+  border-color: color-mix(in srgb, var(--muted-2) 40%, var(--border));
+  color: var(--muted);
+}
+
+/* 中屏折两列，小屏折单列，防文字挤压与横向溢出 */
+@media (max-width: 1080px) {
+  .qs-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .qs-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* =====================================================================
+   S13 Blender/AutoCAD 3D CAD Viewport
+   三栏 CAD 工作台：左侧浮动工具架（Blender T-Panel 导轨）+ 中央视口
+   （Blender 4.x 视图 / AutoCAD 深色·浅色建模视口）+ 右侧 N-Panel
+   检查器，底部 Blender 时间线坞。颜色全部取自设计令牌，深色默认、
+   浅色经 .app[data-theme="light"] 微调；不改动任何既有 .cloud-*/.v3d-* 规则。
+   ===================================================================== */
+
+/* ---------- 1. 外壳与顶栏 ---------- */
+.v3d-cad-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  overflow: visible;
+}
+
+.v3d-cad-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  background: var(--panel-2);
+}
+
+.v3d-header-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.v3d-cad-header .btn.small,
+.v3d-cad-header .chip,
+.v3d-cad-header select {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel-3);
+  color: var(--text);
+  font-size: 11px;
+  outline: none;
+}
+
+.v3d-cad-header select { padding: 0 8px; }
+
+.v3d-cad-header .btn.small,
+.v3d-cad-header .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.v3d-cad-header .btn.small:hover,
+.v3d-cad-header .chip:hover,
+.v3d-cad-header select:hover { border-color: var(--accent); }
+
+.v3d-cad-header .btn.small.active,
+.v3d-cad-header .chip.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel-2));
+}
+
+/* ---------- 2. 三栏主体（含工具架 / N-Panel 折叠态） ---------- */
+.v3d-cad-body {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr) 308px;
+  gap: 10px;
+  align-items: stretch;
+  min-height: 500px;
+}
+
+.v3d-cad-body.tools-collapsed {
+  grid-template-columns: minmax(0, 1fr) 308px;
+}
+
+.v3d-cad-body.tools-collapsed .v3d-toolshelf { display: none; }
+
+.v3d-cad-body.npanel-collapsed {
+  grid-template-columns: 46px minmax(0, 1fr);
+}
+
+.v3d-cad-body.npanel-collapsed .v3d-npanel { display: none; }
+
+.v3d-cad-body.tools-collapsed.npanel-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* ---------- 3. 左侧浮动工具架（Blender T-Panel 竖向导轨） ---------- */
+.v3d-toolshelf {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.v3d-tool-divider {
+  width: 24px;
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+}
+
+.v3d-tool-btn,
+.v3d-layer-btn {
+  width: 34px;
+  height: 32px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.v3d-tool-btn:hover,
+.v3d-layer-btn:hover {
+  color: var(--text-strong);
+  background: var(--panel-3);
+  border-color: var(--border);
+}
+
+.v3d-tool-btn.active,
+.v3d-layer-btn.active {
+  background: color-mix(in srgb, var(--accent) 20%, var(--panel-3));
+  border-color: var(--accent);
+  color: var(--text-strong);
+}
+
+/* ---------- 4. 中央 CAD 视口与覆盖层 ---------- */
+.v3d-viewport.cloud-wrap {
+  position: relative;
+  min-width: 0;
+  min-height: 500px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: radial-gradient(circle at 50% 38%, #1a2438 0%, #101725 65%, #0b101b 100%);
+  overflow: hidden;
+}
+
+.app[data-theme="light"] .v3d-viewport.cloud-wrap {
+  background: radial-gradient(circle at 50% 38%, #eef3fc 0%, #dfe7f5 68%, #d2dced 100%);
+}
+
+#cloud {
+  display: block;
+  width: 100%;
+  height: clamp(480px, 56vh, 660px);
+}
+
+/* 提升优先级：覆盖旧版 .v3d-viewport #cloud 的固定高度（440px / 360px） */
+.v3d-viewport.cloud-wrap #cloud {
+  height: clamp(480px, 56vh, 660px);
+}
+
+.v3d-overlay-2d {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.v3d-gizmo {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 116px;
+  height: 116px;
+  z-index: 4;
+  cursor: pointer;
+  border-radius: 999px;
+  transition: background 0.15s;
+}
+
+.v3d-gizmo:hover {
+  background: color-mix(in srgb, var(--panel) 35%, transparent);
+}
+
+/* 视口光标状态：环绕 / 平移 / 测量 / 拖拽中 */
+.cursor-orbit #cloud { cursor: grab; }
+.cursor-pan #cloud { cursor: all-scroll; }
+.cursor-measure #cloud { cursor: crosshair; }
+.cursor-grabbing #cloud { cursor: grabbing; }
+
+.v3d-viewport-meta {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  pointer-events: none;
+}
+
+.v3d-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 76%, transparent);
+  backdrop-filter: blur(8px);
+  font-size: 11px;
+  color: var(--text);
+}
+
+/* WebGL2 硬件渲染徽标：强调色描边 + 青色文字 */
+#v3d-renderer-badge {
+  border-color: var(--accent);
+  color: var(--accent-2);
+  background: color-mix(in srgb, var(--accent) 20%, var(--bg));
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.v3d-measure-hud {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-2);
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(8px);
+  font-size: 11px;
+  color: var(--text-strong);
+}
+
+.v3d-measure-hud[hidden] { display: none; }
+
+.v3d-hover-hud {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  z-index: 3;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  backdrop-filter: blur(6px);
+  font-size: 11px;
+  color: var(--muted);
+  pointer-events: none;
+  max-width: calc(100% - 210px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 5. 右侧 Blender N-Panel 检查器 ---------- */
+.v3d-npanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-height: 660px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.v3d-nsection {
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  background: var(--panel-2);
+}
+
+.v3d-nsection h3 {
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.v3d-npanel #v3d-readout {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  font-size: 11px;
+}
+
+.v3d-npanel #v3d-readout .v3d-kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--panel-3);
+  border: 1px solid var(--border-soft);
+}
+
+.v3d-kv .v3d-k,
+.v3d-kv span:first-child { color: var(--muted); }
+
+.v3d-kv .v3d-v,
+.v3d-kv b,
+.v3d-kv span:last-child { color: var(--text-strong); font-weight: 600; }
+
+.v3d-npanel .cloud-stats {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0;
+}
+
+.v3d-slider-row {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr) 38px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+.v3d-slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.v3d-details { margin-top: 8px; }
+
+.v3d-details summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.v3d-details[open] summary { color: var(--text); }
+
+/* 测量面板：紧凑等宽网格（A / B / |ΔP| / ΔX·ΔY·ΔZ / Δt / v_avg） */
+#v3d-measure-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  margin: 8px 0 0;
+  padding: 0;
+  font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+  font-size: 10.5px;
+}
+
+#v3d-measure-panel .v3d-measure-row,
+#v3d-measure-panel .v3d-measure-full { grid-column: 1 / -1; }
+
+#v3d-measure-panel > div,
+#v3d-measure-panel .v3d-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-soft);
+  background: var(--panel-3);
+}
+
+#v3d-measure-panel .v3d-m-label,
+#v3d-measure-panel dt { color: var(--muted); }
+
+#v3d-measure-panel .v3d-m-value,
+#v3d-measure-panel dd,
+#v3d-measure-panel b {
+  margin: 0;
+  color: var(--accent-2);
+  font-weight: 600;
+}
+
+/* ---------- 6. 底部 Blender 时间线坞 ---------- */
+.v3d-timeline-dock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  min-height: 48px;
+}
+
+.v3d-step-group,
+.v3d-ab-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.v3d-step-btn {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-3);
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.v3d-step-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text-strong);
+}
+
+.v3d-step-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.v3d-frame-badge {
+  font-size: 11px;
+  color: var(--text);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--panel-3);
+  border: 1px solid var(--border-soft);
+  white-space: nowrap;
+  line-height: 1.35;
+}
+
+/* 键盘焦点落点：工具架 / 时间线 / Gizmo 统一可见 */
+.v3d-tool-btn:focus-visible,
+.v3d-layer-btn:focus-visible,
+.v3d-step-btn:focus-visible,
+.v3d-gizmo:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- 响应式：≤1180px 三栏折单栏，视口堆在 N-Panel 之上 ---------- */
+@media (max-width: 1180px) {
+  .v3d-cad-body,
+  .v3d-cad-body.tools-collapsed,
+  .v3d-cad-body.npanel-collapsed,
+  .v3d-cad-body.tools-collapsed.npanel-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+
+  .v3d-toolshelf {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    padding: 6px 8px;
+  }
+
+  .v3d-tool-divider {
+    width: 1px;
+    height: 24px;
+    margin: 0 4px;
+    flex: none;
+  }
+
+  .v3d-npanel { max-height: none; }
+
+  .v3d-hover-hud { max-width: calc(100% - 24px); }
+}
+
+@media (max-width: 640px) {
+  .v3d-viewport.cloud-wrap { min-height: 0; }
+
+  .v3d-viewport.cloud-wrap #cloud { height: 380px; }
+
+  .v3d-gizmo {
+    width: 96px;
+    height: 96px;
+  }
+}
+
+/* ---------- 7. 浅色主题：HUD / 测量条 / N-Panel 卡片 / 时间线坞微调 ---------- */
+.app[data-theme="light"] .v3d-toolshelf { border-color: var(--border); }
+
+.app[data-theme="light"] .v3d-hud-pill {
+  border-color: color-mix(in srgb, var(--muted-2) 35%, var(--border));
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+}
+
+.app[data-theme="light"] #v3d-renderer-badge {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+}
+
+.app[data-theme="light"] .v3d-measure-hud {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+}
+
+.app[data-theme="light"] .v3d-hover-hud {
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+}
+
+.app[data-theme="light"] .v3d-nsection {
+  background: color-mix(in srgb, var(--panel-2) 72%, var(--panel));
+  border-color: var(--border);
+}
+
+.app[data-theme="light"] #v3d-measure-panel > div,
+.app[data-theme="light"] #v3d-measure-panel .v3d-kv { border-color: var(--border); }
+
+.app[data-theme="light"] .v3d-timeline-dock {
+  background: color-mix(in srgb, var(--panel-2) 72%, var(--panel));
+  border-color: var(--border);
+}
+
+/* S13-Fix: 占满 .stage 全宽，消除右侧 450px 留白，一屏内同时呈现工具栏/视口/时间轴 */
+.stage[data-stage="viewer3d"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.page[data-page="viewer3d"] .page-head {
+  margin-bottom: 10px;
+}
+.v3d-cad-shell {
+  grid-column: 1 / -1;
+  width: 100%;
+  padding: 10px;
+  gap: 8px;
+}
+.v3d-cad-body {
+  grid-template-columns: 52px minmax(0, 1fr) 276px;
+  min-height: 410px;
+}
+.v3d-cad-body.tools-collapsed {
+  grid-template-columns: minmax(0, 1fr) 276px;
+}
+.v3d-cad-body.npanel-collapsed {
+  grid-template-columns: 52px minmax(0, 1fr);
+}
+.v3d-toolshelf {
+  padding: 6px 4px;
+  gap: 4px;
+}
+.v3d-tool-btn,
+.v3d-layer-btn {
+  width: 42px;
+  height: 28px;
+  font-size: 10px;
+}
+.v3d-viewport.cloud-wrap {
+  min-height: 410px;
+}
+.v3d-viewport.cloud-wrap #cloud {
+  height: clamp(400px, 49vh, 520px);
+}
+.v3d-npanel {
+  max-height: clamp(400px, 49vh, 520px);
+  gap: 8px;
+}
+.v3d-gizmo {
+  width: 92px;
+  height: 92px;
+  top: 8px;
+  right: 8px;
+}
+.v3d-viewport-meta {
+  max-width: calc(100% - 112px);
 }

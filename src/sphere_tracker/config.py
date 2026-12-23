@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import codecs
 import json
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,10 +32,14 @@ COLOR_PRESETS: dict[str, dict[str, Any]] = {
     # 蓝色球
     "blue_ball": dict(hsv_lower=[95, 90, 60], hsv_upper=[130, 255, 255]),
     # 红色球（跨 0 度，用双区间）
+    # S 下限 110→75（2026-12-13, §6.18）：偏软/曝较低的机位会把同一个红球渲染到
+    # S 中位只有 63~97（实测 data/stereo/parallel/20261209-171257 左路），110 会把
+    # 球像素几乎全排除、只剩前景皮肤的细弧被形状门拒绝，导致整段 0 检出。色相/V
+    # 未失真，只放宽饱和度下限；圆度/填充/径向/分数门不变，仍由它们挡非球。
     "red_ball": dict(
-        hsv_lower=[0, 110, 70], hsv_upper=[10, 255, 255],
+        hsv_lower=[0, 75, 70], hsv_upper=[10, 255, 255],
         use_second_range=True,
-        hsv_lower2=[170, 110, 70], hsv_upper2=[179, 255, 255],
+        hsv_lower2=[170, 75, 70], hsv_upper2=[179, 255, 255],
     ),
     # 黄色球
     "yellow_ball": dict(hsv_lower=[20, 100, 100], hsv_upper=[35, 255, 255]),
@@ -263,6 +269,12 @@ class DetectorConfig:
     # ---- 颜色 ----
     color: ColorConfig = field(default_factory=ColorConfig)
 
+    # ---- 光照自适应（多光照环境）----
+    # True = pipeline 每帧用 LightingAnalyzer 估计光照画像（1/8 采样，轻量），
+    # ColorBlobDetector 据此自适应 HSV 区间 / 白平衡（仅在非 normal 光照生效；
+    # normal 光照下与关闭时逐位一致、零额外全帧灰度转换）；False = 关闭。
+    adaptive_lighting: bool = True
+
     # ---- 镜面球（金属摆锤）----
     specular: SpecularConfig = field(default_factory=SpecularConfig)
 
@@ -484,6 +496,54 @@ class AppConfig:
         return p
 
 
+def decode_text_compat(raw: bytes) -> str | None:
+    """把配置 / 说明文件的字节解成文本：UTF-8(BOM) → UTF-16(BOM) → Windows ANSI。
+
+    为什么配置读取要认这些：``config/*.json``、标定 JSON、``session.json`` 都是
+    **用户可以手改**的文本。中文 Windows 的记事本可能存成 ANSI(GBK)/UTF-16；
+    只认 UTF-8 会让 ``UnicodeDecodeError``（不是 ``JSONDecodeError``）漏出去，
+    而 UTF-8 **带 BOM** 又会让 ``json.loads`` 直接报错 —— 一份手改过的说明
+    文件不该让整个程序打不开。编码确实认不出时返回 ``None``，由调用方按
+    "读不出"降级（而不是猜内容）。
+    """
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    encodings = ["utf-8-sig"]
+    if sys.platform == "win32":
+        # 中文 Windows 的 ANSI 代码页（GBK）只能经 mbcs 解；非 Windows 没有它。
+        encodings.append("mbcs")
+    for enc in encodings:
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return None
+
+
+def read_json_object(path: str | Path) -> dict | None:
+    """读一个 JSON **对象**；任何问题（不存在/编码/语法/顶层不是对象）都返回 ``None``。
+
+    与 :func:`load_config` 的区别：这里不合并默认值、不猜字段，只回答"这份文件
+    里有没有一个对象"。**不抛异常**是契约：调用方全是启动路径（相机配置、
+    模式缓存、标定说明），一份坏文件不该把程序拦在门外。
+    """
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    text = decode_text_compat(raw)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:              # JSONDecodeError 是 ValueError 的子类
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _merge_dataclass(instance: Any, data: dict[str, Any]) -> Any:
     """把 dict 递归合并进 dataclass 实例（未知字段忽略，避免旧配置报错）。
 
@@ -515,14 +575,23 @@ def _merge_dataclass(instance: Any, data: dict[str, Any]) -> Any:
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
-    """读取 JSON 配置；文件不存在时返回默认配置。"""
+    """读取 JSON 配置；文件不存在时返回默认配置。
+
+    编码/语法/顶层形状与前两个函数同一口径（`read_json_object`）：用户手改后
+    用记事本存成 UTF-8 BOM / ANSI(GBK) / UTF-16 都读得出来。显式传了
+    ``--config`` 却读不出来时必须**报错**（不能静默用默认值替用户做主）。
+    """
     cfg = AppConfig()
     if path is None:
         return cfg
     p = Path(path)
     if not p.exists():
         return cfg
-    data = json.loads(p.read_text(encoding="utf-8"))
+    data = read_json_object(p)
+    if data is None:
+        raise ValueError(
+            f"配置文件 {p} 不是合法 JSON 对象"
+            f"（编码无法识别 / 语法错误 / 顶层不是对象）")
     return _merge_dataclass(cfg, data)
 
 

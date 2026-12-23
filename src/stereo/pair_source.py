@@ -128,7 +128,8 @@ HIGH_SPEED_FPS = 526.0
 OPEN_JOIN_TIMEOUT_S = 150.0
 
 #: auto（`width<=0` 或 `height<=0`）= 自适应协商的**总**预算（秒）。
-#: 逐档探测每档要开两路 + 短测帧率，最坏走完 `probe_order(None)` 的 6 个档
+#: 能力查询不可用/无共同档时回退逐档探测：每档要开两路 + 短测帧率，最坏走完
+#: `probe_order(None)` 的 6 个档
 #: （+ 原生档）。取 90 与 `OPEN_JOIN_TIMEOUT_S` 同量级：到点就带着"试过哪些、
 #: 为什么都不行"收场，而不是无限期地一档一档等下去。
 AUTO_PAIR_DEADLINE_S = 90.0
@@ -381,6 +382,9 @@ class VideoFrameReader(FrameReader):
         self.path = p
         self.cap = cv2.VideoCapture(str(p))
         if not self.cap.isOpened():
+            # 打开失败也必须 release（Windows 上失败的 VideoCapture 可能已占住
+            # 文件/设备句柄；不释放会让重试和删除该文件失败）。
+            self.cap.release()
             raise RuntimeError(f"无法打开视频：{p}")
         self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -481,23 +485,31 @@ class _NotifyingLatestFrameCamera(LatestFrameCamera):
         super().__init__(source)
 
     def _run(self) -> None:
-        while not self._stop:
-            try:
-                ok, frame, t_cap = self.source.read()
-            except Exception:
-                self.read_errors += 1
-                time.sleep(0.05)
-                continue
-            if not ok or frame is None:
-                self.read_errors += 1
-                time.sleep(0.005)
-                continue
-            with self._lock:
-                self._frame = frame
-                self._seq += 1
-                self._t_cap = t_cap
-                self.read_errors = 0
-                self.last_ok_t = time.monotonic()
+        try:
+            while not self._stop:
+                try:
+                    ok, frame, t_cap = self.source.read()
+                except Exception:
+                    self.read_errors += 1
+                    time.sleep(0.05)
+                    continue
+                if not ok or frame is None:
+                    self.read_errors += 1
+                    time.sleep(0.005)
+                    continue
+                with self._lock:
+                    self._frame = frame
+                    self._seq += 1
+                    self._t_cap = t_cap
+                    self.read_errors = 0
+                    self.last_ok_t = time.monotonic()
+                if self._on_frame is not None:
+                    self._on_frame.set()
+        finally:
+            # 与基类 LatestFrameCamera._run 同一条契约：stop() 在 join 超时后
+            # 不再并发 release，释放必须由采集线程自己在退出时完成；否则
+            # read 阻塞超过 1.5 s 时采集线程退出后相机句柄永远不释放。
+            self._release_source_once()
             if self._on_frame is not None:
                 self._on_frame.set()
 
@@ -519,9 +531,10 @@ class CameraPairReader(FrameReader):
     ## 分辨率：显式档 vs 自适应（auto）
 
     - **显式**给 `width/height`（>0）：按该档成对打开，行为与以前完全一致；
-    - **自适应**（`width<=0` 或 `height<=0`）：逐档协商（见 `_negotiate`），
-      定案后把 `requested_size="auto"` / `resolved_size` / `actual_sizes` /
-      `pair_fps` 暴露给上层（标定脚本要写进 meta）。
+    - **自适应**（`width<=0` 或 `height<=0`）：优先**成对能力直选**——并行只读
+      查询两路硬件共同支持档、按共同档打开（见 `_negotiate`）；能力查询不可用
+      时才回退 `probe_order(None)` 逐档探测。定案后把 `requested_size="auto"` /
+      `resolved_size` / `actual_sizes` / `pair_fps` 暴露给上层（标定脚本要写进 meta）。
     """
 
     kind = "camera"
@@ -641,6 +654,19 @@ class CameraPairReader(FrameReader):
                         print(f"[警告] 相机 {i} 上报 {_wh(rep)}、实际给帧 "
                               f"{_wh(self.actual_sizes[i])}；按**实际帧尺寸**继续",
                               flush=True)
+                # A3 的左右一致性守卫：auto 在 `_negotiate` 里拒收，显式档以前
+                # **只比对每台自己的上报值**，左/右真帧不一致就直接放行，且
+                # `image_size` 取左路 —— 标定与录制都会拿着错的几何继续跑。
+                if self.actual_sizes[0] != self.actual_sizes[1]:
+                    sides = " / ".join(_wh(s) for s in self.actual_sizes)
+                    for c in self.cams:
+                        c.stop()
+                    raise RuntimeError(
+                        f"显式档 {int(width)}x{int(height)}：两路实际帧尺寸不一致"
+                        f"（{sides}）。双目要求两路完全一致（标定 image_size、"
+                        f"三角测量、录制尺寸都建立在它上面）。\n"
+                        f"  下一步：把两台相机设成同一分辨率/同一后端，"
+                        f"或用 \"auto\"（宽高传 0）让程序协商出一致档位。")
             self.resolved_size = self.actual_sizes[0]
         self.width = self.actual_sizes[0][0]
         self.height = self.actual_sizes[0][1]
@@ -715,6 +741,15 @@ class CameraPairReader(FrameReader):
             print(f"[GenTL] 双目定案：{_wh(self.resolved_size)}，"
                   f"相机最高帧率约 {self.pair_fps:.1f} fps", flush=True)
         except Exception:
+            # 先停采集线程，再释放源：`_NotifyingLatestFrameCamera` 在构造时
+            # 就起了后台读线程，只 `src.release()` 不会让 `_stop` 置位 ——
+            # 线程会对着已释放的源无限空转（GenTL 失败路径实测可复现）。
+            for cam in getattr(self, "cams", []) or []:
+                try:
+                    cam.stop()
+                except Exception:                           # noqa: BLE001
+                    pass
+            self.cams = []
             for src in sources:
                 try:
                     src.release()
@@ -788,14 +823,43 @@ class CameraPairReader(FrameReader):
         # ---- 两路**并行**打开（2026-10-14 改）----
         # 原来是**串行**：实测本机一台相机在 MSMF 下要 29.8 ~ 51.4 秒
         # （同型号另一台只要 0.9 秒）。串行意味着总等待是**两者之和**，并行只有较慢那个。
+        #
+        # ⚠️ 并行还有一个必须处理的尾巴（2026-12-14）：主线程**超时收场**之后，
+        # 慢的那一路线程可能**还在跑**，几秒后才把相机开出来。旧实现只处理了
+        # "超时那一刻已经打开的"（`opened` 快照），迟到的那台就**没人释放**：
+        # 后台读线程继续跑、相机句柄一直被占着，下一次协商再开同一台时
+        # 报"设备被占用" —— 用户看到的是"重试几次以后相机打不开了"。
+        # 现在给两路一个共享的 `cancelled` 事件 + 一把锁：主线程在锁内
+        # "置位 + 取快照"，迟到线程在锁内"发现已取消 → 自己 stop() 且不写结果"。
+        # 两者不会同时发生，所以不存在"置位后才写进 results 的漏网之鱼"。
         results: list[object] = [None] * 2
         failures: list[BaseException] = []
+        cancelled = threading.Event()
+        result_lock = threading.Lock()
+        #: 每路各自的实际打开耗时（秒）；用于汇总行定位"慢的那一路"。
+        slot_times: list[float | None] = [None, None]
 
         def _open_slot(slot: int, role: str, role_name: str, idx: int) -> None:
+            t_slot = time.perf_counter()
             try:
-                results[slot] = self._open_one(role, role_name, idx, api, rw, rh)
+                cam = self._open_one(role, role_name, idx, api, rw, rh)
             except BaseException as exc:            # noqa: BLE001
                 failures.append(exc)                # 交给主线程重新抛
+                return
+            took_slot = time.perf_counter() - t_slot
+            late = False
+            with result_lock:
+                slot_times[slot] = took_slot
+                if cancelled.is_set():
+                    late = True
+                else:
+                    results[slot] = cam
+            if late:
+                # 主线程已经收场：这台相机是"迟到"的，立刻释放，绝不留下活句柄。
+                try:
+                    cam.stop()
+                except Exception:                   # noqa: BLE001
+                    pass
 
         threads = [
             threading.Thread(target=_open_slot,
@@ -819,7 +883,11 @@ class CameraPairReader(FrameReader):
             budget = max(1.0, min(OPEN_JOIN_TIMEOUT_S,
                                   deadline - time.perf_counter()))
         stuck = _join_all(threads, budget)
-        opened = [c for c in results if c is not None]
+        # 收场动作必须在锁内完成"置位 + 快照"：迟到的线程要么已经写进 results
+        # （那次写入先拿锁），要么在我们置位之后拿锁、看到取消并自行释放。
+        with result_lock:
+            cancelled.set()
+            opened = [c for c in results if c is not None]
         if stuck:
             for c in opened:
                 c.stop()
@@ -842,17 +910,23 @@ class CameraPairReader(FrameReader):
             errors.append(f"{name} 请求 {_profile_label(rw, rh)}："
                           f"只打开了 {len(opened)}/2 路")
             return None
-        print(f"[{name}] 两路都已打开，用时 {time.perf_counter() - t_open:.1f}s",
+        t_left = float(slot_times[0] or 0.0)
+        t_right = float(slot_times[1] or 0.0)
+        total = time.perf_counter() - t_open
+        print(f"[{name}] 两路都已打开（左 #{self._left_index} {t_left:.1f}s / "
+              f"右 #{self._right_index} {t_right:.1f}s，并行总用时 {total:.1f}s）",
               flush=True)
         return opened                          # type: ignore[return-value]
 
     def _negotiate(self, backends: list[tuple[str, int]],
                    errors: list[str]) -> None:
-        """auto：逐档协商，第一个满足「两路一致 + 帧率下限」的档即定案。
+        """auto：优先**成对能力直选**，第一个满足「两路一致 + 帧率下限」的档即定案。
 
-        控制流一句话：外层**成对挑后端**（同一后端同时开两路），内层按
-        **硬件共同支持的真实档位**（拿不到能力表才回 `probe_order(None)`）
-        **从高到低**逐档试，每档两道守卫
+        控制流一句话：先**并行**只读查询左右两路的硬件能力表，取
+        `shared_hardware_modes` 交集作为候选队列（**按硬件共同支持档打开**）；
+        任一路查不到能力表或没有共同档时才回退 `probe_order(None)` 逐档探测。
+        外层**成对挑后端**（同一后端同时开两路），内层按候选队列**从高到低**
+        逐档试，每档两道守卫
         —— A3 比对两路分辨率（**先**比 `cap.get()` 上报值、**再**比真帧尺寸，
         任一不等就降档；只比上报值会让"上报一致、真帧不一致"被静默接受）、
         A2 短测**成对**帧率（低于 `AUTO_MIN_PAIR_FPS` 就降档；刚打开测不到
@@ -865,32 +939,62 @@ class CameraPairReader(FrameReader):
         attempts: list[str] = []
         detail: list[str] = []
 
-        # ---- 能力交集选档：不再逐档盲试硬件根本不支持的分辨率 ----
-        # 左右两路各问一次（只读、毫秒级；拿不到就 None）。任一路查不到能力表
+        # ---- 成对能力直选：按硬件共同支持档打开，不再逐档盲试不支持的分辨率 ----
+        # 左右两路**并行**各问一次（只读；单次 ~0.4–0.6 s，并行总耗时=较慢那路）。
+        # 查询结果进 TTL 缓存，紧接着 `_try_open_pair` -> `CameraSource.__init__`
+        # 的第二次查询在 ~0 ms 内命中。任一路查不到能力表
         # （非 Windows / 测试替身 / 掉线）→ 平滑回退原 probe_order(None)，
         # 老语义一分不变。
         mode_queue: list[tuple[int, int]] = list(probe_order(None))
+        capability_selected = False
         try:
             from sphere_tracker import camera_capabilities as _caps
 
             li = getattr(self, "_left_index", None)
             ri = getattr(self, "_right_index", None)
             if li is not None and ri is not None:
-                lc = _caps.query_usb_capabilities(index=int(li))
-                rc = _caps.query_usb_capabilities(index=int(ri))
+                q_results: list[object] = [None, None]
+                q_errors: list[BaseException] = []
+                q_lock = threading.Lock()
+
+                def _query_caps(slot: int, idx: int) -> None:
+                    try:
+                        caps_q = _caps.query_usb_capabilities(index=int(idx))
+                    except BaseException as exc:        # noqa: BLE001
+                        with q_lock:
+                            q_errors.append(exc)
+                        return
+                    with q_lock:
+                        q_results[slot] = caps_q
+
+                q_threads = [
+                    threading.Thread(target=_query_caps, args=(0, int(li)),
+                                     daemon=True, name="caps-left"),
+                    threading.Thread(target=_query_caps, args=(1, int(ri)),
+                                     daemon=True, name="caps-right"),
+                ]
+                for th in q_threads:
+                    th.start()
+                for th in q_threads:
+                    th.join()
+                if q_errors:
+                    raise q_errors[0]
+                lc, rc = q_results[0], q_results[1]
                 if lc is not None and rc is not None and lc.modes and rc.modes:
                     shared = shared_hardware_modes(
                         lc.modes, rc.modes, target_fps=min_fps)
                     if shared:
                         mode_queue = shared
+                        capability_selected = True
                         labels = "、".join(f"{w}x{h}" for w, h in shared)
-                        print(f"[成对自适应] 硬件共同支持档：{labels}"
-                              f"（只读查询，不开流）", flush=True)
+                        print(f"[成对自适应] 成对能力直选：按硬件共同支持档 "
+                              f"{labels} 打开（只读查询，不开流）", flush=True)
                     else:
                         print("[成对自适应] 两路硬件没有共同档位，"
                               "回退逐档探测（可能较慢）", flush=True)
         except Exception:                                    # noqa: BLE001
             mode_queue = list(probe_order(None))
+            capability_selected = False
 
         for name, api in backends:
             for (rw, rh) in mode_queue:
@@ -899,7 +1003,11 @@ class CameraPairReader(FrameReader):
                     self._finish_negotiate_failure(errors, attempts, detail, min_fps)
                     return
                 label = _profile_label(rw, rh)
-                print(f"[成对自适应] 试 {label}（后端 {name}）…", flush=True)
+                if capability_selected:
+                    print(f"[成对自适应] 按硬件共同支持档打开 {label}"
+                          f"（后端 {name}）…", flush=True)
+                else:
+                    print(f"[成对自适应] 试 {label}（后端 {name}）…", flush=True)
                 opened = self._try_open_pair(name, api, rw, rh, detail,
                                              deadline=deadline)
                 if opened is None:
@@ -981,7 +1089,8 @@ class CameraPairReader(FrameReader):
             "只有拔下来重插（或换一个**直插机身**的 USB 口，别走集线器/扩展坞）才恢复。\n"
             "  ② 看上面每一路的报错：**两台都失败**多半是后端/驱动；"
             "**只有一台失败**先怀疑那一台（换线、换口、单独打开试试）。\n"
-            "  ③ 两路分辨率不一致：自适应会在**同一个后端**下逐档重试；"
+            "  ③ 两路分辨率不一致：自适应优先按硬件共同支持档打开，"
+            "能力查询不可用时才在**同一个后端**下逐档重试；"
             "若某台相机只支持某个档，请用 `--width/--height` 指定**两台都支持**的档。\n"
             "  ④ 跑 `python apps/tools/cameras.py doctor` 看**「双路同时取帧」**那段"
             "（它真开两路、与双目同工况，能区分「逐台都好」与「同时取帧失败」）。")
@@ -1048,6 +1157,10 @@ class CameraPairReader(FrameReader):
             ev.wait(timeout=min(remaining, 0.05))
 
     def read(self) -> tuple[bool, np.ndarray | None, np.ndarray | None]:
+        # `release()` 之后 `latest()` 仍会返回最后那对帧（seq 不再增长）。
+        # 若不在这里拦，调用方拿到的 ok=True 会和"画面冻住"长得一模一样。
+        if getattr(self, "_closed", False):
+            return False, None, None
         self._wait_fresh_pair()
         _s1, a, _t1 = self.cams[0].latest()
         _s2, b, _t2 = self.cams[1].latest()
@@ -1080,6 +1193,9 @@ class CameraPairReader(FrameReader):
         limit = self.max_skew_ms if max_skew_ms is None else float(max_skew_ms)
         deadline = time.perf_counter() + CAMERA_WAIT_TIMEOUT
         while True:
+            if getattr(self, "_closed", False):
+                # 已 release：`latest()` 只会回冻结帧，继续等只会空转到 deadline。
+                return False, None, None, 0.0, 0.0, None, -1, -1
             self._wait_fresh_pair()
             s1, a, t1 = self.cams[0].latest()
             s2, b, t2 = self.cams[1].latest()
@@ -1228,7 +1344,14 @@ class PairSource:
             self.pair_fps = self._left.pair_fps
         elif video is not None:
             self._left = _make_reader(video[0], "左路")
-            self._right = _make_reader(video[1], "右路")
+            try:
+                self._right = _make_reader(video[1], "右路")
+            except BaseException:
+                # 右路打不开（文件不存在/编码坏）时，左路的 VideoCapture 已经
+                # 打开且正在占着文件句柄 —— 那一半不能被丢掉，否则同一进程里
+                # 重试、删除或重命名这段素材都会失败。
+                self._left.release()
+                raise
             self.kind = "video"
             n_l, n_r = self._left.frame_count(), self._right.frame_count()
             print(f"视频：{self._left.label} + {self._right.label}，各 {n_l} / {n_r} 帧")

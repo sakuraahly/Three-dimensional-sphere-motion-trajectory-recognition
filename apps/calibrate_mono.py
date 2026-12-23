@@ -24,8 +24,11 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
+import math
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -268,10 +271,10 @@ def _run_axial_pairs(args, d: Path) -> int:
         "source_dir": str(d),
     }
     try:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                       encoding="utf-8")
-    except OSError as exc:
+        from apps._common import atomic_write_json
+
+        atomic_write_json(out, payload)
+    except (OSError, TypeError, ValueError) as exc:
         print(f"[错误] 写不进 {out}：{exc}")
         return 1
     print()
@@ -281,8 +284,20 @@ def _run_axial_pairs(args, d: Path) -> int:
     return 0
 
 
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
+    ap = _CliParser(
         description="单目内参标定（棋盘图 → config/mono_calibration.json）")
     ap.add_argument("--dir", "--frames", dest="dir", default=str(DEFAULT_DIR),
                     help=f"标定图目录（默认 {DEFAULT_DIR.relative_to(ROOT)}；--frames 同义）")
@@ -298,8 +313,12 @@ def main(argv: list[str] | None = None) -> int:
                          "或 20261029-1922（可只给到分钟）。不给且检出多次采集会被拒")
     ap.add_argument("--check", action="store_true",
                     help="只校验并报告，不写文件")
+    ap.add_argument("--force-save", action="store_true",
+                    help="用户采用未达自动门限的可求解结果，备份旧文件后写正式路径")
     ap.add_argument("--fix-principal-point", action="store_true",
                     help="标定时固定主点在图像中心（图少时更稳，但可能引入偏差）")
+    ap.add_argument("--rational-model", action="store_true",
+                    help="启用 8 参数有理畸变模型（需要足够多且覆盖全面的视角）")
 
     # ---- 轴向推进（满屏无白边棋盘 + 已知 ΔZ）：与 --dir 并列的另一套前提 ----
     axial = ap.add_argument_group(
@@ -321,6 +340,13 @@ def main(argv: list[str] | None = None) -> int:
     d = Path(args.dir)
     if args.axial_pairs:
         # 轴向分支只需要 --dir 来读 _capture.json（相机身份）；目录本身可以不存在。
+        if not (math.isfinite(args.square) and args.square > 0):
+            print(f"[参数错误] --square 必须是有限正数（毫米），收到 {args.square!r}")
+            return 2
+        if not (math.isfinite(args.delta_z_mm) and args.delta_z_mm > 0):
+            print("[参数错误] --delta-z-mm 必须是有限正数（毫米；近→远的推进量），"
+                  f"收到 {args.delta_z_mm!r}")
+            return 2
         return _run_axial_pairs(args, d)
     if not d.is_dir():
         print(f"[错误] 目录不存在：{d}")
@@ -331,6 +357,20 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"[参数错误] {exc}")
         return 2
+
+    sidecar = d / "_capture.json"
+    if sidecar.is_file():
+        try:
+            captured = json.loads(sidecar.read_text(encoding="utf-8"))["board"]
+            actual = BoardSpec(cols=int(captured["cols"]), rows=int(captured["rows"]),
+                               square_mm=float(captured["square_mm"]))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[参数错误] 采集边车的板规格不可读：{exc}")
+            return 2
+        if actual != spec:
+            print(f"[板规格] 采集时 {actual.describe()}，本次输入 {spec.describe()}；"
+                  "请按采集规格重试。")
+            return 2
 
     paths = _image_paths(d)
     cam, cam_src = _camera_from_sidecar(d)
@@ -347,7 +387,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         calib = calibrate_mono(paths, spec,
+                               allow_unusable=args.force_save,
                                fix_principal_point=args.fix_principal_point,
+                               rational_model=args.rational_model,
                                session=args.session,
                                camera=cam, camera_source=cam_src)
     except MonoCalibError as exc:
@@ -378,8 +420,11 @@ def main(argv: list[str] | None = None) -> int:
             print("        · 每个姿态倾斜 30–45°，不要一直平放在画面中间")
         LOG.warning("标定质量不合格（仅质量差，非程序错误，不中止）：%s", exc)
         # --check 是「只校验不写文件」的显式语义，保持不写。
+        # 但退出码必须如实：模块头写着「0 = --check 通过；1 = 这组图不可用」。
+        # 以前这里 return 0 → 一张棋盘都没检出的图集也会被脚本/GUI 当成“通过”。
         if args.check:
-            return 0
+            print("[--check] 不通过：这组图不可用（未写任何文件）。")
+            return 1
         # 新原则：质量差也要出结果、只有错误才紧急。单目质量差时库里直接抛
         # MonoCalibError（没有 MonoCalib 对象可存），所以另存一份**诊断 JSON**到
         # 旁路路径供检查：产物形态照 save_mono（单个 .json），带 forced_unusable /
@@ -406,10 +451,10 @@ def main(argv: list[str] | None = None) -> int:
             },
         }
         try:
-            bypass.parent.mkdir(parents=True, exist_ok=True)
-            bypass.write_text(json.dumps(diag, ensure_ascii=False, indent=2) + "\n",
-                              encoding="utf-8")
-        except OSError as wexc:
+            from apps._common import atomic_write_json
+
+            atomic_write_json(bypass, diag)
+        except (OSError, TypeError, ValueError) as wexc:
             # 旁路都写不进 = 真错误（磁盘/权限），照常报错中止。
             print(f"[错误] 写不进旁路诊断文件 {bypass}：{wexc}")
             return 1
@@ -441,14 +486,21 @@ def main(argv: list[str] | None = None) -> int:
     if out.suffix.lower() != ".json":
         out = out / "mono_calibration.json"
     # 绑定设备身份（2026-11-08）：不绑定时换相机只会静默沿用旧 fx。
-    calib.device_identity = _device_identity(d, cam)
+    calib = dataclasses.replace(calib, device_identity=_device_identity(d, cam))
     try:
+        if args.force_save and out.is_file():
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+            backup = out.with_name(f"{out.stem}_before_force_{stamp}{out.suffix}")
+            shutil.copy2(out, backup)
+            print(f"[旧标定备份] {backup}")
         written = save_mono(calib, out)
     except OSError as exc:
         print(f"[错误] 写不进 {out}：{exc}")
         return 1
     print()
     print(f"[已保存] {written}")
+    if calib.user_adopted:
+        print("⚠ 用户强制采用标定结果，原始质量告警已保留；可用于正式流程")
     print("[下一步] 运行期会自动读它（run_realtime 会按标定值算焦距，不再按 60° 视场猜）")
     LOG.info("已保存：%s", written)
     return 0

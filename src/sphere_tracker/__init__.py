@@ -14,9 +14,16 @@
     discovery.py 会话目录枚举（全仓库唯一口径；纯 stdlib，不拉 cv2/scipy）
 """
 
-from .config import AppConfig, load_config, save_config
-from .types import Detection, FrameResult, TrackState, TrailPoint
-from .pipeline import SpherePipeline
+def __getattr__(name):
+    modules = {"AppConfig": "config", "load_config": "config", "save_config": "config",
+               "Detection": "types", "FrameResult": "types", "TrackState": "types",
+               "TrailPoint": "types", "SpherePipeline": "pipeline"}
+    if name not in modules:
+        raise AttributeError(name)
+    from importlib import import_module
+    value = getattr(import_module(f".{modules[name]}", __name__), name)
+    globals()[name] = value
+    return value
 
 __all__ = [
     "AppConfig",

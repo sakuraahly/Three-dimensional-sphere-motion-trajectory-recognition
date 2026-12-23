@@ -5,7 +5,7 @@
 就会悄悄用错设备、标定白做。这个工具把"哪台是左、哪台是右"记成**设备身份**
 （Windows 上取 PnP InstanceId / USB 端口），之后用**角色名**启动即可。
 
-十二个子命令：
+十二个子命令（另含 `ignored` / `disable-platform-dmft`）：
 
     python apps/tools/cameras.py list                # 列设备（不开相机，任何机器都能跑）
     python apps/tools/cameras.py list --probe        # 顺带真开一下，报实际分辨率/是否全黑
@@ -20,6 +20,7 @@
     python apps/tools/cameras.py modes --probe       # 显式逐档真开：实际分辨率/实测帧率（慢）
     python apps/tools/cameras.py doctor              # 真开体检：现在能不能跑双目（只报告）
     python apps/tools/cameras.py autobind            # serial 锚点 + 排除法 + 画面指纹，自动绑定左右
+    python apps/tools/cameras.py disable-platform-dmft  # 虚拟机里平台 DMFT 致相机打不开时，显式关闭它（需管理员，可逆）
 
 `identify` 的按键：窗口里
 
@@ -369,8 +370,9 @@ def _try_open(index: int, api: int, *, first_frame_timeout: float | None = None,
     #
     # 2026-10-18 实测这台 aoni：MSMF 下请求 640x480 / 1280x720 会"打开成功但
     # 一帧都不给"（10.6 s 后判死），而 1920x1080 能出帧（约 23 s；另一台约 2 s）。
-    # 2026-10-24 复测：两台外接相机**都无视 1920/1280 请求、恒给 2560x1440**，
-    # 所以这里请求 1920 只是兼容旧机型；实际分辨率以 `src.info` 为准，不假设。
+    # 2026-10-24 复测（旧版按请求开流时）：两台外接相机对 1920/1280 请求都回报
+    # 2560x1440。现在 CameraSource 优先只读查询硬件原生档、按硬件能力直选一次
+    # 打开（查询不可用才回退这里的请求档梯度）；实际分辨率仍以 `src.info` 为准。
     return CameraSource(index=index, width=1920, height=1080, backend=api,
                         optimize=False,
                         search_budget_s=(budget if budget is not None
@@ -531,6 +533,10 @@ def _open_preview_interruptible(index: int, backend: int, *, enumerated: bool = 
 # 预览窗口的**显示宽度**（超过就等比降采样）。识别只需看清是哪台，
 # 而 1920x1080 每帧约 6 MB，直接 imshow 在核显上会明显掉帧。
 PREVIEW_DISPLAY_W = 960
+# 预览只节流"给人看"那条路：相机 read 每帧都跑（掉帧警告口径不变），
+# 但 resize + putText + imshow + waitKey 限到 ~30 Hz，避免高帧率相机把
+# 认相机的过程拖成一团卡顿。
+PREVIEW_EVERY_S = 1.0 / 30.0
 
 PREVIEW_FIRST_FRAME_S = 30.0
 
@@ -785,6 +791,8 @@ def _preview_and_assign(index: int, entry: cr.DeviceEntry, status: str = "",
             _fps_n = 0
             _slow_warned = False
             _fps_warned = False
+            last_show = 0.0
+            disp = None                 # 最近一次预览图：读不到帧时也要能按键退出
             while True:
                 _t_read = time.perf_counter()
                 ok, frame, _t = src.read()
@@ -795,6 +803,7 @@ def _preview_and_assign(index: int, entry: cr.DeviceEntry, status: str = "",
                           f"先看是不是被别的程序（QQ/会议/浏览器）占着；"
                           f"若要录制请换后端试（dshow 索引顺序与系统不一致，识别会错位）",
                           flush=True)
+                poll_key = False
                 if ok and frame is not None:
                     miss = 0
                     _fps_n += 1
@@ -806,33 +815,39 @@ def _preview_and_assign(index: int, entry: cr.DeviceEntry, status: str = "",
                             print(f"  ⚠ #{index} 实际只有 {_fps:.1f} fps（这台出帧慢）。"
                                   f"认它是哪台不受影响，但**别拿这台做录制**",
                                   flush=True)
-                    import cv2
-                    # ⚠️ **显示前先降采样**（2026-10-18，用户反馈"画面依然很卡顿"）。
-                    #
-                    # 外接相机实际给 2560x1440（请求被无视）；而识别只需要
-                    # "能看出这是哪台"。每帧直接 imshow 1440p 在中低端核显上会
-                    # 明显掉帧，再加上 putText 也在全尺寸上做，就更慢。
-                    # 降到 960 宽后，imshow 的拷贝量降到 1/4。
-                    disp = frame
-                    if frame.shape[1] > PREVIEW_DISPLAY_W:
-                        ratio = PREVIEW_DISPLAY_W / float(frame.shape[1])
-                        disp = cv2.resize(
-                            frame,
-                            (PREVIEW_DISPLAY_W, max(1, int(frame.shape[0] * ratio))),
-                            interpolation=cv2.INTER_AREA)
-                    cv2.putText(disp, label, (8, 26), cv2.FONT_HERSHEY_SIMPLEX,
-                                0.7, (0, 255, 255), 2, cv2.LINE_AA)
-                    if status:
-                        cv2.putText(disp, f"now: {status}", (8, 54),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2,
-                                    cv2.LINE_AA)
-                    try:
-                        wins.show(win, disp)
-                    except cv2.error:
-                        gui_ok = False
-                        break
+                    now = time.perf_counter()
+                    if now - last_show >= PREVIEW_EVERY_S:
+                        last_show = now
+                        poll_key = True
+                        import cv2
+                        # ⚠️ **显示前先降采样**（2026-10-18，用户反馈"画面依然很卡顿"）。
+                        #
+                        # 外接相机旧版请求被无视时实际给 2560x1440（现在优先按
+                        # 硬件能力直选档位，实际分辨率仍可能高于显示宽度）；而识别
+                        # 只需要"能看出这是哪台"。每帧直接 imshow 高分辨率帧在
+                        # 中低端核显上会明显掉帧，加上 putText 也在全尺寸上做更慢。
+                        # 降到 960 宽后，imshow 的拷贝量降到 1/4。
+                        disp = frame
+                        if frame.shape[1] > PREVIEW_DISPLAY_W:
+                            ratio = PREVIEW_DISPLAY_W / float(frame.shape[1])
+                            disp = cv2.resize(
+                                frame,
+                                (PREVIEW_DISPLAY_W, max(1, int(frame.shape[0] * ratio))),
+                                interpolation=cv2.INTER_AREA)
+                        cv2.putText(disp, label, (8, 26), cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.7, (0, 255, 255), 2, cv2.LINE_AA)
+                        if status:
+                            cv2.putText(disp, f"now: {status}", (8, 54),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2,
+                                        cv2.LINE_AA)
+                        try:
+                            wins.show(win, disp)
+                        except cv2.error:
+                            gui_ok = False
+                            break
                 else:
                     miss += 1
+                    poll_key = True          # 读不到帧时也要能按 q 退出
                     if miss == 30:                    # 约 1 秒
                         print(f"  ⚠ #{index} 读不到画面了…（镜头被挡 / 被别的程序抢走 / "
                               f"USB 掉线？）再等 1 秒，还不行就跳过这台")
@@ -848,13 +863,14 @@ def _preview_and_assign(index: int, entry: cr.DeviceEntry, status: str = "",
                         print(f"     ② 若是外接那台：镜头是否被挡/盖 → 别的程序"
                               f"（QQ/会议/浏览器）是否占着 → 拔插 USB。")
                         return None
-                key = cv2.waitKey(1) & 0xFF
-                if wins.handle_key(win, key, disp):
-                    continue
-                if key == ord("q") or key == 27:
-                    return ""
-                if key in _ASSIGN_KEYS:
-                    return _ASSIGN_KEYS[key]
+                if poll_key and disp is not None:
+                    key = cv2.waitKey(1) & 0xFF
+                    if wins.handle_key(win, key, disp):
+                        continue
+                    if key == ord("q") or key == 27:
+                        return ""
+                    if key in _ASSIGN_KEYS:
+                        return _ASSIGN_KEYS[key]
         if not gui_ok:
             # 没有图形界面**而且没有控制台**时，绝不能退到 input()：
             # DEVNULL 会立刻 EOF，老代码把 EOF 当成"用户按了 q"，整个 identify
@@ -2778,7 +2794,7 @@ def _simultaneous_grab_check(
             continue
         if not st["opened"]:
             print(f"       · {role}(#{idx}) 在 {bname}@请求{width}x{height} 下**打不开**"
-                  f"（构造即失败，内部已逐档试过）")
+                  f"（构造即失败，内部已按硬件能力档尝试打开，无能力表时逐档回退）")
         else:
             print(f"       · {role}(#{idx}) 在 {bname}@请求{width}x{height} 下 **0 帧**"
                   f"（实读 {st['frames']}/{frames}，实际 {st['w']}x{st['h']}）")
@@ -2853,6 +2869,24 @@ def cmd_doctor(args) -> int:
     print(f"\n相机隐私：{privacy_text}")
     if privacy == "denied":
         print("    ⚠ 这是系统级拦截，任何相机（含内置）都可能打不开；先修这一项再拔插。")
+
+    # ---- 采集管线级拦截（Frame Server / 平台 DMFT，2026-12-14）----
+    # 隐私 Allow、PnP OK 却「任何程序都打不开」时先排除这一项：带 Windows Hello /
+    # Studio Effects 的相机被强制走 Frame Server + 平台 DMFT，在虚拟机里常初始化
+    # 失败（0x80070490 / 服务超时）。只读报告 + 指路，不在这里改系统。
+    pipeline_hits = []
+    for d in devices:
+        if not d.present or not d.identity:
+            continue
+        st = cr.camera_uvc_pipeline_status(d.identity)
+        if st.platform_dmft:
+            pipeline_hits.append((d, st))
+    if pipeline_hits:
+        print("\n采集管线（Frame Server / 平台 DMFT）：")
+        for d, st in pipeline_hits:
+            print(f"    #{d.order} {d.name or '(无名字)'}：")
+            for line in cr.describe_uvc_pipeline(st):
+                print(f"      {line}")
 
     # 权限状态：判定唯一产地是 apps/privilege.py（完整性级别，不是 whoami 文本）。
     # 工业相机在普通权限下偶发打不开，用户需要一眼看到"是不是这个原因"。
@@ -3016,8 +3050,9 @@ def cmd_doctor(args) -> int:
         else:
             fail = True
             print(f"    ✘ 两路**不一致** —— 标定会直接失败。"
-                  f"本机实测：两台外接相机都无视请求、恒给 2560x1440"
-                  f"（请求 1920/1280 也一样）；不一致先查是不是混进了内置/红外。")
+                  f"旧版按请求开流时实测：两台外接相机对请求档不做响应、回报 2560x1440"
+                  f"（现在优先按硬件能力直选档位，能力查询不可用才回退逐档）；"
+                  f"不一致先查是不是混进了内置/红外。")
 
     # ---- 双路**同时**取帧（双目同工况；S5，2026-10-31）----
     #
@@ -3067,6 +3102,76 @@ def cmd_doctor(args) -> int:
     if gentl_state:
         print("     （另有 GenTL 角色在线，但那一路本次**没有**做双路取帧验证。）")
     return 0
+
+
+def cmd_disable_platform_dmft(args) -> int:
+    """显式关闭某台 UVC 相机的「平台 Device-MFT」（Studio Effects / Windows Hello）。
+
+    这是**系统级修改**（写 HKLM 设备注册表 + 重新枚举设备）：需管理员、由用户主动
+    运行，`doctor` 只报告不会自动做。适用场景：相机 PnP OK、隐私 Allow，却因
+    Frame Server / 平台 DMFT 初始化失败而**任何程序都打不开**（虚拟机常见，
+    2026-12-14 真机实测）。可逆：把 `UVC-EnablePlatformDmft` 置回 1 再重新枚举即可。
+    """
+    from apps import privilege
+    from sphere_tracker import camera_registry as cr
+
+    priv = privilege.current_status()
+    if not priv.is_admin:
+        print("✘ 需要管理员权限（写 HKLM 设备注册表 + 重新枚举设备）。")
+        print("  请在管理员终端运行，或走 `run.bat` 的管理员入口。")
+        return 1
+
+    devices = cr.list_devices()
+    targets = []
+    for d in devices:
+        if not d.present or not d.identity:
+            continue
+        if args.index is not None and d.order != args.index:
+            continue
+        st = cr.camera_uvc_pipeline_status(d.identity)
+        if not st.readable:
+            continue
+        if not st.platform_dmft and not args.force:
+            continue
+        targets.append((d, st))
+    if not targets:
+        print("没有可处理的相机：指定编号不存在，或没有启用平台 DMFT 的在线相机。")
+        print("（先用 `cameras.py list` 看编号；确需强制处理可加 --force。）")
+        return 0
+
+    ok_all = True
+    for d, st in targets:
+        print(f"\n#{d.order} {d.name or '(无名字)'}：UVC-EnablePlatformDmft 1 -> 0")
+        safe = d.identity.replace("'", "''")
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "$dp='HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\" + safe + "\\Device Parameters';"
+            "Set-ItemProperty -Path $dp -Name 'UVC-EnablePlatformDmft' -Value 0 -Type DWord;"
+            "Write-Output 'set-ok'"
+        )
+        raw = cr._run_powershell(script, timeout=20.0)
+        if not raw or "set-ok" not in raw:
+            print(f"    ✘ 写注册表失败：{(raw or '(无输出)').strip()}")
+            ok_all = False
+            continue
+        # 重新枚举**所有在线相机**（彩色 + 红外等同组设备一起），让 usbvideo 重读参数。
+        ids = [x.identity for x in devices if x.present and x.identity]
+        parts = ["$ErrorActionPreference='SilentlyContinue';"]
+        for ident in ids:
+            parts.append("Disable-PnpDevice -InstanceId '" + ident.replace("'", "''")
+                         + "' -Confirm:$false;")
+        parts.append("Start-Sleep -Seconds 2;")
+        for ident in ids:
+            parts.append("Enable-PnpDevice -InstanceId '" + ident.replace("'", "''")
+                         + "' -Confirm:$false;")
+        parts.append("Write-Output 'reenum-ok'")
+        raw2 = cr._run_powershell("".join(parts), timeout=60.0)
+        if raw2 and "reenum-ok" in raw2:
+            print("    ✔ 已置 0 并重新枚举设备；现在重试打开相机（doctor / 实时）。")
+        else:
+            print("    ⚠ 已置 0，但重新枚举可能未完成：请手动禁用再启用该设备或重新插拔。")
+        print("    还原：同一路径把 UVC-EnablePlatformDmft 置回 1，再重新枚举设备。")
+    return 0 if ok_all else 2
 
 
 # --------------------------------------------------------------------------- #
@@ -3229,10 +3334,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--pair-frames", type=int, default=PAIR_FRAMES,
         help=f"双路同时取帧检查里每台读多少帧（默认 {PAIR_FRAMES}）")
     pd.set_defaults(func=cmd_doctor)
+
+    pf = sub.add_parser(
+        "disable-platform-dmft",
+        help="显式关闭某相机的平台 Device-MFT（Studio Effects/Hello）：虚拟机里它常导致"
+             "任何程序都打不开相机。系统级修改，需管理员，可逆")
+    pf.add_argument("--index", type=int, default=None,
+                    help="只处理这个编号（cameras.py list 的 #N）；缺省处理所有启用平台 DMFT 的在线相机")
+    pf.add_argument("--force", action="store_true",
+                    help="即使未检测到平台 DMFT 也强制置 0（谨慎）")
+    pf.set_defaults(func=cmd_disable_platform_dmft)
     return p
 
 
 def main() -> int:
+    from apps._common import ensure_utf8_stdio
+    ensure_utf8_stdio()
     quiet_repeated_grab_warnings()
     p = build_parser()
     args = p.parse_args()

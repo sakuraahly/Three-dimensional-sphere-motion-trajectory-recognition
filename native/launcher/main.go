@@ -29,6 +29,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -73,6 +74,43 @@ func showConsole(c *exec.Cmd) {
 	c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000010}
 }
 
+// cleanEnv 返回启动 Python / run.bat 子进程用的干净环境。
+//
+// 2026-12-16：宿主机上其它 Python 工程 / conda / 旧版环境可能注入
+// PYTHONHOME、PYTHONPATH、TCL_LIBRARY、TK_LIBRARY、CONDA_* 等变量；它们会
+// 让安装包内嵌的 Python 3.14 / Tk 9.0 去找外部标准库或旧 Tcl，直接表现为
+// "没有 tkinter"、import cv2 失败或各种 DLL 错误。这里统一剥掉，再注入项目
+// 自己的 UTF-8 / 隔离设置。PYTHONHOME、TCL_LIBRARY、TK_LIBRARY 一律不设
+// （省略），让内嵌解释器按自身目录找 tcl9/tk9 与 DLLs。
+func cleanEnv(root string, extra ...string) []string {
+	orig := os.Environ()
+	out := make([]string, 0, len(orig)+len(extra)+6)
+	for _, kv := range orig {
+		key := kv
+		if idx := strings.IndexByte(kv, '='); idx >= 0 {
+			key = kv[:idx]
+		}
+		upper := strings.ToUpper(key)
+		if upper == "PYTHONHOME" || upper == "PYTHONPATH" ||
+			upper == "TCL_LIBRARY" || upper == "TK_LIBRARY" ||
+			upper == "PYTHONSTARTUP" || upper == "VIRTUAL_ENV" ||
+			upper == "PYTHONNOUSERSITE" || upper == "PYTHONUTF8" ||
+			upper == "PYTHONIOENCODING" || strings.HasPrefix(upper, "CONDA_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out,
+		"PYTHONUTF8=1",
+		"PYTHONIOENCODING=utf-8",
+		"PYTHONNOUSERSITE=1",
+		"PYTHONPATH="+filepath.Join(root, "src")+string(os.PathListSeparator)+root,
+		"SPHERE_LAUNCHED_BY=launcher",
+	)
+	out = append(out, extra...)
+	return out
+}
+
 // launchRunBat 用 run.bat 的 guiw 分支：
 //   cmd（隐藏） -> run.bat guiw -> SphereMotion.exe -> apps/gui_main.py
 // launcher 的 manifest 请求管理员权限，子进程继承同一提升令牌；相机需要
@@ -81,7 +119,7 @@ func showConsole(c *exec.Cmd) {
 // 必须注入 SPHERE_LAUNCHED_BY=launcher：这条是**主路径**（双击 exe 走的就是它），
 // 而 `launch.log` / 相机失败诊断里"从哪个入口进来的"全靠这个标记区分
 // （`apps/_gui_app.py` 的 entry 字段）。
-// 2026-11-29 审计发现这里漏了：`batCommand()` / `markLauncher()` 都注了，
+// 2026-11-29 审计发现这里漏了：`batCommand()` / `cleanEnv()` 都注了，
 // 唯独主路径没注 → 所有从 launcher.exe 起的进程在日志里都记成 `direct`，
 // 而那正是这套日志存在的理由。
 //
@@ -99,11 +137,11 @@ func launchRunBat(root string, readyEvent string) error {
 	}
 	c := exec.Command("cmd", batArgs...)
 	c.Dir = root
-	env := append(os.Environ(), "SPHERE_LAUNCHED_BY=launcher")
+	var extra []string
 	if readyEvent != "" {
-		env = append(env, "SM_SPLASH_READY_EVENT="+readyEvent)
+		extra = append(extra, "SM_SPLASH_READY_EVENT="+readyEvent)
 	}
-	c.Env = env
+	c.Env = cleanEnv(root, extra...)
 	c.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
@@ -147,7 +185,10 @@ func pointerPython(root string) string {
 	if err != nil {
 		return ""
 	}
-	for _, line := range strings.Split(string(b), "\n") {
+	// 去掉 UTF-8 BOM：带 BOM 时首行不是以 "python=" 开头（旧指针 / 别的工具写的），
+	// 虽然安装器现在写无 BOM，读入端也应容错。
+	text := strings.TrimPrefix(string(b), "\xef\xbb\xbf")
+	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "python=") {
 			continue
@@ -160,6 +201,16 @@ func pointerPython(root string) string {
 			return v
 		}
 		return filepath.Join(root, filepath.FromSlash(v))
+	}
+	return ""
+}
+
+// bundledPython 返回安装包自带的内嵌解释器（{root}\runtime\python\python.exe）；
+// 不存在则返回空串。指针缺失/损坏时作为回退，避免中文路径乱码导致完全找不到 Python。
+func bundledPython(root string) string {
+	p := filepath.Join(root, "runtime", "python", "python.exe")
+	if fileExists(p) {
+		return p
 	}
 	return ""
 }
@@ -183,6 +234,7 @@ func runInstaller(root string) bool {
 	}
 	c := exec.Command("cmd", "/c", bat, "install")
 	c.Dir = root
+	c.Env = cleanEnv(root)
 	showConsole(c)
 	return c.Run() == nil
 }
@@ -209,6 +261,7 @@ func findPython(root string) (string, int) {
 	}
 	c := exec.Command("cmd", "/c", bat, "env")
 	c.Dir = root
+	c.Env = cleanEnv(root)
 	hideWindow(c)
 	out, err := c.Output()
 	if err != nil {
@@ -273,13 +326,9 @@ func batCommand(root string, args []string) *exec.Cmd {
 	c.Dir = root
 	// 给子进程留一个可验证的入口标记：launch.log 里能直接区分
 	// “launcher 起的”与“直接跑 run.bat 起的”，不再靠猜。
-	c.Env = append(os.Environ(), "SPHERE_LAUNCHED_BY=launcher")
+	// cleanEnv 同时清掉外部 Python/Tk 污染并注入 SPHERE_LAUNCHED_BY=launcher。
+	c.Env = cleanEnv(root)
 	showConsole(c)
-	return c
-}
-
-func markLauncher(c *exec.Cmd) *exec.Cmd {
-	c.Env = append(os.Environ(), "SPHERE_LAUNCHED_BY=launcher")
 	return c
 }
 
@@ -376,7 +425,7 @@ func launchGuiPlain(root string) {
 	// console；guiPython() 有 pythonw 就用 pythonw。
 	c := exec.Command(guiPython(py), script)
 	c.Dir = root
-	markLauncher(c)
+	c.Env = cleanEnv(root)
 	hideWindow(c)
 	if err := c.Start(); err != nil {
 		alert("启动图形界面失败：\n" + err.Error())
@@ -385,11 +434,58 @@ func launchGuiPlain(root string) {
 	// 故意不 Wait：exe 立刻退出，GUI 作为独立进程继续运行。
 }
 
+// guiLaunchFailMessage 是直接启动 GUI 后子进程很快异常退出时的提示。
+// 放在 guiWorker 外面：避免把 "run.bat" 字样带进指针快路径（静态判据要求
+// 快路径不触碰 bat），也让提示集中在一处。
+func guiLaunchFailMessage(root string) string {
+	return "图形界面启动后异常退出。\n\n" +
+		"请查看日志：outputs\\logs\\gui_errors.log\n" +
+		"或在命令行运行 run.bat gui 查看完整报错。\n" +
+		"安装目录：" + root
+}
+
 // guiWorker 在后台 goroutine 里跑环境探测与子进程启动，通过 PostMessage
 // 切换动画窗的阶段文案。它**不直接弹窗**：需要交互/报错时先设置原因并关窗，
 // 由主线程在窗口销毁后再 ask/alert，保证系统对话框不被启动窗遮挡。
 func guiWorker(root string, s *splash) {
 	s.postStage(stageDetect)
+	// An installer pointer is already the selected interpreter. Start the GUI
+	// directly; the legacy batch path probes cv2 twice and patches the icon on
+	// every launch, delaying the first window by several seconds.
+	{
+		py := pointerPython(root)
+		if !fileExists(py) {
+			py = bundledPython(root)
+		}
+		if fileExists(py) {
+			if script := findGuiScript(root); script != "" {
+				c := exec.Command(guiPython(py), script)
+				c.Dir = root
+				c.Env = cleanEnv(root, "SM_SPLASH_READY_EVENT="+s.eventName)
+				hideWindow(c)
+				s.postStage(stageLaunch)
+				if err := c.Start(); err == nil {
+					// 子进程若立刻异常退出（缺 tkinter / DLL 等），不要干等 25 秒
+					// 超时才反馈：立即关动画窗并提示错误。退出码 2 = 已有单实例在运行，
+					// 只关动画窗、不报错。
+					go func() {
+						werr := c.Wait()
+						if werr == nil {
+							return
+						}
+						var exitErr *exec.ExitError
+						if errors.As(werr, &exitErr) && exitErr.ExitCode() == 2 {
+							s.shutdown()
+							return
+						}
+						s.setReason(reasonLaunchFail, guiLaunchFailMessage(root))
+						s.shutdown()
+					}()
+					return
+				}
+			}
+		}
+	}
 	py, _ := findPython(root)
 	if py == "" {
 		s.setReason(reasonNoPython, "")
@@ -418,9 +514,8 @@ func guiWorker(root string, s *splash) {
 	// 没有 run.bat 时的退路：无控制台 GUI，并注入事件名。
 	c := exec.Command(guiPython(py), script)
 	c.Dir = root
-	markLauncher(c)
+	c.Env = cleanEnv(root, "SM_SPLASH_READY_EVENT="+s.eventName)
 	hideWindow(c)
-	c.Env = append(c.Env, "SM_SPLASH_READY_EVENT="+s.eventName)
 	if err := c.Start(); err != nil {
 		s.setReason(reasonLaunchFail, "启动图形界面失败：\n"+err.Error())
 		s.shutdown()

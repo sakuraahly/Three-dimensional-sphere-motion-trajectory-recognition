@@ -214,6 +214,7 @@ type splash struct {
 	hwnd    uintptr
 	memDC   uintptr
 	memBmp  uintptr
+	oldBmp  uintptr // memDC 里被 memBmp 顶掉的原始位图（dispose 前必须选回）
 	fontT   uintptr
 	fontB   uintptr
 	started time.Time
@@ -357,8 +358,9 @@ func (s *splash) render() {
 	selectClipRgn.Call(hdc, trackRgn)
 	// 轨道底。
 	gdiFill(hdc, winRect{30, int32(barTop), 410, int32(barBottom)}, colTrack)
-	// 流动段：周期 1400ms，从 -130 走到 410。
-	phase := float64(elapsed%1400) / 1400.0
+	// 流动段：周期 2400ms，从 -130 从容走到 410（elapsed 是纳秒 Duration，必须乘 time.Millisecond）。
+	const barCycle = 2400 * time.Millisecond
+	phase := float64(elapsed%barCycle) / float64(barCycle)
 	segW := 130
 	segX := int(-float64(segW) + phase*float64(410+segW))
 	brush, _, _ := createSolidBrush.Call(uintptr(colAccent))
@@ -500,9 +502,11 @@ func newSplash() (*splash, error) {
 	dc, _, _ := getDC.Call(hwnd)
 	memDC, _, _ := createCompatibleDC.Call(dc)
 	memBmp, _, _ := createCompatibleBitmap.Call(dc, splashW, splashH)
-	selectObject.Call(memDC, memBmp)
+	// 记下 memDC 原来的位图：GDI 规定"仍被 DC 选中的位图不能 DeleteObject"，
+	// dispose 必须先把这位图选回去，否则 DeleteObject 静默失败、位图泄漏。
+	oldBmp, _, _ := selectObject.Call(memDC, memBmp)
 	releaseDC.Call(hwnd, dc)
-	s.memDC, s.memBmp = memDC, memBmp
+	s.memDC, s.memBmp, s.oldBmp = memDC, memBmp, oldBmp
 
 	// 字体（微软雅黑，保证中文清晰）。
 	face, _ := syscall.UTF16PtrFromString("Microsoft YaHei UI")
@@ -545,7 +549,13 @@ func (s *splash) dispose() {
 	if s.fontB != 0 {
 		deleteObject.Call(s.fontB)
 	}
+	// 顺序不能反：位图还在 memDC 里时 DeleteObject 会失败（返回 0），
+	// 必须先把原始位图选回去，再删位图，最后删 DC。
 	if s.memBmp != 0 {
+		if s.memDC != 0 && s.oldBmp != 0 {
+			selectObject.Call(s.memDC, s.oldBmp)
+			s.oldBmp = 0
+		}
 		deleteObject.Call(s.memBmp)
 	}
 	if s.memDC != 0 {

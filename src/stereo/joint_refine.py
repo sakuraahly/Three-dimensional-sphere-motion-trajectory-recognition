@@ -49,7 +49,6 @@ from __future__ import annotations
 
 import logging
 import math
-import weakref
 from dataclasses import dataclass
 
 import cv2
@@ -97,6 +96,9 @@ DEFAULT_MIN_GAIN_PX: float = 1.0
 
 #: 半径下限：再小的话环核只有几个像素，打分表基本是噪声。
 MIN_RADIUS_PX: float = 5.0
+#: 半径上限：按实际帧尺寸再收紧（`min(MAX_RADIUS_PX, max(h, w))`）。
+#: 防止异常/恶意半径（例如 1e9）在 `_ring_kernel` 里展开 mgrid 时直接 OOM。
+MAX_RADIUS_PX: float = 1024.0
 
 # ---- 环核 ---------------------------------------------------------------
 #: 环带宽下限 2 px：r 小时环上仍要有足够像素取平均，否则分数被量化噪声主导。
@@ -139,10 +141,27 @@ _U_PRIOR_REL = 0.10
 #: 校正映射缓存条数。一帧一对只算一次，缓存是为了跨帧复用；
 #: 上限 8 条足够覆盖"左右 x 一两个分辨率"的常见用法。
 _MAP_CACHE_MAX = 8
-_MAP_CACHE: dict[tuple, tuple] = {}
+#: 键包含 `(side, w, h, K/D/R/P 内容字节)` —— 按内容而不是 `id(rig)` 缓存，
+#: 跨 rig 绝不会别名，rig 的矩阵被就地修改也不会命中旧映射。
+_MAP_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 #: 环核缓存（半径基本不变，但每帧重算一个 153x153 的核要 0.4 ms）。
 _KERNEL_CACHE: dict[float, tuple[np.ndarray, int]] = {}
 _KERNEL_CACHE_MAX = 16
+#: 核半径硬上限（防御性兜底；refine_pair 会先用 MAX_RADIUS_PX 明确拒绝）。
+_KERNEL_RADIUS_HARD_MAX = 4096.0
+#: 射线方向表（角分辨率固定）：预先算好，_ray_support 每次调用省掉
+#: linspace + cos/sin。数值与逐次重算逐位相同（同一组角度同一个库函数）。
+_SUPPORT_ANG = np.linspace(0.0, 2.0 * math.pi, _SUPPORT_ANGLES, endpoint=False)
+_SUPPORT_COS = np.cos(_SUPPORT_ANG)
+_SUPPORT_SIN = np.sin(_SUPPORT_ANG)
+_SUPPORT_RAY_IDX = np.arange(_SUPPORT_ANGLES)
+#: 每个半径的 (rr·cos, rr·sin) 采样网格缓存（键为精确半径，避免近似错配）。
+_SUPPORT_GRID_CACHE: dict[float, tuple[np.ndarray, np.ndarray] | None] = {}
+_SUPPORT_GRID_MAX = 16
+#: 支撑网格半径的防御上限（防止异常半径展开巨大采样网格）。
+_SUPPORT_GRID_RADIUS_MAX = 4096.0
+#: ROI 在候选范围外额外的像素余量（与原实现的 +2 保持一致）。
+_ROI_MARGIN_PX = 2
 
 
 @dataclass
@@ -182,19 +201,91 @@ def _as_gray(img: np.ndarray | None) -> np.ndarray | None:
     """
     if img is None:
         return None
-    arr = np.asarray(img)
-    if arr.size == 0:
+    try:
+        arr = np.asarray(img)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim == 0 or arr.size == 0:
         return None
     if arr.ndim == 2:
-        return arr
+        return arr if arr.shape[0] > 0 and arr.shape[1] > 0 else None
     if arr.ndim == 3:
+        if arr.shape[0] <= 0 or arr.shape[1] <= 0 or arr.shape[2] <= 0:
+            return None
         if arr.shape[2] == 1:
             return arr[:, :, 0]
-        if arr.shape[2] == 3:
-            return cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
-        if arr.shape[2] == 4:
-            return cv2.cvtColor(arr, cv2.COLOR_BGRA2GRAY)
+        if arr.shape[2] in (3, 4):
+            code = (cv2.COLOR_BGR2GRAY if arr.shape[2] == 3
+                    else cv2.COLOR_BGRA2GRAY)
+            try:
+                return cv2.cvtColor(arr, code)
+            except (cv2.error, TypeError, ValueError):
+                try:
+                    return cv2.cvtColor(np.ascontiguousarray(arr), code)
+                except (cv2.error, TypeError, ValueError):
+                    return None
     return None
+
+
+def _rig_params_ok(rig) -> bool:
+    """标定矩阵必须有限、非奇异且基线非零；校正模式下 R1/P1/R2/P2 不能缺。
+
+    这些检查只读几个 3x3/3x4 小矩阵（微秒级），把原本会在
+    ``initUndistortRectifyMap`` / ``undistortPoints`` 里发生的 cv2 崩溃或
+    NaN 传播变成一条可读的“未做联合细化”原因。
+    """
+    try:
+        rect = str(getattr(rig, "rectification", "") or "").strip().lower()
+        for name in ("K1", "K2"):
+            arr = np.asarray(getattr(rig, name), dtype=np.float64)
+            if arr.shape != (3, 3) or not np.all(np.isfinite(arr)):
+                return False
+            if abs(float(arr[2, 2])) <= 1e-12:
+                return False
+            det = float(np.linalg.det(arr))
+            if not math.isfinite(det) or abs(det) <= 1e-12:
+                return False
+        for name in ("D1", "D2"):
+            arr = np.asarray(getattr(rig, name), dtype=np.float64)
+            if arr.size == 0 or not np.all(np.isfinite(arr)):
+                return False
+        arr = np.asarray(getattr(rig, "R"), dtype=np.float64)
+        if arr.shape != (3, 3) or not np.all(np.isfinite(arr)):
+            return False
+        det = float(np.linalg.det(arr))
+        if not math.isfinite(det) or abs(det) <= 1e-12:
+            return False
+        T = np.asarray(getattr(rig, "T"), dtype=np.float64).ravel()
+        if T.size < 3 or not np.all(np.isfinite(T[:3])):
+            return False
+        if float(np.linalg.norm(T[:3])) <= 1e-12:
+            return False
+        if rect not in ("none_raw", "not_applicable"):
+            for name in ("R1", "R2"):
+                val = getattr(rig, name, None)
+                if val is None:
+                    return False
+                arr = np.asarray(val, dtype=np.float64)
+                if arr.shape != (3, 3) or not np.all(np.isfinite(arr)):
+                    return False
+                det = float(np.linalg.det(arr))
+                if not math.isfinite(det) or abs(det) <= 1e-12:
+                    return False
+            for name in ("P1", "P2"):
+                val = getattr(rig, name, None)
+                if val is None:
+                    return False
+                arr = np.asarray(val, dtype=np.float64)
+                if (arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] < 3
+                        or arr.shape[1] > 4 or not np.all(np.isfinite(arr))):
+                    return False
+                det = float(np.linalg.det(arr[:3, :3]))
+                if not math.isfinite(det) or abs(det) <= 1e-12:
+                    return False
+        return True
+    except (AttributeError, TypeError, ValueError, OverflowError,
+            np.linalg.LinAlgError):
+        return False
 
 
 def _bilinear(img: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
@@ -206,6 +297,8 @@ def _bilinear(img: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
     h, w = img.shape[:2]
     x = np.clip(np.asarray(xs, np.float64), 0.0, w - 1.0)
     y = np.clip(np.asarray(ys, np.float64), 0.0, h - 1.0)
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(y))):
+        return np.full(x.shape if x.shape else (), np.nan, dtype=np.float64)
     x0 = np.floor(x).astype(np.int32)
     y0 = np.floor(y).astype(np.int32)
     x1 = np.minimum(x0 + 1, w - 1)
@@ -219,7 +312,7 @@ def _bilinear(img: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
 
 
 def _rectify_maps(rig: StereoRig, side: str, size: tuple[int, int]):
-    """(side, 图像尺寸) 对应的校正映射，按 `id(rig)` 缓存。
+    """(side, 图像尺寸) 对应的校正映射，按目标矩阵**内容**缓存。
 
     ## 为什么不用 `rig.rectify_maps()`
 
@@ -233,33 +326,66 @@ def _rectify_maps(rig: StereoRig, side: str, size: tuple[int, int]):
     `calib/params.py::_undistort_target`）。自己去拼 `R1/P1` 就等于把口径
     写死成 parallel，右图会被多转一次 R。口径**只允许有一个来源**，
     所以哪怕那是私有方法也照用 —— 复制一份公式才是真的错。
+
+    ## 缓存键为什么是字节而不是 `id(rig)`
+
+    `id(rig)` 在对象回收后会被复用，且同一个 rig 的 K/D/R/P 若被就地修改，
+    旧映射会静默命中。内容键让"不同标定"和"同一对象改了标定"都不会串缓存；
+    键只有几个小矩阵的字节（< 1 KB）。
     """
-    w, h = int(size[0]), int(size[1])
-    key = (side, w, h, id(rig))
-    hit = _MAP_CACHE.get(key)
-    if hit is not None:
-        ref, map1, map2 = hit
-        if ref is not None and ref() is rig:
-            return map1, map2
-        _MAP_CACHE.pop(key, None)
+    if side not in ("left", "right"):
+        raise ValueError(f"未知的 side：{side!r}（只支持 'left' / 'right'）")
+    try:
+        w, h = int(size[0]), int(size[1])
+    except (TypeError, ValueError, OverflowError, IndexError) as exc:
+        raise ValueError(f"图像尺寸非法：{size!r}") from exc
+    if w <= 0 or h <= 0:
+        raise ValueError(f"图像尺寸非法：{(w, h)}")
 
     K, D, R, P = rig._side_target(side)                      # noqa: SLF001
     R, P = rig._undistort_target(R, P, K)                    # noqa: SLF001
-    map1, map2 = cv2.initUndistortRectifyMap(K, D, R, P, (w, h), cv2.CV_32FC1)
+    try:
+        K_a = np.ascontiguousarray(K, dtype=np.float64)
+        D_a = np.ascontiguousarray(D, dtype=np.float64)
+        R_a = np.ascontiguousarray(R, dtype=np.float64)
+        P_a = np.ascontiguousarray(P, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"标定矩阵无法转成数值数组：{exc}") from exc
+    if not all(np.all(np.isfinite(a)) for a in (K_a, D_a, R_a, P_a)):
+        raise ValueError("标定矩阵含非有限值（NaN/Inf），无法生成校正映射")
+    key = (side, w, h, K_a.tobytes(), D_a.tobytes(),
+           R_a.tobytes(), P_a.tobytes())
+    hit = _MAP_CACHE.get(key)
+    if hit is not None:
+        return hit
 
     try:
-        ref = weakref.ref(rig)
-    except TypeError:                                        # 不能被弱引用就别缓存
-        return map1, map2
+        map1, map2 = cv2.initUndistortRectifyMap(
+            K_a, D_a, R_a, P_a, (w, h), cv2.CV_32FC1)
+    except cv2.error as exc:
+        raise ValueError(f"校正映射生成失败：{exc}") from exc
+    if (map1 is None or map2 is None or map1.size == 0 or map2.size == 0
+            or map1.shape[:2] != (h, w) or map2.shape[:2] != (h, w)):
+        raise ValueError("校正映射生成失败（尺寸不符）")
+    if not (np.all(np.isfinite(map1)) and np.all(np.isfinite(map2))):
+        raise ValueError("校正映射含非有限值（K/R/P 可能退化）")
+    map1.flags.writeable = False
+    map2.flags.writeable = False
     if len(_MAP_CACHE) >= _MAP_CACHE_MAX:
         _MAP_CACHE.pop(next(iter(_MAP_CACHE)), None)
-    _MAP_CACHE[key] = (ref, map1, map2)
+    _MAP_CACHE[key] = (map1, map2)
     return map1, map2
 
 
 def _ring_band(radius: float) -> float:
     """环核带宽：至少 2 px（r 小时环上也得有足够像素取平均），大球按 8% 走。"""
-    return max(_RING_BAND_MIN, _RING_BAND_FRAC * radius)
+    try:
+        r = float(radius)
+    except (TypeError, ValueError, OverflowError):
+        return _RING_BAND_MIN
+    if not math.isfinite(r) or r <= 0.0:
+        return _RING_BAND_MIN
+    return max(_RING_BAND_MIN, _RING_BAND_FRAC * r)
 
 
 def _ring_kernel(radius: float) -> tuple[np.ndarray, int]:
@@ -268,21 +394,32 @@ def _ring_kernel(radius: float) -> tuple[np.ndarray, int]:
     核的**边长必须盖住半径**（`2*ceil(r+band)+1`）：只按带宽开方窗是常见错，
     那时核里一个 1 都没有，归一化的分母为 0，卷积会退化成"原图照抄"，
     打分表看着有值、其实只是中心点自己的梯度 —— 静默失效。
+
+    非法/超大半径返回安全的 1x1 占位核（不抛异常、不分配巨数组）；正常半径
+    按精确浮点值缓存，核数组设为只读，缓存内容不会被误改。
     """
-    key = round(float(radius), 2)
-    hit = _KERNEL_CACHE.get(key)
+    try:
+        r = float(radius)
+    except (TypeError, ValueError, OverflowError):
+        r = float("nan")
+    if (not math.isfinite(r) or r <= 0.0
+            or r > _KERNEL_RADIUS_HARD_MAX):
+        return np.ones((1, 1), np.float32), 0
+    hit = _KERNEL_CACHE.get(r)
     if hit is not None:
         return hit
-    band = _ring_band(radius)
-    half = int(math.ceil(radius + band))
+    band = _ring_band(r)
+    half = int(math.ceil(r + band))
     yy, xx = np.mgrid[-half:half + 1, -half:half + 1].astype(np.float32)
     dist = np.hypot(xx, yy)
-    mask = (dist >= radius - band) & (dist <= radius + band)
+    mask = (dist >= r - band) & (dist <= r + band)
     total = float(mask.sum())
-    kern = mask.astype(np.float32) / total if total > 0.0 else np.ones((1, 1), np.float32)
+    kern = (mask.astype(np.float32) / total if total > 0.0
+            else np.ones((1, 1), np.float32))
+    kern.flags.writeable = False
     if len(_KERNEL_CACHE) >= _KERNEL_CACHE_MAX:
         _KERNEL_CACHE.pop(next(iter(_KERNEL_CACHE)), None)
-    _KERNEL_CACHE[key] = (kern, half)
+    _KERNEL_CACHE[r] = (kern, half)
     return kern, half
 
 
@@ -295,7 +432,33 @@ def _grad_tables(roi: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def _support_band(radius: float) -> float:
     """支撑的径向采样带宽：max(3 px, 15% 半径)。"""
-    return max(_SUPPORT_BAND_MIN, _SUPPORT_BAND_FRAC * radius)
+    try:
+        r = float(radius)
+    except (TypeError, ValueError, OverflowError):
+        return _SUPPORT_BAND_MIN
+    if not math.isfinite(r) or r <= 0.0:
+        return _SUPPORT_BAND_MIN
+    return max(_SUPPORT_BAND_MIN, _SUPPORT_BAND_FRAC * r)
+
+
+def _median_value(values) -> float:
+    """`np.median` 的等价快路径（少掉多层包装/类型调度，奇偶口径一致）。"""
+    try:
+        arr = np.asarray(values).ravel()
+    except (TypeError, ValueError):
+        return float("nan")
+    n = int(arr.size)
+    if n == 0:
+        return float("nan")
+    k = n // 2
+    try:
+        if n % 2:
+            part = np.partition(arr, k)
+            return float(part[k])
+        part = np.partition(arr, (k - 1, k))
+        return float(part[k - 1] + part[k]) / 2.0
+    except (TypeError, ValueError):
+        return float("nan")
 
 
 def _ray_support(gx: np.ndarray, gy: np.ndarray, floor: float,
@@ -321,33 +484,81 @@ def _ray_support(gx: np.ndarray, gy: np.ndarray, floor: float,
     平均幅值只作打分表的次排序（`support` 相同的那一片里挑幅值大的），
     不参与采纳判据。
     """
-    if radius <= 1.0:
+    if not isinstance(gx, np.ndarray) or not isinstance(gy, np.ndarray):
         return 0.0, 0.0
-    ang = np.linspace(0.0, 2.0 * math.pi, _SUPPORT_ANGLES, endpoint=False)
-    cos_a = np.cos(ang)
-    sin_a = np.sin(ang)
-    band = _support_band(radius)
-    rr = np.arange(radius - band, radius + band + 1e-6, _SUPPORT_STEP_PX)
-    if rr.size < 2:
+    if gx.ndim != 2 or gy.shape != gx.shape or gx.size == 0:
         return 0.0, 0.0
-    xs = np.clip(cx + np.outer(rr, cos_a), 0.0, gx.shape[1] - 1.0).astype(np.float32)
-    ys = np.clip(cy + np.outer(rr, sin_a), 0.0, gx.shape[0] - 1.0).astype(np.float32)
+    try:
+        radius_f = float(radius)
+        cx_f = float(cx)
+        cy_f = float(cy)
+        floor_f = float(floor)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, 0.0
+    if not (math.isfinite(radius_f) and math.isfinite(cx_f)
+            and math.isfinite(cy_f) and math.isfinite(floor_f)
+            and radius_f > 1.0):
+        return 0.0, 0.0
+    grid = _support_grid(radius_f)
+    if grid is None:
+        return 0.0, 0.0
+    dx, dy = grid
+    h, w = gx.shape
+    xs = np.clip(cx_f + dx, 0.0, w - 1.0).astype(np.float32)
+    ys = np.clip(cy_f + dy, 0.0, h - 1.0).astype(np.float32)
     # 一次 remap 拿到 (径向采样, 射线) 整片，比逐条射线逐点取值快两个量级
-    gxs = cv2.remap(gx, xs, ys, cv2.INTER_LINEAR)
-    gys = cv2.remap(gy, xs, ys, cv2.INTER_LINEAR)
-    gr = gxs * cos_a[None, :] + gys * sin_a[None, :]
+    try:
+        gxs = cv2.remap(gx, xs, ys, cv2.INTER_LINEAR)
+        gys = cv2.remap(gy, xs, ys, cv2.INTER_LINEAR)
+    except cv2.error:
+        return 0.0, 0.0
+    gr = gxs * _SUPPORT_COS[None, :] + gys * _SUPPORT_SIN[None, :]
     pick = np.argmax(np.abs(gr), axis=0)
-    best = gr[pick, np.arange(len(ang))]                 # 每条射线上最强的那一点（带符号）
-    thr = max(_SUPPORT_GRAD_K * float(floor), _SUPPORT_GRAD_MIN)
+    best = gr[pick, _SUPPORT_RAY_IDX]                  # 每条射线上最强的那一点（带符号）
+    thr = max(_SUPPORT_GRAD_K * floor_f, _SUPPORT_GRAD_MIN)
     strong = np.abs(best) >= thr
     if int(strong.sum()) < 3:
         return 0.0, 0.0
-    sign = 1.0 if float(np.median(best[strong])) >= 0.0 else -1.0
+    med = _median_value(best[strong])
+    if not math.isfinite(med):
+        return 0.0, 0.0
+    sign = 1.0 if med >= 0.0 else -1.0
     ok = strong & (best * sign > 0.0)
     n_ok = int(ok.sum())
     if n_ok == 0:
         return 0.0, 0.0
-    return float(n_ok / len(ang)), float(np.abs(best[ok]).mean())
+    mean_amp = float(np.abs(best[ok]).mean())
+    if not math.isfinite(mean_amp):
+        return 0.0, 0.0
+    return float(n_ok / _SUPPORT_ANGLES), mean_amp
+
+
+def _support_grid(radius: float) -> tuple[np.ndarray, np.ndarray] | None:
+    """``radius`` 对应的径向采样偏移网格 ``(dx, dy)``；采样点不足 2 时返回 None。"""
+    try:
+        r = float(radius)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (not math.isfinite(r) or r <= 0.0
+            or r > _SUPPORT_GRID_RADIUS_MAX):
+        return None
+    hit = _SUPPORT_GRID_CACHE.get(r)
+    if hit is not None or r in _SUPPORT_GRID_CACHE:
+        return hit
+    band = _support_band(r)
+    rr = np.arange(r - band, r + band + 1e-6, _SUPPORT_STEP_PX)
+    if rr.size < 2:
+        grid = None
+    else:
+        dx = np.outer(rr, _SUPPORT_COS)
+        dy = np.outer(rr, _SUPPORT_SIN)
+        dx.flags.writeable = False
+        dy.flags.writeable = False
+        grid = (dx, dy)
+    if len(_SUPPORT_GRID_CACHE) >= _SUPPORT_GRID_MAX:
+        _SUPPORT_GRID_CACHE.pop(next(iter(_SUPPORT_GRID_CACHE)), None)
+    _SUPPORT_GRID_CACHE[r] = grid
+    return grid
 
 
 def _best_u(strip: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -355,12 +566,17 @@ def _best_u(strip: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
     贴边时偏移取 0：抛物线在窗口外没有定义，硬插值只会更差。
     """
-    nv, nu = strip.shape
-    idx = np.argmax(strip, axis=1)
+    arr = np.asarray(strip, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        nv = int(arr.shape[0]) if arr.ndim >= 1 else 0
+        return (np.zeros(nv, dtype=np.int64),
+                np.zeros(nv, dtype=np.float64))
+    nv, nu = arr.shape
+    idx = np.argmax(arr, axis=1)
     rows = np.arange(nv)
-    peak = strip[rows, idx].astype(np.float64)
-    lo = strip[rows, np.maximum(idx - 1, 0)].astype(np.float64)
-    hi = strip[rows, np.minimum(idx + 1, nu - 1)].astype(np.float64)
+    peak = np.asarray(arr[rows, idx], dtype=np.float64)
+    lo = np.asarray(arr[rows, np.maximum(idx - 1, 0)], dtype=np.float64)
+    hi = np.asarray(arr[rows, np.minimum(idx + 1, nu - 1)], dtype=np.float64)
     denom = lo - 2.0 * peak + hi
     with np.errstate(divide="ignore", invalid="ignore"):
         delta = np.where(np.abs(denom) > 1e-9, 0.5 * (lo - hi) / denom, 0.0)
@@ -410,28 +626,64 @@ def refine_pair(
 
     返回
     ----
-    :class:`JointRefineResult`。**未采纳时 `left/right` 是输入的逐位拷贝**
-    （不是"算完发现不行就返回算出来的数"），`reason` 永远非空、中文、可读。
+    :class:`JointRefineResult`。**未采纳且输入为有限值时，`left/right` 是输入的**
+    **逐位拷贝**（不是"算完发现不行就返回算出来的数"）；非有限输入会被拒绝并
+    把对应分量替换成有限的 0.0（不向结果传播 NaN/Inf）。`reason` 永远非空、
+    中文、可读。
     """
-    left_in = (float(det_left.x), float(det_left.y))
-    right_in = (float(det_right.x), float(det_right.y))
+    def _finite_or_zero(value, default: float = 0.0) -> float:
+        try:
+            v = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return float(default)
+        return v if math.isfinite(v) else float(default)
 
-    def _keep(reason: str, dv_before: float = float("nan"),
+    def _extract(det):
+        try:
+            x = float(det.x)
+            y = float(det.y)
+            r = float(det.radius)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None, None
+        safe = (x if math.isfinite(x) else 0.0,
+                y if math.isfinite(y) else 0.0)
+        return safe, (x, y, r)
+
+    left_safe, left_vals = _extract(det_left)
+    right_safe, right_vals = _extract(det_right)
+    left_in = left_safe if left_safe is not None else (0.0, 0.0)
+    right_in = right_safe if right_safe is not None else (0.0, 0.0)
+
+    def _keep(reason: str, dv_before: float = 0.0,
               sl: float = 0.0, sr: float = 0.0,
               ol: float = 0.0, orr: float = 0.0) -> JointRefineResult:
+        dv = _finite_or_zero(dv_before)
         return JointRefineResult(left=left_in, right=right_in,
-                                 dv_before=dv_before, dv_after=dv_before,
+                                 dv_before=dv, dv_after=dv,
                                  applied=False, reason=reason,
-                                 support_left=sl, support_right=sr,
-                                 support_left_own=ol, support_right_own=orr)
+                                 support_left=_finite_or_zero(sl),
+                                 support_right=_finite_or_zero(sr),
+                                 support_left_own=_finite_or_zero(ol),
+                                 support_right_own=_finite_or_zero(orr))
 
     try:
+        if left_vals is None or right_vals is None:
+            return _keep("检测结果缺失或字段非法（需要有限的 x/y/radius），"
+                         "未做联合细化")
         if rig is None:
             return _keep("没有标定参数，无法建立极线约束")
-        if str(getattr(rig, "rectification", "")).strip().lower() in (
+        if str(getattr(rig, "rectification", "") or "").strip().lower() in (
                 "none_raw", "not_applicable"):
             return _keep("该标定未做极线校正（none_raw），没有\"同一 v\"可言，"
                          "不做跨视图细化")
+        if not _rig_params_ok(rig):
+            return _keep("标定参数含非有限值或基线为零（K/D/R/T/校正矩阵退化），"
+                         "无法建立极线约束，未做联合细化")
+        x_l, y_l, rl = left_vals
+        x_r, y_r, rr = right_vals
+        if not (math.isfinite(x_l) and math.isfinite(y_l)
+                and math.isfinite(x_r) and math.isfinite(y_r)):
+            return _keep("检测圆心坐标非有限（NaN/Inf），未做联合细化")
 
         gl = _as_gray(gray_left)
         gr = _as_gray(gray_right)
@@ -440,91 +692,83 @@ def refine_pair(
         if gl.shape[:2] != gr.shape[:2]:
             return _keep(f"左右图尺寸不一致（{gl.shape[:2]} vs {gr.shape[:2]}），"
                          "无法按同一行对齐")
+        for arr in (gl, gr):
+            if arr.dtype.kind not in "uif":
+                return _keep(f"灰度图数据类型不支持（{arr.dtype}），未做联合细化")
+            if arr.dtype.kind == "f" and not np.all(np.isfinite(arr)):
+                return _keep("灰度图含非有限值（NaN/Inf），未做联合细化")
 
-        rl = float(det_left.radius)
-        rr = float(det_right.radius)
-        if not (math.isfinite(rl) and math.isfinite(rr)) or min(rl, rr) < MIN_RADIUS_PX:
+        h, w = gl.shape[:2]
+        if (x_l < 0.0 or y_l < 0.0 or x_l > w - 1.0 or y_l > h - 1.0
+                or x_r < 0.0 or y_r < 0.0 or x_r > w - 1.0 or y_r > h - 1.0):
+            return _keep("检测圆心超出图像范围，未做联合细化")
+
+        if not (math.isfinite(rl) and math.isfinite(rr)):
+            return _keep("检测半径非有限（NaN/Inf），未做联合细化")
+        if min(rl, rr) < MIN_RADIUS_PX:
             return _keep(f"半径太小（左 {rl:.1f} / 右 {rr:.1f} px，下限 "
                          f"{MIN_RADIUS_PX:.0f}），环核不足以为圆心打分")
+        radius_limit = min(MAX_RADIUS_PX, float(max(h, w)))
+        if max(rl, rr) > radius_limit:
+            return _keep(f"半径过大（左 {rl:.1f} / 右 {rr:.1f} px，上限 "
+                         f"{radius_limit:.0f}），环核窗口超出图像，未做联合细化")
 
-        vl0 = rectify_point_left(rig, *left_in)
-        vr0 = rectify_point_right(rig, *right_in)
+        try:
+            min_support_f = float(min_support)
+            min_gain_f = float(min_gain_px)
+            min_keep_f = float(min_support_keep)
+        except (TypeError, ValueError, OverflowError):
+            return _keep("阈值参数非法（需要有限数），未做联合细化")
+        if not (math.isfinite(min_support_f) and math.isfinite(min_gain_f)
+                and math.isfinite(min_keep_f)):
+            return _keep("阈值参数非法（需要有限数），未做联合细化")
+
+        try:
+            vl0 = rectify_point_left(rig, x_l, y_l)
+            vr0 = rectify_point_right(rig, x_r, y_r)
+        except (cv2.error, ValueError, TypeError, OverflowError,
+                FloatingPointError, np.linalg.LinAlgError) as exc:
+            return _keep(
+                f"标定参数不可用（校正点映射失败：{type(exc).__name__}），"
+                "未做联合细化")
+        if not all(math.isfinite(v) for v in (*vl0, *vr0)):
+            return _keep("校正后坐标非有限（标定矩阵退化），未做联合细化")
         dv_before = abs(vl0[1] - vr0[1])
+        if not math.isfinite(dv_before):
+            return _keep("校正后 v 差非有限（标定矩阵退化），未做联合细化")
 
         if search_px is None:
             radius_mean = 0.5 * (rl + rr)
             search_px = float(np.clip(DEFAULT_SEARCH_FACTOR * radius_mean,
                                       SEARCH_MIN_PX, SEARCH_MAX_PX))
-        search_px = float(search_px)
+        try:
+            search_px = float(search_px)
+        except (TypeError, ValueError, OverflowError):
+            return _keep("搜索半径非法，未做联合细化", dv_before)
         if not math.isfinite(search_px) or search_px <= 0.0:
             return _keep(f"搜索半径非法（{search_px}），未做联合细化", dv_before)
 
-        h, w = gl.shape[:2]
         band_l = _ring_band(rl)
         band_r = _ring_band(rr)
         half_l = int(math.ceil(rl + band_l))
         half_r = int(math.ceil(rr + band_r))
-        # 窗口边缘留出环核半径 + 2 px 余量
-        rad_win = max(half_l, half_r) + 2
+        if (2 * half_l + 1 > h or 2 * half_l + 1 > w
+                or 2 * half_r + 1 > h or 2 * half_r + 1 > w):
+            return _keep("半径过大（环核超出图像尺寸），未做联合细化", dv_before)
 
-        v_mid = 0.5 * (vl0[1] + vr0[1])
-        # ⚠ **行**范围两侧共用（同一起点、同一尺寸）：这是"两边的 v 是同一个 v"
-        # 的全部保证 —— 两侧窗口的第 i 行都是整幅校正图的第 row0+i 行，
-        # 两张打分表因此可以逐行相加。
-        # **列**范围两侧各取各自的（差一个视差）：既不影响 v 对齐，
-        # 又不会因为视差大就把窗口撑成一条长条（1080p 视差 100 px 时卷积面积翻倍）。
-        row0 = max(0, int(math.floor(v_mid - search_px - rad_win)))
-        row1 = min(h, int(math.ceil(v_mid + search_px + rad_win)) + 1)
-        col0_l = max(0, int(math.floor(vl0[0] - search_px - rad_win)))
-        col1_l = min(w, int(math.ceil(vl0[0] + search_px + rad_win)) + 1)
-        col0_r = max(0, int(math.floor(vr0[0] - search_px - rad_win)))
-        col1_r = min(w, int(math.ceil(vr0[0] + search_px + rad_win)) + 1)
-        if (row1 - row0 < 4 or col1_l - col0_l < 4 or col1_r - col0_r < 4):
-            return _keep("球太靠近图像边缘，校正窗口不够大，未做联合细化", dv_before)
-
-        scores: dict[str, np.ndarray] = {}
-        maps: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        grads: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        for side, gray_full, c0, c1, radius in (("left", gl, col0_l, col1_l, rl),
-                                                ("right", gr, col0_r, col1_r, rr)):
-            map1, map2 = _rectify_maps(rig, side, (w, h))
-            # ⚠ remap 的 src 必须是**整幅**原图：map 里存的是整幅图的坐标。
-            # 传裁好的小块 = 索引错位，画面看起来"还在球附近"，只是整体平移了。
-            roi = cv2.remap(gray_full, map1[row0:row1, c0:c1],
-                            map2[row0:row1, c0:c1], cv2.INTER_LINEAR)
-            if roi.size == 0:
-                return _keep("校正映射生成失败，未做联合细化", dv_before)
-            gx, gy, mag = _grad_tables(roi)
-            kern, half = _ring_kernel(radius)
-            if roi.shape[0] < kern.shape[0] or roi.shape[1] < kern.shape[1]:
-                return _keep("球太靠近图像边缘，校正窗口装不下环核，未做联合细化",
-                             dv_before)
-            # TM_CCORR 与 filter2D 逐值相同，但只输出合法中心那片网格
-            scores[side] = cv2.matchTemplate(mag, kern, cv2.TM_CCORR)
-            grads[side] = (gx, gy, mag)
-            maps[side] = (map1, map2)
-
-        # 打分表 [i, j] 对应整幅校正图坐标 (row0+half_side+i, col0_side+half_side+j)。
-        # ⚠ 两路的 half 不同（半径不同），所以**行号不能共用**：同一批全局 v 在两侧
-        # 各有一个行偏移。下面按全局 v 取窗时每侧减自己的 half，取出的行数相同，
-        # 逐行对齐的语义因此仍然成立。
-        nh_l, nw_l = scores["left"].shape
-        nh_r, nw_r = scores["right"].shape
-        v_lo = row0 + max(half_l, half_r)
-        v_hi = min(row0 + half_l + nh_l - 1, row0 + half_r + nh_r - 1)
-        # ⚠ 候选 v 必须同时落在**两侧各自**的搜索窗里，不能只围着 `v_mid` 转。
-        # `v_mid` 是两路 v 的平均：一侧若偏了 130 px（右路跟丢时的真实情况），
-        # `v_mid` 会被它带着走，窗口跟着平移 —— 那不是"联合细化"，是"顺着错误一起漂"。
-        # 交集写成 [max(v_l,v_r)-s, min(v_l,v_r)+s]：两路差得越远窗口越窄，
-        # 超过 2×s 时窗口为空，正确地变成"这对不可能是同一颗球"。
-        v_min = max(v_lo, int(math.ceil(max(vl0[1], vr0[1]) - search_px)))
-        v_max = min(v_hi, int(math.floor(min(vl0[1], vr0[1]) + search_px)))
-        ul_lo = col0_l + half_l
-        ul_min = max(ul_lo, int(math.ceil(vl0[0] - search_px)))
-        ul_max = min(ul_lo + nw_l - 1, int(math.floor(vl0[0] + search_px)))
-        ur_lo = col0_r + half_r
-        ur_min = max(ur_lo, int(math.ceil(vr0[0] - search_px)))
-        ur_max = min(ur_lo + nw_r - 1, int(math.floor(vr0[0] + search_px)))
+        # 候选打分中心范围（整幅校正图坐标）—— 先算出来，ROI 只按实际需要的
+        # 候选范围 + 环核半宽 + 余量裁，不再围着两路中点开一个总是 ±search 的方窗。
+        # 候选范围本身仍严格取两侧交集：
+        # [max(v_l,v_r)-s, min(v_l,v_r)+s] —— 差得越远窗口越窄，超过 2×s 为空。
+        max_half = max(half_l, half_r)
+        v_min = max(max_half,
+                    int(math.ceil(max(vl0[1], vr0[1]) - search_px)))
+        v_max = min(h - 1 - max_half,
+                    int(math.floor(min(vl0[1], vr0[1]) + search_px)))
+        ul_min = max(half_l, int(math.ceil(vl0[0] - search_px)))
+        ul_max = min(w - 1 - half_l, int(math.floor(vl0[0] + search_px)))
+        ur_min = max(half_r, int(math.ceil(vr0[0] - search_px)))
+        ur_max = min(w - 1 - half_r, int(math.floor(vr0[0] + search_px)))
         if v_max - v_min < 2 or ul_max - ul_min < 1 or ur_max - ur_min < 1:
             if dv_before > 2.0 * search_px:
                 # 这条比"贴边"常见得多，也更容易被误读成"算法在修"：
@@ -536,6 +780,57 @@ def refine_pair(
                     dv_before)
             return _keep("球太靠近图像边缘，搜索范围不足，未做联合细化", dv_before)
 
+        row_margin = max_half + _ROI_MARGIN_PX
+        row0 = max(0, v_min - row_margin)
+        row1 = min(h, v_max + row_margin + 1)
+        col0_l = max(0, ul_min - half_l - _ROI_MARGIN_PX)
+        col1_l = min(w, ul_max + half_l + _ROI_MARGIN_PX + 1)
+        col0_r = max(0, ur_min - half_r - _ROI_MARGIN_PX)
+        col1_r = min(w, ur_max + half_r + _ROI_MARGIN_PX + 1)
+        if (row1 - row0 < 4 or col1_l - col0_l < 4 or col1_r - col0_r < 4):
+            return _keep("球太靠近图像边缘，校正窗口不够大，未做联合细化", dv_before)
+
+        scores: dict[str, np.ndarray] = {}
+        maps: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        grads: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for side, gray_full, c0, c1, radius in (("left", gl, col0_l, col1_l, rl),
+                                                ("right", gr, col0_r, col1_r, rr)):
+            try:
+                map1, map2 = _rectify_maps(rig, side, (w, h))
+            except (ValueError, TypeError, AttributeError, cv2.error) as exc:
+                return _keep(f"标定参数不可用（校正映射生成失败：{exc}），"
+                             "未做联合细化", dv_before)
+            # ⚠ remap 的 src 必须是**整幅**原图：map 里存的是整幅图的坐标。
+            # 传裁好的小块 = 索引错位，画面看起来"还在球附近"，只是整体平移了。
+            try:
+                roi = cv2.remap(gray_full, map1[row0:row1, c0:c1],
+                                map2[row0:row1, c0:c1], cv2.INTER_LINEAR)
+            except cv2.error as exc:
+                return _keep(f"校正映射生成失败（{type(exc).__name__}），"
+                             "未做联合细化", dv_before)
+            if roi.size == 0:
+                return _keep("校正映射生成失败，未做联合细化", dv_before)
+            try:
+                gx, gy, mag = _grad_tables(roi)
+                kern, half = _ring_kernel(radius)
+                if roi.shape[0] < kern.shape[0] or roi.shape[1] < kern.shape[1]:
+                    return _keep("球太靠近图像边缘，校正窗口装不下环核，"
+                                 "未做联合细化", dv_before)
+                # TM_CCORR 与 filter2D 逐值相同，但只输出合法中心那片网格
+                score = cv2.matchTemplate(mag, kern, cv2.TM_CCORR)
+            except cv2.error as exc:
+                return _keep(f"打分表生成失败（{type(exc).__name__}），"
+                             "未做联合细化", dv_before)
+            if score.size == 0:
+                return _keep("球太靠近图像边缘，校正窗口装不下环核，"
+                             "未做联合细化", dv_before)
+            scores[side] = score
+            grads[side] = (gx, gy, mag)
+            maps[side] = (map1, map2)
+
+        # 打分表 [i, j] 对应整幅校正图坐标
+        # (row0+half_side+i, col0_side+half_side+j)。两路 half 可以不同，
+        # 但按全局坐标取同一批 v 后逐行对齐的语义不变。
         sigma_u = max(_U_PRIOR_SIGMA_FRAC * search_px, 2.0)
         strips: dict[str, np.ndarray] = {}
         for side, u_lo, u_hi, u0, c0, half in (
@@ -545,9 +840,14 @@ def refine_pair(
             r1 = v_max - row0 - half + 1
             c_lo = u_lo - c0 - half
             c_hi = u_hi - c0 - half + 1
-            strip = scores[side][r0:r1, c_lo:c_hi].astype(np.float64)
+            score = scores[side]
+            if (r0 < 0 or c_lo < 0 or r1 > score.shape[0]
+                    or c_hi > score.shape[1] or r1 <= r0 or c_hi <= c_lo):
+                return _keep("球太靠近图像边缘，搜索范围不足，未做联合细化",
+                             dv_before)
+            strip = np.asarray(score[r0:r1, c_lo:c_hi], dtype=np.float64)
             s_max = float(strip.max()) if strip.size else 0.0
-            if s_max > 0.0:
+            if s_max > 0.0 and math.isfinite(s_max):
                 # u 方向弱先验：极线约束管不到 u，平顶上不能把噪声当证据（见模块头）
                 us = np.arange(u_lo, u_hi + 1, dtype=np.float64)
                 strip = strip - _U_PRIOR_REL * s_max * ((us - u0) / sigma_u) ** 2
@@ -555,6 +855,8 @@ def refine_pair(
 
         idx_l, d_l = _best_u(strips["left"])
         idx_r, d_r = _best_u(strips["right"])
+        if len(idx_l) == 0 or len(idx_l) != len(idx_r):
+            return _keep("搜索范围不足（打分表为空），未做联合细化", dv_before)
         rows = np.arange(len(idx_l))
         total = strips["left"][rows, idx_l] + strips["right"][rows, idx_r]
         if not np.all(np.isfinite(total)) or float(total.max()) <= 0.0:
@@ -587,13 +889,23 @@ def refine_pair(
 
         # 口径一致地重算一次 v 差：把结果坐标再走一遍 rectify_point_*，
         # 与 dv_before 用的是同一个入口，不自己另立一把尺。
-        dv_after = abs(rectify_point_left(rig, xl, yl)[1]
-                       - rectify_point_right(rig, xr, yr)[1])
+        try:
+            dv_after = abs(rectify_point_left(rig, xl, yl)[1]
+                           - rectify_point_right(rig, xr, yr)[1])
+        except (cv2.error, ValueError, TypeError, OverflowError,
+                FloatingPointError, np.linalg.LinAlgError):
+            return _keep("重算校正后 v 差失败（标定映射退化），未做联合细化",
+                         dv_before)
+        if not math.isfinite(dv_after):
+            return _keep("重算校正后 v 差失败（标定映射退化），未做联合细化",
+                         dv_before)
 
         gx_l, gy_l, mag_l = grads["left"]
         gx_r, gy_r, mag_r = grads["right"]
-        floor_l = float(np.median(mag_l[::2, ::2]))
-        floor_r = float(np.median(mag_r[::2, ::2]))
+        floor_l = _median_value(mag_l[::2, ::2])
+        floor_r = _median_value(mag_r[::2, ::2])
+        if not (math.isfinite(floor_l) and math.isfinite(floor_r)):
+            return _keep("梯度底噪非有限（画面异常），未做联合细化", dv_before)
         # 共享 v 处的支撑（两侧各自算，位置不同）
         sup_l, amp_l = _ray_support(gx_l, gy_l, floor_l, u_l - col0_l, v_sel - row0, rl)
         sup_r, amp_r = _ray_support(gx_r, gy_r, floor_r, u_r - col0_r, v_sel - row0, rr)
@@ -611,25 +923,35 @@ def refine_pair(
         u_or, v_or = _own_uv("right", ur_min)
         own_l, _ = _ray_support(gx_l, gy_l, floor_l, u_ol - col0_l, v_ol - row0, rl)
         own_r, _ = _ray_support(gx_r, gy_r, floor_r, u_or - col0_r, v_or - row0, rr)
+        sup_l = _finite_or_zero(sup_l)
+        sup_r = _finite_or_zero(sup_r)
+        own_l = _finite_or_zero(own_l)
+        own_r = _finite_or_zero(own_r)
 
         gain = dv_before - dv_after
-        if min(sup_l, sup_r) < float(min_support):
+        if not math.isfinite(gain):
+            return _keep("v 差改善量非有限（标定映射退化），未做联合细化",
+                         dv_before, sup_l, sup_r, own_l, own_r)
+        if min(sup_l, sup_r) < min_support_f:
             return _keep(
                 f"轮廓支撑不足（左 {sup_l:.2f} / 右 {sup_r:.2f}，下限 "
-                f"{min_support:.2f}）：分不清球和背景，圆心原样返回",
+                f"{min_support_f:.2f}）：分不清球和背景，圆心原样返回",
                 dv_before, sup_l, sup_r, own_l, own_r)
         keep_l = sup_l / own_l if own_l > 1e-6 else 0.0
         keep_r = sup_r / own_r if own_r > 1e-6 else 0.0
-        if min(keep_l, keep_r) < float(min_support_keep):
+        if not (math.isfinite(keep_l) and math.isfinite(keep_r)):
+            return _keep("支撑保留率非有限，圆心原样返回",
+                         dv_before, sup_l, sup_r, own_l, own_r)
+        if min(keep_l, keep_r) < min_keep_f:
             return _keep(
                 f"强制共享 v 会丢掉 {100.0 * (1.0 - min(keep_l, keep_r)):.0f}% 的轮廓支撑"
                 f"（左 {own_l:.2f}->{sup_l:.2f} / 右 {own_r:.2f}->{sup_r:.2f}，"
-                f"保留下限 {min_support_keep:.2f}），判为不是同一个球，圆心原样返回",
+                f"保留下限 {min_keep_f:.2f}），判为不是同一个球，圆心原样返回",
                 dv_before, sup_l, sup_r, own_l, own_r)
-        if gain < float(min_gain_px):
+        if gain < min_gain_f:
             return _keep(
                 f"改善不足（|v 差| {dv_before:.2f} -> {dv_after:.2f} px，"
-                f"仅 {gain:.2f} px < {min_gain_px:.2f} px），不值得动坐标，"
+                f"仅 {gain:.2f} px < {min_gain_f:.2f} px），不值得动坐标，"
                 f"圆心原样返回", dv_before, sup_l, sup_r, own_l, own_r)
 
         return JointRefineResult(
@@ -654,20 +976,43 @@ def refine_pair(
         # 绝不能因为它把一帧的检测结果弄丢；但要用 warning 留痕，不能只进 debug。
         _LOGGER.warning("跨视图联合细化失败（%s: %s），本帧原样返回",
                         type(exc).__name__, exc, exc_info=True)
-        dvb = locals().get("dv_before", float("nan"))
+        dvb = locals().get("dv_before", 0.0)
         return _keep(f"计算异常（{type(exc).__name__}: {exc}），圆心原样返回", dvb)
 
 
 def _moved(a: tuple[float, float], b: tuple[float, float]) -> float:
     """两点距离。把「改了多少」直接说成像素数，读的人不用再做减法。"""
-    return float(math.hypot(b[0] - a[0], b[1] - a[1]))
+    try:
+        return float(math.hypot(float(b[0]) - float(a[0]),
+                                float(b[1]) - float(a[1])))
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return 0.0
 
 
 def describe_result(res: JointRefineResult) -> str:
-    """一行中文摘要，直接可进日志/界面。"""
-    head = "[已采纳]" if res.applied else "[未采纳]"
-    tail = (f"左 ({res.left[0]:.1f}, {res.left[1]:.1f})  "
-            f"右 ({res.right[0]:.1f}, {res.right[1]:.1f})")
-    if not res.applied:
-        tail += "（原样返回）"
-    return f"{head}{res.reason}；{tail}"
+    """一行中文摘要，直接可进日志/界面。不因 None/残缺/非有限字段抛异常。"""
+    if res is None:
+        return "[未采纳] 无联合细化结果"
+    try:
+        applied = bool(getattr(res, "applied", False))
+        reason_raw = getattr(res, "reason", "")
+        reason = str(reason_raw) if reason_raw is not None else ""
+        head = "[已采纳]" if applied else "[未采纳]"
+
+        def _fmt_point(point) -> str:
+            try:
+                x = float(point[0])
+                y = float(point[1])
+            except (TypeError, ValueError, IndexError, KeyError, OverflowError):
+                return "(?, ?)"
+            sx = f"{x:.1f}" if math.isfinite(x) else "非有限"
+            sy = f"{y:.1f}" if math.isfinite(y) else "非有限"
+            return f"({sx}, {sy})"
+
+        tail = (f"左 {_fmt_point(getattr(res, 'left', None))}  "
+                f"右 {_fmt_point(getattr(res, 'right', None))}")
+        if not applied:
+            tail += "（原样返回）"
+        return f"{head}{reason}；{tail}"
+    except Exception:                                         # noqa: BLE001
+        return "[未采纳] 联合细化结果不可读"

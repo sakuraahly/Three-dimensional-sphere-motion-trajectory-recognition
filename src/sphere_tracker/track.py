@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 
 import numpy as np
@@ -15,6 +16,11 @@ import numpy as np
 from .config import TrackerConfig
 from .plugins import plugin
 from .types import Detection, TrailPoint, TrackState
+
+#: Upper bound on a single Kalman prediction step. A camera stall / huge frame
+#: gap (dt = 5 s) would otherwise blow up the CA process-noise block
+#: (dt^5 / 20) and produce inf/NaN covariance; clamping keeps the filter finite.
+_MAX_PREDICT_DT_S = 1.0
 
 
 class KalmanFilter:
@@ -97,11 +103,24 @@ class KalmanFilter:
         self.initialized = True
 
     def predict(self, dt: float) -> np.ndarray:
-        if not self.initialized or dt <= 0:
+        if not self.initialized:
             return self.x.copy()
+        try:
+            dt = float(dt)
+        except (TypeError, ValueError):
+            return self.x.copy()
+        if not math.isfinite(dt) or dt <= 0.0:
+            return self.x.copy()
+        if dt > _MAX_PREDICT_DT_S:
+            dt = _MAX_PREDICT_DT_S
         F = self._F(dt)
         self.x = F @ self.x
         self.P = F @ self.P @ F.T + self._Q(dt)
+        if not (np.all(np.isfinite(self.x)) and np.all(np.isfinite(self.P))):
+            # Recover from a corrupted state rather than propagating NaN forever.
+            self.x = np.zeros(self.dim, dtype=np.float64)
+            self.P = np.eye(self.dim, dtype=np.float64) * 1e4
+            self.initialized = False
         return self.x.copy()
 
     def innovation(self, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -118,7 +137,13 @@ class KalmanFilter:
             return float("inf")
 
     def update(self, z: np.ndarray) -> float:
-        z = np.asarray(z, dtype=np.float64)
+        try:
+            z = np.asarray(z, dtype=np.float64)
+        except (TypeError, ValueError):
+            return float("inf")
+        if z.shape != (2,) or not np.all(np.isfinite(z)):
+            # A NaN/inf measurement must never poison the filter state.
+            return float("inf")
         if not self.initialized:
             self.initialize(z)
             return 0.0
@@ -232,12 +257,30 @@ class Track:
         self.kf.P[2, 2] = self.kf.P[3, 3] = 5e4
 
     def predict_to(self, t: float) -> None:
-        dt = max(t - self.t, 1e-6)
+        try:
+            tf = float(t)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(tf):
+            return
+        dt = tf - float(self.t)
+        if not math.isfinite(dt) or dt <= 0.0:
+            dt = 1e-6
+        elif dt > _MAX_PREDICT_DT_S:
+            dt = _MAX_PREDICT_DT_S
         self.kf.predict(dt)
-        self.t = t
+        self.t = tf
 
     def update(self, det: Detection, t: float) -> None:
-        z = np.array([det.x, det.y], dtype=np.float64)
+        try:
+            z = np.array([float(det.x), float(det.y)], dtype=np.float64)
+            r_det = float(det.radius)
+        except (TypeError, ValueError, AttributeError):
+            self.coast(t)
+            return
+        if not (np.all(np.isfinite(z)) and math.isfinite(r_det) and r_det >= 0.0):
+            self.coast(t)
+            return
 
         # ---- 机动检测：速度是不是突然变了？ ----------------------------
         # 反弹/被球拍打中的那一帧，用最近两次观测算出来的速度和滤波器里的
@@ -285,9 +328,15 @@ class Track:
         """本帧没有匹配到检测：用预测位置续上（短暂遮挡/漏检时非常有用）。"""
         self.misses += 1
         self.coasting = True
+        try:
+            tf = float(t)
+        except (TypeError, ValueError):
+            tf = float(self.t)
+        if not math.isfinite(tf):
+            tf = float(self.t)
         pos = self.kf.position
         self.trail.append(
-            TrailPoint(t=t, x=float(pos[0]), y=float(pos[1]), radius=self.radius, score=0.0)
+            TrailPoint(t=tf, x=float(pos[0]), y=float(pos[1]), radius=self.radius, score=0.0)
         )
 
     @property
@@ -346,6 +395,19 @@ class BallTracker:
         self.primary_id = None
 
     def update(self, detections: list[Detection], t: float) -> Track | None:
+        # Drop non-finite detections (NaN/inf coords or radius) before they can
+        # poison association / Kalman state; well-formed detections pass through.
+        clean: list[Detection] = []
+        for det in detections or []:
+            try:
+                x = float(det.x)
+                y = float(det.y)
+                r = float(det.radius)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if math.isfinite(x) and math.isfinite(y) and math.isfinite(r) and r >= 0.0:
+                clean.append(det)
+        detections = clean
         for tr in self.tracks:
             tr.predict_to(t)
             tr.age += 1

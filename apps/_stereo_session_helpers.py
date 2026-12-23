@@ -52,6 +52,8 @@ def detector_methods() -> tuple[str, ...]:
     不带单目那个 ``smart``：它是单目窗自己的"0 检出换 hough 重跑"行为，
     ``run_stereo_video --method`` 的 choices 里没有它。
     """
+    if not plugin_names("detector"):
+        import sphere_tracker.detectors  # noqa: F401
     return tuple(plugin_names("detector"))
 
 
@@ -159,22 +161,91 @@ def session_name_of(visualization: Path | str) -> str:
     return p.parent.name if p.name == "derived" else p.name
 
 
+def _video_field(video) -> str:
+    """``session.json`` 里一路的 ``video`` 字段（非字符串 / 空 → 空串）。"""
+    return video.strip() if isinstance(video, str) else ""
+
+
+def _resolve_video(session_dir, video) -> Path | None:
+    """把 ``video`` 解析成真实路径（相对会话目录；绝对路径原样），空串返回 None。
+
+    与 ``stereo.sessions._session_relative`` 同一语义：session.json 的契约是"相对
+    会话目录"，绝对路径只是容忍形式。这里不 import 那个模块 —— 它会把 cv2 拉进来，
+    而本模块要保持"无界面、无重依赖"（见模块文档串）。
+    """
+    rel = _video_field(video)
+    if not rel:
+        return None
+    p = Path(rel)
+    return p if p.is_absolute() else Path(session_dir) / p
+
+
+def _video_readable(session_dir, video) -> bool:
+    """这一路是否指向一个**存在、是普通文件、非空且可读**的录像。
+
+    这里只做**廉价**的就绪检查（``is_file`` + 大小 + 能否打开读几字节）：
+    "是不是真的能解码成视频 / 分辨率帧数对不对"由后端 ``validate_session`` 负责。
+    在 Tk 主线程里用 cv2 打开视频会卡住界面，而且本模块不该背 cv2 的重依赖。
+    """
+    p = _resolve_video(session_dir, video)
+    if p is None:
+        return False
+    try:
+        if not p.is_file() or p.stat().st_size <= 0:
+            return False
+        with open(p, "rb") as fh:          # 权限 / 被占用等在这里就会暴露
+            fh.read(16)
+    except OSError:
+        return False
+    return True
+
+
+def _pair_readable(session_dir, left_block, right_block) -> bool:
+    """一对（left/right）字段是否都指向可读录像。"""
+    lv = left_block.get("video") if isinstance(left_block, dict) else None
+    rv = right_block.get("video") if isinstance(right_block, dict) else None
+    return _video_readable(session_dir, lv) and _video_readable(session_dir, rv)
+
+
+def _has_complete_segment(session_dir, segments) -> bool:
+    """``segments`` 里是否有**一段左右都指向可读录像**的配对原画帧。"""
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        if _pair_readable(session_dir, seg.get("left"), seg.get("right")):
+            return True
+    return False
+
+
 def realtime_session_blocker(session_dir) -> str:
     """这段会话能不能跑第④步「跑离线三维」：非空 = 不能（人话原因），空 = 能跑。
 
     实时双目（``apps/run_realtime_stereo.py``）退出时会把这段实时跑出来的东西
     落成一段**普通会话目录**（``session.json`` + ``derived/traj3d.json`` 等），
     用户因此能在数据管理里看到它、在 3D 查看器里打开它 —— 那正是要的效果。
-    但它**没有原始左右录像**（``left.mkv`` / ``right.mkv``），而「跑离线三维」
-    的入口是 ``run_stereo_video.main``：它会先 ``validate_session`` 再看视频，
-    于是用户点了按钮、等一次进程启动，才收到一条"缺原始视频"的报错。
-    能在这里说清就不要让人白等 —— 这就是本函数的唯一职责。
+    「跑离线三维」的入口是 ``run_stereo_video.main``：它**只读主 ``left`` / ``right``
+    字段的视频**（见 ``stereo.sessions.validate_session``），先 ``validate_session``
+    再看视频。于是：
 
-    判据只读 ``<session_dir>/session.json`` 的 ``source`` 字段：
-    - ``"realtime"`` → 拦；
-    - 没有这个键 / 读不到 / 不是 JSON 对象 → 当普通会话放行（返回空串）。
-      这里**不能**用 ``session.json`` 缺失来推断"实时" —— 坏目录也是缺文件的，
-      放行后 ``run_stereo_video`` 自己会报得更具体（"缺 session.json"）。
+    * 用户按 ``b`` 录制后，``session.json`` 的主 ``left/right`` 会指向真实的
+      **配对原画帧** mp4（``run_realtime_stereo._finalize_raw`` 已确保是关闭、可读
+      的文件），这时**必须放行** —— 否则卡 2 就是"带原画也永远到不了后端"。
+    * 没按过 ``b`` 的实时会话主字段为空，放行只会让用户白等一次进程启动，
+      才收到"缺原始视频"。这种仍在 GUI 里**先拦**，文案说真话。
+    * ``segments`` 里有完整一段、但主字段没指过去的会话：后端**不会**去挑
+      ``segments``，直接放行等于让后端读空主字段。这种不能静默放行，要给出
+      可执行的下一步（见下面那条提示）。
+
+    判据：
+    - ``source`` 不是 ``"realtime"``（含缺键 / 读不到 / 非 JSON 对象）→ 放行，
+      当普通会话交给后端自己校验（坏目录也是缺文件的，不在这里误判成实时）；
+    - ``source == "realtime"`` 且主 ``left/right`` 都指向可读录像 → 放行；
+    - 主字段缺失但 ``segments`` 有完整一段 → **不放行**，提示主字段为空、
+      后端只读主字段，需要把主字段指向该片段或重录；
+    - 其余（没有可用 raw）→ 拦，文案保留"不能重跑"。
+
+    "可读"只做存在/非空/可打开读几字节的廉价检查；解码、分辨率、帧数一致性由
+    ``run_stereo_video`` 的 ``validate_session`` 负责，不在这里重复。
 
     为什么不走 ``stereo.sessions.load_session``：它的 ``Session`` dataclass 没有
     ``source`` 字段，未知键会被静默丢掉 —— 从那里读永远是空串。
@@ -186,8 +257,17 @@ def realtime_session_blocker(session_dir) -> str:
         return ""
     if not isinstance(raw, dict) or raw.get("source") != "realtime":
         return ""
+    # 主字段就是后端真正会读的那两个：它们可用就放行，由 run_stereo_video 正常校验。
+    if _pair_readable(session_dir, raw.get("left"), raw.get("right")):
+        return ""
+    if _has_complete_segment(session_dir, raw.get("segments")):
+        # 有原画、但主字段没指向它。后端只认主 left/right，静默放行会读空主字段。
+        return ("这是实时采集的会话：segments 里有完整的一段配对原画帧，"
+                "但主 left/right 视频字段没有指向它。离线重跑只会读主 left/right "
+                "字段（不会自动挑 segments），直接跑会读不到视频。"
+                "请在数据管理里把主视频字段指向该片段，或重新按 b 录一段。")
     return ("这是实时采集的会话（没有原始左右录像），不能重跑三维。"
-            "要能重跑请在第③步用「开始录制」录一段。")
+            "要能重跑请在第③步用「开始录制」或按 b 录原始两路。")
 
 
 # --------------------------------------------------------------------------- #

@@ -38,11 +38,14 @@
 from __future__ import annotations
 
 import math
+import threading
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
 from .base import BaseDetector
+from .. import _native_core
 from ..config import DetectorConfig
 from ..geometry import (
     circle_edge_support,
@@ -74,6 +77,19 @@ GRAD_MIN_ALIGNMENT = 0.55
 REFINE_MIN_RATIO = 0.75       # 细化半径与原半径差太多就不采信（椭圆/锁错边）
 REFINE_MAX_RATIO = 1.30
 
+# ---- 包围盒预筛（在圆度/拟合/椭圆度之前做的廉价门）--------------------
+# 目的：真实纹理画面里 Canny 会给出成百上千个小碎片轮廓，逐个跑
+# contour_circularity / fit_circle_robust / fitEllipse 很贵，而绝大多数碎片
+# 一眼就不可能通过半径带与椭圆度门。这里只做**保守**排除：
+#   · 宽和高都 < 1.2×min_radius：连一个直径 2×min_radius 的圆都装不下；
+#   · 长边 > 3.0×max_radius：半径带内的近圆 / 轻度椭圆包围盒不会这么大；
+#   · 长短边比 > 2.5：椭圆度门只收 0.87~1.13 的近圆，旋转椭圆的轴对齐
+#     包围盒长短边比仍落在同一量级，2.5 留足余量。
+# 三个条件都只淘汰「几何上不可能」的轮廓，真球/轻度视角椭圆不会被误杀。
+BBOX_MIN_SIDE_RATIO = 1.2
+BBOX_MAX_SIDE_RATIO = 3.0
+BBOX_MAX_ASPECT = 2.5
+
 # ---- 可选「就这颗球」先验（seed）--------------------------------------
 # 纯几何判据（圆度 / 径向一致性 / 梯度符号）**无法区分**两个同色近圆物体：
 # 两者都合格。这时要么靠下游时序裁决，要么靠用户点选一次给出位置 + 半径带。
@@ -83,6 +99,127 @@ SEED_GATE_RATIO = 2.0
 SEED_GATE_MIN_PX = 10.0
 SEED_RADIUS_LO = 0.60
 SEED_RADIUS_HI = 1.70
+
+
+# ---- 光照自适应（Wave 14 / Wave 15）：降噪增强核 + 随对比度/噪声调门 ----
+_CLAHE_TLS = threading.local()
+
+
+def _clahe_apply(gray: np.ndarray, clip_limit: float = 2.0) -> np.ndarray:
+    """线程安全 CLAHE（DLL 缺失时的回退；每线程缓存实例，ROI 4x4、大图 8x8）。"""
+    try:
+        h, w = int(gray.shape[0]), int(gray.shape[1])
+        tiles = 4 if min(h, w) < 480 else 8
+        cache = getattr(_CLAHE_TLS, "cache", None)
+        if cache is None:
+            cache = {}
+            _CLAHE_TLS.cache = cache
+        key = (round(float(clip_limit), 2), int(tiles))
+        clahe = cache.get(key)
+        if clahe is None:
+            clahe = cv2.createCLAHE(clipLimit=float(clip_limit),
+                                     tileGridSize=(tiles, tiles))
+            cache[key] = clahe
+        return clahe.apply(gray)
+    except Exception:                                            # noqa: BLE001
+        return gray
+
+
+def _enhance_gray(gray: np.ndarray, noise_sigma: float = 0.0,
+                  max_gain: float = 2.4) -> np.ndarray:
+    """v11 降噪 + 噪声门控局部对比增强（Rust）；不支持时回退 CLAHE。"""
+    try:
+        native = _native_core.denoise_enhance_gray_u8(
+            gray, float(noise_sigma), 48.0, float(max_gain))
+    except Exception:                                            # noqa: BLE001
+        native = None
+    if native is not None:
+        return native
+    return _clahe_apply(gray, 2.0)
+
+
+def _finite_light(value, default=None):
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def _heuristic_lighting(gray: np.ndarray):
+    """无 ctx.lighting 时的 1/8 抽样启发式（~0.02 ms，保守：仅明显异常才触发）。"""
+    try:
+        s = gray[::8, ::8]
+        if s.size == 0:
+            return None
+        mean_arr, std_arr = cv2.meanStdDev(s)
+        mean = float(mean_arr[0, 0])
+        std = float(std_arr[0, 0])
+        clip = float(np.count_nonzero(s >= 250)) / float(s.size)
+        dark = float(np.count_nonzero(s <= 25)) / float(s.size)
+        h, w = s.shape
+        if h >= 2 and w >= 2:
+            hh, ww = max(1, h // 2), max(1, w // 2)
+            blocks = (float(s[:hh, :ww].mean()), float(s[:hh, ww:].mean()),
+                      float(s[hh:, :ww].mean()), float(s[hh:, ww:].mean()))
+            uneven = max(blocks) - min(blocks)
+        else:
+            uneven = 0.0
+    except Exception:                                            # noqa: BLE001
+        return None
+    regime = "normal"
+    if mean >= 225.0 or clip >= 0.33:
+        regime = "overexposed"
+    elif mean <= 36.0:
+        regime = "low_light"
+    elif std >= 75.0 or uneven >= 90.0:
+        regime = "high_contrast"
+    if regime == "normal":
+        return None
+    return SimpleNamespace(
+        regime=regime, mean_luma=mean, std_luma=std, dark_ratio=dark,
+        clip_ratio=clip, unevenness=uneven, delta_luma=0.0,
+        contrast_scale=1.0, gain_scale=1.0)
+
+
+def _lighting_state(ctx, cfg, gray: np.ndarray):
+    if not bool(getattr(cfg, "adaptive_lighting", True)):
+        return None
+    light = getattr(ctx, "lighting", None) if ctx is not None else None
+    if light is not None:
+        return light
+    return _heuristic_lighting(gray)
+
+
+def _needs_lighting_enhance(light) -> bool:
+    """只有 ``low_light`` / ``high_contrast`` 才增强；normal / overexposed 不动。"""
+    if light is None:
+        return False
+    regime = str(getattr(light, "regime", "normal") or "normal")
+    return regime in ("low_light", "high_contrast")
+
+
+def _edge_threshold_scale(light) -> float:
+    """Canny 高低阈值 / 梯度门限的乘子（0.30~1.0），随局部对比度平滑下调。"""
+    regime = str(getattr(light, "regime", "normal") or "normal")
+    mean = _finite_light(getattr(light, "mean_luma", None), 110.0)
+    std = _finite_light(getattr(light, "std_luma", None), 50.0)
+    if regime == "low_light":
+        ratio = max(0.0, min(1.0, mean / 110.0))
+        scale = 0.45 + 0.50 * ratio
+    elif regime == "overexposed":
+        scale = 0.65
+    elif regime == "high_contrast":
+        scale = 0.85
+    else:
+        scale = 0.85
+    if std < 28.0:
+        scale = min(scale, 0.55 + 0.45 * max(0.0, std) / 28.0)
+    cs = _finite_light(getattr(light, "contrast_scale", None), None)
+    if cs is not None and cs > 0.0:
+        # LightingProfile.contrast_scale = clamp(std_luma / 48, 0.35, 2.0)
+        scale *= max(0.55, min(1.12, cs))
+    return float(max(0.30, min(1.0, scale)))
 
 
 class GenericBallDetector(BaseDetector):
@@ -96,6 +233,16 @@ class GenericBallDetector(BaseDetector):
         # 0 检出时的原因。与 `color.last_error` 同口径：**不许静默**。
         # （2026-11-07 Critic 抓出：本插件原版一处都没有，漏检时下游只能猜。）
         self.last_error: str = ""
+
+    def requires_full_gray(self, need_mask: bool = False) -> bool:
+        """不需要整帧灰度：给 ROI 裁片时只转裁片（与 HoughDetector 同口径）。
+
+        ``SpherePipeline`` 的自适应 ROI 跟踪据此跳过 1080p 整帧 ``BGR2GRAY``；
+        ``detect()`` 在 ``ctx.gray`` 为 None 时只对自己拿到的帧（整帧或 ROI
+        裁片）做一次局部转换。``need_mask`` 不影响本检测器的灰度需求（它没有
+        掩膜预览）。
+        """
+        return False
 
     def _anchor_detection(self, note: str = "") -> Detection:
         """种子门内一个候选都没有时的兜底：用户点过的地方直接作为输出。
@@ -123,22 +270,70 @@ class GenericBallDetector(BaseDetector):
         self.last_error = ""
         gray = getattr(ctx, "gray", None) if ctx is not None else None
         if gray is None or gray.shape[:2] != frame.shape[:2]:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        blur = cv2.GaussianBlur(gray, (BLUR_KSIZE, BLUR_KSIZE), 0)
-        edges = cv2.Canny(blur, CANNY_LOW, CANNY_HIGH)
-        contours, _ = cv2.findContours(
-            edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            gray = (frame if frame.ndim == 2
+                    else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+        # ---- 光照自适应（normal / overexposed 逐字节走原快路径）----
+        light = _lighting_state(ctx, self.cfg, gray)
+        adapt = _needs_lighting_enhance(light)
+        work_gray = gray
+        canny_low = float(CANNY_LOW)
+        canny_high = float(CANNY_HIGH)
+        grad_magnitude = float(GRAD_MIN_MAGNITUDE)
+        refine_min_gradient = 15.0
+        if adapt:
+            noise_sigma = _finite_light(
+                getattr(light, "noise_sigma", None), 0.0) or 0.0
+            regime = str(getattr(light, "regime", "normal") or "normal")
+            if noise_sigma >= 2.0 or regime != "low_light":
+                # 有传感器噪声（或高对比背光）才走 v11 降噪+局部增强核；暗场
+                # 无噪原图直接用（逐 tile 提亮会在小目标周围造光晕假边）。
+                work_gray = _enhance_gray(
+                    gray, noise_sigma=noise_sigma, max_gain=1.8)
+            scale = _edge_threshold_scale(light)
+            canny_low = max(10.0, float(CANNY_LOW) * scale)
+            canny_high = max(canny_low * 1.8, float(CANNY_HIGH) * scale)
+            if noise_sigma >= 2.5:
+                # 传感器噪声偏大时轻抬 Canny 阈值，压住椒盐状碎边缘，同时保留球缘。
+                noise_boost = 1.0 + 0.25 * min(3.0, noise_sigma - 2.5)
+                canny_low = min(255.0, canny_low * noise_boost)
+                canny_high = min(255.0, canny_high * noise_boost)
+            grad_magnitude = max(10.0, float(GRAD_MIN_MAGNITUDE)
+                                 * max(0.5, scale))
+            refine_min_gradient = max(6.0, 15.0 * max(0.45, scale))
+        blur = cv2.GaussianBlur(work_gray, (BLUR_KSIZE, BLUR_KSIZE), 0)
+        edges = cv2.Canny(blur, int(round(canny_low)), int(round(canny_high)))
         n_edge = int(cv2.countNonZero(edges))
+        if n_edge == 0:
+            # 空边缘图不必再扫一遍整帧找轮廓（1080p findContours ~1 ms）。
+            contours: list[np.ndarray] = []
+        else:
+            contours, _ = cv2.findContours(
+                edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         n_cnt = len(contours)
+
+        # 包围盒预筛阈值（循环外算一次；NaN/倒挂配置下比较为 False = 不筛，
+        # 仍由后面的半径门按原口径拒掉）。
+        min_bbox_side = max(3.0, BBOX_MIN_SIDE_RATIO * float(self.cfg.min_radius))
+        max_bbox_side = BBOX_MAX_SIDE_RATIO * float(self.cfg.max_radius)
 
         out: list[Detection] = []
         for cnt in contours:
             if len(cnt) < MIN_CONTOUR_POINTS:
                 continue
-            pts = cnt.reshape(-1, 2).astype(np.float64)
+            # 廉价预筛：几何上不可能落在半径带/椭圆度门内的轮廓直接跳过，
+            # 省掉下面圆度、圆拟合、椭圆拟合、梯度统计的逐轮廓开销。
+            _bx, _by, bw, bh = cv2.boundingRect(cnt)
+            if bw < min_bbox_side and bh < min_bbox_side:
+                continue
+            long_side = max(bw, bh)
+            if long_side > max_bbox_side:
+                continue
+            if long_side > BBOX_MAX_ASPECT * max(1, min(bw, bh)):
+                continue
             circ = contour_circularity(cnt)
             if circ < MIN_CIRCULARITY:
                 continue
+            pts = cnt.reshape(-1, 2).astype(np.float64)
             cx, cy, r = fit_circle_robust(pts)
             if not (self.cfg.min_radius <= r <= self.cfg.max_radius):
                 continue
@@ -163,9 +358,11 @@ class GenericBallDetector(BaseDetector):
 
             # 「真物体边界」：梯度沿半径 + 整圈同号。纹理 / 描边圆 / 阴阳圆
             # 在这里符号混杂，会被挡掉（圆形干扰物的判据就钉在这一项）。
+            # v11：验证/细化用原始灰度（增强核的逐 tile 暗部提亮会在小目标周围
+            # 造出光晕假边；边缘提取仍用降噪增强图，形状门挡不住光晕圆）。
             support, consistency = circle_radial_gradient_stats(
                 gray, cx, cy, r,
-                min_magnitude=GRAD_MIN_MAGNITUDE,
+                min_magnitude=grad_magnitude,
                 min_alignment=GRAD_MIN_ALIGNMENT)
             if support < MIN_GRADIENT_SUPPORT or consistency < MIN_SIGN_CONSISTENCY:
                 continue
@@ -175,7 +372,8 @@ class GenericBallDetector(BaseDetector):
 
             # 亚像素细化：只在结果与粗拟合自洽时采信，否则保留粗拟合。
             fx, fy, fr, ok = refine_circle_subpixel_checked(
-                gray, cx, cy, r, n_rays=self.cfg.subpixel_rays)
+                gray, cx, cy, r, n_rays=self.cfg.subpixel_rays,
+                min_gradient=float(refine_min_gradient))
             if ok and REFINE_MIN_RATIO * r <= fr <= REFINE_MAX_RATIO * r:
                 cx, cy, r = fx, fy, fr
 

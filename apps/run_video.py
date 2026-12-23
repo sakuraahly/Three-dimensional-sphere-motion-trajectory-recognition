@@ -60,10 +60,12 @@
 from __future__ import annotations
 
 import argparse
-import json
+import math
 import os
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 
 # --- 让脚本在任意目录深度都能找到项目根 ---
@@ -76,29 +78,23 @@ for _p in (ROOT / "src",):
 
 import csv
 
-import cv2
-import numpy as np
-
-from sphere_tracker.config import AppConfig, ColorConfig, TrackerConfig, load_config
-from sphere_tracker.detectors import registry  # noqa: F401  （import 即注册：R1）
-from sphere_tracker.detectors.neural import mark_conf_explicit
-from sphere_tracker.pipeline import (
-    REFINE_SEARCH_PX,
-    RADIUS_EVIDENCE_MIN_DELTA,
-    RADIUS_EVIDENCE_MIN_SUPPORT,
-    RADIUS_EVIDENCE_NEIGHBOR,
-    SpherePipeline,
-    radius_evidence as _radius_evidence_shared,
-    radius_evidence_lines as _radius_evidence_lines_shared,
-)
-from sphere_tracker.sources import open_source
+# 重依赖（cv2 / numpy / pipeline / sources / apps._common / apps._window）**按需
+# 在 main()/parse_args()/helper 内 import**（2026-12-15）：`--help` 与 `--seed`
+# 语法错误这类 CLI 路径不必先花几百毫秒加载 OpenCV/NumPy；纯函数仍可被测试直接
+# import，不会因为顶层 import 就把重模块拖起来。
 # 帧层半径一致性门在**库层**（`sphere_tracker.track`），门限单点在 `TrackerConfig`。
 # 这里不再自带一份实现 —— 两份实现必然漂移。
 from sphere_tracker.track import RadiusGate
-from apps._common import add_mono_pipeline_args, apply_mono_calibration
-from apps._window import WindowManager
 
 WINDOW = "run_video"
+
+
+def __getattr__(name: str):
+    """按需暴露共享的 `_AsyncVideoWriter`（延迟 import：`--help` 保持轻量）。"""
+    if name == "_AsyncVideoWriter":
+        from apps.record_stereo import _AsyncVideoWriter
+        return _AsyncVideoWriter
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 #: 单目三维可视化的 schema。**刻意与双目不同名**：两者字段长得像，
 #: 但尺度来源完全不同（单目靠球径先验、双目靠视差），混用一个 schema 会让
@@ -145,6 +141,9 @@ def parse_seed(text: str) -> tuple[float, float, float]:
     except ValueError:
         raise SystemExit(
             f"[错误] --seed 的三个数都必须是数字，收到 {text!r}") from None
+    if not all(math.isfinite(v) for v in (x, y, r)):
+        raise SystemExit(f"[错误] --seed 的三个数都必须是有限数，收到 {text!r}"
+                         "（nan/inf 会让半径门和深度都变成 nan）")
     if r <= 0:
         raise SystemExit(f"[错误] --seed 的半径必须 > 0，收到 r={r:g}")
     return x, y, r
@@ -254,6 +253,8 @@ def consistency_lines(*, total: int, accepted: int, no_detection: int,
       自动检测只能证明"有个圆被连续跟住"，不能证明它是那颗球 ——
       旧 `derived/traj.csv` 就是 277 帧自洽的 11 px 背景圆，深度 1.29 m（真 0.164）。
     """
+    import numpy as np
+
     rate = accepted / total if total else 0.0
     lines = [
         f"[有效帧] {accepted}/{total} = {rate * 100:.1f}%"
@@ -300,7 +301,10 @@ def consistency_lines(*, total: int, accepted: int, no_detection: int,
     else:
         # 带的下/上界必须与 `RadiusGate` 实际用的**同一份**门限，否则这行报告
         # 和门的行为会各说各话。门限单点在 `TrackerConfig`，两者都读它。
-        tcfg = tracker if tracker is not None else TrackerConfig()
+        if tracker is None:
+            from sphere_tracker.config import TrackerConfig
+            tracker = TrackerConfig()
+        tcfg = tracker
         lo = seed[2] * (1.0 - tcfg.radius_seed_band_lo)
         hi = seed[2] * (1.0 + tcfg.radius_seed_band_hi)
         lines.append(f"[尺度] 人工种子 {seed[2]:g} px 锚定：接受半径 "
@@ -400,8 +404,153 @@ def build_vis(rows: list[dict], *, session: str, source: str,
     return payload
 
 
+def _finite_positive(value: float | None, *, name: str, unit: str = "") -> str | None:
+    """数值参数门：None 放行；NaN/Inf/<=0 返回给用户看的中文错误（否则 None）。"""
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return f"[错误] {name} 必须是有限正数{unit}，收到 {value!r}"
+    if not math.isfinite(v) or v <= 0.0:
+        return (f"[错误] {name} 必须是有限正数{unit}，收到 {value!r}"
+                "（NaN/Inf/0/负数会让深度/预测变成 nan 或 0）")
+    return None
+
+
+class _FramePrefetcher:
+    """离线单帧源的**单生产者有界预取器**：主线程处理当前帧时后台解码下一帧。
+
+    `--no-show` 的离线文件/图片序列上，`src.read()`（1080p MJPG 解码 ~10 ms/帧）
+    与 `SpherePipeline.process()` 原本串行互相等待；把 read 挪到单独线程并把
+    队列容量限死在 `maxsize`（默认 4 帧，1080p 约 25 MB）后，两者重叠为
+    `max(read, process)`。**严格按提交顺序交付**：生产者是唯一调用 `src.read()`
+    的人，主线程只用 `read()` 按 FIFO 取回 `(ok, frame, t)`，不丢帧、不重排，
+    因此 CSV / 视频 / vis-json 与串行读逐字节相同（判据见回归测试）。
+
+    `stop()` 必须在 `src.release()` 之前调用：它会唤醒可能等在满队列上的生产者
+    并 join，确保没有线程还在碰已释放的 VideoCapture。
+    """
+
+    def __init__(self, src, maxsize: int = 4) -> None:
+        self._src = src
+        self._maxsize = max(1, int(maxsize))
+        self._cv = threading.Condition()
+        self._queue: deque = deque()
+        self._eof = False
+        self._exc: BaseException | None = None
+        self._stop = False
+        self._thread = threading.Thread(
+            target=self._run, name="mono-frame-prefetch", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while len(self._queue) >= self._maxsize and not self._stop:
+                    self._cv.wait()
+                if self._stop:
+                    return
+            try:
+                item = self._src.read()
+            except BaseException as exc:          # noqa: BLE001 —— 原样交给主线程
+                with self._cv:
+                    self._exc = exc
+                    self._eof = True
+                    self._cv.notify_all()
+                return
+            with self._cv:
+                if self._stop:
+                    return
+                self._queue.append(item)
+                ok, frame = item[0], item[1]
+                if not ok or frame is None:
+                    self._eof = True
+                self._cv.notify_all()
+                if self._eof:
+                    return
+
+    def read(self):
+        """按顺序取下一帧；生产者异常在下一次有空队列时原样重抛。"""
+        with self._cv:
+            while (not self._queue and self._exc is None
+                   and not self._eof and not self._stop):
+                self._cv.wait()
+            if self._queue:
+                item = self._queue.popleft()
+                self._cv.notify_all()
+                return item
+            if self._exc is not None:
+                exc, self._exc = self._exc, None
+                raise exc
+            return False, None, 0.0
+
+    def stop(self) -> None:
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
+        self._thread.join()
+
+
+def _total_frames_hint(src, max_frames: int = 0) -> int:
+    """尽力估计总帧数，仅供 `[进度]` 行显示（0 = 未知）。
+
+    视频文件读已打开 capture 的 ``CAP_PROP_FRAME_COUNT``（只读元数据，不 seek
+    不解码）；图片序列取 ``src.paths`` 的长度；实时相机/读不到一律返回 0。
+    ``--max-frames > 0`` 时把总数夹到它，部分帧试跑最后也能正常到 100%。
+    """
+    if getattr(src, "is_live", False):
+        return 0
+    total = 0
+    try:
+        paths = getattr(src, "paths", None)
+        if isinstance(paths, (list, tuple)) and paths:
+            total = len(paths)
+        else:
+            cap = getattr(src, "cap", None)
+            if cap is not None:
+                import cv2
+                total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if total <= 0:
+                # 某些容器/编码拿不到 FRAME_COUNT（返回 0）。单目会话的
+                # session.json 记着录制时的 frame_count，可当分母；只读，
+                # 读不到就算了（不知道就不显示百分比，不猜）。
+                import json
+                info = getattr(src, "info", None)
+                video = Path(str(getattr(info, "path", "") or ""))
+                if video.is_file():
+                    try:
+                        meta = json.loads(
+                            (video.parent / "session.json").read_text(
+                                encoding="utf-8"))
+                        total = int(meta.get("frame_count") or 0)
+                    except (OSError, ValueError, TypeError):
+                        total = 0
+    except Exception:                                   # noqa: BLE001
+        total = 0
+    if total < 0:
+        total = 0
+    if max_frames and int(max_frames) > 0:
+        total = (min(total, int(max_frames)) if total > 0
+                 else int(max_frames))
+    return total
+
+
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="离线视频/图片序列的球体轨迹识别")
+    from apps._common import add_mono_pipeline_args
+    from sphere_tracker import predict  # noqa: F401  （import 即注册 predictor）
+    from sphere_tracker.detectors import registry  # noqa: F401  （import 即注册：R1）
+
+    p = _CliParser(description="离线视频/图片序列的球体轨迹识别")
     p.add_argument("path", help="视频文件、图片文件或图片文件夹")
     p.add_argument("--out", default=None, help="输出标注视频（.mp4）")
     p.add_argument("--csv", default=None, help="导出轨迹 CSV")
@@ -439,6 +588,10 @@ def parse_args() -> argparse.Namespace:
              "球在画面里很小（几十像素）时才需要调大，代价是逐帧推理变慢")
     p.add_argument("--max-frames", type=int, default=0, help=">0 时只处理前 N 帧")
     p.add_argument("--no-show", action="store_true", help="不弹窗（批处理用）")
+    p.add_argument(
+        "--roi", action="store_true", default=False,
+        help="开启自适应 ROI 跟踪（默认关：离线默认逐帧整帧检测，保持既有行为与"
+             "精度；开了才在球附近检测，0 检出自动回退整帧）")
     return p.parse_args()
 
 
@@ -458,14 +611,16 @@ RADIUS_EVIDENCE_MIN_DELTA = 0.05    # 且要比 ±15% 的两圈明显更像边�
 RADIUS_EVIDENCE_NEIGHBOR = 0.15
 
 
-def radius_evidence(gray: np.ndarray, cx: float, cy: float,
+def radius_evidence(gray: "np.ndarray", cx: float, cy: float,
                     r: float) -> tuple[float, str]:
     """薄封装：实现已归位到 `sphere_tracker.pipeline.radius_evidence`。
 
     本模块仍保留同名常量，是为了让老单测能 monkeypatch 门限做反向自证；
     调库函数时把**当前值**显式传下去，保证 patch 真的生效。
     """
-    return _radius_evidence_shared(
+    from sphere_tracker.pipeline import radius_evidence as _impl
+
+    return _impl(
         gray, cx, cy, r,
         min_support=RADIUS_EVIDENCE_MIN_SUPPORT,
         min_delta=RADIUS_EVIDENCE_MIN_DELTA,
@@ -474,7 +629,9 @@ def radius_evidence(gray: np.ndarray, cx: float, cy: float,
 
 def radius_evidence_lines(radius: float, support: float, verdict: str) -> list[str]:
     """薄封装：实现已归位到 `sphere_tracker.pipeline.radius_evidence_lines`。"""
-    return _radius_evidence_lines_shared(radius, support, verdict)
+    from sphere_tracker.pipeline import radius_evidence_lines as _impl
+
+    return _impl(radius, support, verdict)
 
 
 def parse_classes(text: str) -> list[int]:
@@ -542,9 +699,59 @@ def _consume_session_camera(video_path) -> None:
 
 
 def main() -> int:
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     args = parse_args()
+
+    import cv2
+    import numpy as np
+    from apps._common import apply_mono_calibration, atomic_write_json
+    from sphere_tracker.config import AppConfig, ColorConfig, load_config
+    from sphere_tracker.detectors import registry  # noqa: F401  （import 即注册：R1）
+    from sphere_tracker.detectors.neural import mark_conf_explicit
+    from sphere_tracker.pipeline import SpherePipeline
+    from sphere_tracker.sources import open_source
+    from apps._window import WindowManager
+
+    # 球径是测深公式 Z = f·D/(2r) 里**唯一的物理尺度**：0/负数/NaN/Inf 会让
+    # 整段 CSV 的 X/Y/Z 变成 0 或 nan（JSON 里 NaN 还是非法 JSON），而画面
+    # 上看起来只是“能跑”。在开文件之前就拒绝，不把坏数写进产物。
+    if args.ball_diameter is not None and (
+            not math.isfinite(args.ball_diameter) or args.ball_diameter <= 0.0):
+        print(f"[错误] --ball-diameter 必须是有限正数（单位**米**），"
+              f"收到 {args.ball_diameter!r}。例：25 mm 的球写 0.025。")
+        return 2
+    # 其余数值参数同样先过有限/正数门：nan/inf/0/负数在后续要么变成 nan 深度，
+    # 要么在 cv2/argparse 深处抛裸 traceback；这里统一给中文错误 + 退出码 2。
+    for _value, _name, _unit in (
+            (args.focal, "--focal", "（像素）"),
+            (args.horizon, "--horizon", "（秒）")):
+        _err = _finite_positive(_value, name=_name, unit=_unit)
+        if _err:
+            print(_err)
+            return 2
+    if args.conf is not None and (
+            not math.isfinite(args.conf) or args.conf < 0.0 or args.conf > 1.0):
+        print(f"[错误] --conf 必须是 [0, 1] 内的有限数，收到 {args.conf!r}")
+        return 2
+    if args.imgsz is not None and args.imgsz < 64:
+        # 太小不是"更快"，是"球只有几个像素"，只会得到 0 检出。
+        print(f"[错误] --imgsz 至少 64，收到 {args.imgsz}")
+        return 2
+    if args.max_frames < 0:
+        print(f"[错误] --max-frames 不能是负数（0 = 不限），收到 {args.max_frames}")
+        return 2
     seed = parse_seed(args.seed) if args.seed else None
-    cfg = load_config(args.config) if args.config else AppConfig()
+    try:
+        cfg = load_config(args.config) if args.config else AppConfig()
+    except (OSError, ValueError) as exc:
+        # 显式 --config 读不出来时库层**有意**抛错（不静默用默认值替用户做主）；
+        # 入口把它转成人话 + 退出 2，别让用户对 traceback 猜是哪一行写错。
+        print(f"[错误] 配置文件不可用：{args.config}")
+        print(f"       原因：{exc}")
+        print("       修 JSON 语法/编码后重试；不想用配置就删掉 --config。")
+        return 2
     if args.method:
         cfg.detector.method = args.method
     # 权重与类别号在**方法确定之后**覆盖：两者只对 yolo / yolo_sam 有意义，
@@ -563,9 +770,6 @@ def main() -> int:
         # 会被悄悄换成 0.05 —— 用户的显式选择被藏起来，事后无从解释。
         mark_conf_explicit(cfg.detector)
     if args.imgsz is not None:
-        if args.imgsz < 64:
-            # 太小不是"更快"，是"球只有几个像素"，只会得到 0 检出。
-            raise SystemExit(f"[错误] --imgsz 至少 64，收到 {args.imgsz}")
         cfg.detector.yolo_imgsz = args.imgsz
     # 种子的语义是"我指的就是这颗球，跟住它"。哪些检测器**接受**种子：
     # specular 用它初始化 CSRT，color 用它取色 + 锚定半径（2026-11-06）。
@@ -587,7 +791,7 @@ def main() -> int:
                   "要跟住这颗球请用 --method color（纯色球）或 specular（镜面球）")
     if args.preset:
         cfg.detector.color = ColorConfig.preset(args.preset)
-    if args.ball_diameter:
+    if args.ball_diameter is not None:
         cfg.camera.ball_diameter_m = args.ball_diameter
     # 球径**没有默认值**：课题的测试球从几毫米到几十毫米都有，而单目测深
     # `Z = f·D/(2r)` 对 D 是 1:1 的 —— 替你猜一个数，就是把"我不知道球多大"
@@ -598,64 +802,74 @@ def main() -> int:
               "       用 --ball-diameter 给**米**（如 25 mm 的球写 0.025），\n"
               "       或先量好再跑；本项目不再提供任何默认球径。", flush=True)
         return 2
+    try:
+        _ball_d = float(cfg.camera.ball_diameter_m)
+    except (TypeError, ValueError):
+        _ball_d = float("nan")
+    if not math.isfinite(_ball_d) or _ball_d <= 0.0:
+        print(f"[错误] 球径必须是有限正数（单位**米**），收到 "
+              f"{cfg.camera.ball_diameter_m!r}（来自参数或配置文件）。", flush=True)
+        return 2
     # 内参：标定文件（含畸变）优先，--focal 再覆盖；**来源每次都打印**
     print(f"[{apply_mono_calibration(cfg, args)}]")
+    for _fld, _val in (("fx", cfg.camera.fx), ("fy", cfg.camera.fy),
+                       ("hfov_deg", cfg.camera.hfov_deg)):
+        try:
+            _fv = float(_val)
+        except (TypeError, ValueError):
+            _fv = float("nan")
+        if (not math.isfinite(_fv) or _fv < 0.0
+                or (_fld == "hfov_deg" and _fv <= 0.0)):
+            print(f"[错误] 相机内参 {_fld}={_val!r} 非法（必须是非负有限数；"
+                  "fx=0 走 hfov 估算时 hfov 须 > 0）。", flush=True)
+            return 2
     if args.predict:
         cfg.predict.method = args.predict
-    if args.horizon:
+    if args.horizon is not None:
         cfg.predict.horizon_s = args.horizon
     if args.gravity_fit:
         cfg.predict.use_gravity = True
+    try:
+        _horizon = float(cfg.predict.horizon_s)
+    except (TypeError, ValueError):
+        _horizon = float("nan")
+    if not math.isfinite(_horizon) or _horizon <= 0.0:
+        print(f"[错误] 预测时长 horizon_s 必须是有限正数（秒），收到 "
+              f"{cfg.predict.horizon_s!r}（来自参数或配置文件）。", flush=True)
+        return 2
 
     # B-124：启动即只读消费会话边车记的相机身份（不是装饰字段）
     _consume_session_camera(args.path)
-    src = open_source(args.path)
-    src_fps = float(src.info.fps or 0.0)
-    print(f"输入：{src.info.kind} {src.info.width}x{src.info.height} @ {src.info.fps:.1f} fps")
-    # 帧层半径门：门限单点在 cfg.tracker，门本身在库层。先造门、再注入 pipeline，
-    # 让"细化 + 过门 + apply_depth"成为 `SpherePipeline.process()` 的一步。
-    # 有 `--seed` 时把种子半径作为尺度基准传进去（与旧 app 层口径一致）。
-    gate = RadiusGate(seed[2] if seed is not None else None, cfg=cfg.tracker)
-    pipe = SpherePipeline(cfg, radius_gate=gate, enable_subpixel_refine=True)
-    if seed is not None:
-        if hasattr(pipe.detector, "seed"):
-            print(f"[种子] 球心 ({seed[0]:g},{seed[1]:g}) 半径 {seed[2]:g} px —— "
-                  "之后每帧的球心由它跟出来，半径每帧从边缘重量")
-            pipe.detector.seed(seed[0], seed[1], seed[2], frame_index=0)
-        else:
-            # 不静默忽略：用户以为脚本在跟那颗球，实际它在自己找 —— 这两件事
-            # 长得一样，只有这句话能分开。
-            print(f"[注意] 当前检测器 {cfg.detector.method} 不支持 --seed，已忽略；"
-                  "本次结果是自动检测的，不是从种子跟出来的")
-    wins = WindowManager()
+    try:
+        src = open_source(args.path)
+    except Exception as exc:                # noqa: BLE001 —— 输入错误一律人话 + 退出 2
+        # 路径写错/文件被移走/编码器不支持都是用户会遇到的输入错误；
+        # 源层抛 FileNotFoundError（OSError）/RuntimeError/cv2.error 等，
+        # 这里给人话 + 非 0 退出，不把 traceback 甩给用户。
+        print(f"[错误] 打不开输入：{args.path}")
+        print(f"       原因：{exc}")
+        print("       路径可以是视频文件、图片文件或图片文件夹；先用文件管理器确认它还在。")
+        return 2
+    try:
+        src_fps = float(src.info.fps or 0.0)
+    except (TypeError, ValueError):
+        src_fps = 0.0
+    fps_text = f"{src_fps:.1f}" if math.isfinite(src_fps) else "nan"
+    print(f"输入：{src.info.kind} {src.info.width}x{src.info.height} @ {fps_text} fps")
+    # 总帧数只用于 `[进度]` 行（Task Manager 的 % 显示）；读不到就是 0 =
+    # 不打印分式进度，绝不拿一个猜出来的数当分母。
+    total_frames = _total_frames_hint(src, args.max_frames)
+    progress_step = max(1, total_frames // 20) if total_frames > 0 else 0
+    last_progress_total = 0
+    last_progress_t = time.monotonic()
 
     writer = None
     out_partial: Path | None = None
-    if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter.fourcc(*"mp4v")
-        # fps 可能是 -1（某些摄像头/异常文件），必须是正数才能写出可播放的视频
-        out_fps = src.info.fps if (src.info.fps and src.info.fps > 1.0) else 30.0
-        # 写临时文件，收尾成功后再原子改名成正式名：mp4v 的 moov atom 只在
-        # release() 时落盘，进程被强杀（任务管理器 3 秒优雅不退就 taskkill /F）
-        # 会留下一个"存在但打不开"的 annotated.mp4（moov atom not found），
-        # 查看器用 .exists() 判它存在、cv2 却打不开，表现为"视频黑屏/不显示"。
-        # 写 .tmp 后，中断只留 .tmp 垃圾，正式名永远是"完整"或"不存在"。
-        # 注意临时名**结尾必须仍是 .mp4**：cv2.VideoWriter 靠后缀认容器格式，
-        # 后缀改成 .partial 会让 writer.isOpened() 返回 False（打不开）。
-        out_partial = Path(args.out).with_name(
-            Path(args.out).stem + ".tmp" + Path(args.out).suffix)
-        writer = cv2.VideoWriter(str(out_partial), fourcc, out_fps,
-                                 (src.info.width, src.info.height))
-        if not writer.isOpened():
-            print(f"[警告] 无法创建输出视频 {out_partial}")
-            writer = None
-
+    prefetch: _FramePrefetcher | None = None
+    gate = None
+    pipe = None
+    wins = None
     frames_dir = None
-    if args.frames_dir:
-        frames_dir = ROOT / "outputs" / "frames"
-        frames_dir.mkdir(parents=True, exist_ok=True)
-
     rows: list[dict] = []
     hits = 0          # 有效帧：过了半径一致性门的帧
     total = 0
@@ -663,9 +877,84 @@ def main() -> int:
     no_detection = 0  # 检测器本帧没给候选
     radius_note_done = False   # "[半径]" 那行只打一次：288 行同样的警告等于没警告
     bad_frames: list[int] = []   # 没通过的帧号（按连续段统计丢失用）
+    interrupted = False
+    run_error = ""
     try:
+        # 帧层半径门：门限单点在 cfg.tracker，门本身在库层。先造门、再注入 pipeline，
+        # 让"细化 + 过门 + apply_depth"成为 `SpherePipeline.process()` 的一步。
+        # 有 `--seed` 时把种子半径作为尺度基准传进去（与旧 app 层口径一致）。
+        gate = RadiusGate(seed[2] if seed is not None else None, cfg=cfg.tracker)
+        pipe = SpherePipeline(cfg, radius_gate=gate, enable_subpixel_refine=True)
+        if args.roi:
+            pipe.set_roi_tracking(True)
+            print("[ROI] 自适应 ROI 跟踪：开（默认关；0 检出自动回退整帧）")
+        if seed is not None:
+            if hasattr(pipe.detector, "seed"):
+                print(f"[种子] 球心 ({seed[0]:g},{seed[1]:g}) 半径 {seed[2]:g} px —— "
+                      "之后每帧的球心由它跟出来，半径每帧从边缘重量")
+                pipe.detector.seed(seed[0], seed[1], seed[2], frame_index=0)
+            else:
+                # 不静默忽略：用户以为脚本在跟那颗球，实际它在自己找 —— 这两件事
+                # 长得一样，只有这句话能分开。
+                print(f"[注意] 当前检测器 {cfg.detector.method} 不支持 --seed，已忽略；"
+                      "本次结果是自动检测的，不是从种子跟出来的")
+        wins = WindowManager()
+
+        if args.out:
+            try:
+                Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                # 目录不可写/路径里有文件占位：这是输入错误，且此时相机/文件源
+                # 已经打开 —— finally 会释放再退出，别把设备占住。
+                print(f"[错误] 输出视频目录不可用：{Path(args.out).parent}（{exc}）")
+                return 2
+            fourcc = cv2.VideoWriter.fourcc(*"mp4v")
+            # fps 可能是 -1/NaN/Inf（某些摄像头/异常文件），必须是有限正数才能写视频
+            try:
+                out_fps = float(src.info.fps)
+            except (TypeError, ValueError):
+                out_fps = 30.0
+            if not math.isfinite(out_fps) or out_fps <= 1.0:
+                out_fps = 30.0
+            # 写临时文件，收尾成功后再原子改名成正式名：mp4v 的 moov atom 只在
+            # release() 时落盘，进程被强杀（任务管理器 3 秒优雅不退就 taskkill /F）
+            # 会留下一个"存在但打不开"的 annotated.mp4（moov atom not found），
+            # 查看器用 .exists() 判它存在、cv2 却打不开，表现为"视频黑屏/不显示"。
+            # 写 .tmp 后，中断只留 .tmp 垃圾，正式名永远是"完整"或"不存在"。
+            # 注意临时名**结尾必须仍是 .mp4**：cv2.VideoWriter 靠后缀认容器格式，
+            # 后缀改成 .partial 会让 writer.isOpened() 返回 False（打不开）。
+            out_partial = Path(args.out).with_name(
+                Path(args.out).stem + ".tmp" + Path(args.out).suffix)
+            raw_writer = cv2.VideoWriter(str(out_partial), fourcc, out_fps,
+                                         (src.info.width, src.info.height))
+            if not raw_writer.isOpened():
+                print(f"[错误] 无法创建输出视频 {out_partial}（路径/扩展名/编码器不可用）")
+                try:
+                    raw_writer.release()
+                except Exception:           # noqa: BLE001
+                    pass
+                out_partial = None          # 收尾时据此报错退出，不再谎称“已保存”
+            else:
+                # 严格 FIFO 背压（drop=False）：逐帧按序写出、1:1 对齐 CSV，
+                # 后台编码与检测重叠；收尾 close() 排空后再原子改名。
+                from apps.record_stereo import _AsyncVideoWriter
+                writer = _AsyncVideoWriter(
+                    raw_writer, drop=False, name="run_video-record")
+
+        if args.frames_dir:
+            frames_dir = ROOT / "outputs" / "frames"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+
+        # 离线 + 不弹窗：后台线程预取下一帧，与当前帧的 process 重叠（FIFO，
+        # 不丢帧/不重排；产物逐字节不变）。实时相机不开预取（延迟敏感）。
+        if args.no_show and not getattr(src, "is_live", False):
+            prefetch = _FramePrefetcher(src)
+
         while True:
-            ok, frame, t = src.read()
+            if prefetch is not None:
+                ok, frame, t = prefetch.read()
+            else:
+                ok, frame, t = src.read()
             if not ok or frame is None:
                 break
             # 先 `process`（检测 + 跟踪 + 默认按检测器半径算一次三维），等门判完、
@@ -674,6 +963,19 @@ def main() -> int:
             # CSV 报细化半径的深度，同一趟两个深度）。
             result = pipe.process(frame, t)
             total += 1
+            # 每 ~5% 或 ~2 秒一行（与 run_stereo_video 同一口径）。TaskRunner
+            # 的 `_extract_progress()` 认 `[进度] a/b (c%)`，任务管理器因此能
+            # 显示离线单目处理到哪了，而不是只有一个转圈。
+            if total_frames > 0:
+                now_p = time.monotonic()
+                if (total == total_frames
+                        or total - last_progress_total >= progress_step
+                        or (now_p - last_progress_t) >= 2.0):
+                    pct = min(100.0, 100.0 * total / float(total_frames))
+                    print(f"[进度] {total}/{total_frames} ({pct:.0f}%)",
+                          flush=True)
+                    last_progress_total = total
+                    last_progress_t = now_p
             if result.track is not None and result.track.coasting:
                 coast += 1
 
@@ -756,27 +1058,79 @@ def main() -> int:
             rows.append(row)
 
             # 深度已定死，现在才渲染（HUD 与 CSV 用同一个 depth）。
-            vis = pipe.render(frame, result)
-            if writer is not None:
-                writer.write(vis)
-            if frames_dir is not None:
-                cv2.imwrite(str(frames_dir / f"frame_{total:06d}.png"), vis)
-            if not args.no_show:
-                wins.show(WINDOW, vis)
-                key = cv2.waitKey(1) & 0xFF
-                # 全屏键优先：Esc 在全屏时是"退出全屏"，不该顺手把程序关掉
-                if wins.handle_key(WINDOW, key, vis):
-                    continue
-                if key in (ord("q"), 27):
-                    break
+            # 离线批处理（--no-show 且不出标注视频/逐帧 PNG）没有任何消费者需要
+            # 这张画，**整帧跳过 render** —— 检测/CSV 结果一点不变，但省掉逐帧
+            # 的画圆/画轨迹/HUD 开销（500 帧合成视频的明显瓶颈之一）。
+            need_render = (writer is not None or frames_dir is not None
+                           or not args.no_show)
+            if need_render:
+                vis = pipe.render(frame, result)
+                if writer is not None:
+                    writer.write(vis)
+                if frames_dir is not None:
+                    cv2.imwrite(str(frames_dir / f"frame_{total:06d}.png"), vis)
+                if not args.no_show:
+                    wins.show(WINDOW, vis)
+                    key = cv2.waitKey(1) & 0xFF
+                    # 全屏键优先：Esc 在全屏时是"退出全屏"，不该顺手把程序关掉
+                    if wins.handle_key(WINDOW, key, vis):
+                        continue
+                    if key in (ord("q"), 27):
+                        break
             if args.max_frames and total >= args.max_frames:
                 break
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\n[中断] 用户中断，正在释放视频源/输出文件...", flush=True)
+    except Exception as exc:                # noqa: BLE001 —— 不把裸 traceback 甩给用户
+        run_error = f"{type(exc).__name__}: {exc}"
+        print(f"[错误] 处理失败：{run_error}", flush=True)
     finally:
-        src.release()
+        # 释放顺序：先停预取线程（它可能还在 src.read() 里），再放 writer/源。
+        if prefetch is not None:
+            try:
+                prefetch.stop()
+            except Exception:               # noqa: BLE001
+                pass
         if writer is not None:
-            writer.release()
+            try:
+                writer.close()
+            except Exception as exc:        # noqa: BLE001
+                print(f"[警告] 关闭标注视频 writer 失败：{exc}", flush=True)
+                if not run_error:
+                    run_error = f"标注视频 writer 关闭失败：{exc}"
+            werr = getattr(writer, "error", None)
+            if werr is not None:
+                print(f"[错误] 标注视频写入失败：{werr}", flush=True)
+                if not run_error:
+                    run_error = f"标注视频写入失败：{werr}"
+            writer = None
+        try:
+            src.release()
+        except Exception:                   # noqa: BLE001
+            pass
         if not args.no_show:
-            cv2.destroyAllWindows()
+            try:
+                cv2.destroyAllWindows()
+            except Exception:               # noqa: BLE001
+                pass
+        # 已知总帧数时补一条最终进度：跑完 = 100%；空视频 = 0/N (0%)。
+        # 中断/异常不补 —— 那会把"没跑完"说成"跑完了"。
+        if total_frames > 0 and not interrupted and not run_error:
+            if total > last_progress_total:
+                pct = min(100.0, 100.0 * total / float(total_frames))
+                print(f"[进度] {total}/{total_frames} ({pct:.0f}%)", flush=True)
+            elif total == 0 and last_progress_total == 0:
+                print(f"[进度] 0/{total_frames} (0%)", flush=True)
+
+    if interrupted or run_error:
+        if out_partial is not None and out_partial.exists():
+            try:
+                out_partial.unlink()
+                print(f"[清理] 中断/失败，临时视频已删：{out_partial}")
+            except OSError as exc:
+                print(f"[警告] 临时视频没删掉（{exc}）：{out_partial}")
+        return 130 if interrupted else 1
 
     method = cfg.detector.method
     print(f"处理完成：{total} 帧，有效 {hits} 帧，丢失补偿 {coast} 帧，检测器 {method}"
@@ -819,18 +1173,22 @@ def main() -> int:
         return code
 
     if args.csv and rows:
-        Path(args.csv).parent.mkdir(parents=True, exist_ok=True)
-        # 各帧的字段不一定一样（比如有 3D/预测结果时才会多出几列），
-        # 所以列名要取所有行的并集，否则 DictWriter 会报 "fields not in fieldnames"
-        fieldnames: list[str] = []
-        for row in rows:
-            for key in row:
-                if key not in fieldnames:
-                    fieldnames.append(key)
-        with open(args.csv, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.DictWriter(f, fieldnames=fieldnames, restval="")
-            w.writeheader()
-            w.writerows(rows)
+        try:
+            Path(args.csv).parent.mkdir(parents=True, exist_ok=True)
+            # 各帧的字段不一定一样（比如有 3D/预测结果时才会多出几列），
+            # 所以列名要取所有行的并集，否则 DictWriter 会报 "fields not in fieldnames"
+            fieldnames: list[str] = []
+            for row in rows:
+                for key in row:
+                    if key not in fieldnames:
+                        fieldnames.append(key)
+            with open(args.csv, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.DictWriter(f, fieldnames=fieldnames, restval="")
+                w.writeheader()
+                w.writerows(rows)
+        except OSError as exc:
+            print(f"[错误] 写 CSV 失败：{args.csv}（{exc}）", flush=True)
+            return 1
         print(f"轨迹已导出：{args.csv}")
         if degraded:
             # 不加列（表头有硬校验）：空结果这件事靠 stdout 醒目日志 +
@@ -843,8 +1201,16 @@ def main() -> int:
         # 只会在"跑完（含 0 有效帧的降级结果）"后发生，所以 annotated.mp4
         # 要么完整、要么不存在，不会再出现"存在但 moov 缺失"的坏文件。
         # 真错误（code!=0）在上面已提前 return 并清掉临时文件，不会走到这里。
-        if out_partial is not None and out_partial.exists():
-            os.replace(out_partial, args.out)
+        try:
+            if out_partial is not None and out_partial.exists():
+                os.replace(out_partial, args.out)
+        except OSError as exc:
+            print(f"[错误] 保存标注视频失败：{args.out}（{exc}）", flush=True)
+            return 1
+        if out_partial is None or not Path(args.out).is_file():
+            print(f"[错误] 标注视频没有写出：{args.out}"
+                  "（输出路径/扩展名不被 VideoWriter 接受，或写入失败）", flush=True)
+            return 1
         print(f"标注视频已保存：{args.out}")
         if degraded:
             print("[降级] 这段标注视频没有任何检测/三维标注，是空结果 —— "
@@ -864,9 +1230,11 @@ def main() -> int:
         # quality.degraded）。写文件这一步无条件发生 —— 这是"质量差也出结果"
         # 的落点；下面按 quality 分开打印，避免对空 trajectory 求 min/max。
         out = Path(args.vis_json)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(vis, ensure_ascii=False, indent=2) + "\n",
-                       encoding="utf-8")
+        try:
+            atomic_write_json(out, vis)
+        except OSError as exc:
+            print(f"[错误] 写三维可视化失败：{out}（{exc}）", flush=True)
+            return 1
         quality = vis["quality"]
         if quality["degraded"]:
             print(f"[降级] 三维可视化已导出但结果为空：{out}"

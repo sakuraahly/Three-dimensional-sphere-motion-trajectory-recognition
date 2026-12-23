@@ -29,6 +29,10 @@ contextBridge.exposeInMainWorld('shell', Object.freeze({
   },
   getProfile: () => ipcRenderer.invoke('ui:getProfile'),
   saveProfile: (profile) => ipcRenderer.invoke('ui:saveProfile', profile),
+  // S10-A：外壳偏好读写（theme / preset / sidebarCollapsed / enabledModules）。
+  // 主进程白名单校验后原子写 userData/shell_prefs.json，渲染层拿不到 fs。
+  readShellPrefs: () => ipcRenderer.invoke('shell:readPrefs'),
+  writeShellPrefs: (prefs) => ipcRenderer.invoke('shell:writePrefs', prefs),
   // 语言 / 模式写盘：只认 'language' | 'mode' 两个键 + 固定取值白名单，
   // 主进程再校验一遍并存成 config/language.txt、config/run_mode.txt（原子写）。
   saveSetting: (key, value) => ipcRenderer.invoke('ui:saveSetting', key, value),

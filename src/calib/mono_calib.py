@@ -43,8 +43,10 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -195,6 +197,8 @@ class MonoCalib:
     detectors: dict = field(default_factory=dict)
     #: 降级提示（人话）。只有发生降级或拒检时才非空，报告与 JSON 都写。
     detector_note: str = ""
+    quality_warnings: tuple[str, ...] = ()
+    user_adopted: bool = False
 
     # ---------- 派生 ----------
     @property
@@ -253,7 +257,13 @@ class MonoCalib:
             "source_dir": self.source_dir,
             "detectors": dict(self.detectors),
             "detector_note": self.detector_note,
-            "quality": dict(QUALITY),
+            "quality": ({**QUALITY, "usable": True, "user_adopted": True,
+                         "forced_override": True, "forced_unusable": False,
+                         "original_verdict": "；".join(self.quality_warnings),
+                         "warnings": list(self.quality_warnings),
+                         "verdict": "用户强制采用（已保留原始告警）"}
+                        if self.user_adopted else dict(QUALITY)),
+            "user_adopted": self.user_adopted,
         }
 
     @property
@@ -264,7 +274,7 @@ class MonoCalib:
         但 ``grade`` 必须能表达"可用 / 不可用"，因为落盘文件要与
         ``--axial-pairs`` 产物（同样是 ``grade="可用"``）对齐。
         """
-        return self.grade != "不可用"
+        return self.user_adopted or self.grade != "不可用"
 
     @property
     def grade(self) -> str:
@@ -322,6 +332,10 @@ class MonoCalib:
             source_dir=str(raw.get("source_dir") or ""),
             detectors=dict(raw.get("detectors") or {}),
             detector_note=str(raw.get("detector_note") or ""),
+            quality_warnings=tuple(str(x) for x in
+                                   (raw.get("quality") or {}).get("warnings", [])),
+            user_adopted=bool(raw.get("user_adopted") or
+                              (raw.get("quality") or {}).get("user_adopted")),
         )
 
 
@@ -446,6 +460,10 @@ def _detect_one_image(
     由调用方统一填共享 ``objp``（局部帧才有自己专属的物体点）。
     """
     p, gray, size, spec = item
+    if gray is None or getattr(gray, "size", 0) == 0 or getattr(gray, "ndim", 0) != 2:
+        return ("图像为空或维度不支持（需要二维灰度图）", None, None, None, None)
+    if np.issubdtype(gray.dtype, np.floating) and not np.all(np.isfinite(gray)):
+        return ("图像含非有限值（NaN/Inf）", None, None, None, None)
     obs = detect_board(gray, spec)
     if obs.found and obs.corners is not None:
         if obs.area_ratio < QUALITY["min_area_ratio"]:
@@ -461,6 +479,7 @@ def _detect_one_image(
     try:
         obj_i, pts, extra = _partial_board_from_lattice(gray, spec, size)
     except (ValueError, cv2.error) as exc:
+        # 两级的失败原因都要说清（局部格网失败原因在 exc 里）。
         return (f"整板没检出（{obs.note or '未知原因'}），"
                 f"局部格网也不可用（{exc}）", None, None, None, None)
     return (None, "partial_subgrid", pts, obj_i, extra)
@@ -592,6 +611,43 @@ def _pick_session(paths: Sequence[Path], session: str | None) -> list[Path]:
 # --------------------------------------------------------------------------- #
 # 标定
 # --------------------------------------------------------------------------- #
+#: OpenCV 内部线程数的全局互斥：见 `_deterministic_opencv()`。
+_CV_THREAD_LOCK = threading.RLock()
+
+
+@contextmanager
+def _deterministic_opencv():
+    """临时把 OpenCV 内部线程数压到 1，保证标定求解逐位可复现。
+
+    为什么必须这样做（2026-12-15 实测）：OpenCV 5 的
+    ``cv2.calibrateCameraExtended`` 内部有 parallel_for 归约，16 线程下
+    同一组角点连续两次调用得到的 ``fx`` 末位会变（1e-13 量级，RMS 同样），
+    不满足"同一输入结果逐位相同"的可复现要求；``setNumThreads(1)`` 后
+    重复调用与串行/并行折结果逐位一致。外层 ``ThreadPoolExecutor`` 已经
+    在视图/折之间并行，不需要 OpenCV 再在每个调用内部开线程。
+    用全局锁避免两个并发标定互相把线程数改回去；嵌套调用由 RLock 保护。
+    """
+    with _CV_THREAD_LOCK:
+        try:
+            prev = int(cv2.getNumThreads())
+        except Exception:       # pragma: no cover - 桩/精简构建
+            prev = 1
+        changed = prev != 1
+        if changed:
+            try:
+                cv2.setNumThreads(1)
+            except Exception:   # pragma: no cover
+                changed = False
+        try:
+            yield
+        finally:
+            if changed:
+                try:
+                    cv2.setNumThreads(prev)
+                except Exception:   # pragma: no cover
+                    pass
+
+
 def _leave_one_out_fx(objp: np.ndarray | Sequence[np.ndarray],
                       imgpoints: Sequence[np.ndarray],
                       image_size: tuple[int, int], cfg: CalibConfig, *,
@@ -654,8 +710,9 @@ def _leave_one_out_fx(objp: np.ndarray | Sequence[np.ndarray],
     # 列表（局部鞍点格网降级）。两种形态的留一法都必须按同一批 sub 索引取子集，
     # 否则"去掉一张"会去掉错的物体点，fx 极差就失去意义。
     per_frame_obj = isinstance(objp, (list, tuple))
-    fxs: list[float] = []
-    for k, sub in enumerate(folds):
+
+    def _one_fold(item: tuple[int, list[int]]) -> tuple[int, float | None, str | None]:
+        k, sub = item
         sub_obj = [objp[i] for i in sub] if per_frame_obj else objp
         try:
             r = calibrate_mono_points(sub_obj, [imgpoints[i] for i in sub],
@@ -663,12 +720,28 @@ def _leave_one_out_fx(objp: np.ndarray | Sequence[np.ndarray],
         except cv2.error as exc:
             # 去掉这一组就解不出来 —— 这本身就是"焦距定不住"的最硬证据，
             # 不能当成"这次留一法没算"跳过（那会把最坏的情况报成"没问题"）。
-            raise MonoCalibError(
-                f"焦距不稳定：去掉{fold_desc[k]}后标定直接失败"
-                f"（{str(exc).splitlines()[0][:80] if str(exc) else 'cv2.error'}）—— "
-                f"这组图撑不住任何一张的变化，别用这组结果") from exc
+            return k, None, (str(exc).splitlines()[0][:80] if str(exc) else "cv2.error")
         fx = float(np.asarray(r["K"], np.float64).reshape(3, 3)[0, 0])
-        if np.isfinite(fx) and fx > 0:
+        return k, fx, None
+
+    # 各折都是独立的 cv2.calibrateCamera（C++ 侧释放 GIL）→ 线程池并行，
+    # 用 pool.map 保持折序；错误按最小失败折号报出，与串行循环语义一致。
+    work = list(enumerate(folds))
+    # 折级并行由本线程池负责（pool.map 保序）；OpenCV 内部压成单线程以保证
+    # 每次 `calibrateCameraExtended` 的浮点归约逐位可复现（见 context manager）。
+    with _deterministic_opencv():
+        if len(work) <= 1:
+            fold_results = [_one_fold(it) for it in work]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(work))) as pool:
+                fold_results = list(pool.map(_one_fold, work))
+    fxs: list[float] = []
+    for k, fx, err in fold_results:
+        if err is not None:
+            raise MonoCalibError(
+                f"焦距不稳定：去掉{fold_desc[k]}后标定直接失败（{err}）—— "
+                f"这组图撑不住任何一张的变化，别用这组结果")
+        if fx is not None and np.isfinite(fx) and fx > 0:
             fxs.append(fx)
 
     if len(fxs) < 2:
@@ -680,6 +753,7 @@ def _leave_one_out_fx(objp: np.ndarray | Sequence[np.ndarray],
 
 
 def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
+                   allow_unusable: bool = False,
                    fix_principal_point: bool = False,
                    rational_model: bool = False,
                    min_views: int | None = None,
@@ -729,9 +803,23 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
     # 留一法只重复**求解**、不重复 imread+detect_board：全分辨率检测是端到端
     # 耗时的大头（12 张满屏图 26.6 s，实测），15 张重测一遍就是半分钟，
     # 而重复求解只要几十毫秒。把"检测"和"求解"分开是这条判据能落地的前提。
-    read_items: list[tuple[Path, np.ndarray, tuple[int, int]]] = []
-    for p in paths:
+    def _read_gray(p: Path):
         gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        if gray is None or gray.size == 0 or gray.ndim != 2:
+            return p, None
+        if np.issubdtype(gray.dtype, np.floating) and not np.all(np.isfinite(gray)):
+            return p, None
+        return p, gray
+
+    if len(paths) <= 1:
+        loaded = [_read_gray(p) for p in paths]
+    else:
+        # imread 在 C++ 侧释放 GIL；pool.map 保序，结果与串行循环逐位一致。
+        with ThreadPoolExecutor(max_workers=min(4, len(paths))) as pool:
+            loaded = list(pool.map(_read_gray, paths))
+
+    read_items: list[tuple[Path, np.ndarray, tuple[int, int]]] = []
+    for p, gray in loaded:
         if gray is None:
             rejected.append((p.name, "读不出来"))
             continue
@@ -780,13 +868,39 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
 
     def _unpack(r: dict):
         per = np.asarray(r["per_view"], np.float64).ravel()
-        return (np.asarray(r["K"], np.float64).reshape(3, 3),
-                np.asarray(r["D"], np.float64).ravel(),
-                float(r["rms"]), per)
+        K_out = np.asarray(r["K"], np.float64).reshape(3, 3)
+        D_out = np.asarray(r["D"], np.float64).ravel()
+        rms_out = float(r["rms"])
+        if not (np.all(np.isfinite(K_out)) and np.all(np.isfinite(D_out))
+                and np.isfinite(rms_out)):
+            raise MonoCalibError(
+                "单目标定得到非有限结果（内参或 RMS 是 NaN/Inf）："
+                "角点退化、严重错位或图集不一致，请换更多角度重拍后再标",
+                rejected)
+        return K_out, D_out, rms_out, per
+
+    def _solve(objp_sub, img_sub):
+        try:
+            with _deterministic_opencv():
+                return calibrate_mono_points(objp_sub, img_sub, image_size, cfg)
+        except cv2.error as exc:
+            # cv2 的断言文本（`objectPoints.size() == imagePoints.size()` 一类）对用户
+            # 没有信息量。几何退化（姿态全一样 / 角点共线 / 角点错位）是最常见原因，
+            # 把它换成一句能照着做的事 —— 与 `_leave_one_out_fx` 对 cv2.error 的处置同源。
+            head = (str(exc).splitlines() or [""])[0][:120]
+            raise MonoCalibError(
+                f"OpenCV 解不出内参（{head}）。"
+                "常见原因：所有图的姿态几乎相同、角点共线/严重错位，或有一张图的角点"
+                "与其它图不一致。请换更多角度（倾斜、远近、画面四角）重拍后再标。",
+                rejected) from exc
+        except ValueError as exc:
+            raise MonoCalibError(
+                f"单目内参求解失败（{str(exc).splitlines()[0][:160]}）。"
+                "请检查角点是否含 NaN/Inf、是否退化或图集不一致，重拍后再标。",
+                rejected) from exc
 
     t0 = time.perf_counter()
-    K, D, rms, per_view_arr = _unpack(calibrate_mono_points(
-        objpoints, imgpoints, image_size, cfg))
+    K, D, rms, per_view_arr = _unpack(_solve(objpoints, imgpoints))
     t_solve = time.perf_counter() - t0
 
     # ---- 剔除离群观测后重标 ------------------------------------------------
@@ -803,9 +917,8 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
     if bad_idx and (len(imgpoints) - len(bad_idx)) >= need:
         keep_idx = [i for i in range(len(imgpoints)) if i not in set(bad_idx)]
         outliers = [(meta[i]["name"], float(per_view_arr[i])) for i in bad_idx]
-        res2 = calibrate_mono_points(
-            [objpoints[i] for i in keep_idx],
-            [imgpoints[i] for i in keep_idx], image_size, cfg)
+        res2 = _solve([objpoints[i] for i in keep_idx],
+                      [imgpoints[i] for i in keep_idx])
         K, D, rms, per_view_arr = _unpack(res2)
         meta = [meta[i] for i in keep_idx]
         imgpoints = [imgpoints[i] for i in keep_idx]
@@ -837,35 +950,43 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
         t_solve=t_solve)
 
     # ---- 判定：按"实际失败的那一条"说话 -----------------------------------
+    quality_warnings: list[str] = []
     if len(regions) < regions_need:
-        raise MonoCalibError(
+        reason = (
             f"姿态只覆盖了 {len(regions)}/{QUALITY['regions_total']} 个区域"
             f"（至少 {regions_need} 个）—— "
-            f"板要摆到画面四角与中央，全挤在中间会让畸变系数失真", rejected)
+            f"板要摆到画面四角与中央，全挤在中间会让畸变系数失真")
+        if not allow_unusable:
+            raise MonoCalibError(reason, rejected)
+        quality_warnings.append(reason)
 
     if rms > rms_limit:
         # 具体点出最差的三张：只说"图糊、板太小或角点检错"等于让用户自己猜。
         worst = sorted(zip(per_view, [m["name"] for m in meta]))[::-1][:3]
         detail = "、".join(f"{n} {r:.2f} px" for r, n in worst) or "（无逐图数据）"
-        raise MonoCalibError(
+        reason = (
             f"重投影 RMS {rms:.2f} px 超过 {rms_limit:.2f} px。\n"
             f"  最差的 3 张：{detail}\n"
             f"  · 先看这几张：有没有拖影、反光、板边被裁掉、棋盘被手挡住\n"
             f"  · RMS 是「所有角点一起平均」的残差，它高只说明有点没对齐；\n"
-            f"    焦距稳不稳另有一条判据（留一法 fx 极差），这里先修角点",
-            rejected)
+            f"    焦距稳不稳另有一条判据（留一法 fx 极差），这里先修角点")
+        if not allow_unusable:
+            raise MonoCalibError(reason, rejected)
+        quality_warnings.append(reason)
 
     if fx_spread >= 0 and fx_spread > fx_limit:
         verb = ("去掉任意一张" if fx_mode == "逐张"
                 else "每次去掉一个区域")
-        raise MonoCalibError(
+        reason = (
             f"焦距不稳定：{verb}后 fx 在 {fx_lo:.0f}~{fx_hi:.0f} 之间"
             f"（{fx_spread:.1%}），超过 {fx_limit:.0%}\n"
             f"  · 说明这组图的姿态太相似（多半都接近正对），fx 与距离互相抵消\n"
             f"  · 建议：同一距离下拍 3~5 张明显倾斜的（±20° 以上），而不是只平移\n"
             f"  · 单目测深 Z=f·D/(2r)，fx 飘 {fx_spread:.1%} 就是深度飘 "
-            f"{fx_spread:.1%}，这组结果拿去做定量会系统性偏",
-            rejected)
+            f"{fx_spread:.1%}，这组结果拿去做定量会系统性偏")
+        if not allow_unusable:
+            raise MonoCalibError(reason, rejected)
+        quality_warnings.append(reason)
 
     # 整板 / 局部各自检出张数：从**最终参与求解**的 meta 统计（离群剔除后也算准）。
     # 有降级就必须留痕，否则用户会把局部格网的结果当成整板结果用。
@@ -910,6 +1031,8 @@ def calibrate_mono(image_paths: Iterable[str | Path], spec: BoardSpec, *,
         source_dir=str(kept_paths[0].parent) if kept_paths else "",
         detectors=detectors,
         detector_note=detector_note,
+        quality_warnings=tuple(quality_warnings),
+        user_adopted=bool(allow_unusable and quality_warnings),
     )
 
 

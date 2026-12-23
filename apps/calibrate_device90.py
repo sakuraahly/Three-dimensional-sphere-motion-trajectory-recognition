@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -38,7 +39,7 @@ for _parent in Path(__file__).resolve().parents:
 import cv2
 import numpy as np
 
-from apps._common import current_calibration
+from apps._common import current_calibration, ensure_utf8_stdio
 from apps.calibrate_axial import (          # 复用同一份只读 helper（不碰 calibrate_stereo 私有函数）
     _backup_before_force,
     _best_frame,
@@ -255,7 +256,7 @@ def _check_intrinsics_hard(K1, D1, K2, D2) -> str:
     return ""
 
 
-def _intrinsics_sanity_reasons(K1, D1, K2, D2, width=None) -> list[str]:
+def _intrinsics_sanity_reasons(K1, D1, K2, D2, width=None, height=None) -> list[str]:
     """内参**软告警**（不阻止求解）：返回可疑项说明列表，空 = 无可疑。
 
     只进 warnings / 报告 / meta，**不影响 ok**（内参可疑不等于外参几何错）。
@@ -279,13 +280,15 @@ def _intrinsics_sanity_reasons(K1, D1, K2, D2, width=None) -> list[str]:
             dmax = max(dmax, float(np.max(np.abs(d))))
     if dmax > 1.0:
         reasons.append(f"畸变系数绝对值超过 1.0（max|D|={dmax:.3f}），异常，请先复核内参")
-    if width:
-        lim = 2.0 * float(width)
+    if width or height:
+        lim_x = 2.0 * float(width if width else height)
+        lim_y = 2.0 * float(height if height else width)
         for name, K in (("K1", K1), ("K2", K2)):
             cx, cy = float(np.asarray(K)[0, 2]), float(np.asarray(K)[1, 2])
-            if not (0.0 <= cx <= lim and 0.0 <= cy <= lim):
+            if not (0.0 <= cx <= lim_x and 0.0 <= cy <= lim_y):
                 reasons.append(
-                    f"{name} 主点 ({cx:.1f}, {cy:.1f}) 超出 [0, {lim:.0f}]（width={width}）")
+                    f"{name} 主点 ({cx:.1f}, {cy:.1f}) 超出 [0, {lim_x:.0f}]x"
+                    f"[0, {lim_y:.0f}]（width={width}, height={height}）")
     return reasons
 
 
@@ -318,8 +321,16 @@ def _intrinsics_image_size(left_intr: str, right_intr: str, comb_intr: str):
         rr = _load_single_intrinsics(Path(right_intr), "right")
         if rl[0] is not None and rr[0] is not None:
             sl, sr = rl[0][2], rr[0][2]
-            if sl is not None and sr is not None and sl == sr:
+            # 只要任一单目内参文件记录了图像尺寸，就拿来与实际序列对账；
+            # 两侧都记录且相等时与旧行为一致；只有一侧记录时也能拦住错档内参。
+            if sl is not None and sr is not None:
+                if sl == sr:
+                    return tuple(sl)
+                return None
+            if sl is not None:
                 return tuple(sl)
+            if sr is not None:
+                return tuple(sr)
         return None
     if comb_intr:
         try:
@@ -331,7 +342,7 @@ def _intrinsics_image_size(left_intr: str, right_intr: str, comb_intr: str):
     return None
 
 
-def _main_session(args) -> int:
+def _main_session(args, explicit: set[str] | None = None) -> int:
     """schema 2 会话路径：逐站读图检测 + `solve_device90_sequence()`。"""
     if args.z_a is not None or args.z_b is not None:
         print("\n[错误] schema 2 会话不接受 --z-a/--z-b 覆盖深度"
@@ -342,6 +353,49 @@ def _main_session(args) -> int:
     except Device90SessionError as exc:
         print(f"\n[错误] 会话校验失败：{exc}")
         return 2
+    # 显式给了与会话记录矛盾的几何/板参数时**不许静默忽略**：schema 2 以
+    # 会话记录为准，但用户手敲的 --rot-axis/--rot-angle/--cols/--rows/--square
+    # 若与他以为的不一样，必须当面说清（未显式给则照常用会话记录，不误报）。
+    explicit = set(explicit or ())
+    if "rot_axis" in explicit and str(args.rot_axis) != session.rotation_axis:
+        print(f"\n[错误] 会话记录的 rotation_axis={session.rotation_axis!r}，"
+              f"与显式 --rot-axis {args.rot_axis!r} 不一致；schema 2 会话以采集"
+              "时记录的几何为准（请改回一致，或用正确角度重新采集）")
+        return 2
+    if "rot_angle" in explicit and not math.isclose(
+            float(args.rot_angle), float(session.rotation_angle_deg),
+            rel_tol=0.0, abs_tol=1e-6):
+        print(f"\n[错误] 会话记录的 rotation_angle_deg={session.rotation_angle_deg:g}，"
+              f"与显式 --rot-angle {args.rot_angle:g} 不一致；schema 2 会话以采集"
+              "时记录的几何为准")
+        return 2
+    if "origin_shift_mm" in explicit and not math.isclose(
+            float(args.origin_shift_mm), float(session.origin_shift_mm),
+            rel_tol=0.0, abs_tol=1e-3):
+        print(f"\n[错误] 会话记录的 origin_shift_mm={session.origin_shift_mm:g}，"
+              f"与显式 --origin-shift-mm {args.origin_shift_mm:g} 不一致；"
+              "schema 2 会话以采集时记录的几何为准")
+        return 2
+    if "rail_mode" in explicit and str(args.rail_mode) != str(session.rail_mode):
+        print(f"\n[错误] 会话记录的 rail_mode={session.rail_mode!r}，"
+              f"与显式 --rail-mode {args.rail_mode!r} 不一致；"
+              "schema 2 会话以采集时记录的几何为准")
+        return 2
+    if any(k in explicit for k in ("cols", "rows", "square")):
+        _sb = session.board_spec
+        _mismatch = (
+            ("cols" in explicit and int(args.cols) != int(_sb.cols))
+            or ("rows" in explicit and int(args.rows) != int(_sb.rows))
+            or ("square" in explicit
+                and not math.isclose(float(args.square), float(_sb.square_mm),
+                                     rel_tol=0.0, abs_tol=1e-9))
+        )
+        if _mismatch:
+            print(f"\n[错误] 会话记录的板规格是 {_sb.cols}x{_sb.rows} / "
+                  f"{_sb.square_mm:g} mm，与显式 --cols/--rows/--square "
+                  f"({args.cols}x{args.rows} / {args.square:g} mm) 不一致；"
+                  "schema 2 以会话记录为准")
+            return 2
 
     spec = session.board_spec
 
@@ -360,6 +414,7 @@ def _main_session(args) -> int:
 
     print(f"[会话] {args.session}")
     print(f"  步距 step_mm={session.step_mm:g}  motion_axis={session.motion_axis_device!r}  "
+          f"origin_shift_mm={session.origin_shift_mm:g}  rail_mode={session.rail_mode}  "
           f"axis={session.rotation_axis} angle={session.rotation_angle_deg:g}°  "
           f"站位 {session.position_indices}")
 
@@ -382,13 +437,30 @@ def _main_session(args) -> int:
 
     # 内参软告警：附加到 res.warnings（**不改 ok**）
     reso = session.stages["A"].resolution or session.stages["B"].resolution
-    width = reso[0] if reso else None
-    intr_reasons = _intrinsics_sanity_reasons(K1, D1, K2, D2, width=width)
+    if reso:
+        width, height = reso[0], reso[1]
+    elif res.image_size and int(res.image_size[0]) > 0 and int(res.image_size[1]) > 0:
+        width, height = int(res.image_size[0]), int(res.image_size[1])
+    else:
+        width, height = None, None
+    intr_reasons = _intrinsics_sanity_reasons(
+        K1, D1, K2, D2, width=width, height=height)
     if intr_reasons:
         res.warnings = list(res.warnings) + intr_reasons
 
     print(f"\n[中轴90°逐站] 站位 {len(session.position_indices)} 个  基线={res.baseline_mm:.2f} mm  "
           f"判定={res.grade}  rectification={res.rectification}")
+    for _st in res.consistency.get("stations", []):
+        _na = str(_st.get("detection_note_a") or "")
+        _nb = str(_st.get("detection_note_b") or "")
+        print(
+            f"  [检出] 站位 k={_st.get('position_index')} "
+            f"A={_st.get('detection_mode_a')} "
+            f"({_st.get('rms_a_px', float('nan')):.3f} px"
+            + (f"；{_na}" if _na else "") + ")  "
+            f"B={_st.get('detection_mode_b')} "
+            f"({_st.get('rms_b_px', float('nan')):.3f} px"
+            + (f"；{_nb}" if _nb else "") + ")")
     for w in res.warnings:
         print(f"  [注意] {w}")
 
@@ -409,6 +481,8 @@ def _main_session(args) -> int:
         "step_mm": float(session.step_mm),
         "motion_axis_device": session.motion_axis_device,
         "origin_marker": session.origin_marker,
+        "origin_shift_mm": float(session.origin_shift_mm),
+        "rail_mode": str(session.rail_mode),
         "rot_axis": session.rotation_axis,
         "rot_angle_deg": float(session.rotation_angle_deg),
         "session_file": str(args.session),
@@ -419,6 +493,8 @@ def _main_session(args) -> int:
         "intrinsics_source": intrinsics_source,
         "intrinsics_suspect": bool(intr_reasons),
         "intrinsics_suspect_reason": "；".join(intr_reasons),
+        "warnings": list(res.warnings),
+        "consistency": res.consistency,
         "partial_board_origin_uncertainty": bool(
             res.consistency.get("partial_board_origin_uncertainty", False)),
     }
@@ -439,6 +515,8 @@ def _main_session(args) -> int:
             "rectification": res.rectification,
             "rot_axis": session.rotation_axis,
             "rot_angle_deg": float(session.rotation_angle_deg),
+            "origin_shift_mm": float(session.origin_shift_mm),
+            "rail_mode": str(session.rail_mode),
             "step_mm": float(session.step_mm),
             "capture_schema": 2,
             "expected_baseline_mm": meta["expected_baseline_mm"],
@@ -451,7 +529,11 @@ def _main_session(args) -> int:
             "saved_npz": str(npz),
             "saved_json": str(js),
         }
-        _write_report(args.report, report)
+        try:
+            _write_report(args.report, report)
+        except (OSError, TypeError, ValueError) as exc:
+            print(f"\n[错误] 写不出报告 {args.report}：{exc}")
+            return 1
         print(f"[报告] {args.report}")
 
     if (not res.ok) and (not args.force_save):
@@ -459,8 +541,17 @@ def _main_session(args) -> int:
     return 0
 
 
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _CliParser(
         description="中轴 90° 装置标定（模式 B）：A/B 板正对图 + 已知内参，不共视、无同框图")
     ap.add_argument("--session", default=None,
                     help="schema 2 会话文件（session.json）：逐站读取并 solve_device90_sequence；"
@@ -475,17 +566,24 @@ def build_parser() -> argparse.ArgumentParser:
                     help="左相机单目内参文件（.json 或 .npz，须与 --right-intrinsics 成对提供）")
     ap.add_argument("--right-intrinsics", default="",
                     help="右相机单目内参文件（.json 或 .npz，须与 --left-intrinsics 成对提供）")
-    ap.add_argument("--rot-axis", default="y", choices=("x", "y"),
+    ap.add_argument("--rot-axis", default="y", choices=("x", "y", "z", "-x", "-y", "-z"),
                     help="板中轴方向（默认 y）")
     ap.add_argument("--rot-angle", type=float, default=90.0,
                     help="绕中轴旋转角，度（默认 90）")
+    ap.add_argument("--origin-shift-mm", type=float, default=0.0,
+                    help="A 段机械原点沿棋盘底线移动到 B 段原点的距离 mm，"
+                         "A 视角向右为正、向左为负（默认 0）")
+    ap.add_argument("--rail-mode", choices=("perpendicular_back", "shared"),
+                    default="perpendicular_back",
+                    help="导轨方式：perpendicular_back=A/B 各沿各自相机后移（默认）；"
+                         "shared=旧共轨后移")
     ap.add_argument("--z-a", type=float, default=None,
                     help="板 A 中心深度 mm（可选；给了就覆盖 solvePnP 的 z）")
     ap.add_argument("--z-b", type=float, default=None,
                     help="板 B 中心深度 mm（可选；给了就覆盖 solvePnP 的 z）")
     ap.add_argument("--cols", type=int, default=8, help="内角点列数（默认 8）")
     ap.add_argument("--rows", type=int, default=5, help="内角点行数（默认 5）")
-    ap.add_argument("--square", type=float, default=25.0, help="方格边长 mm（默认 25）")
+    ap.add_argument("--square", type=float, default=15.0, help="方格边长 mm（默认 15）")
     ap.add_argument("--out", default=None,
                     help="输出基名（无扩展名）；缺省用当前装置档案的标定路径")
     ap.add_argument("--expected-baseline-mm", type=float, default=None,
@@ -493,17 +591,91 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--baseline-tolerance", type=float, default=0.05,
                     help="基线相对容差（默认 0.05；注意 joint/chain 全局默认是 0.20）")
     ap.add_argument("--force-save", action="store_true",
-                    help="质量不可用时仍写正式路径（先备份旧标定；仅链路测试）")
+                    help="质量未达自动门限时由用户确认采用，备份旧标定后写正式路径")
     ap.add_argument("--report", default=None, help="写一份人读 JSON 摘要到该路径")
     return ap
 
 
+def _normalize_argv(argv: list[str]) -> list[str]:
+    """把带负值/负向轴的值拼成 ``--flag=value``（argparse 会把裸的 ``-x`` /
+    ``-85`` 当成选项而不是取值）。命令行两种写法都可用，不靠调用方自觉。"""
+    out: list[str] = []
+    i = 0
+    neg = ("-x", "-y", "-z")
+    while i < len(argv):
+        if argv[i] == "--rot-axis" and i + 1 < len(argv) and argv[i + 1] in neg:
+            out.append("--rot-axis=" + argv[i + 1])
+            i += 2
+            continue
+        if argv[i] == "--origin-shift-mm" and i + 1 < len(argv):
+            nxt = argv[i + 1]
+            try:
+                _neg_num = nxt.startswith("-") and math.isfinite(float(nxt))
+            except ValueError:
+                _neg_num = False
+            if _neg_num:
+                out.append("--origin-shift-mm=" + nxt)
+                i += 2
+                continue
+        out.append(argv[i])
+        i += 1
+    return out
+
+
+def _join_axis_value(argv: list[str]) -> list[str]:
+    """向后兼容旧名：与 :func:`_normalize_argv` 同一实现。"""
+    return _normalize_argv(argv)
+
+
+def _flag_was_given(argv: list[str], flag: str) -> bool:
+    return any(a == flag or a.startswith(flag + "=") for a in argv)
+
+
+def _explicit_flags(argv: list[str]) -> set[str]:
+    names = {
+        "--rot-axis": "rot_axis", "--rot-angle": "rot_angle",
+        "--cols": "cols", "--rows": "rows", "--square": "square",
+        "--origin-shift-mm": "origin_shift_mm",
+        "--rail-mode": "rail_mode",
+    }
+    return {dest for flag, dest in names.items() if _flag_was_given(argv, flag)}
+
+
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    ensure_utf8_stdio()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(_normalize_argv(raw_argv))
+
+    # 数值参数门（先于读会话/读图）：nan/inf/负数会让基线核对与旋转几何
+    # 静默失效或产生 NaN 标定。与 calibrate_axial 同一口径（中文 + 退出码 2）。
+    if not (math.isfinite(args.baseline_tolerance)
+            and args.baseline_tolerance >= 0):
+        print(f"\n[错误] --baseline-tolerance 必须是有限非负数，"
+              f"收到 {args.baseline_tolerance!r}")
+        return 2
+    if args.expected_baseline_mm is not None and not (
+            math.isfinite(args.expected_baseline_mm)
+            and args.expected_baseline_mm > 0):
+        print(f"\n[错误] --expected-baseline-mm 必须是有限正数（毫米），"
+              f"收到 {args.expected_baseline_mm!r}")
+        return 2
+    if not math.isfinite(args.rot_angle) or float(args.rot_angle) == 0.0:
+        print(f"\n[错误] --rot-angle 必须是有限的非零角度（度），"
+              f"收到 {args.rot_angle!r}")
+        return 2
+    if not math.isfinite(args.origin_shift_mm):
+        print(f"\n[错误] --origin-shift-mm 必须是有限数字（可正/负/0），"
+              f"收到 {args.origin_shift_mm!r}")
+        return 2
+    for _name, _value in (("--z-a", args.z_a), ("--z-b", args.z_b)):
+        if _value is not None and not (
+                math.isfinite(_value) and float(_value) > 0):
+            print(f"\n[错误] {_name} 必须是有限正数（毫米），收到 {_value!r}")
+            return 2
 
     # schema 2 会话路径：与旧单张路径分离，语义完全不同。
     if args.session:
-        return _main_session(args)
+        return _main_session(args, explicit=_explicit_flags(raw_argv))
 
     try:
         spec = BoardSpec(cols=args.cols, rows=args.rows, square_mm=args.square)
@@ -552,7 +724,8 @@ def main(argv=None) -> int:
         return 2
     print(f"[读图] A: {path_a.name}（{size_a[0]}x{size_a[1]}, focus={focus_a:.0f}）")
     print(f"[读图] B: {path_b.name}（{size_b[0]}x{size_b[1]}, focus={focus_b:.0f}）")
-    intr_reasons = _intrinsics_sanity_reasons(K1, D1, K2, D2, width=size_a[0])
+    intr_reasons = _intrinsics_sanity_reasons(
+        K1, D1, K2, D2, width=size_a[0], height=size_a[1])
 
     # ---- 3. 求解 ----
     cfg = CalibConfig(expected_baseline_mm=args.expected_baseline_mm,
@@ -562,6 +735,7 @@ def main(argv=None) -> int:
     try:
         res = solve_device90(corners_a, corners_b, K1, D1, K2, D2, spec, size_a,
                              axis=args.rot_axis, angle_deg=float(args.rot_angle),
+                             origin_shift_mm=float(args.origin_shift_mm),
                              Z_A=Z_A, Z_B=Z_B, cfg=cfg)
     except Exception as exc:                               # noqa: BLE001 - 输入/数值错误
         print(f"\n[错误] 中轴 90° 求解失败（{type(exc).__name__}: {exc}）")
@@ -573,6 +747,7 @@ def main(argv=None) -> int:
 
     print(f"\n[中轴90°] 基线={res.baseline_mm:.2f} mm  判定={res.grade}  "
           f"axis={args.rot_axis} angle={args.rot_angle:g}°  "
+          f"origin_shift_mm={args.origin_shift_mm:g}  rail_mode={args.rail_mode}  "
           f"rectification={res.rectification}")
     for w in res.warnings:
         print(f"  [注意] {w}")
@@ -593,6 +768,8 @@ def main(argv=None) -> int:
                        "square_mm": float(spec.square_mm)},
         "rot_axis": args.rot_axis,
         "rot_angle_deg": float(args.rot_angle),
+        "origin_shift_mm": float(args.origin_shift_mm),
+        "rail_mode": str(args.rail_mode),
         "z_a_mm": (None if args.z_a is None else float(args.z_a)),
         "z_b_mm": (None if args.z_b is None else float(args.z_b)),
         "expected_baseline_mm": (None if args.expected_baseline_mm is None
@@ -602,6 +779,8 @@ def main(argv=None) -> int:
         "intrinsics_source": intrinsics_source,
         "intrinsics_suspect": bool(intr_reasons),
         "intrinsics_suspect_reason": "；".join(intr_reasons),
+        "warnings": list(res.warnings),
+        "consistency": res.consistency,
         "chosen_frames": {"A": path_a.name, "B": path_b.name},
     }
     saved = _save_res(res, meta, out, bool(args.force_save))
@@ -621,6 +800,8 @@ def main(argv=None) -> int:
             "rectification": res.rectification,
             "rot_axis": args.rot_axis,
             "rot_angle_deg": float(args.rot_angle),
+            "origin_shift_mm": float(args.origin_shift_mm),
+            "rail_mode": str(args.rail_mode),
             "z_a_mm": meta["z_a_mm"],
             "z_b_mm": meta["z_b_mm"],
             "expected_baseline_mm": meta["expected_baseline_mm"],
@@ -633,7 +814,11 @@ def main(argv=None) -> int:
             "saved_npz": str(npz),
             "saved_json": str(js),
         }
-        _write_report(args.report, report)
+        try:
+            _write_report(args.report, report)
+        except (OSError, TypeError, ValueError) as exc:
+            print(f"\n[错误] 写不出报告 {args.report}：{exc}")
+            return 1
         print(f"[报告] {args.report}")
 
     if (not res.ok) and (not args.force_save):

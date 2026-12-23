@@ -36,14 +36,35 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import threading
 
 import cv2
 import numpy as np
-from scipy.optimize import least_squares
-from scipy.spatial import cKDTree
 
 from sphere_tracker import _native_core
+
+# `_native_core._ensure_loaded()` 不是线程安全的（先置 `_INIT_DONE=True` 再加载 DLL）：
+# 两个线程同时第一次调用原生函数时，后到者会看到 `_LIB is None` 而透明回退到
+# f64/OpenCV 路径 —— 同一次求解里近/远图走不同路径，角点差 0.08 px、fx 末位变，
+# 且只在"进程第一次的并行检测"出现。用进程内锁把首次加载串行化。
+_NATIVE_LOAD_LOCK = threading.Lock()
+_native_ready = False
+
+
+def _ensure_native_ready() -> None:
+    """串行完成 `_native_core` 的惰性 DLL 加载（首次并行调用不再分叉到回退路径）。"""
+    global _native_ready
+    if _native_ready:
+        return
+    with _NATIVE_LOAD_LOCK:
+        if not _native_ready:
+            _native_core.available()
+            _native_ready = True
+
+# 说明：scipy（约 1 s 导入）只在真正用到光束法平差 / 兜底 BFS 时惰性导入 ——
+# 本模块在 `device90_calib` 顶层被引用，不该让只做整板检测的调用方背这份启动成本。
 
 __all__ = [
     "AxialSubgridResult",
@@ -200,6 +221,8 @@ def _grow_lattice_python(
     vx: np.ndarray, vy: np.ndarray, est_p: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """阶段 5 的原纯 Python/NumPy BFS（无 DLL 时的透明兜底，逐字保留）。"""
+    from scipy.spatial import cKDTree
+
     tree = cKDTree(pts_sub)
     tol = est_p * 0.25
     grid: dict[tuple[int, int], np.ndarray] = {(0, 0): pts_sub[seed_idx]}
@@ -263,11 +286,26 @@ def detect_saddle_lattice(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         输入不是单通道、图像太小、节距估不出来、一个邻格都找不到、
         或最终检出角点少于 25 个。
     """
+    _ensure_native_ready()
+    if gray is None or not isinstance(gray, np.ndarray):
+        raise ValueError(
+            f"detect_saddle_lattice 需要单通道灰度图，收到 "
+            f"{type(gray).__name__ if gray is not None else 'None'}")
     arr = np.asarray(gray)
     if arr.ndim != 2:
         raise ValueError(
             f"detect_saddle_lattice 需要单通道灰度图，收到 shape={arr.shape}")
+    if arr.size == 0:
+        raise ValueError(f"detect_saddle_lattice: 图像为空（0 像素），shape={arr.shape}")
+    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+        raise ValueError("detect_saddle_lattice: 图像含 NaN/Inf，无法估计棋盘节距")
+    if np.iscomplexobj(arr):
+        raise ValueError(f"detect_saddle_lattice: 不支持复数图像 dtype={arr.dtype}")
     if arr.dtype != np.uint8:
+        if arr.size and np.all(arr == arr.flat[0]):
+            # 纯平图归一化后仍是常量；先明确报"全是同一灰度"，避免 FFT 全零的笼统错。
+            raise ValueError(
+                f"Hessian 鞍点响应全非正：这张图是纯色（灰度恒为 {arr.flat[0]}），没有棋盘")
         arr = cv2.normalize(arr, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     gray = arr
     h, w = gray.shape
@@ -292,16 +330,23 @@ def detect_saddle_lattice(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     nms_r = max(3, int(est_p * 0.42))
 
     # Stage 12：智能分流，全分辨率段 100% 正收益、零回退劣化。
-    #   · 小图/小核（w*h <= 500_000 且 sigma <= 3.5，如 720×540）：走 v4 全融合
-    #     `sm_saddle_hessian_peaks`（Hessian + 分位阈值 + O(N) NMS 一遍完成）；
-    #   · 大画幅/大核（1280×720、1920×1080）：Rust 标量高斯卷不赢 OpenCV AVX2，
-    #     改由 OpenCV SIMD 算 GaussianBlur + 3×Sobel + saddle，Rust 只做 O(N)
-    #     的 `saddle_nms_peaks`（跳过 dilate + 全排序 percentile）。
+    #   · v6 首选：`sm_saddle_hessian_peaks_f32`（全 f32 融合 + 多线程）对**所有**画幅
+    #     都可用，1280x720 实测 Hessian 段 53.3 → 14.7 ms、720x540 17.7 → 6.2 ms。
+    #     它的候选集是 f64 路径的**位置超集**：逐个候选到 f64 候选的最近距离
+    #     ≤1.41 px（三种画幅实测，无一超过 1.5 px），而后面 `cornerSubPix` 会把
+    #     每个候选重新拉到真实角点，所以不会漏角点、不会引入新角点位置；
+    #   · 回退 1（小图/小核）：v4 全融合 f64 `sm_saddle_hessian_peaks`；
+    #   · 回退 2（大画幅）：OpenCV AVX2 算 GaussianBlur + 3×Sobel + saddle，
+    #     Rust 只做 O(N) 的 `sm_saddle_nms_peaks`；
+    #   · 回退 3：逐字保留的纯 OpenCV 路径（无 DLL 机器）。
     # 任一条原生路径不可用 / 数值异常（全无正响应或点数不足）都透明回退到下面
     # 逐字保留的 OpenCV 路径 —— 错误语义与无 DLL 机器 100% 不变。
     pts: np.ndarray | None = None
     use_fused = (w * h <= 500_000 and sigma <= 3.5)
-    if use_fused:
+    native = _native_core.saddle_hessian_peaks_f32(gray, sigma, margin, nms_r)
+    if native is not None and len(native) >= _MIN_LATTICE_POINTS:
+        pts = native.astype(np.float32)
+    if pts is None and use_fused:
         native = _native_core.saddle_hessian_peaks(gray, sigma, margin, nms_r)
         if native is not None and len(native) >= _MIN_LATTICE_POINTS:
             pts = native.astype(np.float32)
@@ -350,6 +395,8 @@ def detect_saddle_lattice(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     # vs 真值 48.9 px），BFS 的容差与基向量随之跑偏，格网逐格漂移、重投影
     # 误差从 0.2 px 涨到 3 px。鞍点候选之间的最近邻距离就是节距，且不依赖
     # 棋盘在画面里的位置 —— 这一步让局部裁切与满屏棋盘用同一套准确节距。
+    from scipy.spatial import cKDTree
+
     nn_tree = cKDTree(pts)
     nn_d, _ = nn_tree.query(pts, k=2)
     est_p = float(np.median(nn_d[:, 1]))
@@ -414,6 +461,115 @@ class _ViewFit:
     rms_px: float
 
 
+def _deterministic_robust_homography(
+    obj: np.ndarray, pts: np.ndarray, thresh_px: float = 3.0,
+) -> np.ndarray | None:
+    """确定性的鲁棒单应估计（替代 ``cv2.findHomography(..., RANSAC)``）。
+
+    为什么不用 OpenCV RANSAC：它消耗线程本地 ``cv::theRNG()``，而
+    ``solve_axial_pairs`` 会在线程池里并行跑多张图 —— 哪张图落到哪个线程
+    会变，同一输入多次调用得到的内点集与 H 就不同（实测 fx 末位变化，
+    ``cv2.setRNGSeed`` 也只能影响当前线程，救不了并行调度）。
+
+    做法全部确定性、无随机采样：
+    1. 候选 1：全点最小二乘 DLT（``method=0``）；
+    2. 候选 2..k：从确定性锚点（格网 8 个方向极值点）里按固定顺序枚举
+       四点组合，每个四点求精确单应；按"中位残差 -> 截尾均值"选最优
+       （LMedS 思路）；
+    3. 以 ``thresh_px`` 取内点后做最小二乘重拟合（最多迭代两次）。
+    同一输入、任意线程/调用顺序下返回值逐位相同。
+    """
+    from itertools import combinations
+
+    obj = np.asarray(obj, np.float64).reshape(-1, 2)
+    pts = np.asarray(pts, np.float64).reshape(-1, 2)
+    n = len(obj)
+    if n < 4 or pts.shape != obj.shape:
+        return None
+    if not (np.all(np.isfinite(obj)) and np.all(np.isfinite(pts))):
+        return None
+    hom = np.hstack([obj, np.ones((n, 1), dtype=np.float64)])
+
+    def _fit_ls(mask: np.ndarray | None) -> np.ndarray | None:
+        m_obj = obj if mask is None else obj[mask]
+        m_pts = pts if mask is None else pts[mask]
+        if len(m_obj) < 4:
+            return None
+        try:
+            H, _ = cv2.findHomography(m_obj, m_pts, 0)
+        except cv2.error:
+            return None
+        if H is None or not np.all(np.isfinite(H)):
+            return None
+        h22 = float(H[2, 2])
+        if abs(h22) < 1e-12:
+            return None
+        H = H / h22
+        return H if np.all(np.isfinite(H)) else None
+
+    def _errors(H: np.ndarray) -> np.ndarray | None:
+        ph = hom @ H.T
+        den = ph[:, 2]
+        if np.any(np.abs(den) < 1e-12):
+            return None
+        proj = ph[:, :2] / den[:, None]
+        err = np.linalg.norm(proj - pts, axis=1)
+        return err if np.all(np.isfinite(err)) else None
+
+    scored: list[tuple[float, float, np.ndarray]] = []
+
+    def _consider(H: np.ndarray | None) -> None:
+        if H is None:
+            return
+        err = _errors(H)
+        if err is None:
+            return
+        k = max(1, n // 2)
+        trimmed = float(np.mean(np.sort(err)[:k]))
+        scored.append((float(np.median(err)), trimmed, H, err))
+
+    _consider(_fit_ls(None))
+
+    x, y = obj[:, 0], obj[:, 1]
+    anchors: list[int] = []
+    for expr in (x + y, x - y, -x + y, -x - y, x, -x, y, -y):
+        idx = int(np.argmin(expr))
+        if idx not in anchors:
+            anchors.append(idx)
+    for quad in combinations(anchors, 4):
+        idx = np.asarray(quad, dtype=np.intp)
+        try:
+            H4, _ = cv2.findHomography(obj[idx], pts[idx], 0)
+        except cv2.error:
+            continue
+        if H4 is None or not np.all(np.isfinite(H4)):
+            continue
+        h22 = float(H4[2, 2])
+        if abs(h22) < 1e-12:
+            continue
+        _consider(H4 / h22)
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (item[0], item[1]))
+    H = scored[0][2]
+    err = scored[0][3]
+    for _ in range(2):
+        inlier = err <= thresh_px
+        n_in = int(inlier.sum())
+        if n_in < 4 or n_in == n:
+            break
+        H2 = _fit_ls(inlier)
+        if H2 is None:
+            break
+        H = H2
+        err2 = _errors(H)
+        if err2 is None:
+            break
+        err = err2
+    return H
+
+
 def _fit_single_image(
     ij: np.ndarray, uv: np.ndarray,
     cx0: float, cy0: float, w: int, h: int, *,
@@ -426,22 +582,32 @@ def _fit_single_image(
     幂次 —— 因为此刻还不知道 ``f``。真正求解时由 :func:`solve_axial_pairs`
     换算回 OpenCV 口径。
     """
+    ij = np.asarray(ij)
+    uv = np.asarray(uv, dtype=np.float64)
+    if (ij.ndim != 2 or ij.shape[1] != 2 or uv.shape != ij.shape
+            or len(ij) < 4):
+        raise ValueError(
+            f"_fit_single_image: 格网/角点形状不合法或点太少（{ij.shape} / {uv.shape}）")
+    if not (np.all(np.isfinite(ij)) and np.all(np.isfinite(uv))):
+        raise ValueError("_fit_single_image: 格网或角点含 NaN/Inf")
+    from scipy.optimize import least_squares
+
     obj_2d = (ij * square_m).astype(np.float64)
     s_norm = float(max(w, h))
 
     def _fit(obj: np.ndarray, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        H, _ = cv2.findHomography(obj, pts, cv2.RANSAC, 3.0)
-        if H is None:
+        H = _deterministic_robust_homography(obj, pts, thresh_px=3.0)
+        if H is None or not np.all(np.isfinite(H)):
             raise ValueError(
                 f"单应初拟失败（{len(pts)} 个角点）：角点可能全共线，检查检测结果")
         H0 = H / H[2, 2]
         p0 = np.concatenate([H0.ravel()[:8], [-0.13, 0.05]])
+        hom = np.hstack([obj, np.ones((len(obj), 1))])
 
         def resid(params: np.ndarray) -> np.ndarray:
             Hm = np.append(params[:8], 1.0).reshape(3, 3)
             k1, k2 = params[8], params[9]
-            ones = np.ones((len(obj), 1))
-            ph = np.hstack([obj, ones]) @ Hm.T
+            ph = hom @ Hm.T
             uu = ph[:, 0] / ph[:, 2]
             vu = ph[:, 1] / ph[:, 2]
             dx = (uu - cx0) / s_norm
@@ -452,6 +618,8 @@ def _fit_single_image(
                                    cy0 + dy * fac * s_norm - pts[:, 1]])
 
         res = least_squares(resid, p0, method="lm")
+        if not np.all(np.isfinite(res.x)):
+            raise ValueError("初拟最小二乘发散（参数含 NaN/Inf）：角点可能错配")
         r = res.fun.reshape(2, -1)
         return res.x, np.hypot(r[0], r[1])
 
@@ -479,7 +647,12 @@ def _undistorted_center_pitch(
     节距就是 ``f·L/Z`` 本身，不掺任何畸变修正 —— 而 ``f`` 只能从节距反推。
     取画面平均节距会把畸变"平均进去了"，`f` 随之系统性偏小。
     """
+    H = np.asarray(H, np.float64)
+    if H.shape != (3, 3) or not np.all(np.isfinite(H)) or abs(np.linalg.det(H)) <= 1e-12:
+        raise ValueError("单应矩阵 H 奇异或含 NaN/Inf，无法由节距反推焦距")
     cen = np.linalg.inv(H) @ np.array([cx, cy, 1.0])
+    if abs(float(cen[2])) <= 1e-12:
+        raise ValueError("单应矩阵把光心映到无穷远，无法由节距反推焦距")
     x0, y0 = cen[0] / cen[2], cen[1] / cen[2]
 
     def proj(x: float, y: float) -> np.ndarray:
@@ -494,7 +667,15 @@ def _undistorted_center_pitch(
 
 def _to_gray(img: np.ndarray, tag: str) -> np.ndarray:
     """BGR / BGRA / 灰度 → 单通道 ``uint8``（非 8 位先归一化）。"""
+    if img is None:
+        raise ValueError(f"{tag}: 图像为空（None）")
     arr = np.asarray(img)
+    if arr.size == 0:
+        raise ValueError(f"{tag}: 图像为空（0 像素），shape={arr.shape}")
+    if np.iscomplexobj(arr):
+        raise ValueError(f"{tag}: 不支持复数图像 dtype={arr.dtype}")
+    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+        raise ValueError(f"{tag}: 图像含 NaN/Inf")
     if arr.ndim == 3:
         if arr.shape[2] == 3:
             arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
@@ -506,7 +687,11 @@ def _to_gray(img: np.ndarray, tag: str) -> np.ndarray:
     elif arr.ndim != 2:
         raise ValueError(
             f"{tag}: 需要 3/4 通道 BGR 或 2D 灰度，收到 shape={arr.shape}")
+    if arr.ndim == 2 and (arr.shape[0] == 0 or arr.shape[1] == 0):
+        raise ValueError(f"{tag}: 图像为空（0 像素），shape={arr.shape}")
     if arr.dtype != np.uint8:
+        if np.all(arr == arr.flat[0]):
+            raise ValueError(f"{tag}: 图像是纯色（灰度恒为 {arr.flat[0]}），没有棋盘")
         arr = cv2.normalize(arr, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     return arr
 
@@ -606,10 +791,20 @@ def solve_axial_pairs(
     """
     if not pairs:
         raise ValueError("pairs 为空：至少需要 1 组 (近图, 远图)")
-    if not float(square_mm) > 0.0:
+    try:
+        square_mm = float(square_mm)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"square_mm 必须为正（毫米），收到 {square_mm!r} —— 它是物理量，不能猜") from None
+    try:
+        delta_z_mm = float(delta_z_mm)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"delta_z_mm 必须为正（远图比近图深多少毫米），收到 {delta_z_mm!r}") from None
+    if not (np.isfinite(square_mm) and square_mm > 0.0):
         raise ValueError(
             f"square_mm 必须为正（毫米），收到 {square_mm} —— 它是物理量，不能猜")
-    if not float(delta_z_mm) > 0.0:
+    if not (np.isfinite(delta_z_mm) and delta_z_mm > 0.0):
         raise ValueError(
             f"delta_z_mm 必须为正（远图比近图深多少毫米），收到 {delta_z_mm}")
 
@@ -643,12 +838,19 @@ def solve_axial_pairs(
     n_pairs = len(pairs)
 
     # ---- 1. 逐图检出 + 初拟 ------------------------------------------------
-    fits: list[_ViewFit] = []
-    for k, g in enumerate(grays):
+    # 帧级独立计算（cv2 / 原生鞍点检测在 C++/Rust 侧释放 GIL）→ 线程池并行，
+    # pool.map 保序；异常按首个出错图的索引抛出，与串行循环语义一致。
+    def _detect_fit(g: np.ndarray) -> _ViewFit:
         ij, uv = detect_saddle_lattice(g)
-        fits.append(_fit_single_image(
+        return _fit_single_image(
             ij, uv, cx0, cy0, w, h,
-            square_m=square_m, trim_px=_INIT_TRIM_PX))
+            square_m=square_m, trim_px=_INIT_TRIM_PX)
+
+    if len(grays) <= 1:
+        fits: list[_ViewFit] = [_detect_fit(grays[0])] if grays else []
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(grays))) as pool:
+            fits = list(pool.map(_detect_fit, grays))
 
     # ---- 初值：由节距比反推 f（ΔZ 打破尺度歧义） --------------------------
     pitch = [_undistorted_center_pitch(f.H, cx0, cy0, square_m) for f in fits]
@@ -690,15 +892,22 @@ def solve_axial_pairs(
 
     poses0: list[tuple[np.ndarray, np.ndarray]] = []
     for k, fit in enumerate(fits):
-        ok, rvec, tvec = cv2.solvePnP(
-            objs3[k], fit.uv.reshape(-1, 1, 2), K_init, D_init,
-            flags=cv2.SOLVEPNP_ITERATIVE)
+        try:
+            ok, rvec, tvec = cv2.solvePnP(
+                objs3[k], fit.uv.reshape(-1, 1, 2), K_init, D_init,
+                flags=cv2.SOLVEPNP_ITERATIVE)
+        except cv2.error as exc:
+            head = (str(exc).splitlines() or [""])[0][:120]
+            raise ValueError(f"第 {k} 张图用初值 solvePnP 抛错：{head}") from exc
         if not ok:
             raise ValueError(
                 f"第 {k} 张图（{len(fit.uv)} 个角点）用初值 solvePnP 失败："
                 f"角点与格网坐标可能不对应")
-        poses0.append((np.asarray(rvec, np.float64).ravel(),
-                       np.asarray(tvec, np.float64).ravel()))
+        r0, t0 = (np.asarray(rvec, np.float64).ravel(),
+                  np.asarray(tvec, np.float64).ravel())
+        if not (np.all(np.isfinite(r0)) and np.all(np.isfinite(t0))):
+            raise ValueError(f"第 {k} 张图初值位姿含 NaN/Inf：角点可能退化")
+        poses0.append((r0, t0))
 
     # ---- 2. 联合光束法平差（tz_far = tz_near + ΔZ 硬约束） -----------------
     p0: list[float] = [fx0, fy0, cx0, cy0, k1_init, k2_init]
@@ -741,9 +950,13 @@ def solve_axial_pairs(
                 out.append((proj.reshape(-1, 2) - fits[idx].uv).ravel())
         return np.concatenate(out)
 
+    from scipy.optimize import least_squares
+
+    if not np.all(np.isfinite(x0)):
+        raise ValueError("联合光束法平差的初值含 NaN/Inf：检查输入角点与节距")
     sol = least_squares(residual, x0, bounds=(lb, ub), method="trf",
                         ftol=1e-12, xtol=1e-12)
-    if not np.all(np.isfinite(sol.x)):
+    if not (np.all(np.isfinite(sol.x)) and np.all(np.isfinite(sol.fun))):
         raise ValueError(
             f"联合光束法平差发散（{sol.message}）：检查角点是否成片错位"
             f"（例如两组图被弄反）")
@@ -757,9 +970,13 @@ def solve_axial_pairs(
     pnp_verify: list[dict] = []
     zs_mm: list[float] = []
     for k, fit in enumerate(fits):
-        ok, rvec, tvec = cv2.solvePnP(
-            objs3[k], fit.uv.reshape(-1, 1, 2), K, dist,
-            flags=cv2.SOLVEPNP_ITERATIVE)
+        try:
+            ok, rvec, tvec = cv2.solvePnP(
+                objs3[k], fit.uv.reshape(-1, 1, 2), K, dist,
+                flags=cv2.SOLVEPNP_ITERATIVE)
+        except cv2.error as exc:
+            head = (str(exc).splitlines() or [""])[0][:120]
+            raise ValueError(f"复算时第 {k} 张图的 solvePnP 抛错：{head}") from exc
         if not ok:
             raise ValueError(
                 f"复算时第 {k} 张图的 solvePnP 失败（{len(fit.uv)} 个角点）")
@@ -767,6 +984,8 @@ def solve_axial_pairs(
         err = np.linalg.norm(proj.reshape(-1, 2) - fit.uv, axis=1)
         rms = float(np.sqrt(np.mean(err ** 2)))
         z_mm = float(np.asarray(tvec, np.float64).ravel()[2]) * 1000.0
+        if not (np.isfinite(rms) and np.isfinite(z_mm)):
+            raise ValueError(f"复算时第 {k} 张图的 RMS/深度非有限（NaN/Inf）")
         per_view_rms.append(rms)
         zs_mm.append(z_mm)
         pnp_verify.append({

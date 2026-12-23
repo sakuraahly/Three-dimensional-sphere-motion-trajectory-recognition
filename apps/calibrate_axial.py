@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shutil
 import sys
@@ -44,7 +45,7 @@ for _parent in Path(__file__).resolve().parents:
 import cv2
 import numpy as np
 
-from apps._common import current_calibration
+from apps._common import current_calibration, ensure_utf8_stdio
 from calib import BoardSpec, CalibConfig, StereoRig, detect_board
 from calib.axial_calib import solve_axial_intrinsics, solve_axial_stereo
 from calib.params import optical_axis_angle_deg
@@ -101,6 +102,8 @@ def _split_delta_mm(text: str) -> list[float]:
         raise ValueError(f"--delta-z 不是合法的逗号分隔数字：{text!r}（{exc}）") from exc
     if not vals:
         raise ValueError("--delta-z 为空")
+    if any(not math.isfinite(v) for v in vals):
+        raise ValueError(f"--delta-z 每个值都必须是有限数，收到 {text!r}")
     return [v / 1000.0 for v in vals]
 
 
@@ -243,9 +246,15 @@ def _save_res(res, meta: dict, out: str, force_save: bool):
     unusable = not bool(res.ok)
     rig = StereoRig.from_result(res, meta=meta, allow_unusable=unusable)
     if unusable:
-        rig.quality["forced_unusable"] = True
-        rig.quality["verdict"] = (
-            f"{rig.quality.get('verdict') or '不可用'} 【仅链路测试，不得用于数据结论】")
+        verdict = str(rig.quality.get("verdict") or "不可用")
+        rig.quality["original_verdict"] = verdict
+        rig.quality.setdefault("warnings", []).append(verdict)
+        rig.quality["forced_unusable"] = not force_save
+        rig.quality["usable"] = force_save
+        if force_save:
+            rig.quality["user_adopted"] = True
+            rig.quality["forced_override"] = True
+            rig.quality["verdict"] = "用户强制采用（已保留原始告警）"
         if force_save:
             try:
                 backups = _backup_before_force(out)
@@ -256,7 +265,7 @@ def _save_res(res, meta: dict, out: str, force_save: bool):
             if backups:
                 print(f"  强制覆盖前已备份旧标定：{', '.join(str(b) for b in backups)}")
             print("\n" + "!" * 66)
-            print("⚠ 用户强制保存不可用标定（仅链路测试，写入正式 --out 路径）")
+            print("⚠ 用户强制采用标定结果（写入正式 --out 路径；原始告警已保留）")
             print(f"  判定：{rig.quality.get('verdict')}")
             print("!" * 66)
         else:
@@ -267,7 +276,11 @@ def _save_res(res, meta: dict, out: str, force_save: bool):
             print("  激活装置档案未改动（正式标定路径保持原样）。")
             print(f"  判定：{rig.quality.get('verdict')}")
             print("!" * 66)
-    npz, js = rig.save(out)
+    try:
+        npz, js = rig.save(out)
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"\n[错误] 写不出标定文件（{out}.npz / .json）：{exc}")
+        return None
     return npz, js, (unusable and not force_save)
 
 
@@ -281,8 +294,17 @@ def _write_report(path: str, data: dict) -> None:
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _CliParser(
         description="轴向标定（模式 A）：平行双目 + 板正对 + 已知沿光轴推进量")
     ap.add_argument("--root", required=True,
                     help="采集根目录，其下是按深度命名的子目录（z000mm/z010mm/...）")
@@ -305,13 +327,28 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--assume-parallel", action="store_true",
                     help="机械保证两光轴平行时强制 R=I（基线 T 仍来自观测）")
     ap.add_argument("--force-save", action="store_true",
-                    help="质量不可用时仍写正式路径（先备份旧标定；仅链路测试）")
+                    help="质量未达自动门限时由用户确认采用，备份旧标定后写正式路径")
     ap.add_argument("--report", default=None, help="写一份人读 JSON 摘要到该路径")
     return ap
 
 
 def main(argv=None) -> int:
+    ensure_utf8_stdio()     # 质量差分支会打 "⚠"；GBK 管道会 UnicodeEncodeError
     args = build_parser().parse_args(argv)
+
+    # 基线容差是"装反 / 尺度错"的唯一自动信号：NaN 会让 `rel > tolerance`
+    # 永远为 False（检查被静默关掉），负数同理。必须当场拒绝。
+    if not (math.isfinite(args.baseline_tolerance)
+            and args.baseline_tolerance >= 0):
+        print(f"\n[错误] --baseline-tolerance 必须是有限非负数，"
+              f"收到 {args.baseline_tolerance!r}")
+        return 2
+    if args.expected_baseline_mm is not None and not (
+            math.isfinite(args.expected_baseline_mm)
+            and args.expected_baseline_mm > 0):
+        print(f"\n[错误] --expected-baseline-mm 必须是有限正数（毫米），"
+              f"收到 {args.expected_baseline_mm!r}")
+        return 2
 
     # ---- 1. 扫描深度目录 ----
     try:
@@ -429,7 +466,11 @@ def main(argv=None) -> int:
             "saved_npz": str(npz),
             "saved_json": str(js),
         }
-        _write_report(args.report, report)
+        try:
+            _write_report(args.report, report)
+        except (OSError, TypeError, ValueError) as exc:
+            print(f"\n[错误] 写不出报告 {args.report}：{exc}")
+            return 1
         print(f"[报告] {args.report}")
 
     if (not res.ok) and (not args.force_save):

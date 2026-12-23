@@ -30,7 +30,7 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from apps._common import current_calibration        # noqa: E402
+from apps._common import current_calibration, ensure_utf8_stdio   # noqa: E402
 from calib import StereoRig                      # noqa: E402
 from calib.export import write_export             # noqa: E402
 from sphere_tracker.plugins import names          # noqa: E402
@@ -52,6 +52,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     args = parse_args()
     formats = [f.strip().lower() for f in args.formats.split(",") if f.strip()]
     try:
@@ -60,12 +61,18 @@ def main() -> int:
         print(f"[错误] {exc}")
         print("  先跑双目标定：apps/calibrate_stereo.py --left left --right right")
         return 1
+    except (ValueError, OSError) as exc:
+        # 半截 / 被改坏的 .npz 在 StereoRig.load 里是 ValueError；直接往上冒会
+        # 打一整页 traceback，用户看不到"这份标定文件坏了，请重标"这句人话。
+        print(f"[错误] 标定文件读不出来：{args.calib}（{type(exc).__name__}: {exc}）")
+        print("  文件可能不完整或不是本项目的标定产物；重新跑一次双目标定。")
+        return 1
 
     print(rig.describe())
     print()
     try:
         paths = write_export(rig, args.out, formats)
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         print(f"[错误] {exc}")
         return 1
 

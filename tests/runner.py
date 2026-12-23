@@ -80,12 +80,13 @@ DEFAULT_SLOW_THRESHOLD = 60.0
 #:   - contract ：入口、权限、配置接线、打包、文档事实与变异门禁
 TIER_NAMES = ("unit", "pipeline", "gui", "contract")
 TEST_TIERS: dict[str, str] = {
-    # ---- unit (16) ----
+    # ---- unit (17) ----
     "selftest_api_kernel.py": "unit",
     "selftest_app_icon.py": "unit",
     "selftest_board_corner_order.py": "unit",
     "selftest_board_limits.py": "unit",
     "selftest_calib_provenance.py": "unit",
+    "selftest_camera_capabilities.py": "unit",
     "selftest_camera_motion.py": "unit",
     "selftest_camera_presence.py": "unit",
     "selftest_camera_quality.py": "unit",

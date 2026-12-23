@@ -48,8 +48,11 @@ from apps._gui_widgets import (ACCENT, BG, FONT_FAMILY, INK, MUTED, OK, WARN,
 from apps._task_runner import ROOT, TaskRunner
 from apps import _actions
 from apps import i18n
-from stereo.profiles import (calibration_files_exist, calibration_identity,
-                             IDENTITY_MISMATCH, IDENTITY_UNREGISTERED)
+from apps._task_registry import track_action  # noqa: E402
+from sphere_tracker.camera_registry import no_window_kwargs  # noqa: E402
+#: ``stereo.profiles`` 故意**不在模块顶层** import：``stereo/__init__`` 会拉起
+#: cv2 + scipy，门厅（启动第一屏）会因此多等一秒以上（2026-12-14 启动耗时判据）。
+#: 需要它的两个读取点各自在函数内 import，传参与返回完全不变。
 
 __all__ = ["GuiPrefs", "AppState", "App", "HubWindow", "run"]
 
@@ -131,6 +134,28 @@ class GuiPrefs:
             pass                    # 存不下不该打断用户正在做的事
 
 
+class _NoteStr(str):
+    """带翻译模板的说明条目：**本身就是 str**，同时保留模板 + 参数。
+
+    为什么不是 ``(模板, 参数字典)`` 元组（Wave 17 回退）：``AppState.notes`` /
+    ``infos`` 的消费方按 ``str`` 用 —— 测试里的 ``"不存在" in n``、外部拼接/
+    打印都要求元素是字符串；元组会让它们当场 TypeError。继承 ``str`` 后底层
+    值就是模板按参数 format 出的中文原句（与旧行为逐字一致），``status_text()``
+    再识别它、按**当前语言**走 ``i18n.tf(template, **kwargs)`` 重新生成 ——
+    切到 en-US 时不留中文，切回 zh-CN 时也能翻回来。
+    """
+
+    template: str
+    kwargs: dict
+
+    def __new__(cls, template: str, **kwargs):
+        text = template.format(**kwargs) if kwargs else template
+        obj = super().__new__(cls, text)
+        obj.template = template
+        obj.kwargs = dict(kwargs)
+        return obj
+
+
 class AppState:
     """所有窗口共读的状态快照。``reload()`` 重新从文件读一遍。
 
@@ -174,7 +199,10 @@ class AppState:
             elif created:
                 self.first_run = True
         except Exception as exc:                            # noqa: BLE001
-            self.notes.append(f"默认装置档案创建失败：{type(exc).__name__}")
+            # 变量名以 `_note` 结尾：i18n_extract 会按这个约定把模板收进资源表。
+            boot_failed_note = "默认装置档案创建失败：{exc}"
+            self.notes.append(_NoteStr(
+                boot_failed_note, exc=type(exc).__name__))
 
     # ---------- 读取 ----------
     def reload(self) -> None:
@@ -187,7 +215,9 @@ class AppState:
             from stereo import profiles
             self.profile = profiles.get_active()
         except Exception as exc:                            # noqa: BLE001
-            self.notes.append(f"装置档案读不了：{type(exc).__name__}")
+            profile_failed_note = "装置档案读不了：{exc}"
+            self.notes.append(_NoteStr(
+                profile_failed_note, exc=type(exc).__name__))
         self.rig = self._read_rig()
         self.mono = self._read_mono()
         self._collect_identity()
@@ -205,22 +235,31 @@ class AppState:
         return current_calibration(need_existing=False)[0]
 
     def _read_rig(self):
+        from stereo.profiles import calibration_files_exist
+
         path = self._stereo_calib_path()
         # StereoRig.load 接受无扩展名的基名，会自己找 .json/.npz
         if not calibration_files_exist(path):
             prof = getattr(self.profile, "name", None)
             if prof:
-                self.notes.append(
-                    f"装置档案「{prof}」指定的标定文件不存在：{path.name}。"
+                # 留中文模板 + 参数（_NoteStr），显示时再走 tf()：方向反过来（在
+                # reload() 里就翻好）时，若窗口以 en-US 启动、随后切回 zh-CN，
+                # _i18n_refresh 只重跑 _refresh() 不重新读盘，这句会永远停在英文。
+                missing_calib_note = (
+                    "装置档案「{prof}」指定的标定文件不存在：{name}。"
                     "门厅按「未标定」显示；录制/重建链路的 "
                     "`resolve_calibration_base()` 会直接报错拦下，"
                     "不再拿别套装置的几何顶替 —— 先给这套装置标定")
+                self.notes.append(_NoteStr(
+                    missing_calib_note, prof=prof, name=path.name))
             return None
         try:
             from calib.params import StereoRig
             return StereoRig.load(path)
         except Exception as exc:                            # noqa: BLE001
-            self.notes.append(f"双目标定读不了：{type(exc).__name__}")
+            stereo_calib_failed_note = "双目标定读不了：{exc}"
+            self.notes.append(_NoteStr(
+                stereo_calib_failed_note, exc=type(exc).__name__))
             return None
 
     def set_mono_calib_path(self, path: str | Path) -> dict:
@@ -241,7 +280,9 @@ class AppState:
             from calib.mono_calib import load_mono  # noqa: PLC0415
             raw = load_mono(path)
         except (OSError, ValueError) as exc:
-            self.notes.append(f"单目标定读不了：{type(exc).__name__}")
+            mono_calib_failed_note = "单目标定读不了：{exc}"
+            self.notes.append(_NoteStr(
+                mono_calib_failed_note, exc=type(exc).__name__))
             return None
         if isinstance(raw, dict):
             bound = str(raw.get("device_identity") or raw.get("camera_serial") or "")
@@ -275,6 +316,10 @@ class AppState:
         """
         if self.rig is None:
             return
+        from stereo.profiles import (IDENTITY_MISMATCH,
+                                     IDENTITY_UNREGISTERED,
+                                     calibration_identity)
+
         meta = getattr(self.rig, "meta", None) or {}
         cur = getattr(self.profile, "name", None)
         verdict = calibration_identity(meta, cur)
@@ -292,11 +337,27 @@ class AppState:
         说明，只拼进文案、不升成 warn。抽成纯方法后，``_reload_state()`` 与
         切换档案都能复用它，且可在测试里用假 state 纯数据验证「文案随档案变」。
         """
-        # notes/infos 本身可能有 f-string 拼好的动态内容，先逐句过 t()：
-        # 整句登记的静态说明会被翻译，动态句原样保留（不逐词拼接）。
+        # notes/infos 的条目统一在这里按**当前语言**现场生成：
+        #   * _NoteStr：带档案名/异常类型/文件名的动态说明，模板与参数保留到
+        #     显示这一刻，走 i18n.tf()。条目本身仍是 str（底层是中文原句），
+        #     外部按 str 消费不受影响；切语言后 _i18n_refresh 只重跑 _refresh()
+        #     也能得到新语言（不能提前翻译后存进列表）。
+        #   * 兼容旧的 (中文模板, 参数字典) 二元组（外部直接塞时）。
+        #   * 纯字符串：静态说明走 t()；带档案名的身份说明（来自
+        #     profiles.calibration_identity）走 dynamic() 的模板匹配。
         sep = i18n.t("；")
-        notes = sep.join(i18n.t(p) for p in self.notes) if self.notes else ""
-        infos = sep.join(i18n.t(p) for p in self.infos) if self.infos else ""
+
+        def _note_text(item) -> str:
+            if isinstance(item, _NoteStr):
+                return i18n.tf(item.template, **item.kwargs)
+            if (isinstance(item, tuple) and len(item) == 2
+                    and isinstance(item[0], str) and isinstance(item[1], dict)):
+                template, values = item
+                return i18n.tf(template, **values)
+            return i18n.dynamic(str(item))
+
+        notes = sep.join(_note_text(p) for p in self.notes) if self.notes else ""
+        infos = sep.join(_note_text(p) for p in self.infos) if self.infos else ""
         prof = getattr(self.profile, "name", None)
         head = (i18n.tf("当前装置：{prof}", prof=prof) if prof
                 else i18n.t("未设置装置档案"))
@@ -327,7 +388,13 @@ class AppState:
         except (OSError, ValueError):
             return {}
         roles = raw.get("roles") if isinstance(raw, dict) else None
-        return roles if isinstance(roles, dict) else {}
+        if not isinstance(roles, dict):
+            return {}
+        # 手改坏的一项（把角色写成字符串/列表）必须当成"没配这个角色"：
+        # 显示层对非 dict 已有兜底，但 `mono_status()` / `_read_mono()` 直接
+        # `.get("identity")`，拿到字符串会 AttributeError —— 而它跑在门厅
+        # 第一屏的 `_refresh()` 里，等于**坏一行配置就起不来**（2026-12-14）。
+        return {str(k): v for k, v in roles.items() if isinstance(v, dict)}
 
     def camera_role_text(self, role: str) -> str:
         """``left`` → ``left = Integrated IR Camera，编号 0``；未固定/不在线都直说。
@@ -487,6 +554,9 @@ class AppState:
         if not isinstance(fx, (int, float)) or fx <= 0:
             return False, i18n.t("标定文件存在但 fx 无效，请重新标定") + tag
         rms = self.mono.get("rms_px")
+        if bool(self.mono.get("user_adopted") or
+                (self.mono.get("quality") or {}).get("user_adopted")):
+            tag += i18n.t("（用户强制采用；原始质量告警已保留）")
         extra = (i18n.tf("，RMS {rms:.2f} px", rms=rms)
                  if isinstance(rms, (int, float)) else "")
         bound = str(self.mono.get("device_identity") or "")
@@ -643,6 +713,16 @@ class App(tk.Tk):
         #: 会拿到"还在表里但即将被销毁"的旧窗口去 deiconify —— 或者更糟，
         #: 新建第二个窗口。这个集合让 close_window 对整个流程**不可重入**。
         self._closing: set[str] = set()
+        #: 根窗上所有已排队的 after/after_idle 令牌。根窗销毁时统一取消：
+        #: `after` 注册的 Tcl 命令归根窗所有，destroy() 会删掉它，但事件队列
+        #: 里那次回调仍会触发，stderr 冒出 `invalid command name "..._xxx"`
+        #: （2026-12-15 判据抓到 `_signal_ready` / 开发异常弹窗等）。
+        self._after_ids: set[str] = set()
+        self._destroying = False
+        try:
+            self.bind("<Destroy>", self._on_app_destroy, add="+")
+        except (tk.TclError, AttributeError):
+            pass
 
         # 门厅不属于 _windows（它常驻、走 close_app 退出），但它也会起任务
         # （数据管理 / 查看器）。给一个归属键，让那些调用点能写
@@ -655,6 +735,85 @@ class App(tk.Tk):
         # 生效。所以门厅必须显式再设一次 —— 它是用户第一眼看到的窗口。
         app_identity.apply_tk_icon(self.hub)
         self.hub.focus_force()
+
+    # ---------- after 定时器：统一登记、销毁时一次收干净 ----------
+    def _tracked_after(self, delay_ms: int, callback):
+        """登记一个 after 定时器，返回其 id；根窗销毁时自动取消。
+
+        为什么不能直接 ``self.after(...)``：``after`` 把 Python 回调注册成
+        根窗名下的 Tcl 命令，根窗销毁会删掉命令但事件队列里的计时器还会
+        触发一次 —— 轻则 stderr 刷 ``invalid command name``，重则在已销毁
+        的控件上回调。这里用一层包装在触发时把 id 从登记表里移除，销毁时
+        ``_cancel_pending_after`` 把剩余的一次性全部取消。
+        """
+        if self._destroying:
+            return None
+        box: list = [None]
+
+        def _run() -> None:
+            aid = box[0]
+            if aid is not None:
+                self._after_ids.discard(aid)
+            if self._destroying:
+                return
+            callback()
+
+        try:
+            _run.__name__ = getattr(callback, "__name__", "_tracked_after")
+        except Exception:                                  # noqa: BLE001
+            pass
+        try:
+            aid = self.after(delay_ms, _run)
+        except (tk.TclError, AttributeError):
+            return None
+        box[0] = aid
+        self._after_ids.add(aid)
+        return aid
+
+    def _cancel_pending_after(self) -> None:
+        """取消本根窗登记过的全部 after 定时器（幂等、吞 TclError）。"""
+        for aid in list(getattr(self, "_after_ids", ())):
+            try:
+                self.after_cancel(aid)
+            except (tk.TclError, AttributeError, ValueError):
+                pass
+        self._after_ids.clear()
+
+    def _on_app_destroy(self, event=None) -> None:
+        # 子控件销毁也会把事件送到这里；只有根窗本身真没了才取消。
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._cancel_pending_after()
+
+    def destroy(self) -> None:
+        """销毁根窗：先取消定时器、通知托管窗口收尾，再交给 Tk。"""
+        if self._destroying:
+            try:
+                super().destroy()
+            except tk.TclError:
+                pass
+            return
+        self._destroying = True
+        self._cancel_pending_after()
+        hub = getattr(self, "hub", None)
+        if hub is not None and hasattr(hub, "_cancel_ready_timer"):
+            try:
+                hub._cancel_ready_timer()
+            except Exception:                              # noqa: BLE001
+                pass
+        # 直接 destroy 根窗（测试 / 关机）不会走 close_window，托管窗口的
+        # on_close 收尾（如控制台取消 `_poll_registry`、退订日志）会漏掉；
+        # 这里统一补一次，已销毁的窗口跳过。
+        for win in list(getattr(self, "_windows", {}).values()):
+            try:
+                if bool(win.winfo_exists()) and hasattr(win, "on_close"):
+                    win.on_close()
+            except Exception:                              # noqa: BLE001
+                pass
+        try:
+            super().destroy()
+        except tk.TclError:
+            pass
 
     # ---------- 屏幕可用高度（各窗口按内容算高度时的上限来源） ----------
     def work_area(self) -> tuple[int, int]:
@@ -701,7 +860,7 @@ class App(tk.Tk):
             pass
         if policy.developer:
             try:
-                self.after(0, lambda: policy.show_exception(
+                self._tracked_after(0, lambda: policy.show_exception(
                     self, policy.exception_detail(exc_type, exc_value, tb)))
             except Exception:                            # noqa: BLE001
                 pass
@@ -936,7 +1095,7 @@ class App(tk.Tk):
         if ok:
             self.hub.status.set_status(
                 i18n.t("已请求以管理员权限重启，本窗口即将退出"), "info")
-            self.after(200, self.close_app)
+            self._tracked_after(200, self.close_app)
         else:
             self.hub.status.set_status(
                 i18n.tf("管理员重启未执行：{reason}", reason=msg), "warn")
@@ -1008,15 +1167,37 @@ class HubWindow(tk.Toplevel):
 
         # SM_RUN_MODE 跳过模式选择窗（或兜底进入主界面）时，门厅就是用户看到的
         # 第一个窗口：首次 Map 后通知启动器关动画窗。after 兜底 + 幂等，重复无害。
-        def _signal_ready(_event=None) -> None:
-            try:
-                from apps import _gui_run_mode
-                _gui_run_mode.signal_splash_ready()
-            except Exception:  # noqa: BLE001
-                pass
+        # 定时器 id 必须登记：父窗销毁后队列里那次回调仍会触发，Tcl 报
+        # `invalid command name "..._signal_ready"`；`<Destroy>` 里取消它。
+        self._ready_after_id: str | None = None
+        self.bind("<Map>", self._signal_ready, add="+")
+        self.bind("<Destroy>", self._on_hub_destroy, add="+")
+        self._ready_after_id = self.after(150, self._signal_ready)
 
-        self.bind("<Map>", _signal_ready, add="+")
-        self.after(150, _signal_ready)
+    def _signal_ready(self, _event=None) -> None:
+        """门厅首次显示：取消兜底定时器并通知启动器关动画窗（幂等）。"""
+        self._cancel_ready_timer()
+        try:
+            from apps import _gui_run_mode
+            _gui_run_mode.signal_splash_ready()
+        except Exception:                                  # noqa: BLE001
+            pass
+
+    def _cancel_ready_timer(self) -> None:
+        aid = getattr(self, "_ready_after_id", None)
+        self._ready_after_id = None
+        if aid is None:
+            return
+        try:
+            self.after_cancel(aid)
+        except (tk.TclError, AttributeError, ValueError):
+            pass
+
+    def _on_hub_destroy(self, event=None) -> None:
+        # 子控件销毁也会把事件送到 Toplevel；只有门厅自己销毁才取消。
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._cancel_ready_timer()
 
     # ---------- 品牌条 ----------
     def _build_brand(self) -> tk.Frame:
@@ -1312,13 +1493,14 @@ class HubWindow(tk.Toplevel):
         # 宿主注入的这两个变量会让 Electron 退化成 Node 进程；子环境必须清掉。
         env = {k: v for k, v in os.environ.items()
                if k not in ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS")}
-        flags = 0
-        if hasattr(subprocess, "CREATE_NO_WINDOW"):
-            flags |= subprocess.CREATE_NO_WINDOW
+        spawn_kw = no_window_kwargs()
         try:
             # 走 run.bat（它负责提权判定 + --no-sandbox + 进程名）。
-            subprocess.Popen(["cmd", "/c", str(ROOT / "run.bat"), "electron"],
-                             cwd=str(ROOT), env=env, creationflags=flags)
+            with track_action("Electron 工作台", owner=self.task_owner,
+                              source="hub"):
+                subprocess.Popen(
+                    ["cmd", "/c", str(ROOT / "run.bat"), "electron"],
+                    cwd=str(ROOT), env=env, **spawn_kw)
             self.status.set_status(
                 i18n.t("Electron 工作台已启动（实验）：任务栏里找 SphereMotion。"), "ok")
         except Exception as exc:                          # noqa: BLE001
@@ -1369,7 +1551,8 @@ class HubWindow(tk.Toplevel):
         # 单例在 `open_cameras()` 里统一做。原来这里查 `self.app.winfo_children()`
         # 是**无效检查**：对话框的 master 是模式窗，不是 app，查不到，
         # 于是三个入口能同时开出三个对话框、各自抢相机（2026-11-08 复盘）。
-        open_cameras(self)
+        with track_action("相机管理", owner=self.task_owner, source="hub"):
+            open_cameras(self)
         self.status.set_status(
             "相机管理已打开：选一台点「预览这台」看画面，或直接点"
             "「设为左 / 设为右」按设备身份绑定（不用开相机，秒级）", "info")
@@ -1383,9 +1566,10 @@ class HubWindow(tk.Toplevel):
         # 同一排的「相机设备」「3D 查看器」都写了状态，只有这个没写。
         # 只说"看哪里"，**不去读任务对象**：状态条是给用户看的，
         # 不该因为拿不到 `task.log_path` 就整条不写。
-        self.app.tasks.start(
-            _actions.data_manager(),
-            "数据管理", owner=self.task_owner)
+        with track_action("数据管理", owner=self.task_owner, source="hub"):
+            self.app.tasks.start(
+                _actions.data_manager(),
+                "数据管理", owner=self.task_owner)
         self.status.set_status(
             "已启动数据管理（它是独立窗口，首次启动要几秒）。"
             "没看到窗口就点「任务管理器和运行日志」——那里有这条任务的输出；"
@@ -1401,9 +1585,10 @@ class HubWindow(tk.Toplevel):
                 "还没有可看的三维结果。先在某个会话上跑一次「离线三维」，"
                 "它会写出 visualization.json，然后这里就能打开", "warn")
             return
-        self.app.tasks.start(
-            _actions.view_3d(src),
-            "3D 查看器", owner=self.task_owner)
+        with track_action("3D 查看器", owner=self.task_owner, source="hub"):
+            self.app.tasks.start(
+                _actions.view_3d(src),
+                "3D 查看器", owner=self.task_owner)
         # 会话名，不是 `src.parent.name` —— 离线结果在 `<会话>/derived/` 里，
         # `parent.name` 永远是 derived（与双目窗同一处口径，见 `session_name_of`）。
         from apps._gui_stereo import session_name_of
@@ -1623,8 +1808,9 @@ def _offer_kill_stale_instance(*, owner_is_lower: bool = False) -> bool:
         if ret != 6:                             # IDYES
             return False
         import subprocess
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                       capture_output=True, creationflags=0x08000000)
+        with track_action("结束旧实例", owner="hub", source="hub"):
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, **no_window_kwargs())
         time.sleep(0.5)
         return True
     except Exception:                            # noqa: BLE001
@@ -1815,8 +2001,11 @@ def _run_startup_checks(app) -> None:
     policy = run_policy.active()
 
     def work():
-        rep = policy.startup_report()
-        policy.write_session_log(rep)
+        # 自检以前完全不进账本：它跑 1~2 秒、又是开发者模式里真的在执行的
+        # 行动任务 —— 用户报"任务执行了管理器却没记录"时，这类后台活也一样。
+        with track_action("启动自检", owner="hub", source="hub"):
+            rep = policy.startup_report()
+            policy.write_session_log(rep)
         return rep
 
     def deliver(rep) -> None:
@@ -1848,6 +2037,11 @@ def run() -> int:
     用户看到的现象就是"打不开、自动退出"，而真实原因（已经有一个实例在跑）
     一个字都没露出来。这一条被用户连续踩过多次，属于**静默失败**，必须修。
     """
+    # `os` 模块顶层没 import（本模块只在各处函数内按需 import）：第二实例分支要
+    # 读 `os.getpid()` 判自己与占用者的完整性级别，这里必须先绑定，否则那一条
+    # 分支抛 NameError —— 用户看到的是"被挡住但一句解释都没有"（比静默失败更糟）。
+    import os
+
     if not _claim_single_instance():
         _log_launch_context("被单实例锁挡掉，本次没有开窗口")
         # 先尝试把旧窗口叫到前面；如果旧进程连可见窗口都没有（常见于
@@ -1897,6 +2091,6 @@ def run() -> int:
     app = App()
     if policy.developer:
         # 让门厅先出现再扫，扫描结果窗才不会抢在界面前面。
-        app.after(600, lambda: _run_startup_checks(app))
+        app._tracked_after(600, lambda: _run_startup_checks(app))
     app.mainloop()
     return 0

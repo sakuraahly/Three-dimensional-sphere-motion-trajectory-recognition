@@ -35,6 +35,8 @@ for _root in (ROOT, ROOT / "src"):
     if str(_root) not in sys.path:
         sys.path.insert(0, str(_root))
 
+from sphere_tracker.camera_registry import no_window_kwargs  # noqa: E402
+
 
 def _registry_path() -> Path:
     override = os.environ.get("SPHERE_TASK_REGISTRY")
@@ -55,14 +57,6 @@ def _append(row: dict) -> None:
         pass
 
 
-def _no_console() -> int:
-    """Windows: 不新建控制台窗口；另外保留独立进程组便于整组终止。"""
-    if os.name != "nt":
-        return 0
-    return (getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-
-
 def _finish_mono_session(session: Path) -> None:
     from apps._mono_sessions import find_clip, sync_from_take
 
@@ -72,6 +66,9 @@ def _finish_mono_session(session: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 宿主自己与被托管的工作进程都不能闪黑色终端；在解析 spec 前先装兜底。
+    from sphere_tracker.camera_registry import install_no_window_subprocess_default
+    install_no_window_subprocess_default()
     parser = argparse.ArgumentParser(description="Electron 任务宿主（内部使用）")
     parser.add_argument("--spec", required=True, help="任务 spec JSON 的路径")
     args = parser.parse_args(argv)
@@ -116,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     env=env,
-                    creationflags=_no_console(),
+                    **no_window_kwargs(
+                        extra_flags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)),
                 )
                 assert child.stdout is not None
                 for raw in child.stdout:

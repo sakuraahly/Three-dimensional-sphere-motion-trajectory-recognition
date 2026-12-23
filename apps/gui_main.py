@@ -33,6 +33,14 @@ for _p in (ROOT, ROOT / "src"):
 
 def main(argv: list[str] | None = None) -> int:
     """启动新界面；``--legacy`` 已废止，只打印说明并返回 2。"""
+    # 中文 Windows 上 pythonw 无控制台，stdout 落 GBK；进度行里的 ✔/✘ 会直接把
+    # 相机预览打成 UnicodeEncodeError。最早处先把 stdio 变安全（2026-12-14）。
+    from apps._common import ensure_utf8_stdio
+    ensure_utf8_stdio()
+    # 最早的可执行点就装好兜底 hook：界面里任何第三方库 import 触发的
+    # 子进程（实测 harvesters 的 git rev-parse）都不该闪黑色终端。
+    from sphere_tracker.camera_registry import install_no_window_subprocess_default
+    install_no_window_subprocess_default()
     args = list(sys.argv[1:] if argv is None else argv)
     if "--legacy" in args:
         print(

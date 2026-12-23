@@ -581,8 +581,23 @@ def import_package(root: str | Path, dest, *, calibration_dir=None,
         folder = s.get("folder") if isinstance(s, dict) else None
         if not folder:
             continue
+        # `read_package()` 只把非法 folder 记进 problems，**不会中止**；紧随其后的
+        # `dest / folder` 会把 `../x` 解析到 dest 之外 —— 一个手改过的包就能把
+        # 文件写到用户没指定的目录，而且不报错。这里必须自己再拒一次
+        # （2026-12-14：C:\...\dest\..\evil 实测出现在 plan 里）。
+        if (not isinstance(folder, str)
+                or "/" in folder or "\\" in folder or ":" in folder
+                or folder in (".", "..")):
+            problems.append(f"会话目录名不安全，已跳过：{folder!r}")
+            continue
         target = dest / folder
-        plan.append({"kind": "session", "src": str(root / "sessions" / folder),
+        src = root / "sessions" / folder
+        if not src.is_dir():
+            # 清单里有、包里没这个目录：不计划、也不能计入 copied（以前会
+            # 空拷一遍再报"已导入 1 段"——用户以为数据进来了）。
+            problems.append(f"包内缺会话目录，已跳过：{folder}")
+            continue
+        plan.append({"kind": "session", "src": str(src),
                      "dst": str(target)})
         if target.exists():
             problems.append(f"目标已存在，不覆盖：{target}")

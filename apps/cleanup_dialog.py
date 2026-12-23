@@ -53,6 +53,12 @@ class CleanupDialog(tk.Toplevel):
         self.plan: CleanupPlan | None = None
         # 搬几 GB 目录是 IO：留在主线程会整窗"未响应"（2026-11-28）。
         self._job = Background(self)
+        # 统计待清理文件大小（`_tree_size` 递归 stat）同样可能很慢（GB 级目录），
+        # 单独一个后台任务，不能把打开窗口/切换清理方式卡住（2026-12-15）。
+        self._plan_job = Background(self)
+        self._plan_key: tuple[str, int] | None = None
+        self._plan_gen = 0
+        self._plan_pending: tuple[tuple[str, int], object] | None = None
         self._build()
         self._preview()
 
@@ -107,36 +113,120 @@ class CleanupDialog(tk.Toplevel):
         except ValueError:
             return 0
 
-    def _preview(self) -> None:
+    def _alive(self) -> bool:
         try:
+            return bool(self.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _job_error(self, title: str, exc: BaseException) -> None:
+        if not self._alive():
+            return
+        try:
+            messagebox.showerror(
+                title, f"{type(exc).__name__}: {exc}", parent=self)
+        except tk.TclError:
+            pass
+
+    def _preview(self, then=None) -> None:
+        """统计待清理文件并刷新预览。**统计在后台**；``then`` 在结果就绪后调用。
+
+        没有缓存命中时立刻把摘要改成「正在统计…」，不让用户对着旧数字按
+        「移到回收站」；同一时刻只跑一次统计，期间再点会在完成后按最新的
+        清理方式/保留数重算一次。
+        """
+        if not self._alive():
+            return
+        key = (self.mode_var.get(), self._keep_latest())
+        if (self.plan is not None and self._plan_key == key
+                and not self._plan_job.busy):
+            self._show_plan(self.plan)
+            if callable(then):
+                then()
+            return
+        if self._plan_job.busy:
+            self._plan_pending = (key, then)
+            self._plan_gen += 1
+            return
+        self._plan_pending = None
+        gen = self._plan_gen + 1
+        self._plan_gen = gen
+        mode = key[0]
+        keep_latest = key[1]
+        root = self.root_dir
+        targets = list(self.targets)
+        try:
+            self.summary.configure(text=i18n.t("正在统计待清理文件…"))
+            self.paths.delete("1.0", "end")
+        except tk.TclError:
+            return
+
+        def work():
             # allow_nested：会话按装置分区后躺在 data/stereo/<mode>/<时间戳>，
             # 不放宽的话数据管理里勾中分区里的会话会报"只能清理直接子目录"。
-            self.plan = plan_cleanup(self.root_dir, self.targets,
-                                     mode=self.mode_var.get(),
-                                     keep_latest=self._keep_latest(),
-                                     allow_nested=True)
-        except Exception as exc:                            # noqa: BLE001
-            self.plan = None
-            self.summary.configure(text=i18n.tf("预览失败：{exc}", exc=exc))
-            self.paths.delete("1.0", "end")
+            return plan_cleanup(root, targets, mode=mode,
+                                keep_latest=keep_latest, allow_nested=True)
+
+        def done(plan) -> None:
+            if not self._alive():
+                return
+            if gen == self._plan_gen:
+                self.plan = plan
+                self._plan_key = key
+                self._show_plan(plan)
+            if self._plan_pending is not None:
+                _pending_key, pending_then = self._plan_pending
+                self._plan_pending = None
+                self._preview(then=pending_then)
+
+        def failed(exc) -> None:
+            if not self._alive():
+                return
+            if gen == self._plan_gen:
+                self.plan = None
+                self._plan_key = None
+                try:
+                    self.summary.configure(
+                        text=i18n.tf("预览失败：{exc}", exc=exc))
+                    self.paths.delete("1.0", "end")
+                except tk.TclError:
+                    return
+            if self._plan_pending is not None:
+                _pending_key, pending_then = self._plan_pending
+                self._plan_pending = None
+                self._preview(then=pending_then)
+
+        if not self._plan_job.start(work, on_done=done, on_error=failed,
+                                    name="cleanup-plan"):
+            self._plan_pending = (key, then)
+
+    def _show_plan(self, plan: CleanupPlan) -> None:
+        if not self._alive():
             return
-        plan_summary = i18n.tf(
-            "{sessions} 个会话 / {files} 个文件 / {size}",
-            sessions=len(self.plan.items), files=self.plan.total_files,
-            size=_fmt_bytes(self.plan.total_bytes))
-        self.summary.configure(
-            text=i18n.tf("将移动 {summary}；跳过 {n} 项",
-                         summary=plan_summary, n=len(self.plan.skipped)))
-        lines = []
-        for item in self.plan.items:
-            lines.append(f"{item.source}  ({item.files} 文件, {item.bytes} B)")
-        for note in self.plan.skipped:
-            lines.append(f"[跳过] {note}")
-        self.paths.delete("1.0", "end")
-        self.paths.insert("end", "\n".join(lines))
+        try:
+            plan_summary = i18n.tf(
+                "{sessions} 个会话 / {files} 个文件 / {size}",
+                sessions=len(plan.items), files=plan.total_files,
+                size=_fmt_bytes(plan.total_bytes))
+            self.summary.configure(
+                text=i18n.tf("将移动 {summary}；跳过 {n} 项",
+                             summary=plan_summary, n=len(plan.skipped)))
+            lines = []
+            for item in plan.items:
+                lines.append(f"{item.source}  ({item.files} 文件, {item.bytes} B)")
+            for note in plan.skipped:
+                lines.append(f"[跳过] {note}")
+            self.paths.delete("1.0", "end")
+            self.paths.insert("end", "\n".join(lines))
+        except tk.TclError:
+            pass
 
     def _move(self) -> None:
-        self._preview()
+        self._preview(then=self._confirm_move)
+
+    def _confirm_move(self) -> None:
+        if not self._alive():
+            return
         if self.plan is None or not self.plan.items:
             messagebox.showinfo("清理", "没有可移动的目录。", parent=self)
             return
@@ -149,8 +239,7 @@ class CleanupDialog(tk.Toplevel):
         started = self._job.start(
             lambda: move_to_trash(self.root_dir, plan, label="manual"),
             on_done=self._moved,
-            on_error=lambda exc: messagebox.showerror(
-                "清理失败", f"{type(exc).__name__}: {exc}", parent=self),
+            on_error=lambda exc: self._job_error("清理失败", exc),
             name="cleanup-move")
         if not started:
             messagebox.showinfo("清理", "上一次清理还在进行，请稍候。", parent=self)
@@ -161,13 +250,16 @@ class CleanupDialog(tk.Toplevel):
             pass
 
     def _moved(self, batch) -> None:
+        if not self._alive():
+            return
         messagebox.showinfo(
             "已移到回收站",
             f"批次：{batch}\n\n可在数据管理的『回收站』恢复或彻底删除。",
             parent=self)
         if self.on_done:
             self.on_done()
-        self.destroy()
+        if self._alive():
+            self.destroy()
 
 
 class TrashDialog(tk.Toplevel):
@@ -207,13 +299,37 @@ class TrashDialog(tk.Toplevel):
         ttk.Button(bar, text="彻底删除选中", command=self._purge).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="关闭", command=self.destroy).pack(side="right")
 
+    def _alive(self) -> bool:
+        try:
+            return bool(self.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _job_error(self, title: str, exc: BaseException) -> None:
+        if not self._alive():
+            return
+        try:
+            messagebox.showerror(
+                title, f"{type(exc).__name__}: {exc}", parent=self)
+        except tk.TclError:
+            pass
+
     def refresh(self) -> None:
-        self.batches = list_trash(self.root_dir)
-        self.tree.delete(*self.tree.get_children())
-        for b in self.batches:
-            self.tree.insert("", "end", iid=b.path.name,
-                             values=(b.path.name, b.created, b.mode,
-                                     len(b.items), f"{b.bytes / 1024 ** 2:.1f} MiB"))
+        try:
+            self.batches = list_trash(self.root_dir)
+        except OSError:
+            self.batches = []
+        if not self._alive():
+            return
+        try:
+            self.tree.delete(*self.tree.get_children())
+            for b in self.batches:
+                self.tree.insert("", "end", iid=b.path.name,
+                                 values=(b.path.name, b.created, b.mode,
+                                         len(b.items),
+                                         f"{b.bytes / 1024 ** 2:.1f} MiB"))
+        except tk.TclError:
+            pass
 
     def _selected(self):
         sel = self.tree.selection()
@@ -231,17 +347,19 @@ class TrashDialog(tk.Toplevel):
         started = self._job.start(
             lambda: restore_batch(self.root_dir, b.path),
             on_done=self._restored,
-            on_error=lambda exc: messagebox.showerror(
-                "恢复失败", f"{type(exc).__name__}: {exc}", parent=self),
+            on_error=lambda exc: self._job_error("恢复失败", exc),
             name="trash-restore")
         if not started:
             messagebox.showinfo("恢复", "上一次操作还在进行，请稍候。", parent=self)
 
     def _restored(self, n: int) -> None:
+        if not self._alive():
+            return
         messagebox.showinfo("恢复", f"已恢复 {n} 个目录。", parent=self)
         if self.on_done:
             self.on_done()
-        self.refresh()
+        if self._alive():
+            self.refresh()
 
     def _purge(self) -> None:
         b = self._selected()
@@ -259,14 +377,16 @@ class TrashDialog(tk.Toplevel):
         started = self._job.start(
             lambda: purge_batch(self.root_dir, b.path),
             on_done=self._purged,
-            on_error=lambda exc: messagebox.showerror(
-                "删除失败", f"{type(exc).__name__}: {exc}", parent=self),
+            on_error=lambda exc: self._job_error("删除失败", exc),
             name="trash-purge")
         if not started:
             messagebox.showinfo("彻底删除", "上一次操作还在进行，请稍候。", parent=self)
 
     def _purged(self, _value=None) -> None:
+        if not self._alive():
+            return
         messagebox.showinfo("已删除", "批次已永久删除。", parent=self)
         if self.on_done:
             self.on_done()
-        self.refresh()
+        if self._alive():
+            self.refresh()

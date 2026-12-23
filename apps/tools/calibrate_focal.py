@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -38,6 +39,7 @@ import time
 import cv2
 import numpy as np
 
+from apps._common import atomic_write_json, ensure_utf8_stdio  # noqa: E402
 from apps._window import WindowManager  # noqa: E402
 from sphere_tracker.config import AppConfig, ColorConfig, load_config, save_config
 from sphere_tracker.detectors import build_detector
@@ -104,22 +106,40 @@ def _write_focal_provenance(path, *, fx: float, radius_px: float,
             "radius_px": round(float(radius_px), 3),
             "note": "单点估计 f = 2·r_px·Z/D；D 是有效直径（高光半径比轮廓小约 13.6%）",
         }
-        Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False),
-                              encoding="utf-8")
+        # 这份文件是**用户配置**：上一版 read→write_text 直接覆盖，进程在写到
+        # 一半被杀就会留下半截 JSON，下次启动 load_config 报"不是合法 JSON"。
+        atomic_write_json(path, data)
     except (OSError, ValueError):
         # 写不进去不该让"fx 已经存好了"看起来像失败：provenance 是附加信息
         pass
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     args = parse_args()
-    cfg = load_config(args.config) if args.config else AppConfig()
+    # f = 2·r·Z/D 的两个输入都不能是 0/负数/NaN：D=0 直接 ZeroDivisionError，
+    # Z=nan 则把 fx=nan 静默写进配置（之后每一帧深度都是 nan，界面只显示"跑完了"）。
+    if not (math.isfinite(args.distance) and args.distance > 0):
+        print(f"\n[错误] --distance 必须是有限正数（米），收到 {args.distance!r}")
+        return 2
+    if not (math.isfinite(args.ball_diameter) and args.ball_diameter > 0):
+        print(f"\n[错误] --ball-diameter 必须是有限正数（米），收到 {args.ball_diameter!r}")
+        return 2
+    try:
+        cfg = load_config(args.config) if args.config else AppConfig()
+    except (OSError, ValueError) as exc:
+        print(f"\n[错误] 配置文件读不出来：{args.config}（{exc}）")
+        return 2
     cfg.detector.method = args.method
     cfg.detector.color = ColorConfig.preset(args.preset)
     cfg.camera.ball_diameter_m = args.ball_diameter
     detector = build_detector(cfg.detector)
 
-    src = open_source(args.image or args.video, camera=args.camera)
+    try:
+        src = open_source(args.image or args.video, camera=args.camera)
+    except (RuntimeError, FileNotFoundError, ValueError) as exc:
+        print(f"\n[错误] 打不开输入：{exc}")
+        return 1
     WINDOW = "calibrate focal"
     wins = WindowManager()
     wins.keep_size(WINDOW)      # 这窗口只显示一路画面，不主动改尺寸

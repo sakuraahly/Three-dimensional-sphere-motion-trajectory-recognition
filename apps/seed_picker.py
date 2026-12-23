@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 import tkinter as tk
@@ -42,8 +43,11 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from apps import i18n  # noqa: E402
+from apps._common import atomic_write_json  # noqa: E402
 from stereo.visualization import write_seeds  # noqa: E402
 from sphere_tracker.geometry import estimate_radius_px  # noqa: E402
+from sphere_tracker.video_files import pick_left_video, pick_right_video  # noqa: E402
 
 PREVIEW_W, PREVIEW_H = 760, 428
 
@@ -97,6 +101,9 @@ def z_estimate_m(fx: float | None, diameter_mm: float | None,
         f, d, r = float(fx or 0), float(diameter_mm or 0), float(radius_px or 0)
     except (TypeError, ValueError):
         return None
+    # NaN/Inf 会让 `<= 0` 判定失效，把 nan 传到界面上显示成 "Z = nan m"。
+    if not all(math.isfinite(v) for v in (f, d, r)):
+        return None
     if f <= 0 or d <= 0 or r <= 0:
         return None
     return f * (d / 1000.0) / (2.0 * r)
@@ -131,8 +138,33 @@ class SeedPicker(tk.Toplevel):
         self._left_photo = None
         self._right_photo = None
         self.result: Path | None = None
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        try:
+            self.bind("<Destroy>", self._on_destroy, add="+")
+        except (tk.TclError, AttributeError):
+            pass
         self._build()
         self._load()
+
+    def _on_close(self) -> None:
+        """关窗：释放大图与 Tk 图像引用，避免反复开关把内存/图像句柄攒住。"""
+        self.left_frame = None
+        self.right_frame = None
+        self._left_photo = None
+        self._right_photo = None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+    def _on_destroy(self, event=None) -> None:
+        # 直接 destroy（按钮「取消」/父窗销毁）也释放大图与 Tk 图像引用。
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self.left_frame = None
+        self.right_frame = None
+        self._left_photo = None
+        self._right_photo = None
 
     # ------------------------------------------------------------------
     def _build(self) -> None:
@@ -197,31 +229,77 @@ class SeedPicker(tk.Toplevel):
         self.status = ttk.Label(bottom, text="等待点击")
         self.status.pack(side="left")
         ttk.Button(bottom, text="重新点", command=self._reset).pack(side="right", padx=4)
-        ttk.Button(bottom, text="取消", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bottom, text="取消", command=self._on_close).pack(side="right", padx=4)
         ttk.Button(bottom, text="保存 seed", command=self._save).pack(side="right", padx=4)
 
     # ------------------------------------------------------------------
-    def _read_frame(self, side: str) -> np.ndarray | None:
-        path = self.session_dir / f"{side}.mkv"
-        if not path.exists():
-            path = self.session_dir / f"{side}.mp4"
-        cap = cv2.VideoCapture(str(path))
+    def _resolve_video(self, side: str) -> Path | None:
+        picked = (pick_left_video(self.session_dir) if side == "left"
+                  else pick_right_video(self.session_dir))
+        if picked is not None:
+            return picked
+        sess_file = self.session_dir / "session.json"
+        if sess_file.is_file():
+            try:
+                data = json.loads(sess_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                candidates = [data.get(f"{side}_video")]
+                for key in ("videos", "files"):
+                    sub = data.get(key)
+                    if isinstance(sub, dict):
+                        candidates.append(sub.get(side))
+                for raw in candidates:
+                    if not isinstance(raw, str) or not raw.strip():
+                        continue
+                    p = Path(raw.strip())
+                    if not p.is_absolute():
+                        p = self.session_dir / p
+                    if p.is_file():
+                        return p
+        for ext in (".mkv", ".mp4", ".avi", ".mov"):
+            cand = self.session_dir / f"{side}{ext}"
+            if cand.is_file():
+                return cand
+        return None
+
+    def _read_frame(self, side: str, frame_index: int | None = None) -> np.ndarray | None:
+        path = self._resolve_video(side)
+        if path is None:
+            return None
+        try:
+            idx = self.frame_index if frame_index is None else int(frame_index)
+        except (TypeError, ValueError):
+            return None
+        if idx < 0:
+            return None
+        try:
+            cap = cv2.VideoCapture(str(path))
+        except (cv2.error, OSError):
+            return None
         try:
             if not cap.isOpened():
                 return None
-            cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_index)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
             ok, frame = cap.read()
-            return frame if ok else None
+            if not ok or frame is None or getattr(frame, "size", 0) == 0:
+                return None
+            return frame
+        except (cv2.error, OSError):
+            return None
         finally:
-            cap.release()
+            try:
+                cap.release()
+            except Exception:                               # noqa: BLE001
+                pass
 
-    def _load(self) -> None:
-        self.left_frame = self._read_frame("left")
-        self.right_frame = self._read_frame("right")
-        if self.left_frame is None or self.right_frame is None:
-            messagebox.showerror("点选 seed", "读不到左右视频帧；检查会话目录。", parent=self)
-            self.destroy()
-            return
+    def _set_frames(self, left_frame: np.ndarray, right_frame: np.ndarray) -> None:
+        self.left_frame = left_frame
+        self.right_frame = right_frame
+        # 先丢旧 PhotoImage 再建新的：Tk 图像对象不依赖 Python GC 及时回收。
+        self._left_photo = None
+        self._right_photo = None
         self._left_photo = ImageTk.PhotoImage(
             Image.fromarray(cv2.cvtColor(cv2.resize(
                 self.left_frame, (PREVIEW_W, PREVIEW_H), interpolation=cv2.INTER_AREA),
@@ -232,14 +310,38 @@ class SeedPicker(tk.Toplevel):
                 cv2.COLOR_BGR2RGB)))
         self._redraw()
 
+    def _load(self) -> None:
+        lf = self._read_frame("left")
+        rf = self._read_frame("right")
+        if lf is None or rf is None:
+            messagebox.showerror("点选 seed", "读不到左右视频帧；检查会话目录。", parent=self)
+            self._on_close()
+            return
+        self._set_frames(lf, rf)
+
     def _reload_frame(self) -> None:
         try:
-            self.frame_index = max(0, int(self.frame_var.get()))
-        except ValueError:
+            new_index = int(self.frame_var.get())
+        except (ValueError, TypeError):
             messagebox.showwarning("seed 帧", "seed 帧要填整数。", parent=self)
             return
+        if new_index < 0:
+            messagebox.showwarning(i18n.t("seed 帧"), i18n.t("seed 帧不能为负数。"), parent=self)
+            self.frame_var.set(str(self.frame_index))
+            return
+        lf = self._read_frame("left", new_index)
+        rf = self._read_frame("right", new_index)
+        if lf is None or rf is None:
+            messagebox.showwarning(
+                i18n.t("seed 帧"),
+                i18n.tf("读不到第 {frame} 帧（可能超出视频总帧数）；保留当前画面与点选。",
+                        frame=new_index),
+                parent=self)
+            self.frame_var.set(str(self.frame_index))
+            return
+        self.frame_index = new_index
         self._reset()
-        self._load()
+        self._set_frames(lf, rf)
 
     # ------------------------------------------------------------------
     def _estimate_circle(self, frame: np.ndarray, x: float, y: float) -> tuple[float, float, float] | None:
@@ -248,15 +350,24 @@ class SeedPicker(tk.Toplevel):
         默认点击只取半径，圆心保持用户点击位置；『吸附Hough圆心』按钮
         才会显式采用返回的圆心。
         """
+        if frame is None or getattr(frame, "size", 0) == 0 or frame.ndim < 2:
+            return None
         h, w = frame.shape[:2]
         r = 150
         x0, y0 = max(0, int(x - r)), max(0, int(y - r))
         x1, y1 = min(w, int(x + r)), min(h, int(y + r))
-        roi = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-        roi = cv2.GaussianBlur(roi, (7, 7), 1.5)
-        circles = cv2.HoughCircles(
-            roi, cv2.HOUGH_GRADIENT, dp=1.2, minDist=20,
-            param1=120, param2=22, minRadius=15, maxRadius=105)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        try:
+            roi = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+            if roi.size == 0 or min(roi.shape[:2]) < 7:
+                return None
+            roi = cv2.GaussianBlur(roi, (7, 7), 1.5)
+            circles = cv2.HoughCircles(
+                roi, cv2.HOUGH_GRADIENT, dp=1.2, minDist=20,
+                param1=120, param2=22, minRadius=15, maxRadius=105)
+        except cv2.error:
+            return None
         if circles is not None:
             cand = []
             for cx, cy, cr in circles[0]:
@@ -277,12 +388,22 @@ class SeedPicker(tk.Toplevel):
         调用方把它显示在输入框下面。信度不够（镜面球只有一段弧）时保留原值，
         并把"估不准"这件事说出来 —— 用户至少知道这里被检查过。
         """
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        est, score = estimate_radius_px(gray, float(x), float(y), float(r0))
-        if score >= RADIUS_SCORE_MIN:
-            return est, (f"{label}：图上估 {est:.0f} px（点选原值 {r0:.0f}，"
-                         f"信度 {score:.2f}）")
-        return float(r0), (f"{label}：图上估不实（{est:.0f} px，信度 {score:.2f}），"
+        try:
+            if frame is None or getattr(frame, "size", 0) == 0:
+                raise ValueError("empty frame")
+            gray = (frame if frame.ndim == 2
+                    else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+            est, score = estimate_radius_px(gray, float(x), float(y), float(r0))
+        except (cv2.error, ValueError):
+            return float(r0), (f"{label}：图上估不实（{r0:.0f} px，信度 0.00），"
+                               f"保留点选原值 {r0:.0f}")
+        if math.isfinite(float(est)) and math.isfinite(float(score)):
+            if score >= RADIUS_SCORE_MIN:
+                return est, (f"{label}：图上估 {est:.0f} px（点选原值 {r0:.0f}，"
+                             f"信度 {score:.2f}）")
+            return float(r0), (f"{label}：图上估不实（{est:.0f} px，信度 {score:.2f}），"
+                               f"保留点选原值 {r0:.0f}")
+        return float(r0), (f"{label}：图上估不实（{r0:.0f} px，信度 0.00），"
                            f"保留点选原值 {r0:.0f}")
 
     def _on_wheel(self, side: str, event) -> None:
@@ -297,19 +418,35 @@ class SeedPicker(tk.Toplevel):
             self.right_r_var.set(f"{self.right_radius:.0f}")
             self._redraw()
 
-    def _apply_radius_vars(self) -> None:
-        """把输入框里的精确半径写回两侧圆。"""
-        try:
-            lr = float(self.left_r_var.get())
-            rr = float(self.right_r_var.get())
-        except ValueError:
-            self.status.configure(text="半径要填数字，例如 60")
-            return
-        self.left_radius = float(max(8, min(300, lr)))
-        self.right_radius = float(max(8, min(300, rr)))
-        self.left_r_var.set(f"{self.left_radius:.0f}")
-        self.right_r_var.set(f"{self.right_radius:.0f}")
-        self._redraw()
+    def _apply_radius_vars(self) -> bool:
+        """把输入框里的精确半径写回已点选的一侧（未点选侧保持原样）。"""
+        updates: list[tuple[str, float]] = []
+        for side, click, var in (
+            ("left", self.left_click, self.left_r_var),
+            ("right", self.right_click, self.right_r_var),
+        ):
+            if click is None:
+                continue
+            raw = str(var.get() or "").strip()
+            try:
+                val = float(raw)
+            except ValueError:
+                self.status.configure(text="半径要填数字，例如 60")
+                return False
+            if not math.isfinite(val):
+                self.status.configure(text="半径要填数字，例如 60")
+                return False
+            updates.append((side, float(max(8.0, min(300.0, val)))))
+        for side, clamped in updates:
+            if side == "left":
+                self.left_radius = clamped
+                self.left_r_var.set(f"{clamped:.0f}")
+            else:
+                self.right_radius = clamped
+                self.right_r_var.set(f"{clamped:.0f}")
+        if updates:
+            self._redraw()
+        return True
 
     def _snap_to_hough(self) -> None:
         """显式按钮：把当前左右圆吸附到附近 Hough 圆心。
@@ -382,16 +519,19 @@ class SeedPicker(tk.Toplevel):
             (self.right_canvas, self._right_photo, self.right_click, self.right_radius,
              self.right_drawn, "右"),
         ):
-            canvas.delete("all")
-            if photo is not None:
-                canvas.create_image(0, 0, anchor="nw", image=photo)
+            frame = self.left_frame if side == "左" else self.right_frame
+            if frame is None or getattr(frame, "size", 0) == 0:
+                continue
+            try:
+                canvas.delete("all")
+                if photo is not None:
+                    canvas.create_image(0, 0, anchor="nw", image=photo)
+            except tk.TclError:
+                return
             if click is not None:
-                sx = click[0] * PREVIEW_W / (self.left_frame.shape[1]
-                                              if side == "左" else self.right_frame.shape[1])
-                sy = click[1] * PREVIEW_H / (self.left_frame.shape[0]
-                                              if side == "左" else self.right_frame.shape[0])
-                sr = radius * PREVIEW_W / (self.left_frame.shape[1]
-                                           if side == "左" else self.right_frame.shape[1])
+                sx = click[0] * PREVIEW_W / frame.shape[1]
+                sy = click[1] * PREVIEW_H / frame.shape[0]
+                sr = radius * PREVIEW_W / frame.shape[1]
                 canvas.create_oval(sx - sr, sy - sr, sx + sr, sy + sr,
                                    outline="#ef4444", width=3)
                 canvas.create_line(sx - 12, sy, sx + 12, sy, fill="#22c55e", width=2)
@@ -433,6 +573,9 @@ class SeedPicker(tk.Toplevel):
     def _save(self) -> None:
         if not self.left_click or not self.right_click:
             messagebox.showwarning("点选 seed", "左右两边都点完才能保存。", parent=self)
+            return
+        if not self._apply_radius_vars():
+            messagebox.showwarning("点选 seed", "半径要填数字，例如 60", parent=self)
             return
         if self.left_frame is None:
             return
@@ -489,8 +632,9 @@ class MonoSeedPicker(tk.Toplevel):
         self.ball_kind = str(ball_kind or "")
         # fx / 球径由调用方传：界面第②步那一栏就是唯一真相，
         # 在这里再读一遍配置等于造第二份口径（两边不一致时没人看得出）。
-        self.fx = float(fx) if fx else None
-        self.diameter_mm = float(diameter_mm) if diameter_mm else None
+        # 非法数字（NaN/Inf/文字）按"没填"处理，绝不让构造窗口本身抛异常。
+        self.fx = self._finite_pos(fx)
+        self.diameter_mm = self._finite_pos(diameter_mm)
         self.center: tuple[float, float] | None = None      # 原图坐标
         self.edge: tuple[float, float] | None = None
         self.radius = 0.0                                   # 原图像素
@@ -498,8 +642,37 @@ class MonoSeedPicker(tk.Toplevel):
         self.scale = 1.0
         self._photo = None
         self.result: Path | None = None
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        try:
+            self.bind("<Destroy>", self._on_destroy, add="+")
+        except (tk.TclError, AttributeError):
+            pass
         self._build()
         self._load()
+
+    @staticmethod
+    def _finite_pos(value) -> float | None:
+        try:
+            v = float(value) if value is not None else 0.0
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(v) or v <= 0:
+            return None
+        return v
+
+    def _on_close(self) -> None:
+        self.frame = None
+        self._photo = None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self.frame = None
+        self._photo = None
 
     # ------------------------------------------------------------------
     def _build(self) -> None:
@@ -537,7 +710,7 @@ class MonoSeedPicker(tk.Toplevel):
         self.status.pack(side="left")
         ttk.Button(bottom, text="保存 seed", command=self._save).pack(side="right", padx=4)
         ttk.Button(bottom, text="重新点", command=self._reset).pack(side="right", padx=4)
-        ttk.Button(bottom, text="取消", command=self.destroy).pack(side="right", padx=4)
+        ttk.Button(bottom, text="取消", command=self._on_close).pack(side="right", padx=4)
 
     # ------------------------------------------------------------------
     def _read_frame(self) -> np.ndarray | None:
@@ -547,15 +720,27 @@ class MonoSeedPicker(tk.Toplevel):
         clip = find_clip(self.session_dir)
         if clip is None:
             return None
-        cap = cv2.VideoCapture(str(clip))
+        if self.frame_index < 0:
+            return None
+        try:
+            cap = cv2.VideoCapture(str(clip))
+        except (cv2.error, OSError):
+            return None
         try:
             if not cap.isOpened():
                 return None
             cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_index)
             ok, frame = cap.read()
-            return frame if ok else None
+            if not ok or frame is None or getattr(frame, "size", 0) == 0:
+                return None
+            return frame
+        except (cv2.error, OSError):
+            return None
         finally:
-            cap.release()
+            try:
+                cap.release()
+            except Exception:                               # noqa: BLE001
+                pass
 
     def _load(self) -> None:
         self.frame = self._read_frame()
@@ -563,7 +748,7 @@ class MonoSeedPicker(tk.Toplevel):
             messagebox.showerror("点选球心",
                                  "读不到这段会话的视频（clip.mkv）；"
                                  "先录一段或从「历史会话…」挑一段。", parent=self)
-            self.destroy()
+            self._on_close()
             return
         h, w = self.frame.shape[:2]
         self.scale = MONO_PREVIEW_W / float(w)
@@ -658,10 +843,9 @@ class MonoSeedPicker(tk.Toplevel):
         }
         path = self.session_dir / "derived" / "seed.json"
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
-        except OSError as exc:
+            # 原子写：半截 seed.json 会让离线入口读种子失败（与 session.json 同口径）。
+            atomic_write_json(path, payload, newline=False)
+        except (OSError, TypeError, ValueError) as exc:
             messagebox.showerror("保存 seed", f"写不进 {path}：{exc}", parent=self)
             return
         # 印路径而不是只说"已保存"：这个文件就是 --seed 的来源，

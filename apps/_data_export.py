@@ -83,6 +83,13 @@ class SessionItem:
     #: 所以不能重跑离线三维。老会话没有这个键 → 空串（= 普通录制会话）。
     #: 放在**最后一个字段**：位置参数是老调用方的顺序，插在中间会让它们错位。
     source: str = ""
+    #: 以下摘要指标都来自后台扫描线程的 summarize_session（主线程零磁盘 IO）。
+    #: 新字段一律追加在 source 之后并带默认值，保持既有位置参数构造兼容。
+    n_samples: int = 0
+    residual_median_px: float | None = None
+    epipolar_median_px: float | None = None
+    annotated_resolution: str = ""
+    has_annotated: bool = False
 
     @property
     def key(self) -> str:
@@ -232,7 +239,12 @@ def scan_items(root: str | Path, *, recursive: bool = True,
             # 来源标记直接读 session.json（`stereo/sessions.py` 的 Session 没有
             # 这个字段、load_session 会静默丢掉未知键，所以不能指望它）。
             source=_as_text(meta.get("source")),
-            problems=tuple(summary.problems)))
+            problems=tuple(summary.problems),
+            n_samples=summary.n_samples,
+            residual_median_px=summary.residual_median,
+            epipolar_median_px=summary.epipolar_median,
+            annotated_resolution=summary.annotated_resolution,
+            has_annotated=summary.has_annotated))
         if progress:
             progress(i + 1, total, rel)
     return ItemList(items, warnings)
@@ -340,11 +352,13 @@ def estimate_bytes(items: Iterable[SessionItem], options: ExportOptions) -> int:
     total = 0
     for it in items:
         if "metadata" in options.categories:
-            total += (it.path / "session.json").stat().st_size if (it.path / "session.json").exists() else 0
-            for name in ("left_times.csv", "right_times.csv"):
+            for name in ("session.json", "left_times.csv", "right_times.csv"):
                 p = it.path / name
-                if p.is_file():
-                    total += p.stat().st_size
+                try:
+                    if p.is_file():
+                        total += p.stat().st_size
+                except OSError:
+                    pass
         for cat in options.categories:
             if cat in {"metadata", "annotated", "raw"}:
                 continue
@@ -708,15 +722,14 @@ def export_motion_pair(session: str | Path, out_dir: str | Path) -> tuple[Path, 
     src = sess / "derived" / "traj3d.csv"
     if not src.exists():
         return None
+    frame, t, P = read_csv_traj(src)          # 注意返回顺序是 (frame, t, P)
+    if t.size == 0:
+        return None
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     raw = out / f"{sess.name}_raw.csv"
     motion = out / f"{sess.name}_motion.csv"
     shutil.copy2(src, raw)
-
-    frame, t, P = read_csv_traj(src)          # 注意返回顺序是 (frame, t, P)
-    if t.size == 0:
-        return None
     kin = kinematics(t, P)
     write_motion_csv(motion, frame, kin)
 

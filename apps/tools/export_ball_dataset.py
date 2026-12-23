@@ -66,6 +66,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import statistics
@@ -81,6 +82,7 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from apps._common import ensure_utf8_stdio  # noqa: E402
 from sphere_tracker.paths import MONO_ROOT, STEREO_ROOT, stereo_roots  # noqa: E402
 from sphere_tracker.video_files import pick_left_video  # noqa: E402
 
@@ -762,7 +764,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--data-root", default=None,
                     help="数据根（含 mono/ 与 stereo/）；只给测试用，默认走 sphere_tracker.paths")
     ap.add_argument("--dry-run", action="store_true", help="只统计，不写文件")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    # 0/负数/NaN 的缩放与框膨胀都不是"极端情况"：
+    #   --max-width 0 → scale=0 → cv2.resize(..., 0) 直接断言失败（traceback）；
+    #   --box-inflate <=0 → 每张图的 label 都是 0 宽高（YOLO 会当成空框/坏标签，
+    #   训练照跑、指标看起来正常，但学到的框是零面积）。
+    if args.max_width <= 0:
+        ap.error(f"--max-width 必须是正数（像素），收到 {args.max_width}")
+    if not (math.isfinite(args.box_inflate) and args.box_inflate > 0):
+        ap.error(f"--box-inflate 必须是有限正数，收到 {args.box_inflate!r}")
+    return args
 
 
 def _describe(sessions: list[Session], skipped: list[dict]) -> None:
@@ -778,6 +789,7 @@ def _describe(sessions: list[Session], skipped: list[dict]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()     # 末行会打 "⚠ 有 N 帧读不出来"；GBK 管道编不出 ⚠
     args = parse_args(argv)
     # 相对路径按当前工作目录算（用户敲命令时看到的就是它），不做"猜仓库根"的魔法
     out = Path(args.out).expanduser().resolve()

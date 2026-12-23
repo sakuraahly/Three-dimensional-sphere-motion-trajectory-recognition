@@ -84,6 +84,7 @@
           <div class="group-label" data-i18n="groupPipeline">采集与重建</div>
           <button class="nav-item" data-nav="capture"><svg><use href="#i-record"/></svg><span data-i18n="navCapture">录制会话</span></button>
           <button class="nav-item" data-nav="calibration"><svg><use href="#i-target"/></svg><span data-i18n="navCalibration">双目标定</span></button>
+          <button class="nav-item" data-nav="stereo"><svg><use href="#i-target"/></svg><span>双目工作台</span></button>
           <button class="nav-item" data-nav="mono"><svg><use href="#i-mono"/></svg><span data-i18n="navMono">单目模式</span></button>
           <button class="nav-item" data-nav="profiles"><svg><use href="#i-layers"/></svg><span data-i18n="navProfiles">装置档案</span></button>
           <button class="nav-item" data-nav="viewer3d"><svg><use href="#i-cube"/></svg><span data-i18n="navViewer3d">3D 轨迹</span></button>
@@ -93,6 +94,7 @@
           <button class="nav-item" data-nav="data"><svg><use href="#i-database"/></svg><span data-i18n="navData">数据管理</span></button>
           <button class="nav-item" data-nav="console"><svg><use href="#i-terminal"/></svg><span data-i18n="navConsole">任务台</span></button>
           <button class="nav-item" data-nav="settings"><svg><use href="#i-sliders"/></svg><span data-i18n="navSettings">设置</span></button>
+          <button class="nav-item" data-nav="help"><svg><use href="#i-search"/></svg><span>操作指南</span></button>
         </div>
       </div>
       <div class="side-foot">
@@ -216,7 +218,8 @@
 
         <section class="page" data-page="cameras">
           <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowWorkspace">WORKSPACE</span></div><h1 data-i18n="navCameras">相机</h1><p data-i18n="pageCamerasSub">枚举设备、确认左右、写入角色绑定</p></div><div class="page-actions"><button class="btn" id="refresh-cameras"><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button></div></div>
-          <div class="stage" data-stage="cameras"></div>
+          <!-- S4-A：相机模块直接接管可见 stage；不再保留隐藏挂载副本。 -->
+          <div class="stage" id="view-cameras-mount" data-stage="cameras"></div>
         </section>
 
         <section class="page" data-page="realtime">
@@ -251,7 +254,7 @@
 
         <section class="page" data-page="data">
           <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span></div><h1 data-i18n="navData">数据管理</h1><p data-i18n="pageDataSub">会话分组与导出</p></div><div class="page-actions"><button class="btn" data-refresh><svg><use href="#i-refresh"/></svg><span data-i18n="refresh">刷新</span></button></div></div>
-          <div class="stage" data-stage="data"></div>
+          <div class="stage" id="view-data-mount" data-stage="data"></div>
         </section>
 
         <section class="page" data-page="console">
@@ -263,6 +266,8 @@
           <div class="page-head"><div><div class="eyebrow"><span data-i18n="eyebrowSystem">SYSTEM</span></div><h1 data-i18n="navSettings">设置</h1><p data-i18n="pageSettingsSub">语言、模式与界面偏好</p></div></div>
           <div class="stage" data-stage="settings"></div>
         </section>
+        <section class="page" data-page="stereo"><div class="page-head"><div><h1>双目工作台</h1><p>采集、标定、录制与分析</p></div></div><div class="stage" data-stage="stereo"></div></section>
+        <section class="page" data-page="help"><div class="page-head"><div><h1>操作指南</h1><p>搜索和浏览工作流程</p></div></div><div class="stage" data-stage="help"></div></section>
       </main>
 
       <footer class="statusbar">
@@ -312,9 +317,14 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="views/profiles_view.js"></script>
   <script src="views/console_view.js"></script>
+  <script src="views/stereo_view.js"></script>
+  <script src="views/help_view.js"></script>
   <script src="views/calibration_d90_view.js"></script>
   <script src="views/mono_view.js"></script>
+  <script src="views/viewer3d_webgl.js"></script>
   <script src="views/viewer3d_view.js"></script>
+  <script src="views/data_manager_view.js"></script>
+  <script src="views/cameras_view.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

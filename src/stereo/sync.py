@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import cv2
@@ -48,7 +49,9 @@ def config_for_fps(fps: float, **overrides) -> SyncConfig:
     硬编码 ``SyncConfig(max_offset=180, min_overlap=30)`` **完全一致**（24 fps 时
     180 帧=7.5 秒、30 帧=1.25 秒，仍在同量级，不改变现有相机行为）。
     """
-    f = max(float(fps), 1e-9)
+    f = float(fps)
+    if not math.isfinite(f) or f < 1e-9:
+        f = 1e-9
     cfg = SyncConfig(
         max_offset=max(180, int(round(6.0 * f))),
         min_overlap=max(30, int(round(1.0 * f))),
@@ -75,17 +78,44 @@ class SyncResult:
 
 
 def brightness_series(frames, smooth: int = 1) -> np.ndarray:
-    """逐帧平均亮度。frames 可以是 ndarray 序列，也可以是灰度图序列。"""
+    """逐帧平均亮度。frames 可以是 ndarray 序列，也可以是灰度图序列。
+
+    ⚠️ ``None`` 帧**拒绝**（不是跳过）：偏移量是按**帧序号**说的，跳过一帧会
+    让后面每一帧的序号整体前移一位 —— ``find_offset`` 返回 +3 实际可能是 +4，
+    而且从结果上完全看不出来（三维整体错一帧）。宁可在这里报错，让人先补齐
+    帧序列。
+    """
     vals = []
-    for f in frames:
+    for i, f in enumerate(frames):
         if f is None:
-            continue
-        g = f if f.ndim == 2 else cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
-        vals.append(float(g.mean()))
+            raise ValueError(
+                f"brightness_series: 第 {i} 帧是 None —— 亮度序列不能跳帧，"
+                "否则后续帧号整体前移、算出的偏移量会静默错 1 帧。"
+                "请先补齐/过滤帧序列。")
+        arr = f if isinstance(f, np.ndarray) else np.asarray(f)
+        if arr.ndim not in (2, 3):
+            raise ValueError(
+                f"brightness_series: 第 {i} 帧维度是 {arr.ndim}（需要二维灰度或"
+                "三维 BGR 图像）")
+        g = arr if arr.ndim == 2 else cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+        if g.size == 0:
+            vals.append(0.0)
+        elif g.dtype == np.uint8:
+            # 8-bit 帧是视频主路径：cv2.mean 在 C++ 里按 double 累加，不分配
+            # 与画面同尺寸的 float64 临时数组（1080p 灰度 mean 约快 15x）。
+            # 与 g.mean() 的差在 1e-13 量级（仅求和顺序），不影响同步判定。
+            try:
+                vals.append(float(cv2.mean(g)[0]))
+            except cv2.error:
+                vals.append(float(g.mean()))
+        else:
+            # 浮点帧（已有 NaN/Inf 语义）保留 numpy 的累加精度与行为。
+            vals.append(float(g.mean()))
     arr = np.asarray(vals, dtype=np.float64)
-    if smooth > 1 and arr.size >= smooth:
-        k = np.ones(smooth) / smooth
-        arr = np.convolve(arr, k, mode="same")
+    k = int(smooth)
+    if k > 1 and arr.size >= k:
+        kernel = np.ones(k) / k
+        arr = np.convolve(arr, kernel, mode="same")
     return arr
 
 
@@ -105,10 +135,12 @@ def _corr_at(da: np.ndarray, db: np.ndarray, offset: int) -> tuple[float, int]:
     if m < 2:
         return 0.0, 0
     a, b = a[:m], b[:m]
+    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+        return 0.0, 0
     a = a - a.mean()
     b = b - b.mean()
     na, nb = np.linalg.norm(a), np.linalg.norm(b)
-    if na < 1e-9 or nb < 1e-9:
+    if not (np.isfinite(na) and np.isfinite(nb)) or na < 1e-9 or nb < 1e-9:
         return 0.0, m
     return float(np.dot(a, b) / (na * nb)), m
 
@@ -137,14 +169,36 @@ def timestamp_offset(
     时间戳是**主机读帧完成时刻**，不是曝光时刻，所以只适合慢速场景的近似对齐；
     真正精确同步仍然要靠闪光/硬件触发。`median_abs_ms` 超过半帧就不接受。
     """
-    L = np.asarray(left_times, dtype=np.float64)
-    R = np.asarray(right_times, dtype=np.float64)
-    period = 1.0 / max(float(fps), 1e-9)
+    L = np.asarray(left_times, dtype=np.float64).ravel()
+    R = np.asarray(right_times, dtype=np.float64).ravel()
     if L.size < 5 or R.size < 5:
         return TimestampSync(0, float("inf"), 0.0, False, "时间戳太少")
+    bad_l = int(np.count_nonzero(~np.isfinite(L)))
+    bad_r = int(np.count_nonzero(~np.isfinite(R)))
+    if bad_l or bad_r:
+        return TimestampSync(
+            0, float("inf"), 0.0, False,
+            f"时间戳含非有限值（左 {bad_l} / 右 {bad_r} 个 NaN/Inf），无法对齐")
+    # 常量时间戳没有可分辨的平移：每个候选偏移的中位差都一样（旧实现会把
+    # 第一个候选 -max_offset 当成“最佳”并给出 confidence=1、usable=True）。
+    if bool(np.all(L == L[0])) or bool(np.all(R == R[0])):
+        return TimestampSync(0, float("inf"), 0.0, False,
+                             "时间戳没有变化（常量），无法估计偏移")
+    try:
+        f = float(fps)
+    except (TypeError, ValueError, OverflowError):
+        f = 0.0
+    if not math.isfinite(f) or f <= 0.0:
+        return TimestampSync(0, float("inf"), 0.0, False, "帧率无效")
+    period = 1.0 / max(f, 1e-9)
+    try:
+        max_off = max(0, int(max_offset))
+    except (TypeError, ValueError, OverflowError):
+        max_off = 5
+    max_off = min(max_off, max(L.size, R.size))
 
     best_off, best_med = 0, float("inf")
-    for off in range(-max_offset, max_offset + 1):
+    for off in range(-max_off, max_off + 1):
         if off >= 0:
             a, b = L[: L.size - off], R[off: off + (L.size - off)]
         else:
@@ -155,6 +209,9 @@ def timestamp_offset(
         med = float(np.median(np.abs(a[:m] - b[:m])))
         if med < best_med:
             best_off, best_med = off, med
+    if not math.isfinite(best_med):
+        return TimestampSync(0, float("inf"), 0.0, False,
+                             "时间戳没有可用的重叠段，无法估计偏移")
     half = period / 2.0
     conf = max(0.0, min(1.0, 1.0 - best_med / max(half, 1e-9)))
     usable = best_med < half and conf >= 0.35
@@ -170,16 +227,27 @@ def brightness_jumps(series, min_jump: float = 1.0) -> dict:
     但**没有闪光时它也会给出一个候选偏移**（普通场景变化也能相关）。
     录制端需要先回答"到底有没有拍到闪光"，再谈偏移。
     """
-    arr = np.asarray(series, np.float64)
+    arr = np.asarray(series, np.float64).ravel()
+    try:
+        floor = float(min_jump)
+    except (TypeError, ValueError, OverflowError):
+        floor = 1.0
+    if not math.isfinite(floor) or floor < 0.0:
+        floor = 0.0
     if arr.size < 2:
-        return {"max_jump": 0.0, "median_abs_diff": 0.0, "threshold": min_jump,
+        return {"max_jump": 0.0, "median_abs_diff": 0.0, "threshold": floor,
                 "peak_count": 0, "peak_indices": np.zeros(0, dtype=int)}
     d = np.diff(arr)
-    med = float(np.median(np.abs(d)))
-    threshold = max(4.0 * med, float(min_jump))
-    idx = np.flatnonzero(np.abs(d) > threshold)
+    finite = np.isfinite(d)
+    if not bool(np.any(finite)):
+        return {"max_jump": 0.0, "median_abs_diff": 0.0, "threshold": floor,
+                "peak_count": 0, "peak_indices": np.zeros(0, dtype=int)}
+    abs_d = np.abs(d[finite])
+    med = float(np.median(abs_d))
+    threshold = max(4.0 * med, floor)
+    idx = np.flatnonzero(finite & (np.abs(d) > threshold))
     return {
-        "max_jump": float(np.max(np.abs(d))),
+        "max_jump": float(np.max(abs_d)),
         "median_abs_diff": med,
         "threshold": threshold,
         "peak_count": int(idx.size),
@@ -199,16 +267,35 @@ def find_offset(
     比"只找最大尖峰"稳，因为多个闪光事件会一起投票。
     """
     cfg = cfg or SyncConfig()
-    l = np.asarray(series_left, np.float64)
-    r = np.asarray(series_right, np.float64)
+    l = np.asarray(series_left, np.float64).ravel()
+    r = np.asarray(series_right, np.float64).ravel()
     if l.size < 3 or r.size < 3:
         return SyncResult(0, 0.0, 0, "序列太短")
+    # 非有限值必须**明确拒绝**（2026-12-14）：NaN 会让每个候选偏移的相关系数都是
+    # NaN → `c > best_c` 永远不成立 → 返回 offset=0、置信度 0，却打一句
+    # "相关性偏低，可能没拍到闪光" —— 那句话把"输入坏了"说成了"场景没闪光"，
+    # 是会把排障带向反方向的假诊断。
+    bad_l = int(np.count_nonzero(~np.isfinite(l)))
+    bad_r = int(np.count_nonzero(~np.isfinite(r)))
+    if bad_l or bad_r:
+        return SyncResult(
+            0, 0.0, 0,
+            f"亮度序列含非有限值（左 {bad_l} / 右 {bad_r} 个 NaN/Inf）："
+            "差分没有意义，未估计偏移；请先查读帧失败或除零。")
 
     dl, dr = np.diff(l), np.diff(r)
     n = min(len(dl), len(dr))
 
-    best_off, best_c, best_m = 0, -1.0, 0
-    for off in range(-cfg.max_offset, cfg.max_offset + 1):
+    # 初始置信度取 0：常量/零方差信号的相关性全是 0，不能让第一个候选
+    # （-max_offset）因为 0 > -1 被选中并当成"最佳偏移"。
+    best_off, best_c, best_m = 0, 0.0, 0
+    try:
+        max_off = max(0, int(cfg.max_offset))
+    except (TypeError, ValueError, OverflowError):
+        max_off = 0
+    # 偏移超过序列长度后没有任何重叠帧，搜索再大也不会有候选；夹住避免死循环。
+    max_off = min(max_off, n)
+    for off in range(-max_off, max_off + 1):
         c, m = _corr_at(dl[:n], dr[:n], off)
         if m < cfg.min_overlap:
             continue

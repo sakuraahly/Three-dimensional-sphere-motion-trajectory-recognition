@@ -128,15 +128,41 @@ def _texts(widget, out: set[str], depth: int = 0) -> None:
 
 
 def _user_names() -> set[str]:
+    names: set[str] = set()
     try:
         data = json.loads((ROOT / "config" / "profiles.json").read_text(
             encoding="utf-8"))
-        names = {v.get("name", "") for v in (data.get("profiles") or {}).values()}
-        if isinstance(data.get("active"), str):
+        for v in (data.get("profiles") or {}).values():
+            n = v.get("name", "") if isinstance(v, dict) else ""
+            if n:
+                names.add(n)
+        if isinstance(data.get("active"), str) and data["active"]:
             names.add(data["active"])
-        return {n for n in names if n}
     except (OSError, ValueError, AttributeError):
-        return set()
+        pass
+    # 会话标签（data/index.json 与各 session.json 的 label）同样是用户自己起的名字。
+    try:
+        idx = json.loads((ROOT / "data" / "index.json").read_text(
+            encoding="utf-8"))
+        for row in (idx.get("sessions") or []):
+            lbl = row.get("label", "") if isinstance(row, dict) else ""
+            if isinstance(lbl, str) and lbl:
+                names.add(lbl)
+    except (OSError, ValueError, AttributeError):
+        pass
+    data_dir = ROOT / "data"
+    if data_dir.is_dir():
+        for sp in data_dir.rglob("session.json"):
+            if "_trash" in sp.parts:
+                continue
+            try:
+                sd = json.loads(sp.read_text(encoding="utf-8"))
+                lbl = sd.get("label", "") if isinstance(sd, dict) else ""
+                if isinstance(lbl, str) and lbl:
+                    names.add(lbl)
+            except (OSError, ValueError, AttributeError):
+                pass
+    return names
 
 
 def _residue(texts, names: set[str]) -> list[str]:

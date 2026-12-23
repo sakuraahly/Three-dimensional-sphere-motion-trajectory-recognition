@@ -51,6 +51,7 @@ ROOT = next(p for p in Path(__file__).resolve().parents
             if (p / "src" / "sphere_tracker").is_dir())
 sys.path.insert(0, str(ROOT))
 
+from apps._common import ensure_utf8_stdio                # noqa: E402
 from stereo.fov_align import (                            # noqa: E402
     MIN_FOV_INLIERS, MIN_FOV_QUALITY, estimate_fov_alignment,
     fov_confidence_problem)
@@ -171,9 +172,14 @@ def _persist(payload: dict, args) -> int:
     result = {"schema": SCHEMA, "version": 1, **payload}
     if args.json:
         out = Path(args.json)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-                       encoding="utf-8")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                           encoding="utf-8")
+        except OSError as exc:
+            # --json 指到目录 / 只读盘：给一句原因，别让 OSError 变成 traceback。
+            print(f"\n[错误] JSON 写不进去：{out}（{exc}）")
+            return 2
         print(f"  JSON 已写：{out}")
 
     if args.write_profile:
@@ -227,6 +233,7 @@ def _persist(payload: dict, args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()     # "⚠️ crop_rect ..." 在 GBK 管道里编不出来
     ap = argparse.ArgumentParser(
         description="量两路相机的固有视场差（scale / 裁剪参数），可存进装置档案")
     src = ap.add_mutually_exclusive_group(required=True)

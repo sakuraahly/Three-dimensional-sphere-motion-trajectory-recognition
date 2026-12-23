@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .config import PredictConfig
@@ -29,22 +31,66 @@ from .plugins import plugin, resolve
 from .types import TrailPoint, TrackState
 
 
+def _finite_rows(trail: list[TrailPoint], dims: int) -> list[tuple[float, tuple, bool]]:
+    """把拖尾过滤成 ``(t, coords, observed)`` 有限行。
+
+    非有限（NaN/Inf）的时间戳或坐标**跳过**：一个坏点不能把整段拟合污染成 NaN。
+    dims=3 时继续跳过没有 z 的点。
+    """
+    rows: list[tuple[float, tuple, bool]] = []
+    for p in trail or []:
+        try:
+            t = float(p.t)
+            if dims == 3:
+                if p.z is None:
+                    continue
+                vals = (float(p.x), float(p.y), float(p.z))
+            else:
+                vals = (float(p.x), float(p.y))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+        if not (math.isfinite(t) and all(math.isfinite(v) for v in vals)):
+            continue
+        try:
+            seen = float(p.score) > 0.0
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            seen = False
+        rows.append((t, vals, seen))
+    return rows
+
+
 def _points_array(trail: list[TrailPoint], dims: int) -> tuple[np.ndarray, np.ndarray]:
     """从拖尾里取出 (t, points) 数组；dims=3 时跳过没有 z 的点。"""
-    ts: list[float] = []
-    pts: list[list[float]] = []
-    for p in trail:
-        if dims == 3:
-            if p.z is None:
-                continue
-            ts.append(p.t)
-            pts.append([p.x, p.y, p.z])
-        else:
-            ts.append(p.t)
-            pts.append([p.x, p.y])
-    if not ts:
+    rows = _finite_rows(trail, dims)
+    if not rows:
         return np.zeros(0), np.zeros((0, dims))
-    return np.asarray(ts, dtype=np.float64), np.asarray(pts, dtype=np.float64)
+    ts = np.asarray([r[0] for r in rows], dtype=np.float64)
+    pts = np.asarray([list(r[1]) for r in rows], dtype=np.float64)
+    return ts, pts
+
+
+def _finite_or_none(value) -> float | None:
+    """非有限 / 不可转 float 的值 → None（不让 NaN/Inf 进入拟合或外推）。"""
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _future_grid(cfg: PredictConfig) -> np.ndarray | None:
+    """未来时间网格；horizon_s <= 0 / 非有限 / steps <= 0 一律拒绝（返回 None）。"""
+    try:
+        steps = int(cfg.steps)
+        horizon = float(cfg.horizon_s)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if steps <= 0 or not math.isfinite(horizon) or horizon <= 0.0:
+        return None
+    future = np.linspace(0.0, horizon, steps)
+    return future if np.all(np.isfinite(future)) else None
 
 
 def _smooth(points: np.ndarray, window: int) -> np.ndarray:
@@ -82,7 +128,9 @@ def _fit_window(
     total_res = 0.0
     for axis in range(dims):
         y = sub_p[:, axis]
-        g = gravity_value if (gravity_value is not None and axis == gravity_axis) else None
+        g = None
+        if gravity_value is not None and axis == gravity_axis:
+            g = _finite_or_none(gravity_value)
         # 数据段太短时不要用自由二次拟合：3 个点必定能精确穿过一条抛物线，
         # 残差恒等于 0，"残差检验"就完全失效了，脏数据会被当成好数据。
         # 所以短段一律退化成线性（2 个未知数，至少还剩 1 个自由度）。
@@ -146,48 +194,67 @@ def predict_quadratic(
 
     residual_tol / gravity_value 不传就用配置里的值。
     """
-    ts, pts = _points_array(trail, dims)
+    rows = _finite_rows(trail, dims)
     # 已知重力时每个轴只有 2 个未知数，2-3 个点也能给出可用的速度估计；
     # 不知道重力时必须至少 4 个点，否则二次项完全不可信。
     min_pts = 3
-    if pts.shape[0] < min_pts:
+    if len(rows) < min_pts:
         return None
+    future = _future_grid(cfg)
+    if future is None:
+        return None
+    ts = np.asarray([r[0] for r in rows], dtype=np.float64)
+    pts = np.asarray([list(r[1]) for r in rows], dtype=np.float64)
 
     # 丢失补偿（没有真实观测）的点是外推出来的，权重最低
-    if dims == 2:
-        observed = np.array([p.score > 0.0 for p in trail], dtype=bool)
-    else:
-        observed = np.array([p.score > 0.0 for p in trail if p.z is not None], dtype=bool)
+    observed = np.asarray([r[2] for r in rows], dtype=bool)
     if observed.shape[0] == ts.shape[0] and observed.sum() >= 4:
         ts_f, pts_f = ts[observed], pts[observed]
     else:
         ts_f, pts_f = ts, pts
-    order = np.argsort(ts_f)
+    order = np.argsort(ts_f, kind="stable")
     ts_f, pts_f = ts_f[order], pts_f[order]
+    # 重复时间戳（dt == 0）会让设计矩阵秩亏；同一时刻只保留最后出现的一个观测。
+    if ts_f.shape[0] > 1:
+        dup = np.diff(ts_f) == 0.0
+        if np.any(dup):
+            keep = np.ones(ts_f.shape[0], dtype=bool)
+            keep[:-1] = ts_f[1:] != ts_f[:-1]
+            ts_f, pts_f = ts_f[keep], pts_f[keep]
+    if ts_f.shape[0] < 1:
+        return None
     pts_f = _smooth(pts_f, cfg.smooth_window)
 
-    t_ref = float(ts_f[-1]) if t_now is None else float(t_now)
-    future = np.linspace(0.0, cfg.horizon_s, cfg.steps)
+    if t_now is None:
+        t_ref = float(ts_f[-1])
+    else:
+        t_ref = _finite_or_none(t_now)
+        if t_ref is None:
+            return None
     tol = cfg.residual_tol if residual_tol is None else residual_tol
+    tol_f = _finite_or_none(tol)
+    tol = float("inf") if tol_f is None else tol_f
 
-    # 重力值：三维用真实 g；二维用像素重力 g_px = fy*g/Z（由 pipeline 传入）
-    g_val = gravity_value
+    # 重力值：三维用真实 g；二维用像素重力 g_px = fy*g/Z（由 pipeline 传入）。
+    # 非有限的 gravity_value 当作"未给出"处理（不参与固定二次项），不让 NaN 进拟合。
+    g_val = _finite_or_none(gravity_value)
     if g_val is None and dims == 3 and cfg.use_gravity:
-        g_val = cfg.gravity
+        g_val = _finite_or_none(cfg.gravity)
     if dims == 2 and not cfg.use_pixel_gravity:
         g_val = None
 
     # t_break：跟踪器报出来的"最近一次速度突变"时刻（落地反弹 / 被击打）。
     # 它只是个提示，真正定位分界点的是下面的"最长有效后缀"搜索。
+    tb = _finite_or_none(t_break)
     t_start = t_ref - max(cfg.window_s, cfg.min_window_s)
-    if t_break is not None and t_break > t_start:
-        t_start = float(t_break)
+    if tb is not None and tb > t_start:
+        t_start = tb
 
     sel = ts_f >= t_start
     ts_w, pts_w = ts_f[sel], pts_f[sel]
     if ts_w.shape[0] < min_pts:
-        if t_break is not None:
-            after = ts_f >= t_break
+        if tb is not None:
+            after = ts_f >= tb
             if after.sum() >= 2:
                 # 突变后才攒到一两个点：就用这一两个点。
                 # 已知重力时每轴只有 2 个未知数，两个点也能解出速度，
@@ -222,10 +289,15 @@ def predict_quadratic(
             out, resid = _fit_window(
                 sub_t, sub_p, future, cfg, dims, gravity_axis, g_val, linear_axes
             )
-        except np.linalg.LinAlgError:
+        except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+            continue
+        if not (math.isfinite(resid) and np.all(np.isfinite(out))):
+            continue
+        san = _sanitize(out, dims)
+        if san is None:
             continue
         if resid <= tol:
-            return _sanitize(out, dims)
+            return san
         if best is None or resid < best[0]:
             best = (resid, out)
     return _sanitize(best[1], dims) if best is not None else None
@@ -250,22 +322,37 @@ def predict_kalman(
     cfg: PredictConfig,
     dims: int = 2,
 ) -> np.ndarray | None:
-    """用卡尔曼状态做等加速外推。"""
+    """用卡尔曼状态做等加速外推。非有限状态/时间参数返回 None（不传播 NaN）。"""
     if state is None:
         return None
-    future = np.linspace(0.0, cfg.horizon_s, cfg.steps)
-    if dims == 2:
-        out = np.empty((cfg.steps, 2), dtype=np.float64)
-        out[:, 0] = state.x + state.vx * future + 0.5 * state.ax * future ** 2
-        out[:, 1] = state.y + state.vy * future + 0.5 * state.ay * future ** 2
-        return out
-    if state.z is None:
+    future = _future_grid(cfg)
+    if future is None:
         return None
-    out = np.empty((cfg.steps, 3), dtype=np.float64)
-    out[:, 0] = state.x + state.vx * future + 0.5 * state.ax * future ** 2
-    out[:, 1] = state.y + state.vy * future + 0.5 * state.ay * future ** 2
-    out[:, 2] = state.z + state.vz * future
-    return out
+    try:
+        if dims == 2:
+            vals = (state.x, state.y, state.vx, state.vy, state.ax, state.ay)
+        else:
+            if state.z is None:
+                return None
+            vals = (state.x, state.y, state.vx, state.vy, state.ax, state.ay,
+                    state.z, state.vz)
+        vals = tuple(float(v) for v in vals)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    if dims == 2:
+        x, y, vx, vy, ax, ay = vals
+        out = np.empty((future.shape[0], 2), dtype=np.float64)
+        out[:, 0] = x + vx * future + 0.5 * ax * future ** 2
+        out[:, 1] = y + vy * future + 0.5 * ay * future ** 2
+    else:
+        x, y, vx, vy, ax, ay, z, vz = vals
+        out = np.empty((future.shape[0], 3), dtype=np.float64)
+        out[:, 0] = x + vx * future + 0.5 * ax * future ** 2
+        out[:, 1] = y + vy * future + 0.5 * ay * future ** 2
+        out[:, 2] = z + vz * future
+    return out if np.all(np.isfinite(out)) else None
 
 
 class TrajectoryPredictor:
@@ -290,6 +377,8 @@ class TrajectoryPredictor:
     ) -> np.ndarray | None:
         if not self.cfg.enable:
             return None
+        if trail is None:
+            trail = []
         return resolve("predictor", self.cfg.method)(
             trail, state, self.cfg, dims, residual_tol=residual_tol,
             t_now=t_now, gravity_value=gravity_value, t_break=t_break,

@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import math
 import os
 import queue
 import subprocess
@@ -33,6 +35,7 @@ for _p in (ROOT / "src",):
         sys.path.insert(0, str(_p))
 
 from apps import i18n  # noqa: E402
+from apps._bg import Background  # noqa: E402
 from apps._data_export import (  # noqa: E402
     CATEGORIES,
     DEFAULT_CATEGORIES,
@@ -52,7 +55,10 @@ from apps._common import (  # noqa: E402
     atomic_write_with_backup,
     backup_glob,
 )
-from apps._task_registry import register_end, register_start  # noqa: E402
+from apps._task_registry import (  # noqa: E402
+    register_action_end, register_action_start, register_end, register_start,
+    track_action)
+from sphere_tracker.camera_registry import no_window_kwargs  # noqa: E402
 from apps._session_index import (  # noqa: E402
     ROOT_NODE,
     UNFILED_LABEL,
@@ -134,6 +140,138 @@ def name_cell_text(it: SessionItem) -> str:
     if it.source == "realtime":
         return f"实时 · {it.label}"
     return it.label
+
+
+def _finite_metric(value: object) -> float | None:
+    """把摘要里的指标字段变成有限 float 或 None（bool / 非数字 / NaN 都不算）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        v = float(value)                                   # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def format_session_detail(it: SessionItem | None) -> str:
+    """右侧「识别与清晰度摘要」的纯格式函数（**零磁盘 IO**）。
+
+    只读内存里 ``SessionItem`` 的字段，不 ``stat`` / 不开文件 / 不碰相机。
+    全部文案走 ``i18n.t`` / ``i18n.tf``，切中英文可重新生成。
+    """
+    if it is None:
+        return i18n.t("在左侧选中一条会话，可查看识别帧数、精度与清晰度。")
+    lines: list[str] = []
+    # 1) 识别帧数与命中率
+    if it.n_samples > 0:
+        pct = 100.0 * it.n_matched / it.n_samples
+        lines.append(i18n.tf("识别帧数：{matched}/{total} ({pct:.1f}%)",
+                             matched=it.n_matched, total=it.n_samples, pct=pct))
+    else:
+        lines.append(i18n.t("识别帧数：尚未分析"))
+    # 2) 三维定位精度（残差 / 极线中位）
+    res = _finite_metric(it.residual_median_px)
+    epi = _finite_metric(it.epipolar_median_px)
+    if res is not None and epi is not None:
+        lines.append(i18n.tf("定位精度：残差 {res:.2f} px · 极线 {epi:.2f} px",
+                             res=res, epi=epi))
+    elif res is not None:
+        lines.append(i18n.tf("定位精度：残差 {res:.2f} px", res=res))
+    elif epi is not None:
+        lines.append(i18n.tf("定位精度：极线 {epi:.2f} px", epi=epi))
+    else:
+        lines.append(i18n.t("定位精度：—"))
+    # 3) 标注视频清晰度
+    if it.annotated_resolution:
+        lines.append(i18n.tf("标注清晰度：{res}（HD 抗锯齿）",
+                             res=it.annotated_resolution))
+    elif it.has_annotated:
+        lines.append(i18n.t("标注清晰度：已生成（旧版）"))
+    else:
+        lines.append(i18n.t("标注清晰度：暂无标注视频"))
+    # 4) 摘要说明：首条问题优先；没有问题时三维可用给一句正向提示。
+    if it.problems:
+        lines.append(i18n.t(it.problems[0]))
+    elif it.status in ("traj", "traj_realtime"):
+        lines.append(i18n.t("轨迹可用：可打开 3D 查看器或导出"))
+    return "\n".join(lines)
+
+
+def status_keys_for_filter(label: str) -> set[str] | None:
+    """状态下拉显示值 → 应显示的 status 键集合；``None`` = 全部（不过滤）。
+
+    「✓ 有3D」同时覆盖普通三维 ``traj`` 与实时自动三维 ``traj_realtime`` ——
+    两者都是可直接打开的三维结果，用户按「有3D」筛时两段都要出现。
+    ``✦ 实时自动`` 单独只筛实时双目自动落盘的会话。
+    """
+    return {
+        "✓ 有3D": {"traj", "traj_realtime"},
+        "✦ 实时自动": {"traj_realtime"},
+        "◒ 匹配覆盖偏低": {"traj_low_coverage"},
+        "◑ 三维点过少": {"traj_thin"},
+        "◐ 已点选": {"seeded"},
+        # 2026-12-16：`zero_match` 从 `seeded` 里分出来（跑过三维但 0 匹配
+        # 与「还没跑」共用 ◐ 会让解算结果不可区分）。符号用 ◎ 而不是 ○ ——
+        # ○ 已经是 `recorded` 的字形，两个状态共用一个符号等于没区分。
+        "◎ 无匹配": {"zero_match"},
+        "○ 已录制": {"recorded"},
+        "✗ 坏": {"bad"},
+        "— 空": {"empty"},
+    }.get(label)
+
+
+#: 「状态」下拉的可选项（顺序即界面顺序，`全部` 在首位）。
+#: 每一项（除「全部」）必须被 `status_keys_for_filter` 映射到非空 status 集合。
+STATUS_FILTER_OPTIONS = [
+    "全部", "✓ 有3D", "✦ 实时自动", "◒ 匹配覆盖偏低",
+    "◑ 三维点过少", "◐ 已点选", "◎ 无匹配", "○ 已录制", "✗ 坏", "— 空",
+]
+
+
+def visible_session_items(items, status_filter: str, query: str,
+                          group: str | None):
+    """筛选 + 搜索 + 分组之后应显示的会话（顺序与 ``items`` 一致）。
+
+    过滤按 **status 键**比较，不按字形：旧实现拿 ``it.symbol``（✓/◒…）去和
+    status 键（``"traj"``…）比，二者永不相等，任何状态下拉都返回 0 行。
+    """
+    want = status_keys_for_filter(status_filter)
+    q = (query or "").strip().lower()
+    out: list[SessionItem] = []
+    for it in items:
+        if want is not None and it.status not in want:
+            continue
+        # 分组与状态/搜索是**与**关系：选中「实验1/梨子」时只看这一支
+        if group is not None and group != "__all__":
+            if group == "":
+                if it.group != "":
+                    continue
+            elif it.group != group and not it.group.startswith(group + "/"):
+                continue
+        if q:
+            # 搜索按**屏幕上那一格的字**：名称列带了「实时 ·」前缀，用户照着
+            # 看见的字搜「实时」却搜不到就是自相矛盾。
+            name = name_cell_text(it).lower()
+            if q not in it.id.lower() and q not in name:
+                continue
+        out.append(it)
+    return out
+
+
+#: 打开「3D + 视频」时给实时自动会话追加的一句话说明（数据管理侧）。
+REALTIME_VIEW_NOTE = "实时自动采集会话：三维由实时链路自动算出，无需手动点选球心"
+
+
+def realtime_viewer_note(it: SessionItem) -> str:
+    """实时自动会话打开查看器时要补的说明句；其他会话返回空串。
+
+    实时双目落盘的会话没有人工 ``seeds.json``，但 ``derived/traj3d.json`` 就是
+    完整三维结果。打开 3D + 视频时说明一句，免得用户以为还得补点球心。
+    """
+    traj = it.path / "derived" / "traj3d.json"
+    if it.source == "realtime" and traj.is_file():
+        return REALTIME_VIEW_NOTE
+    return ""
 
 
 # ----------------------------------------------------------------------
@@ -254,6 +392,11 @@ def update_session_meta(session_dir: Path, *, label: str | None = None,
 class DataManager(tk.Tk):
     def __init__(self, root_dir: Path) -> None:
         super().__init__()
+        # 先把窗口藏起来，等 _build() 把全部控件建好、由入口 main() 显式
+        # deiconify() 再显示：否则第一次 update()/mainloop 会把“映射整棵控件树
+        # + 首帧排版”一次性塞进主线程（实测 100~140 ms，CPU 吃紧时 400 ms+），
+        # 正好落在后台扫描的同一时间窗里，看起来像扫描把界面卡住了。
+        self.withdraw()
         self.root_dir = Path(root_dir)
         # 数据管理既可独立起（工作台 Popen 另开进程），也可是主窗的子窗；
         # 独立起时主窗的 apply_all 覆盖不到，图标会退化成羽毛。
@@ -285,6 +428,24 @@ class DataManager(tk.Tk):
         self._cat_vars: dict[str, tk.BooleanVar] = {}
         self._redact_vars: dict[str, tk.BooleanVar] = {}
         self._ui_queue: queue.Queue = queue.Queue()
+        # 会话列表扫描与「导出轨迹数据」都可能很慢（递归 stat 大目录 / 写多个
+        # CSV）：一律走 `apps._bg.Background`，主线程只收结果，不阻塞 Tk。
+        self._scan_job = Background(self)
+        self._motion_job = Background(self)
+        # 「预计原始数据」的体积估算也要逐个文件 stat（按勾选类别）。会话一多、
+        # 磁盘一慢，勾一个复选框就在主线程扫一遍盘 —— 与扫描会话同类阻塞。
+        # 列表里先显示**后台扫描时已算好的**总大小当快速上界，精确值再进后台。
+        self._count_job = Background(self)
+        self._count_after_id: str | None = None
+        self._count_gen = 0
+        self._count_retry = False
+        self._count_key: tuple | None = None
+        self._count_size: int | None = None
+        self._count_request: tuple | None = None
+        self._scan_gen = 0
+        self._scan_pending = False
+        self._scanning = False
+        self._collections_rev = 0
         # 列表筛选：状态下拉 + 搜索框（只改显示，不动勾选状态）
         self._status_filter: str = "全部"
         self._search_text: str = ""
@@ -296,6 +457,10 @@ class DataManager(tk.Tk):
         # 集合配置与索引放在**数据根的同级**：换根时必须跟着换（见 choose_root）
         self.collections_path, self.index_path = paths_for_root(self.root_dir)
         self.collections, _w = load_collections(self.collections_path)
+        # 首次布局的 after_idle 必须能撤回：窗口建完立刻被 destroy（测试 / 用户
+        # 秒关）时，已排队的 lambda 会在命令被删后才触发，Tk 打
+        # `invalid command name "...<lambda>"`（2026-12-15 实测）。
+        self._sash_after_id: str | None = None
         self._build()
         self.refresh()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -306,12 +471,39 @@ class DataManager(tk.Tk):
         # 挂在 `<Destroy>` 上就与关闭方式无关：窗口没了就撤掉续约。
         self.bind("<Destroy>", self._on_destroy, add="+")
         self._poll_after_id = self.after(100, self._poll_ui)
+        # 导出中关窗时的"等当前文件收尾"链：窗口若被直接 destroy（测试 / 任务栏
+        # 关闭），必须撤掉这条 after，否则 Tk 会打 `invalid command name`。
+        self._wait_close_after_id: str | None = None
+
+    def _alive(self) -> bool:
+        """窗口还在吗？销毁后调用 `winfo_exists()` 可能抛 TclError，统一兜住。"""
+        try:
+            return bool(self.winfo_exists())
+        except tk.TclError:
+            return False
 
     def _on_destroy(self, event=None) -> None:
         """窗口销毁：撤掉尚未触发的轮询（幂等）。只在**本窗口**的销毁事件上动作。"""
         if event is not None and getattr(event, "widget", None) is not self:
             return
         self._stop_polling()
+        for _attr in ("_count_after_id", "_wait_close_after_id",
+                      "_sash_after_id"):
+            aid = getattr(self, _attr, None)
+            if aid is not None:
+                setattr(self, _attr, None)
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+        for job in (getattr(self, "_scan_job", None),
+                    getattr(self, "_motion_job", None),
+                    getattr(self, "_count_job", None)):
+            if job is not None:
+                try:
+                    job.close()
+                except Exception:                           # noqa: BLE001
+                    pass
         self._terminate_viewers()
 
     def _terminate_viewers(self) -> None:
@@ -356,7 +548,13 @@ class DataManager(tk.Tk):
         for proc in self._viewer_procs:
             if proc is None:
                 continue
-            rc = proc.poll()
+            try:
+                rc = proc.poll()
+            except OSError:
+                # 句柄状态读不到（被外部关掉 / 权限边界）：当它仍活着，保留账本
+                # 条目，绝不因一次 poll 失败把"还在跑"的查看器当已退出。
+                alive.append(proc)
+                continue
             if rc is None:
                 alive.append(proc)
                 continue
@@ -410,11 +608,11 @@ class DataManager(tk.Tk):
         # 状态筛选下拉（全部 / 各状态符号）
         ttk.Label(toolbar, text="状态").pack(side="left")
         self.status_filter_var = tk.StringVar(value="全部")
-        status_options = ["全部", "✓ 有3D", "◑ 三维点过少", "◐ 已点选", "○ 已录制", "✗ 坏", "— 空"]
-        # width=13：`◑ 三维点过少` 是 5 个汉字 + 符号 + 空格，ttk 里汉字算 2 个宽度，
-        # 原来的 10 会把末尾裁掉（弹层仍完整，但收起时看不全就等于没有筛选项）。
+        status_options = list(STATUS_FILTER_OPTIONS)
+        # width=15：`◒ 匹配覆盖偏低` 是 6 个汉字 + 符号 + 空格，ttk 里汉字算 2 个宽度，
+        # 原来的 10/13 会把末尾裁掉（弹层仍完整，但收起时看不全就等于没有筛选项）。
         ttk.Combobox(toolbar, textvariable=self.status_filter_var,
-                     values=status_options, state="readonly", width=13).pack(
+                     values=status_options, state="readonly", width=15).pack(
             side="left", padx=(2, 10))
         self.status_filter_var.trace_add("write", lambda *_a: self._apply_filters())
         ttk.Button(toolbar, text="全选", command=self.select_all).pack(side="left")
@@ -513,6 +711,7 @@ class DataManager(tk.Tk):
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.bind("<Button-1>", self._tree_click)
         self.tree.bind("<Double-1>", lambda _e: self._open_viewer())
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select, add="+")
         self.tree.pack(side="left", fill="both", expand=True)
 
         # ---- 右栏：内容一屏放不下，必须能滚 ----
@@ -532,11 +731,26 @@ class DataManager(tk.Tk):
         panel = ttk.Frame(right_canvas)
         panel_win = right_canvas.create_window((0, 0), window=panel, anchor="nw")
 
+        # 初始布局 / 状态文字变化时 <Configure> 会连着触发多轮：每次无条件
+        # configure(scrollregion=...) / itemconfigure(width=...) 都会再引发一轮
+        # 几何重排，形成反馈环（面板 → 画布 → 面板 …）。实测首帧因此多花
+        # ~40 ms，8 路并行时被放大到 400 ms+。记住上次写进去的值、只在真变了
+        # 才写，就能打断这个环（滚动区与跟随宽度行为不变）。
+        _right_sync = {"bbox": None, "width": None}
+
         def _sync_scrollregion(_event=None) -> None:
-            right_canvas.configure(scrollregion=right_canvas.bbox("all"))
+            box = right_canvas.bbox("all")
+            if box == _right_sync["bbox"]:
+                return
+            _right_sync["bbox"] = box
+            right_canvas.configure(scrollregion=box)
 
         def _sync_panel_width(event) -> None:
-            right_canvas.itemconfigure(panel_win, width=event.width)
+            width = int(event.width)
+            if width == _right_sync["width"]:
+                return
+            _right_sync["width"] = width
+            right_canvas.itemconfigure(panel_win, width=width)
 
         panel.bind("<Configure>", _sync_scrollregion)
         right_canvas.bind("<Configure>", _sync_panel_width)
@@ -562,12 +776,17 @@ class DataManager(tk.Tk):
         # `◑ 三维点过少` 不是独立阶段，是「跑完了但没跑出东西」的告警态：
         # 离线三维跑过、有产物，但匹配率低到画不出轨迹（阈值见
         # `_workbench.THIN_MATCH_RATIO`），介于 ◐ 与 ✓ 之间。
+        # `◒ 匹配覆盖偏低` 是比 ◑ 轻一档的告警：三维点有了，只是匹配帧
+        # 覆盖不足、值得复查（阈值见 `_workbench.LOW_COVERAGE_RATIO`）。
         self.status_legend = ttk.Label(
             panel,
-            text="状态（→ 表示管线推进顺序）：\n"
-                 "○ 已录制（未点球心） → ◐ 已点选（未跑三维） → ◑ 三维点过少 → ✓ 有三维\n"
-                 "✗ 数据损坏（缺 session.json / 有产物却读不到帧数 / 左右差太多）\n"
-                 "— 没录成（左右都是 0 帧且没有任何产物；不是数据坏了，重录即可）",
+            text=i18n.t(
+                "状态（→ 表示管线推进顺序）：\n"
+                "○ 已录制（未点球心） → ◐ 已点选（未跑三维） → ◎ 无匹配（跑过三维但没有匹配点） → ◑ 三维点过少 → ✓ 有三维\n"
+                "✦ 实时自动（实时双目自动落盘：三维由实时链路自动算出，无需手动点选球心）\n"
+                "◒ 匹配覆盖偏低（三维有了但覆盖不足，需复查；介于 ◑ 与 ✓ 之间）\n"
+                "✗ 数据损坏（缺 session.json / 有产物却读不到帧数 / 左右差太多）\n"
+                "— 没录成（左右都是 0 帧且没有任何产物；不是数据坏了，重录即可）"),
             foreground=MUTED, justify="left", wraplength=230)
         self.status_legend.pack(anchor="w", pady=(0, 6))
         # 换行宽度**跟着面板走**，不能写死：右侧面板宽 251px、这段文字需要
@@ -576,6 +795,16 @@ class DataManager(tk.Tk):
         # 只能由 `<Configure>` 告诉我们实际多宽。
         # `add="+"`：这个事件上已经挂了"重算滚动区"的回调，不能覆盖掉。
         panel.bind("<Configure>", self._on_right_resize, add="+")
+
+        # 识别与清晰度摘要（位于状态图例下方、导出类别上方；纯内存字段刷新）。
+        detail_box = ttk.LabelFrame(panel, text=i18n.t("识别与清晰度摘要"),
+                                    padding=6)
+        detail_box.pack(fill="x", pady=(0, 8))
+        self.detail_label = ttk.Label(
+            detail_box,
+            text=i18n.t("在左侧选中一条会话，可查看识别帧数、精度与清晰度。"),
+            foreground=MUTED, justify="left", wraplength=210)
+        self.detail_label.pack(anchor="w", fill="x")
 
         cats = ttk.LabelFrame(panel, text="导出类别", padding=8)
         cats.pack(fill="x", pady=(0, 8))
@@ -653,7 +882,16 @@ class DataManager(tk.Tk):
         outer.add(body, weight=4)
         outer.add(log_box, weight=1)
         # 目录树只给一个 190px 的**初始**宽度；用户仍可拖，表格优先拿空间。
-        self.after_idle(lambda: self._set_left_sash(190))
+        # 用可撤回的 after_idle（见 __init__），不要裸 lambda。
+        try:
+            self._sash_after_id = self.after_idle(self._seed_left_sash)
+        except tk.TclError:
+            self._sash_after_id = None
+
+    def _seed_left_sash(self) -> None:
+        self._sash_after_id = None
+        if self._alive():
+            self._set_left_sash(190)
 
     def _set_left_sash(self, pos: int) -> None:
         """把「分组目录 | 会话表」的分隔线放到 pos 像素处（窗口映射后才行）。"""
@@ -678,41 +916,14 @@ class DataManager(tk.Tk):
         return str(ROOT / "outputs" / "exports" / "trajectory" / f"trajectory-{stamp}")
 
     # ------------------------------------------------------------------
-    def _status_symbol(self, it: SessionItem) -> str:
-        """把状态下拉的值映射回 STATUS_SYMBOLS 的键，用于过滤。"""
-        return {
-            "✓ 有3D": "traj",
-            "◑ 三维点过少": "traj_thin",
-            "◐ 已点选": "seeded",
-            "○ 已录制": "recorded",
-            "✗ 坏": "bad",
-            "— 空": "empty",
-        }.get(self._status_filter)
-
     def _visible_items(self) -> list[SessionItem]:
-        """当前筛选 + 搜索之后应该显示在列表里的项（顺序与 self.items 一致）。"""
-        want_symbol = self._status_symbol(self._status_filter)
-        q = self.search_var.get().strip().lower()
-        group = self._filter_group
-        out: list[SessionItem] = []
-        for it in self.items:
-            if want_symbol is not None and it.symbol != want_symbol:
-                continue
-            # 分组与状态/搜索是**与**关系：选中「实验1/梨子」时只看这一支
-            if group is not None and group != "__all__":
-                if group == "":
-                    if it.group != "":
-                        continue
-                elif it.group != group and not it.group.startswith(group + "/"):
-                    continue
-            if q:
-                # 搜索按**屏幕上那一格的字**：名称列带了「实时 ·」前缀，用户照着
-                # 看见的字搜「实时」却搜不到就是自相矛盾。
-                name = name_cell_text(it).lower()
-                if q not in it.id.lower() and q not in name:
-                    continue
-            out.append(it)
-        return out
+        """当前筛选 + 搜索之后应该显示在列表里的项（顺序与 self.items 一致）。
+
+        过滤逻辑在模块层 `visible_session_items`（与 `_workbench.summarize_session`
+        产出的 status 键对齐）；这里只把界面变量读出来递过去，避免两处各写一份。
+        """
+        return visible_session_items(self.items, self._status_filter,
+                                     self.search_var.get(), self._filter_group)
 
     def _apply_filters(self) -> None:
         """按状态 + 搜索 + 分组重画列表。只改显示，勾选状态原样保留。"""
@@ -731,35 +942,145 @@ class DataManager(tk.Tk):
                                      f"{it.frames_left}/{it.frames_right}",
                                      mode_cell_text(it),
                                      it.symbol, size))
+        i18n.apply(self.tree)
         self._refresh_count()
+        self._update_session_detail()
+
+    def _on_tree_select(self, _event=None) -> None:
+        """表格选中变化 -> 刷新右侧摘要（只读内存字段，零磁盘 IO）。"""
+        self._update_session_detail()
+
+    def _update_session_detail(self) -> None:
+        """刷新右侧「识别与清晰度摘要」；测试用 object.__new__ 时允许无控件。"""
+        label = getattr(self, "detail_label", None)
+        if label is None:
+            return
+        it = None
+        if hasattr(self, "tree"):
+            try:
+                it = self._focused_item()
+            except (tk.TclError, AttributeError):
+                it = None
+        try:
+            label.configure(text=format_session_detail(it))
+        except (tk.TclError, AttributeError):
+            pass
 
     # ------------------------------------------------------------------
-    def refresh(self) -> None:
-        # 每次刷新都重读集合配置：用户可能手改了 collections.json，或另开一个
-        # 面板改过。读坏了 load_collections 会给警告并保留原文件，不覆盖。
-        self.collections, warns = load_collections(self.collections_path)
-        try:
-            index, self.items = build_index(
-                self.root_dir, recursive=True, collections=self.collections)
-        except Exception as exc:                            # noqa: BLE001
-            messagebox.showerror("扫描失败", str(exc), parent=self)
+    def _set_scan_status(self, scanning: bool) -> None:
+        """扫描中/结束的状态条提示（窗口已销毁时静默跳过）。"""
+        self._scanning = bool(scanning)
+        if not self._alive():
             return
         try:
-            save_index(index, self.index_path)
-        except (OSError, ValueError) as exc:
-            self._log_line(f"[索引] 写不了 {self.index_path}：{exc}")
+            self.status.configure(
+                text=(i18n.t("正在扫描会话…") if scanning
+                      else i18n.t("等待选择")),
+                foreground=MUTED)
+        except tk.TclError:
+            pass
+
+    def refresh(self) -> None:
+        """刷新会话列表。**磁盘扫描在后台线程**，主线程只收结果（2026-12-15）。
+
+        以前 `build_index`（递归枚举 + 每段会话逐文件 `stat` 算体积）直接跑在
+        Tk 主线程：会话一多窗口就整片空白、标题栏「未响应」。这里与清理/导出
+        动作走同一套 `apps._bg.Background`；同一时刻只允许一个扫描，期间再点
+        「刷新」会在完成后补扫一次（不丢用户请求）。
+
+        扫描以前完全不进账本：用户点「刷新」时管理器里看不到任何动静 ——
+        `track_action` 留在后台工作函数里包住真实扫描（主线程不阻塞）。
+        """
+        if self._closing or not self._alive():
+            return
+        if self._scan_job.busy:
+            # 正在扫：记下「还要再扫一次」，并让当前这次的结果过期（数据根
+            # 切换等场景不能拿旧根的结果往新界面里灌）。
+            self._scan_pending = True
+            self._scan_gen += 1
+            return
+        self._scan_pending = False
+        # 每次刷新都重读集合配置：用户可能手改了 collections.json，或另开一个
+        # 面板改过。读坏了 load_collections 会给警告并保留原文件，不覆盖。
+        try:
+            self.collections, warns = load_collections(self.collections_path)
+        except Exception as exc:                            # noqa: BLE001
+            self.collections, warns = {"nodes": []}, [f"读取集合配置失败：{exc}"]
         for w in warns:
             self._log_line("[配置] " + w)
-        for w in getattr(self.items, "warnings", []) or []:
-            self._log_line("[扫描] " + w)
-        self._refresh_group_tree()
-        valid = {it.key for it in self.items}
-        self.selected &= valid
-        self._fill_date_options()
-        self._apply_filters()
-        msg = self._consistency_report()
-        if msg:
-            self._log_line("[一致性] " + msg)
+        rev = self._collections_rev
+        snapshot = copy.deepcopy(self.collections)
+        gen = self._scan_gen + 1
+        self._scan_gen = gen
+        root = self.root_dir
+        index_path = self.index_path
+        self._set_scan_status(True)
+
+        def work():
+            with track_action("扫描会话列表", owner="data_manager",
+                              source="data_manager"):
+                index, items = build_index(
+                    root, recursive=True, collections=snapshot)
+            index_msg = ""
+            try:
+                save_index(index, index_path)
+            except (OSError, ValueError) as exc:
+                index_msg = f"[索引] 写不了 {index_path}：{exc}"
+            return items, index_msg, rev
+
+        def done(payload) -> None:
+            if not self._alive():
+                return
+            items, index_msg, rev_done = payload
+            if gen == self._scan_gen:
+                self._set_scan_status(False)
+                if index_msg:
+                    self._log_line(index_msg)
+                for w in getattr(items, "warnings", []) or []:
+                    self._log_line("[扫描] " + w)
+                self.items = items
+                # 新扫描 = 磁盘事实可能变了（新增/删除了文件）：体积缓存与
+                # 正在算的旧估算一起作废，否则标签会一直停在旧大小。
+                self._count_key = None
+                self._count_size = None
+                self._count_request = None
+                self._count_gen += 1
+                if self._collections_rev != rev_done:
+                    # 扫盘期间用户改了分组：用最新的集合重算每项归属。
+                    self._reload_groups()
+                self._refresh_group_tree()
+                valid = {it.key for it in self.items}
+                self.selected &= valid
+                self._fill_date_options()
+                self._apply_filters()
+                msg = self._consistency_report()
+                if msg:
+                    self._log_line("[一致性] " + msg)
+            if self._scan_pending:
+                self._scan_pending = False
+                try:
+                    self.after_idle(self.refresh)
+                except tk.TclError:
+                    pass
+
+        def failed(exc: BaseException) -> None:
+            if not self._alive():
+                return
+            if gen != self._scan_gen:
+                if self._scan_pending:
+                    self._scan_pending = False
+                    try:
+                        self.after_idle(self.refresh)
+                    except tk.TclError:
+                        pass
+                return
+            self._set_scan_status(False)
+            self._log_line(f"[扫描失败] {exc}")
+            messagebox.showerror("扫描失败", str(exc), parent=self)
+
+        if not self._scan_job.start(work, on_done=done, on_error=failed,
+                                    name="data-manager-scan"):
+            self._scan_pending = True
 
     def _consistency_report(self) -> str:
         """所有会话的分组都必须在树上真的有节点；返回空串 = 没问题。
@@ -1167,6 +1488,7 @@ class DataManager(tk.Tk):
 
     def _persist_collections(self, what: str) -> bool:
         try:
+            self._collections_rev += 1
             save_collections(self.collections, self.collections_path)
         except (OSError, ValueError) as exc:
             messagebox.showerror(
@@ -1186,13 +1508,17 @@ class DataManager(tk.Tk):
 
     def _after_collections_change(self, what: str,
                                   select_path: str | None = None) -> None:
-        if not self._persist_collections(what):
-            return
-        self._reload_groups()
-        if select_path is not None:
-            self._filter_group = select_path
-        self._refresh_group_tree()
-        self._apply_filters()
+        # 新建/改名/删除目录、放入/移出会话都汇到这里落盘 —— 一个收口把
+        # "改了分组却不在任务管理器留痕"的动作全部登记（含失败状态）。
+        with track_action(f"分组变更：{what}", owner="data_manager",
+                          source="data_manager"):
+            if not self._persist_collections(what):
+                return
+            self._reload_groups()
+            if select_path is not None:
+                self._filter_group = select_path
+            self._refresh_group_tree()
+            self._apply_filters()
 
     @staticmethod
     def _bind_wheel_tree(widget, handler) -> None:
@@ -1219,7 +1545,10 @@ class DataManager(tk.Tk):
         跟着走 —— 只改图例那一处，另外两处照样被裁掉最后几个字。
         """
         wrap = max(120, int(event.width) - 16)
-        for attr in ("status_legend", "status", "_cats_warn"):
+        if wrap == getattr(self, "_right_panel_wrap", None):
+            return
+        self._right_panel_wrap = wrap
+        for attr in ("status_legend", "status", "_cats_warn", "detail_label"):
             lab = getattr(self, attr, None)
             if lab is None:
                 continue
@@ -1235,17 +1564,113 @@ class DataManager(tk.Tk):
 
         open_help(self, section="data")
 
+    def _show_count(self, chosen_n: int, size: int) -> None:
+        """写「已选 / 预计原始数据」一行。
+
+        ``size`` 由调用方给：精确值（后台估算完成）或**扫描时已算好的**快速
+        上界（`SessionItem.size_bytes`），两种都零磁盘 IO；精确值回来后替换。
+        """
+        self.count_label.configure(
+            text=i18n.tf("已选 {chosen} / {total} 个会话\n预计原始数据 {size}",
+                         chosen=int(chosen_n), total=len(self.items),
+                         size=_fmt_bytes(int(size))))
+
+    def _cancel_count_timer(self) -> None:
+        """撤掉尚未触发的体积估算防抖（幂等）。"""
+        aid = self._count_after_id
+        self._count_after_id = None
+        if aid is None:
+            return
+        try:
+            self.after_cancel(aid)
+        except tk.TclError:
+            pass
+
+    def _start_count_estimate(self) -> None:
+        """后台精确估算选中会话的导出体积（逐文件 stat，不在主线程跑）。
+
+        列表里先显示快速上界（`SessionItem.size_bytes` 由扫描时算好），精确值
+        回来再替换。估算失败不拦导出：保留上界即可，体积只是提示。
+        """
+        self._count_after_id = None
+        request = self._count_request
+        if request is None or self._closing or not self._alive():
+            return
+        sel_key, items_snapshot, opts = request
+        if self._count_key == sel_key and self._count_size is not None:
+            self._count_retry = False
+            return                       # 这份勾选的精确值已经算过，不重复扫盘
+        if self._count_job.busy:
+            # 上一次还在算：记一笔，等它回来再用**最新** request 重跑。
+            self._count_retry = True
+            return
+        gen = self._count_gen + 1
+        self._count_gen = gen
+
+        def work():
+            return estimate_bytes(items_snapshot, opts)
+
+        def done(size) -> None:
+            if not self._alive():
+                return
+            if (gen == self._count_gen and self._count_request is not None
+                    and self._count_request[0] == sel_key):
+                self._count_size = max(0, int(size))
+                self._count_key = sel_key
+                self._show_count(len(items_snapshot), self._count_size)
+            if self._count_retry:
+                self._count_retry = False
+                self._start_count_estimate()
+
+        def failed(_exc: BaseException) -> None:
+            if not self._alive():
+                return
+            # 保留快速上界 / 上一次精确值：估算失败不是导出失败。
+            if self._count_retry:
+                self._count_retry = False
+                self._start_count_estimate()
+
+        if not self._count_job.start(work, on_done=done, on_error=failed,
+                                     name="data-manager-estimate"):
+            self._count_retry = True
+
     def _refresh_count(self) -> None:
         chosen = [it for it in self.items if it.key in self.selected]
         try:
             opts = self._export_options()
-            size = estimate_bytes(chosen, opts)
+            sel_key = (tuple(it.key for it in chosen),
+                       tuple(sorted(opts.categories)))
         except Exception:                                   # noqa: BLE001
+            opts, sel_key = None, ()
+        cached = (self._count_key == sel_key
+                  and self._count_size is not None)
+        if cached:
+            size = self._count_size
+        else:
+            # 快速上界：`size_bytes` 在后台扫描时已经算好，这里零磁盘 IO。
             size = sum(it.size_bytes for it in chosen)
-        self.count_label.configure(
-            text=i18n.tf("已选 {chosen} / {total} 个会话\n预计原始数据 {size}",
-                         chosen=len(chosen), total=len(self.items),
-                         size=_fmt_bytes(size)))
+        self._show_count(len(chosen), size)
+        # 选择变了（含"切回另一组已缓存值"）→ 作废在途的旧选择估算，
+        # 否则它回来时会把标签写回上一次的勾选。
+        stale_inflight = (self._count_request is not None
+                          and self._count_request[0] != sel_key)
+        if not cached or stale_inflight or not chosen:
+            self._cancel_count_timer()
+        if not cached or stale_inflight:
+            self._count_gen += 1
+            if stale_inflight:
+                self._count_request = None
+        # 精确值（按勾选类别逐文件 stat）一定去后台；勾选没变就不重算。
+        if not chosen:
+            self._count_key, self._count_size = sel_key, 0
+            self._count_request = None
+        elif opts is not None and not cached:
+            self._count_request = (sel_key, list(chosen), opts)
+            try:
+                # 120 ms 防抖：连点复选框时只算最后一次，不排一串后台任务。
+                self._count_after_id = self.after(120, self._start_count_estimate)
+            except tk.TclError:
+                self._count_after_id = None
         self._set_row_checks()
         self._sync_highlight()
         # 勾上视频后，橙色提示要说清「点导出会弹一次确认、需选『是』」——
@@ -1304,6 +1729,7 @@ class DataManager(tk.Tk):
         row = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
         if not row:
+            self._update_session_detail()
             return None
         shift = bool(event.state & 0x0001)
         if shift:
@@ -1316,16 +1742,19 @@ class DataManager(tk.Tk):
                 self._anchor_id = row
                 self.tree.focus(row)
                 self._last_focus = row
+            self._update_session_detail()
             return "break"
         if col == "#1":
             self.tree.focus(row)
             self._last_focus = row
             self.toggle_key(row)
             self._anchor_id = row
+            self._update_session_detail()
             return "break"
         # 普通点行只移动焦点，不改区间起点；起点由 checkbox / 『设为起点』决定
         self.tree.focus(row)
         self._last_focus = row
+        self._update_session_detail()
         return None
 
     def toggle_focus(self) -> None:
@@ -1413,8 +1842,8 @@ class DataManager(tk.Tk):
         chosen: set[str] = set()
         for it in self.items:
             try:
-                created = datetime.strptime(it.created, "%Y-%m-%d %H:%M:%S")
-            except ValueError:
+                created = datetime.strptime(it.created or "", "%Y-%m-%d %H:%M:%S")
+            except (ValueError, TypeError):
                 continue
             if start and created < start:
                 continue
@@ -1431,26 +1860,28 @@ class DataManager(tk.Tk):
 
     # ------------------------------------------------------------------
     def choose_root(self) -> None:
-        path = filedialog.askdirectory(
-            parent=self, title="选择数据目录（放会话的直接父目录，默认 data/stereo）",
-            initialdir=str(self.root_dir))
-        if not path:
-            return
-        root = Path(path)
-        if not root.is_dir():
-            messagebox.showerror("数据目录", f"不是目录：{root}", parent=self)
-            return
-        self.root_dir = root
-        # 集合配置 / 索引跟着数据根走：否则换一块盘以后界面显示的是**另一棵树**
-        # 的分组，点开就是一堆找不到的会话。
-        self.collections_path, self.index_path = paths_for_root(self.root_dir)
-        self.collections, warns = load_collections(self.collections_path)
-        for w in warns:
-            self._log_line("[配置] " + w)
-        self.selected.clear()
-        self._filter_group = None
-        self._group_tree_ready = False      # 换树后重新把一级目录默认展开
-        self.refresh()
+        with track_action("切换数据目录", owner="data_manager",
+                          source="data_manager"):
+            path = filedialog.askdirectory(
+                parent=self, title="选择数据目录（放会话的直接父目录，默认 data/stereo）",
+                initialdir=str(self.root_dir))
+            if not path:
+                return
+            root = Path(path)
+            if not root.is_dir():
+                messagebox.showerror("数据目录", f"不是目录：{root}", parent=self)
+                return
+            self.root_dir = root
+            # 集合配置 / 索引跟着数据根走：否则换一块盘以后界面显示的是**另一棵树**
+            # 的分组，点开就是一堆找不到的会话。
+            self.collections_path, self.index_path = paths_for_root(self.root_dir)
+            self.collections, warns = load_collections(self.collections_path)
+            for w in warns:
+                self._log_line("[配置] " + w)
+            self.selected.clear()
+            self._filter_group = None
+            self._group_tree_ready = False  # 换树后重新把一级目录默认展开
+            self.refresh()
 
     def _focused_item(self) -> SessionItem | None:
         row = self.tree.focus()
@@ -1470,7 +1901,11 @@ class DataManager(tk.Tk):
         # 会话信息 + 为什么没有结果"，不再在这里一律拦掉。
         viz = it.path / "derived" / "visualization.json"
         traj = it.path / "derived" / "traj3d.json"
-        if not viz.exists() and not traj.exists():
+        traj_csv = it.path / "derived" / "traj3d.csv"
+        # `traj3d.csv` 也是证据：只有连 CSV 都没有时才是"降级视图"。
+        # 否则「坏 JSON + 好 CSV」会被这条日志说成没有三维，而查看器实际
+        # 能从 CSV 内存回退（§6.16）。
+        if not viz.exists() and not traj.exists() and not traj_csv.is_file():
             self._log_line(f"打开 3D 查看器（无三维结果，降级视图）：{it.id}")
         annotated = it.path / "derived" / "annotated.mp4"
         args = [sys.executable, str(ROOT / "apps" / "view_3d.py"), str(it.path)]
@@ -1490,7 +1925,8 @@ class DataManager(tk.Tk):
                 return
             args.append("--no-video")
         try:
-            viewer = subprocess.Popen(args)
+            # CREATE_NO_WINDOW 只隐藏控制台黑框，Tk/Open3D 的 GUI 窗口照常显示。
+            viewer = subprocess.Popen(args, **no_window_kwargs())
         except Exception as exc:                            # noqa: BLE001
             messagebox.showerror("3D + 视频", f"打不开查看器：{exc}", parent=self)
             return
@@ -1505,20 +1941,27 @@ class DataManager(tk.Tk):
         register_start(task, source="data_manager")
         if viewer is not None:
             self._viewer_tasks[id(viewer)] = task
+        # 实时自动会话没有人工 seeds，但三维已由实时链路算出：打开时说明一句，
+        # 免得用户以为还得回工作台补点球心。
+        note = realtime_viewer_note(it)
+        if note:
+            self._log_line(note)
         self._log_line(f"打开 3D + 视频：{it.id}")
 
     def _open_session_in_explorer(self) -> None:
-        it = self._focused_item()
-        if it is None:
-            messagebox.showinfo("打开会话文件夹", "先只选一条会话。", parent=self)
-            return
-        try:
-            open_in_explorer(it.path, allowed_root=self.root_dir)
-        except OpenInExplorerError as exc:
-            messagebox.showerror("打开会话文件夹", f"打不开会话文件夹：{exc}",
-                                 parent=self)
-            return
-        self._log_line(f"已在文件资源管理器中打开：{it.id}")
+        with track_action("打开会话文件夹", owner="data_manager",
+                          source="data_manager"):
+            it = self._focused_item()
+            if it is None:
+                messagebox.showinfo("打开会话文件夹", "先只选一条会话。", parent=self)
+                return
+            try:
+                open_in_explorer(it.path, allowed_root=self.root_dir)
+            except OpenInExplorerError as exc:
+                messagebox.showerror("打开会话文件夹", f"打不开会话文件夹：{exc}",
+                                     parent=self)
+                return
+            self._log_line(f"已在文件资源管理器中打开：{it.id}")
 
     def _open_trash(self) -> None:
         from apps.cleanup_dialog import TrashDialog
@@ -1529,8 +1972,18 @@ class DataManager(tk.Tk):
             _old.deiconify()
             _old.lift()
             return
-        _top._trash_window = TrashDialog(
-            self, self.root_dir, on_done=self.refresh)
+        # 「打开回收站」只是把窗口调出来；真正的恢复/彻底删除发生在对话框里，
+        # 它做完会回调 on_done —— 给回调也套一层 action，用户点「恢复选中」/
+        # 「彻底删除」后任务管理器才有那一行（对话框本身不在本文件所有权内）。
+        def _after_trash_change() -> None:
+            with track_action("回收站操作完成", owner="data_manager",
+                              source="data_manager"):
+                self.refresh()
+
+        with track_action("打开回收站", owner="data_manager",
+                          source="data_manager"):
+            _top._trash_window = TrashDialog(
+                self, self.root_dir, on_done=_after_trash_change)
 
     def _clean_selected(self) -> None:
         from apps.cleanup_dialog import CleanupDialog
@@ -1547,9 +2000,18 @@ class DataManager(tk.Tk):
             messagebox.showinfo(
                 "清理", "上一个清理窗口还开着，先完成或关掉它。", parent=self)
             return
-        _top._cleanup_window = CleanupDialog(
-            self, self.root_dir, [it.path for it in chosen],
-            on_done=self.refresh)
+        # 同上：打开窗口 ≠ 执行清理。用户点「移到回收站」后对话框回调 on_done，
+        # 那一刻才是真正的批量删除动作，单独登记一条。
+        def _after_cleanup_change() -> None:
+            with track_action("清理完成（移到回收站）", owner="data_manager",
+                              source="data_manager"):
+                self.refresh()
+
+        with track_action("清理会话", owner="data_manager",
+                          source="data_manager"):
+            _top._cleanup_window = CleanupDialog(
+                self, self.root_dir, [it.path for it in chosen],
+                on_done=_after_cleanup_change)
 
     # ------------------------------------------------------------------
     def _edit_selected(self) -> None:
@@ -1591,19 +2053,29 @@ class DataManager(tk.Tk):
         bar.pack(fill="x")
 
         def save() -> None:
-            try:
-                update_session_meta(it.path, label=label_var.get(),
-                                    notes=notes_var.get(),
-                                    sessions_root=self.root_dir)
-            except (ValueError, OSError) as exc:
-                # 原始原因照实显示，不吞
-                self.status.configure(text=f"没改成 {it.id}：{exc}")
-                messagebox.showerror("编辑名称/备注", str(exc), parent=dlg)
-                return
+            with track_action("修改会话名称/备注", owner="data_manager",
+                              source="data_manager") as _edit_handle:
+                try:
+                    update_session_meta(it.path, label=label_var.get(),
+                                        notes=notes_var.get(),
+                                        sessions_root=self.root_dir)
+                except (ValueError, OSError) as exc:
+                    # 写失败也要如实记成失败，不能让 track_action 的 exit_code=0
+                    # 把它盖成"完成"（register_action_end 只保留第一条 end）。
+                    register_action_end(_edit_handle, exit_code=1,
+                                        stop_reason="validation",
+                                        status=f"失败：{exc}")
+                    # 原始原因照实显示，不吞
+                    self.status.configure(text=f"没改成 {it.id}：{exc}")
+                    messagebox.showerror("编辑名称/备注", str(exc), parent=dlg)
+                    return
             bak = latest_backup(it.path)
             dlg.destroy()
+            if not self.winfo_exists():
+                return
             self.refresh()
-            self.tree.focus(it.key)
+            if self.tree.exists(it.key):
+                self.tree.focus(it.key)
             self.status.configure(
                 text=f"已更新 {it.id}（备份：{bak.name if bak else '未找到'}）")
             self._log_line(f"改元数据：{it.id}  名称={label_var.get()!r}")
@@ -1630,9 +2102,18 @@ class DataManager(tk.Tk):
         self.log.see("end")
 
     def _export_motion_pair(self) -> None:
-        """「导出轨迹数据 (csv)」：弹窗选目录，取消/失败则落默认目录。"""
+        """「导出轨迹数据 (csv)」：弹窗选目录，取消/失败则落默认目录。
+
+        导出（复制原始 CSV + 计算平滑/速度/加速度）是磁盘 IO：放后台线程，
+        主线程立刻返回、收结果再写日志/状态栏（2026-12-15）。父进程的
+        TaskRunner 看不见这里的导出 —— 额外登记进跨进程账本（start/end 成对，
+        finally 保证异常也收尾）。
+        """
         if self._running:
             self.status.configure(text="正在导出，请先等上一个任务结束")
+            return
+        if self._motion_job.busy:
+            self.status.configure(text=i18n.t("正在导出，请先等上一个任务结束"))
             return
         chosen = [it for it in self.items if it.key in self.selected]
         if not chosen:
@@ -1654,33 +2135,56 @@ class DataManager(tk.Tk):
             out_dir = Path(picked)
         else:
             self._log_line(f"未选目录，落到默认目录：{out_dir}")
-        # 同步跑在 UI 线程，父进程的 TaskRunner 完全看不见 —— 额外登记进账本，
-        # 控制台的"正在运行"就有这一行了。try/finally 保证异常也收尾。
-        reg_task = self._registry_task(
-            self._next_ext_tid(), f"导出轨迹：{out_dir.name}")
-        register_start(reg_task, source="data_manager")
-        done, skipped = [], []
-        try:
-            for it in chosen:
-                try:
-                    pair = export_motion_pair(it.path, out_dir)
-                except Exception as exc:                 # noqa: BLE001
-                    self._log_line(f"[跳过] {it.id}：{exc}")
-                    skipped.append(it.id)
-                    continue
-                if pair is None:
-                    self._log_line(f"[跳过] {it.id}：还没跑过三维（没有 traj3d.csv）")
-                    skipped.append(it.id)
-                    continue
-                self._log_line(f"[导出] {it.id} → {pair[0].name} / {pair[1].name}")
-                done.append(it.id)
+
+        items_snapshot = [(it.id, it.path) for it in chosen]
+
+        def work():
+            reg_task = self._registry_task(
+                self._next_ext_tid(), f"导出轨迹：{out_dir.name}")
+            register_start(reg_task, source="data_manager")
+            done_ids: list[str] = []
+            skipped: list[tuple[str, str]] = []
+            exported: list[tuple[str, str, str]] = []
+            try:
+                for ident, path in items_snapshot:
+                    try:
+                        pair = export_motion_pair(path, out_dir)
+                    except Exception as exc:            # noqa: BLE001
+                        skipped.append((ident, str(exc)))
+                        continue
+                    if pair is None:
+                        skipped.append((ident, "还没跑过三维（没有 traj3d.csv）"))
+                        continue
+                    exported.append((ident, pair[0].name, pair[1].name))
+                    done_ids.append(ident)
+            finally:
+                register_end(reg_task, source="data_manager")
+            return done_ids, skipped, exported
+
+        def done_cb(payload) -> None:
+            if not self._alive():
+                return
+            done_ids, skipped, exported = payload
+            for ident, name_raw, name_motion in exported:
+                self._log_line(f"[导出] {ident} → {name_raw} / {name_motion}")
+            for ident, why in skipped:
+                self._log_line(f"[跳过] {ident}：{why}")
             self.status.configure(
-                text=f"已导出 {len(done)} 个会话的轨迹数据（原始+平滑 csv + 数据说明）到 {out_dir}"
+                text=f"已导出 {len(done_ids)} 个会话的轨迹数据（原始+平滑 csv + 数据说明）到 {out_dir}"
                      + (f"；跳过 {len(skipped)} 个（未跑三维）" if skipped else ""))
-            if done:
-                self._log_line(f"共 {len(done)} 个会话，输出目录：{out_dir}")
-        finally:
-            register_end(reg_task, source="data_manager")
+            if done_ids:
+                self._log_line(f"共 {len(done_ids)} 个会话，输出目录：{out_dir}")
+
+        def failed_cb(exc: BaseException) -> None:
+            if not self._alive():
+                return
+            self._log_line(f"[失败] 导出轨迹数据：{exc}")
+            self.status.configure(text=i18n.tf("失败：{exc}", exc=exc))
+
+        self.status.configure(text=i18n.t("正在导出轨迹数据…"))
+        if not self._motion_job.start(work, on_done=done_cb, on_error=failed_cb,
+                                      name="data-manager-motion-export"):
+            self.status.configure(text=i18n.t("正在导出，请先等上一个任务结束"))
 
     def start_export(self) -> None:
         if self._running:
@@ -1705,7 +2209,14 @@ class DataManager(tk.Tk):
                 f"已选 {len(chosen)} 段会话。",
             ]
             try:
-                notice.append(f"预计体积 {_fmt_bytes(estimate_bytes(chosen, opts))}。")
+                sel_key = (tuple(it.key for it in chosen),
+                           tuple(sorted(opts.categories)))
+                if self._count_key == sel_key and self._count_size is not None:
+                    est = self._count_size
+                else:
+                    # 精确估算在后台算；不为了一个提示数字在主线程逐文件扫盘。
+                    est = sum(it.size_bytes for it in chosen)
+                notice.append(f"预计体积 {_fmt_bytes(est)}。")
             except Exception:                                   # noqa: BLE001
                 pass    # 体积估不出来就省掉这行，别让确认框崩掉
             notice += [
@@ -1792,17 +2303,17 @@ class DataManager(tk.Tk):
                 pass
 
     def _on_close(self) -> None:
-        # 先停轮询再决定关不关：`_poll_ui` 每 100 ms 自己续一次，窗口一旦 destroy，
-        # 那条已经排进队列的回调就会 TclError（`invalid command name "..._poll_ui"`），
-        # 而 Tk 把它打到 stderr —— `selftest_launcher_params` 会因此偶发判红。
+        if self._running and not messagebox.askyesno(
+                "退出", "正在导出。退出会取消导出，等当前文件写完再关闭。继续？",
+                parent=self):
+            return
+        # 确认关闭（或未在导出）后再停轮询、收查看器：`_poll_ui` 每 100 ms 续一次，
+        # 窗口一旦 destroy，已排队的回调会 TclError。先于 askyesno 停掉会导致用户
+        # 点「否」继续导出时轮询和 3D 查看器一起被杀。
         self._stop_polling()
         self._terminate_viewers()
         if not self._running:
             self.destroy()
-            return
-        if not messagebox.askyesno(
-                "退出", "正在导出。退出会取消导出，等当前文件写完再关闭。继续？",
-                parent=self):
             return
         self._cancel.set()
         self._closing = True
@@ -1811,8 +2322,14 @@ class DataManager(tk.Tk):
         self._wait_close()
 
     def _wait_close(self) -> None:
+        self._wait_close_after_id = None
+        if not self._alive():
+            return                           # 窗口已被别的路径销毁，别再碰 Tk
         if self._worker is not None and self._worker.is_alive():
-            self.after(100, self._wait_close)
+            try:
+                self._wait_close_after_id = self.after(100, self._wait_close)
+            except tk.TclError:
+                self._wait_close_after_id = None
             return
         self._cleanup_partial()
         self.destroy()
@@ -1829,15 +2346,22 @@ class DataManager(tk.Tk):
         self._poll_after_id = None
 
     def _poll_ui(self) -> None:
-        """后台线程不能碰 Tk；只把消息放进队列，这里在主线程消费。"""
+        """后台线程不能碰 Tk；只把消息放进队列，这里在主线程消费。
+
+        每轮最多处理 40 条队列消息：大导出可能有上千个文件、进度消息积压时
+        一口气全处理会把主线程按住（>150 ms）。剩下的 10 ms 后接着收，保证
+        界面持续响应。
+        """
         # 窗口已在关闭流程里：不再消费、也不再续（续了就是那条 TclError 的来源）。
-        if self._closing or not self.winfo_exists():
+        if self._closing or not self._alive():
             return
-        while True:
+        processed = 0
+        while processed < 40:
             try:
                 msg = self._ui_queue.get_nowait()
             except queue.Empty:
                 break
+            processed += 1
             kind = msg[0]
             if kind == "progress":
                 self._on_progress(msg[1], msg[2], msg[3])
@@ -1846,8 +2370,9 @@ class DataManager(tk.Tk):
             elif kind == "done":
                 self._on_done(msg[1])
         self._reap_viewers()
+        delay = 10 if not self._ui_queue.empty() else 100
         try:
-            self._poll_after_id = self.after(100, self._poll_ui)
+            self._poll_after_id = self.after(delay, self._poll_ui)
         except tk.TclError:
             pass
 
@@ -1889,13 +2414,15 @@ class DataManager(tk.Tk):
             self.open_output_folder(result.output)
 
     def open_output_folder(self, path: Path) -> None:
-        folder = Path(path).parent
-        # 导出产物落在 outputs/ 下，不在会话根里 —— allowed_root 必须留 None，
-        # 传 self.root_dir 会被判越界。这里是"顺手一按"，失败静默即可。
-        try:
-            open_in_explorer(folder, allowed_root=None)
-        except OpenInExplorerError:
-            pass
+        with track_action("打开导出文件夹", owner="data_manager",
+                          source="data_manager"):
+            folder = Path(path).parent
+            # 导出产物落在 outputs/ 下，不在会话根里 —— allowed_root 必须留 None，
+            # 传 self.root_dir 会被判越界。这里是"顺手一按"，失败静默即可。
+            try:
+                open_in_explorer(folder, allowed_root=None)
+            except OpenInExplorerError:
+                pass
 
 
 def main() -> int:
@@ -1905,6 +2432,8 @@ def main() -> int:
     # 新布局的根可能还没建（第一次跑 / 还没迁移）—— 面板不该因为"目录未创建"打不开
     ensure_dirs()
     app = DataManager(Path(args.root))
+    # 构造时保持 withdrawn（见 DataManager.__init__）；入口这里显式显示。
+    app.deiconify()
     app.mainloop()
     return 0
 

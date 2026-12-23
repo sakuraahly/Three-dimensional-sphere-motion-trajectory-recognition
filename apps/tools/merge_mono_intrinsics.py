@@ -39,7 +39,8 @@
 from __future__ import annotations
 
 import argparse
-import json
+import math
+import os
 import sys
 from pathlib import Path
 
@@ -50,6 +51,7 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from apps._common import atomic_write_json, ensure_utf8_stdio  # noqa: E402
 from calib.mono_calib import derive_roi_mono           # noqa: E402
 
 
@@ -90,6 +92,7 @@ def _d_of(mono: dict) -> list[float]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="把左右两份单目内参合成中轴 90° 模式能用的双目内参")
     ap.add_argument("--left", required=True, help="左相机单目内参 json")
@@ -106,6 +109,14 @@ def main(argv: list[str] | None = None) -> int:
                          "主点必须跟着平移，否则所有射线整体偏一个固定量）")
     args = ap.parse_args(argv)
 
+    # NaN 会让 `abs(nan) < 1.0` 为 False 从而**通过**这道检查，接着 T=[path,
+    # 0, 0] 里的 NaN 被原样写进标定文件（下游所有深度变 nan，没有任何报错）。
+    # 参数校验放在读输入之前：错的是命令行，不该先去读两份文件才报。
+    if not math.isfinite(args.baseline_mm) or abs(args.baseline_mm) < 1.0:
+        print(f"\n[错误] --baseline-mm={args.baseline_mm} 明显不对（单位是毫米，"
+              f"应给有限、机械实测的值，例如 707）")
+        return 2
+
     left, why_l = _load_mono(Path(args.left))
     right, why_r = _load_mono(Path(args.right))
     problems = [w for w in (why_l, why_r) if w]
@@ -113,11 +124,6 @@ def main(argv: list[str] | None = None) -> int:
         print("\n[错误] 输入不可用：")
         for p in problems:
             print(f"  · {p}")
-        return 2
-
-    if abs(args.baseline_mm) < 1.0:
-        print(f"\n[错误] --baseline-mm={args.baseline_mm} 明显不对（单位是毫米，"
-              f"应给机械实测值，例如 707）")
         return 2
 
     size = []
@@ -210,12 +216,28 @@ def main(argv: list[str] | None = None) -> int:
         "image_size": np.asarray(payload["image_size"], dtype=np.int32),
     }
     npz_path = out.with_suffix(".npz")
-    np.savez(npz_path, **matrices)
-
     json_path = out.with_suffix(".json")
-    # 矩阵也留在 json 里：人读得懂，且 `check_doc_claims` 那类工具能核对。
-    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                         encoding="utf-8")
+    # 这两份是**标定输入**（下一环 calibrate_device90 --intrinsics 直接吃）。
+    # 直接 np.savez(目标) / write_text(目标) 在写盘中途被杀会留下半截文件，
+    # 而包含它的标定文件此后每次加载都报"读不出来"。先写同目录临时文件再
+    # os.replace：目标要么是旧的、要么是完整的。
+    tmp_npz = npz_path.with_name(f"{npz_path.stem}.tmp-{os.getpid()}.npz")
+    try:
+        # 传文件对象而不是路径：np.savez(路径) 在名字不以 .npz 结尾时会自动
+        # 再补一个 .npz，临时文件就会变成 xxx.tmp-123.npz.npz。
+        with open(tmp_npz, "wb") as fh:
+            np.savez(fh, **matrices)
+        os.replace(tmp_npz, npz_path)
+        # 矩阵也留在 json 里：人读得懂，且 `check_doc_claims` 那类工具能核对。
+        atomic_write_json(json_path, payload)
+    except OSError as exc:
+        try:
+            if tmp_npz.exists():
+                tmp_npz.unlink()
+        except OSError:
+            pass
+        print(f"\n[错误] 写不进去：{npz_path} / {json_path}（{exc}）")
+        return 2
 
     print(f"\n[已写] {npz_path}（矩阵）+ {json_path}（元数据）")
     print(f"  K1 fx={left['fx']:.2f} cx={left['cx']:.2f}  "

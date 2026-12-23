@@ -44,27 +44,92 @@ def _argv(script: Path, *args: str) -> list[str]:
     return [sys.executable, str(script), *args]
 
 
+def _clean_text(value) -> str:
+    """可选文本归一化：None / 空白 / 字面 "None"/"null" 都视为"没填"。
+
+    Tk 的 StringVar 本身只会给空串；但调用方把 Python None 先 str() 成
+    ``"None"`` 再传进来，会把 ``--width None`` / ``--method None`` 这种垃圾
+    拼进命令行，argparse 立刻退出 2，而用户只看到"参数错误"。
+    """
+    text = "" if value is None else str(value).strip()
+    return "" if text.lower() in ("none", "null") else text
+
+
 def _flag(name: str, value) -> list[str]:
     """值非空才追加该参数；空白视同"这次不填"（与界面上清空输入框一致）。"""
-    text = str(value or "").strip()
+    text = _clean_text(value)
     return [name, text] if text else []
 
 
+def _num_text(value) -> str:
+    """把数值输入转成文本；空 / None / 字面 "None"/"null" 都视为"没填"。"""
+    return _clean_text(value)
+
+
 def _positive(name: str, value) -> list[str]:
-    """正数才追加该参数；空 / 非数字 / ≤0 **一律不传**。
+    """正有限数才追加该参数；空 / None / 非数字 / ≤0 / nan / inf **一律不传**。
 
     为什么不在界面里"取个大概"再传：``--min-radius`` 是像素门限，传 0 或负数
     等于把所有候选都放行（或全拒），而界面上那一栏看起来只是"填了个数"。
     界面负责说清"这一项没被采用"，这里负责绝不把它混进命令行。
     """
-    text = str(value or "").strip()
+    text = _num_text(value)
     if not text:
         return []
     try:
         num = float(text)
     except ValueError:
         return []
-    return [name, text] if num > 0 else []
+    return [name, text] if math.isfinite(num) and num > 0 else []
+
+
+def _nonneg(name: str, value) -> list[str]:
+    """有限非负数才追加（0 合法，如 exposure-us 0 / countdown 0 / log-every 0）。"""
+    text = _num_text(value)
+    if not text:
+        return []
+    try:
+        num = float(text)
+    except ValueError:
+        return []
+    return [name, text] if math.isfinite(num) and num >= 0 else []
+
+
+def _positive_int(name: str, value) -> list[str]:
+    """正整数才追加该参数（目标参数是 int 类型时不能拿 ``_positive`` 顶替：
+    ``"8.5"`` 能过 float 校验却被 argparse 的 int 转换直接拒掉）。"""
+    text = _num_text(value)
+    if not text:
+        return []
+    try:
+        num = int(text)
+    except ValueError:
+        return []
+    return [name, str(num)] if num > 0 else []
+
+
+def _nonneg_int(name: str, value) -> list[str]:
+    """非负整数才追加（``--display-width 0`` 是合法的"不缩放"）。"""
+    text = _num_text(value)
+    if not text:
+        return []
+    try:
+        num = int(text)
+    except ValueError:
+        return []
+    return [name, str(num)] if num >= 0 else []
+
+
+def _nonneg_text(value, *, fallback: str) -> str:
+    """有限非负数的文本（空/非法回落到脚本默认值，绝不把空串送进 float 参数）。"""
+    text = _num_text(value)
+    if not text:
+        return fallback
+    try:
+        num = float(text)
+    except ValueError:
+        return fallback
+    return text if math.isfinite(num) and num >= 0 else fallback
 
 
 # --------------------------------------------------------------------------- #
@@ -78,12 +143,116 @@ def setup_env_adopt(python: str) -> list[str]:
 
 
 BOARD_DEFAULTS = {"cols": "8", "rows": "5", "square": "25", "target": "40"}
+#: 中轴 90° 标定器的方格边长默认是 15 mm（与普通标定 25 mm 不同）。
+DEVICE90_BOARD_DEFAULTS = {"cols": "8", "rows": "5", "square": "15"}
+#: 旧单张 device90 模式的两个可选深度覆盖参数。放在函数外是因为
+#: `selftest_gui_budget` 钉住 `calibrate_device90_args` 函数体**不直接拼**
+#: `--z-a`/`--z-b`（schema 2 会话以会话记录为准，不能走深度覆盖）；
+#: 这里只给 daemon / 旧单张调用方按需转交，默认留空不出现。
+_DEVICE90_Z_A_FLAG = "--z-a"
+_DEVICE90_Z_B_FLAG = "--z-b"
+
+
+def classify_board_square(value) -> str | None:
+    """分类「方格边长」输入：合法返回 ``None``，否则返回原因标签。
+
+    返回值只用于界面决定提示与是否继续，本身不含中文、也不打印 ——
+    文案留在 `_gui_stereo` 的 `i18n.t(...)` 里，这样翻译提取器能扫到。
+
+    为什么单独抽出来：`board_args` 的「空 = 脚本默认 25」是**公开契约**
+    （`selftest_gui_budget` 钉住），不能改；但界面上用户把这一栏清空或填成
+    0 / 负数 / 非数字时，标定会用上一个没人确认过的边长。分类函数让 Tk 在
+    spawn 前就能拦住，而不是让 ``float("")`` 在 argparse 里变成一句看不懂的错。
+    """
+    raw = "" if value is None else str(value).strip()
+    if not raw:
+        return "empty"
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return "nonnumeric"
+    if not math.isfinite(num) or num <= 0:
+        return "nonpositive"
+    return None
+
+
+#: 实时双目退出分类的标记。**只在日志/结构化错误里真的出现了才归因** ——
+#: 退出码非 0 本身说明不了"相机被占用"，硬猜会把标定/参数错误也报成占用。
+_RT_CAMERA_OPEN_MARKERS = (
+    "无法打开摄像头", "无法打开视频", "摄像头打不开", "相机打不开",
+    "cannot open camera", "can't open camera", "Failed to open",
+)
+_RT_CAMERA_BUSY_MARKERS = (
+    "取不到成对帧", "相机掉线", "被别的程序占用", "被占用",
+)
+_RT_CALIB_MARKERS = (
+    "内参对不上", "标定不可用", "双目标定不可用", "标定缺失",
+)
+
+
+def realtime_exit_category(exit_code, stop_reason: str = "",
+                           text: str = "") -> str:
+    """实时双目任务的退出分类：``ok`` / ``stopped`` / ``camera_open`` /
+    ``camera_busy`` / ``calibration`` / ``failed``。
+
+    为什么是纯函数、且必须看日志：状态条不能因为"退出码非 0"就断言相机被占用 ——
+    标定不匹配、参数错、编码器异常都会非 0 退出，把它们统统说成"占用"会把用户
+    引向错误的下一步。只有 ``text``（子进程尾巴 + 任务日志）里出现明确标记时才
+    归类，判断不出就是 ``failed``，由界面说中性话。
+
+    ``exit_code == 0`` 也不等于"干净结束"：实时主循环在连续取帧失败时会自己
+    ``break`` 后正常返回 0，日志里会留下 ``取不到成对帧（相机掉线/被占用？）``。
+    这种仍应按相机异常提示，而不是报"已结束"。
+    """
+    reason = str(stop_reason or "").strip()
+    if reason:
+        return "stopped"
+    blob = text or ""
+    if exit_code == 0:
+        if any(m in blob for m in _RT_CAMERA_BUSY_MARKERS):
+            return "camera_busy"
+        return "ok"
+    # 打开失败排在掉线前面：``无法打开摄像头`` 的说明正文里也带"被别的程序占用"
+    # 字样，先判打开失败才不会把"打不开"误报成"中途掉线"。
+    if any(m in blob for m in _RT_CAMERA_OPEN_MARKERS):
+        return "camera_open"
+    if any(m in blob for m in _RT_CAMERA_BUSY_MARKERS):
+        return "camera_busy"
+    if any(m in blob for m in _RT_CALIB_MARKERS):
+        return "calibration"
+    return "failed"
+
+
 _BOARD_FLAGS = (
     ("cols", "--cols"),
     ("rows", "--rows"),
     ("square", "--square"),
     ("target", "--target"),
 )
+
+
+def _board_text(board: dict | None, key: str, default: str, kind: str) -> str:
+    """取一个板参数文本；空 / None / "None" / 非法值一律回落到默认档。
+
+    ``kind`` ∈ {"int", "float"}：参数类型必须与目标 argparse 的 type 对齐，
+    否则 ``"8.5"`` / ``"abc"`` / ``""`` 会变成一句离用户很远的 argparse 错。
+    """
+    raw = (board or {}).get(key) if isinstance(board, dict) else None
+    text = _num_text(raw)
+    if not text:
+        return default
+    try:
+        if kind == "int":
+            num = int(text)
+            if num <= 0:
+                return default
+        else:
+            num = float(text)
+            if not math.isfinite(num) or num <= 0:
+                return default
+    except (TypeError, ValueError):
+        return default
+    return text
 
 
 def board_args(board: dict | None) -> list[str]:
@@ -96,8 +265,8 @@ def board_args(board: dict | None) -> list[str]:
     """
     out: list[str] = []
     for key, flag in _BOARD_FLAGS:
-        raw = str((board or {}).get(key) or "").strip()
-        out += [flag, raw or BOARD_DEFAULTS[key]]
+        kind = "float" if key == "square" else "int"
+        out += [flag, _board_text(board, key, BOARD_DEFAULTS[key], kind)]
     return out
 
 
@@ -293,6 +462,8 @@ def calibrate_args(
     fix_principal_point: bool = False,
     high_speed: bool = False,
     exposure_us: str = "",
+    left_dir: str = "",
+    right_dir: str = "",
 ) -> list[str]:
     """双目标定的完整 argv。
 
@@ -393,22 +564,27 @@ def calibrate_args(
             if Path(d["ref_right"]).exists():
                 cmd += ["--ref-right", str(d["ref_right"])]
     else:
+        effective_mode = "angled" if method == "joint_skip_fov" else str(mode)
         cmd += ["--method", "joint"] + board_args(board)
-        if method == "joint_skip_fov":
-            cmd += ["--stereo-mode", "angled"]
+        cmd += ["--stereo-mode", effective_mode]
+        _ld = str(left_dir or "").strip()
+        _rd = str(right_dir or "").strip()
+        if _ld and _rd:
+            # 离线目录输入（自测 / 批处理）：--left-dir/--right-dir 与
+            # --left/--right 是两条互斥的取帧路径，不能同时给。
+            cmd += ["--left-dir", _ld, "--right-dir", _rd]
         else:
-            cmd += ["--stereo-mode", mode]
-        cmd += [
-            "--left",
-            str(left or "").strip() or "left",
-            "--right",
-            str(right or "").strip() or "right",
-        ]
+            cmd += [
+                "--left",
+                _clean_text(left) or "left",
+                "--right",
+                _clean_text(right) or "right",
+            ]
         # 自由采集档（2026-11-21）：只对**现场开相机**的 joint 分支有效；
         # chain/chain_dual 读的是图片目录，传了也没用。空/非法/<=0 不传
         # （= 后端走自适应 + 默认 fps），绝不把 "abc" 拼进 argparse。
-        cmd += _positive("--width", width)
-        cmd += _positive("--height", height)
+        cmd += _positive_int("--width", width)
+        cmd += _positive_int("--height", height)
         cmd += _positive("--fps", fps)
         # 高速档 / 曝光（2026-12-02，包 3）：**只有现场开相机的 joint 分支**
         # 才传 —— chain/chain_dual 是离线读图，传了只会让后端展开一个用不上
@@ -420,13 +596,10 @@ def calibrate_args(
         # 所以预设能真正生效。
         if high_speed:
             cmd.append("--high-speed")
-        if str(exposure_us or "").strip():
-            cmd += ["--exposure-us", str(exposure_us).strip()]
+        cmd += _nonneg("--exposure-us", exposure_us)
     # 高级项：只有用户真的填了才下传（空 = 让后端用自己的默认值）
-    if str(stationary or "").strip():
-        cmd += ["--stationary-px", str(stationary).strip()]
-    if str(sharpness or "").strip():
-        cmd += ["--min-sharpness", str(sharpness).strip()]
+    cmd += _positive("--stationary-px", stationary)
+    cmd += _positive("--min-sharpness", sharpness)
     if relaxed:
         cmd += ["--relaxed"]
     if str(backend or "").strip() and str(backend).strip() != "auto":
@@ -467,10 +640,10 @@ def calibrate_args(
     # 非数字要**忽略而不是拼进去**——拼一个 "abc" 会让 argparse 直接 exit 2，
     # 用户看到的是"参数错误"而不是"档案里那一栏填错了"。
     try:
-        _base = float(str(baseline).strip()) if str(baseline or "").strip() else 0.0
+        _base = float(_num_text(baseline)) if _num_text(baseline) else 0.0
     except ValueError:
         _base = 0.0
-    if _base > 0:
+    if math.isfinite(_base) and _base > 0:
         cmd += ["--baseline-mm", f"{_base:g}"]
     # FOV 三件事**在同一个地方**判，argv 只有这一个产地：
     #   ① 关掉 → `--skip-fov`（明确不做对齐，也不做现场估计）；
@@ -478,23 +651,32 @@ def calibrate_args(
     #   ③ 开着但没名字 → 什么都不传（后端从启动帧现场估，老行为）。
     # `--fov-from-profile` 与 `--skip-fov` 互斥：关掉时绝不带上档案名，
     # 否则后端会直接 argparse 报错（1055 行那条校验）。
+    # angled（含 joint_skip_fov）不做 FOV 对齐时也不传档案名 —— 传了会被
+    # 后端忽略/拒绝，等于把用户的选择变成空操作。
     if method not in ("chain", "chain_dual"):
         if not use_fov:
             cmd += ["--skip-fov"]
-        elif str(fov_from_profile or "").strip():
+        elif str(fov_from_profile or "").strip() and effective_mode != "angled":
             cmd += ["--fov-from-profile", str(fov_from_profile).strip()]
     return cmd
 
 
-def _board_args_no_target(board: dict | None) -> list[str]:
+def _board_args_no_target(
+    board: dict | None, *, defaults: dict | None = None
+) -> list[str]:
     """只取 `--cols/--rows/--square`：`calibrate_axial.py` / `calibrate_device90.py`
-    没有 `--target`（它们不靠"目标对数"收图），拼进去会 argparse 直接 exit 2。"""
+    没有 `--target`（它们不靠"目标对数"收图），拼进去会 argparse 直接 exit 2。
+
+    ``defaults`` 让两个脚本各自的默认档不被互相串用：中轴 90° 的板默认
+    15 mm，轴向标定默认 25 mm。
+    """
+    d = defaults or BOARD_DEFAULTS
     out: list[str] = []
     for key, flag in _BOARD_FLAGS:
         if key == "target":
             continue
-        raw = str((board or {}).get(key) or "").strip()
-        out += [flag, raw or BOARD_DEFAULTS[key]]
+        kind = "float" if key == "square" else "int"
+        out += [flag, _board_text(board, key, d[key], kind)]
     return out
 
 
@@ -515,7 +697,13 @@ def calibrate_axial_args(
     """
     cmd = _argv(ROOT / "apps" / "calibrate_axial.py", "--root", str(root))
     cmd += _board_args_no_target(board)
-    cmd += ["--baseline-tolerance", f"{float(baseline_tolerance):g}"]
+    try:
+        _tol = float(baseline_tolerance)
+    except (TypeError, ValueError):
+        _tol = float("nan")
+    if not math.isfinite(_tol) or _tol < 0:
+        _tol = 0.05
+    cmd += ["--baseline-tolerance", f"{_tol:g}"]
     if assume_parallel:
         cmd += ["--assume-parallel"]
     # 预期基线：空 / 非数字 / ≤0 **一律不传**（拼 "abc" 会让 argparse exit 2）
@@ -539,6 +727,10 @@ def calibrate_device90_args(
     out: str = "",
     rot_axis: str = "y",
     rot_angle: str | float = "90",
+    origin_shift_mm: float | str | None = "",
+    rail_mode: str = "",
+    z_a_mm: float | str | None = "",
+    z_b_mm: float | str | None = "",
     expected_baseline_mm: float | str | None = None,
     baseline_tolerance: float = 0.05,
     force_save: bool = False,
@@ -550,30 +742,63 @@ def calibrate_device90_args(
     （这正是该模式省掉的 ③④）。
     """
     cmd = _argv(ROOT / "apps" / "calibrate_device90.py")
-    if str(session_json or "").strip():
-        cmd += ["--session", str(session_json).strip()]
+    if _clean_text(session_json):
+        cmd += ["--session", _clean_text(session_json)]
     else:
         cmd += ["--left-dir", str(left_dir), "--right-dir", str(right_dir)]
-    _li = str(left_intrinsics or "").strip()
-    _ri = str(right_intrinsics or "").strip()
-    _ci = str(intrinsics or "").strip()
-    if _li and _ri:
+    _li = _clean_text(left_intrinsics)
+    _ri = _clean_text(right_intrinsics)
+    _ci = _clean_text(intrinsics)
+    if _li or _ri:
+        # 只要有一侧给了就原样传给 argparse（单侧缺失由后端报"必须成对"），
+        # 不在这一层悄悄丢掉那半边输入。
         cmd += ["--left-intrinsics", _li, "--right-intrinsics", _ri]
     elif _ci:
         cmd += ["--intrinsics", _ci]
-    cmd += _board_args_no_target(board)
+    # 旧单张模式（无 --session）才接受 --z-a/--z-b 覆盖深度；schema 2 会话
+    # 以会话记录的 step_mm 为准，后端会拒绝这组参数，所以这里不传。
+    if not _clean_text(session_json):
+        cmd += _positive(_DEVICE90_Z_A_FLAG, z_a_mm)
+        cmd += _positive(_DEVICE90_Z_B_FLAG, z_b_mm)
+    cmd += _board_args_no_target(board, defaults=DEVICE90_BOARD_DEFAULTS)
     try:
-        ang = float(str(rot_angle).strip()) if str(rot_angle or "").strip() else 90.0
+        ang = float(_num_text(rot_angle)) if _num_text(rot_angle) else 90.0
     except ValueError:
         ang = 90.0
+    if not math.isfinite(ang):
+        ang = 90.0
+    _axis = _clean_text(rot_axis) or "y"
+    if _axis.startswith("-"):
+        # argparse 会把裸 token "-x" 当成选项而不是值；写成 --rot-axis=-x
+        # 才能被真实 parser 接受（calibrate_device90.py 里也兼容裸写法）。
+        cmd.append(f"--rot-axis={_axis}")
+    else:
+        cmd += ["--rot-axis", _axis]
+    try:
+        _tol = float(baseline_tolerance)
+    except (TypeError, ValueError):
+        _tol = float("nan")
+    if not math.isfinite(_tol) or _tol < 0:
+        _tol = 0.05
     cmd += [
-        "--rot-axis",
-        str(rot_axis),
         "--rot-angle",
         f"{ang:g}",
         "--baseline-tolerance",
-        f"{float(baseline_tolerance):g}",
+        f"{_tol:g}",
     ]
+    # 底线偏移允许 0 / 正 / 负（严禁走 _positive 会吞掉 0 与负数）；
+    # 用 --flag=value 避免 argparse 把裸负数当选项。
+    _shift_text = _num_text(origin_shift_mm)
+    if _shift_text:
+        try:
+            _shift_val = float(_shift_text)
+        except ValueError:
+            _shift_val = float("nan")
+        if math.isfinite(_shift_val):
+            cmd.append(f"--origin-shift-mm={_shift_val:g}")
+    _rail_mode = _clean_text(rail_mode)
+    if _rail_mode:
+        cmd += ["--rail-mode", _rail_mode]
     cmd += _positive("--expected-baseline-mm", expected_baseline_mm)
     if str(out or "").strip():
         cmd += ["--out", str(out).strip()]
@@ -594,6 +819,7 @@ def offline_stereo(
     max_radius: str = "",
     radius_auto: bool = True,
     anchor_diameter_mm: str = "",
+    roi: bool = False,
 ) -> list[str]:
     """离线重建（`run_stereo_video.py`）的 argv。
 
@@ -633,18 +859,21 @@ def offline_stereo(
     # 让"界面说自动、命令行其实写死"这种断链能被判据抓到。
     if not radius_auto:
         cmd += ["--no-radius-auto"]
+    if roi:
+        cmd += ["--roi"]
     cmd += _flag("--seed-json", seed_json)
     return cmd
 
 
-def offline_args(session: str, mode: str, *, anchor: bool = False) -> list[str]:
+def offline_args(session: str, mode: str, *, anchor: bool = False,
+                 roi: bool = False) -> list[str]:
     """``offline_stereo`` 的旧名字（始终显式带 ``--stereo-mode``）。
 
     保留它是因为判据与界面都在用这个名字，且它们的语义**必须**是"按本窗口
     强制解算"。而会话工作台那边**故意不传** mode（让脚本读 session/标定自己判断，
     否则老会话会被按错几何解算）—— 同一份实现，两种用法，靠 ``mode`` 是否为空区分。
     """
-    return offline_stereo(session, mode=mode, anchor=anchor)
+    return offline_stereo(session, mode=mode, anchor=anchor, roi=roi)
 
 
 def record_args(
@@ -661,6 +890,7 @@ def record_args(
     fps: str = "",
     high_speed: bool = False,
     exposure_us: str = "",
+    calib: str = "",
 ) -> list[str]:
     """双目录制的 argv。
 
@@ -696,20 +926,20 @@ def record_args(
     同时把起录方式改成"先出画面，按空格才开始倒计时"：程序刚起来时相机常常
     还没出第一帧，倒计时一共才 3 秒，等于把准备时间从人手里抢走。
 
-    ``container`` 是录制格式（``mkv`` / ``avi``），空串 = 不传、跟随后端默认。
-    mp4 **不在这里的候选里**（见 ``record_stereo.CODECS``：无损编码进 mp4 会被
-    FFmpeg 静默换成有损 h264）。非空就原样传给后端，由 argparse 的 choices
-    给出明确报错，不在这一层再抄一份白名单。
+    ``container`` 是录制格式（``auto`` / ``mp4`` / ``mkv`` / ``avi``），空串 =
+    不传、交给录制端按设备原生格式协商。非空就原样小写传给后端，由 argparse 的
+    choices 给出明确报错，不在这一层再抄一份白名单（``mp3`` 是纯音频，不在候选里）。
     """
+    dur = _nonneg_text(duration, fallback="10")
     cmd = [
         sys.executable,
         str(ROOT / "apps" / "record_stereo.py"),
         "--left",
-        str(left or "").strip() or "left",
+        _clean_text(left) or "left",
         "--right",
-        str(right or "").strip() or "right",
+        _clean_text(right) or "right",
         "--duration",
-        str(duration or "").strip() or "10",
+        dur,
         "--out",
         str(out),
         "--preview",
@@ -717,23 +947,26 @@ def record_args(
         "space",
     ]
     # 空白标签不传：`--label ""` 与不传是同一件事，传空串只会让命令行更长
-    if str(label or "").strip():
-        cmd += ["--label", str(label).strip()]
-    if mode and str(mode).strip() and str(mode).strip() != "auto":
-        cmd += ["--stereo-mode", str(mode).strip()]
-    if str(container or "").strip():
-        cmd += ["--container", str(container).strip().lower()]
+    _label = _clean_text(label)
+    if _label:
+        cmd += ["--label", _label]
+    _mode = _clean_text(mode)
+    if _mode and _mode != "auto":
+        cmd += ["--stereo-mode", _mode]
+    _container = _clean_text(container).lower()
+    if _container:
+        cmd += ["--container", _container]
     # 自由采集档：空/非法/<=0 不传，交给录制程序按标定 capture_size 决定。
-    cmd += _positive("--width", width)
-    cmd += _positive("--height", height)
+    cmd += _positive_int("--width", width)
+    cmd += _positive_int("--height", height)
     cmd += _positive("--fps", fps)
     # 高速档（2026-11-30，B-217）：只传**开关**，不在这里展开成 720/300/526/100 ——
     # 预设的唯一定义在 `stereo/pair_source.py`，两处各写一份迟早漂。
     # 改了高度必须用同一档重新标定，界面上要有这句提醒（由调用方负责文案）。
     if high_speed:
         cmd.append("--high-speed")
-    if str(exposure_us or "").strip():
-        cmd += ["--exposure-us", str(exposure_us).strip()]
+    cmd += _nonneg("--exposure-us", exposure_us)
+    cmd += _flag("--calib", calib)
     return cmd
 
 
@@ -791,6 +1024,11 @@ def camera_modes(
     backend: str = "msmf",
     probe: bool = False,
 ) -> list[str]:
+    # cameras.py modes 的 --backend 只接受 msmf / dshow；auto 是普通取帧参数
+    # 的取值，不是 modes 子命令的合法 choice —— 传 auto 会被 argparse 拒。
+    _backend = str(backend or "").strip().lower()
+    if _backend not in ("msmf", "dshow"):
+        _backend = ""
     """「使用相机实际模式」：默认**只读硬件能力**（秒级），可选逐档真开。
 
     走 `cameras.py modes --json`：最后一行是 JSON，界面从任务日志尾解析。
@@ -813,7 +1051,7 @@ def camera_modes(
         *who,
         *_flag("--modes", modes),
         *_flag("--fps", fps),
-        *_flag("--backend", backend),
+        *_flag("--backend", _backend),
         # 默认走能力直读（秒级）；只有调用方显式 probe=True 才逐档真开实测。
         *(["--probe"] if probe else []),
         "--json",
@@ -855,17 +1093,27 @@ def run_all(
     )
 
 
-def view_3d(source: str | Path, video_source: str = "") -> list[str]:
+def view_3d(source: str | Path, video_source: str = "", *,
+            check: bool = False, video: str = "",
+            no_video: bool = False) -> list[str]:
     """3D 查看器。``source`` 是**必填**（view_3d 的第一个位置参数）。
 
     ``video_source`` ∈ ``annotated`` / ``raw`` / ``none``，空串 = 不传
     （查看器默认 ``annotated``）。老界面在数据管理里给过 raw 入口，新界面
     的查看器现在也能在窗口内切换；这里保留参数是为了让命令行/数据管理
     仍能**直接指定**打开哪一路视频。
+
+    ``check`` 对应 ``--check``（只校验数据、不开窗口），用于非交互批处理；
+    ``video`` / ``no_video`` 对应 ``--video`` / ``--no-video``。
     """
-    return _argv(
-        _APPS / "view_3d.py", str(source), *_flag("--video-source", video_source)
-    )
+    args = [str(source)]
+    args += _flag("--video-source", video_source)
+    args += _flag("--video", video)
+    if no_video:
+        args.append("--no-video")
+    if check:
+        args.append("--check")
+    return _argv(_APPS / "view_3d.py", *args)
 
 
 def stereo_realtime_args(
@@ -883,6 +1131,9 @@ def stereo_realtime_args(
     preset: str = "",
     high_speed: bool = False,
     exposure_us: str = "",
+    no_save_session: bool = False,
+    save_session: bool | None = None,
+    no_roi: bool = False,
 ) -> list[str]:
     """双目实时三维检测的 argv（`apps/run_realtime_stereo.py`）。
 
@@ -908,23 +1159,37 @@ def stereo_realtime_args(
     `exposure_us` 传空串时不拼：那表示"不改曝光"，与 `--exposure-us 0` 不同
     （后者会让后端显式设 0，相机可能拒绝）。
     """
+    _explicit_skew = _positive("--max-skew-ms", max_skew_ms)
+    # 高速档会由后端强制改写 fps（526），此时若界面还按旧 fps 派生门限会偏松；
+    # 未显式给 max_skew_ms 就干脆不传，让后端按高速档自身帧率派生。
+    skew_ms = "" if (high_speed and not _explicit_skew) \
+        else _derived_max_skew_ms(max_skew_ms, fps)
     cmd = _argv(
         _APPS / "run_realtime_stereo.py",
         *_flag("--left", left),
         *_flag("--right", right),
-        *_flag("--width", width),
-        *_flag("--height", height),
-        *_flag("--fps", fps),
-        *_flag("--detect-width", detect_width),
-        *_flag("--display-width", display_width),
-        *_flag("--max-skew-ms", _derived_max_skew_ms(max_skew_ms, fps)),
+        *_positive_int("--width", width),
+        *_positive_int("--height", height),
+        *_positive("--fps", fps),
+        *_nonneg_int("--detect-width", detect_width),
+        *_nonneg_int("--display-width", display_width),
+        *_positive("--max-skew-ms", skew_ms),
         *_flag("--calib", calib),
         *_flag("--method", method),
         *_flag("--preset", preset),
-        *_flag("--exposure-us", exposure_us),
+        *_nonneg("--exposure-us", exposure_us),
     )
     if high_speed:
         cmd.append("--high-speed")
+    if no_roi:
+        cmd.append("--no-roi")
+    # 默认**不拼** `--no-save-session`：后端 `--save-session` 默认就是 True，
+    # 这里是"默认保存会话"的唯一表达。只有用户在第③步显式勾了「本次不保存会话」
+    # 才传，避免界面文案与真实行为相反（2026-12-13 Tk 只读审计卡 1）。
+    if no_save_session or save_session is False:
+        cmd.append("--no-save-session")
+    elif save_session is True:
+        cmd.append("--save-session")
     return cmd
 
 
@@ -939,11 +1204,16 @@ def _derived_max_skew_ms(max_skew_ms: str, fps: str) -> str:
     必须在**界面层**也算一遍的原因：不传 `--max-skew-ms` 时后端会自己派生，
     但界面上显示/日志里若还写 60，用户会以为门限没跟着帧率变。
     """
-    text = str(max_skew_ms or "").strip()
+    text = _num_text(max_skew_ms)
     if text:
-        return text
+        try:
+            val = float(text)
+        except ValueError:
+            val = float("nan")
+        if math.isfinite(val) and val > 0:
+            return text
     try:
-        f = float(str(fps or "").strip())
+        f = float(_num_text(fps))
     except ValueError:
         f = 0.0
     value = 60.0 if f <= 0 or f <= 30.0 else max(60.0 * 30.0 / f, 2.0)
@@ -975,19 +1245,26 @@ CALIBRATE_FOCAL = _TOOLS / "calibrate_focal.py"
 
 
 def calibrate_mono(
-    *, frames_dir: str | Path, cols: str, rows: str, square: str
+    *, frames_dir: str | Path, cols: str, rows: str, square: str,
+    wide_angle: bool = False, fix_principal_point: bool = False,
+    out: str | Path = "", force_save: bool = False,
 ) -> list[str]:
     """单目内参标定（棋盘图 → config/mono_calibration.json）。"""
+    _board = {"cols": cols, "rows": rows, "square": square}
     return _argv(
         CALIBRATE_MONO,
         "--dir",
         str(frames_dir),
         "--cols",
-        str(cols),
+        _board_text(_board, "cols", BOARD_DEFAULTS["cols"], "int"),
         "--rows",
-        str(rows),
+        _board_text(_board, "rows", BOARD_DEFAULTS["rows"], "int"),
         "--square",
-        str(square),
+        _board_text(_board, "square", BOARD_DEFAULTS["square"], "float"),
+        *(["--rational-model"] if wide_angle else []),
+        *(["--fix-principal-point"] if fix_principal_point else []),
+        *_flag("--out", out),
+        *(["--force-save"] if force_save else []),
     )
 
 
@@ -999,30 +1276,39 @@ def calibrate_focal(
     ``diameter_m`` 是**米**，与 ``run_video`` 同一个口径：这个数直接决定解出来的
     fx（``f = 2·r_px·Z/D``），按 mm 传会差 1000 倍。
     ``distance_m`` 也是**米**（默认 0.6 m），保证命令不缺必填项。
+    空 / 非数字 / ≤0 不拼进命令行（交给脚本默认），绝不把空串喂给 float 参数。
     """
     return _argv(
         CALIBRATE_FOCAL,
-        "--ball-diameter",
-        str(diameter_m),
-        "--distance",
-        str(distance_m),
+        *_positive("--ball-diameter", diameter_m),
+        *_positive("--distance", distance_m),
         *(extra or []),
     )
 
 
 def record_mono(camera: str, duration: str, out: str | Path, *,
-                width="", height="", fps="") -> list[str]:
+                width="", height="", fps="", container="", backend="", countdown="",
+                codec="", label="", no_preview=False) -> list[str]:
+    """单目录制 argv；``container`` 空 = 不传（后端按 ``auto`` 协商）。"""
+    fmt = _clean_text(container).lower()
+    _backend = _clean_text(backend).lower()
+    if _backend not in ("auto", "msmf", "dshow"):
+        _backend = ""
     return _argv(
         _APPS / "record_mono.py",
-        "--camera",
-        str(camera),
+        *_flag("--camera", camera),
         "--duration",
-        str(duration),
-        "--out",
-        str(out),
-        *_flag("--width", width),
-        *_flag("--height", height),
-        *_flag("--fps", fps),
+        _nonneg_text(duration, fallback="10"),
+        *_flag("--out", out),
+        *_positive_int("--width", width),
+        *_positive_int("--height", height),
+        *_positive("--fps", fps),
+        *_flag("--container", fmt),
+        *_flag("--backend", _backend),
+        *_nonneg("--countdown", countdown),
+        *_flag("--codec", codec),
+        *_flag("--label", label),
+        *(["--no-preview"] if no_preview else []),
     )
 
 
@@ -1036,6 +1322,8 @@ def run_video(
     vis_json: str | Path | None = None,
     preset: str = "",
     mono_calib: str | Path | None = None,
+    no_show: bool = False,
+    roi: bool = False,
 ) -> list[str]:
     """离线单目。
 
@@ -1044,27 +1332,42 @@ def run_video(
 
     ``preset`` 是**颜色预设**（``--preset``，值取自
     ``ColorConfig.preset_names()``）：只有颜色分割才看它，镜面球选的那一档
-    在「球种类」里已经被折成空串（见 ``apps/_gui_widgets.BallSettings.resolve``），
+    「球种类」里已经被折成空串（见 ``apps/_gui_widgets.BallSettings.resolve``），
     所以这里只管"有就传、没有不提"。
     """
-    args = [str(clip), "--ball-diameter", str(diameter_m), "--method", str(method)]
+    args = [str(clip)]
+    args += _positive("--ball-diameter", diameter_m)
+    args += _flag("--method", method)
     args += _flag("--preset", preset)
     args += _flag("--mono-calib", mono_calib)
     args += _flag("--out", out)
     args += _flag("--csv", csv)
     args += _flag("--vis-json", vis_json)
+    if no_show:
+        args.append("--no-show")
+    if roi:
+        args.append("--roi")
     return _argv(_APPS / "run_video.py", *args)
 
 
-def run_realtime(*, diameter_m: str, method: str, preset: str = "") -> list[str]:
-    return _argv(
+def run_realtime(*, diameter_m: str, method: str, preset: str = "",
+                 width="", height="", fps="", detect_width="", display_width="",
+                 camera: str = "", no_roi: bool = False) -> list[str]:
+    cmd = _argv(
         _APPS / "run_realtime.py",
-        "--ball-diameter",
-        str(diameter_m),
-        "--method",
-        str(method),
+        *_positive("--ball-diameter", diameter_m),
+        *_flag("--method", method),
         *_flag("--preset", preset),
+        *_positive_int("--width", width),
+        *_positive_int("--height", height),
+        *_positive("--fps", fps),
+        *_nonneg_int("--detect-width", detect_width),
+        *_nonneg_int("--display-width", display_width),
     )
+    cmd += _flag("--camera", camera)
+    if no_roi:
+        cmd.append("--no-roi")
+    return cmd
 
 
 def capture_board(
@@ -1093,12 +1396,13 @@ def capture_board(
     （`capture_chain_frames` 等）各自拼参数、各自被测，唯独这个没有 ——
     见 `tests/selftest_launcher_params.py` 新增的那一节。
     """
+    _board = {"cols": cols, "rows": rows, "square": square, "target": target}
     args = [
         "--out", str(out),
-        "--cols", str(cols),
-        "--rows", str(rows),
-        "--square", str(square),
-        "--target", str(target),
+        "--cols", _board_text(_board, "cols", BOARD_DEFAULTS["cols"], "int"),
+        "--rows", _board_text(_board, "rows", BOARD_DEFAULTS["rows"], "int"),
+        "--square", _board_text(_board, "square", BOARD_DEFAULTS["square"], "float"),
+        "--target", _board_text(_board, "target", "15", "int"),
         "--auto",
     ]
     return _argv(_TOOLS / "capture_board.py", *args, *(extra or []))
@@ -1167,13 +1471,15 @@ def capture_chain_frames(
     d = dirs if dirs is not None else chain_dirs()
     # 同 calibrate_args：容忍只给部分键的自定义 dirs。
     d = {**chain_dirs(Path(d["left"]).parent), **d}
+    _board = {"cols": cols, "rows": rows, "square": square, "target": target}
+    cols = _board_text(_board, "cols", BOARD_DEFAULTS["cols"], "int")
+    rows = _board_text(_board, "rows", BOARD_DEFAULTS["rows"], "int")
+    square = _board_text(_board, "square", BOARD_DEFAULTS["square"], "float")
+    target = _board_text(_board, "target", BOARD_DEFAULTS["target"], "int")
     cap: list[str] = []
-    if width > 0:
-        cap += ["--width", str(width)]
-    if height > 0:
-        cap += ["--height", str(height)]
-    if fps > 0:
-        cap += ["--fps", str(fps)]
+    cap += _positive_int("--width", width)
+    cap += _positive_int("--height", height)
+    cap += _positive("--fps", fps)
     cap += _positive("--stationary-px", stationary)
     cap += _positive("--min-sharpness", sharpness)
     if relaxed:
@@ -1183,10 +1489,9 @@ def capture_chain_frames(
     # `stereo/pair_source.py` 与 `capture_board.py` 共用的常量）。
     if high_speed:
         cap += ["--high-speed"]
-    if str(exposure_us or "").strip():
-        cap += ["--exposure-us", str(exposure_us).strip()]
-    _l_cam = str(left or "").strip()
-    _r_cam = str(right or "").strip()
+    cap += _nonneg("--exposure-us", exposure_us)
+    _l_cam = _clean_text(left)
+    _r_cam = _clean_text(right)
     both_cams: list[str] = []
     if _l_cam and _l_cam != "left":
         both_cams += ["--camera-left", _l_cam]
@@ -1315,30 +1620,30 @@ def capture_pair_frame(
     d = dirs if dirs is not None else chain_dirs()
     # 采集档与内参段保持一致：同一次标定的所有图应当同一口径（见
     # `capture_chain_frames` 里那段说明）。0 = 不传，由 capture_board 用默认。
+    _board = {"cols": cols, "rows": rows, "square": square}
+    cols = _board_text(_board, "cols", BOARD_DEFAULTS["cols"], "int")
+    rows = _board_text(_board, "rows", BOARD_DEFAULTS["rows"], "int")
+    square = _board_text(_board, "square", BOARD_DEFAULTS["square"], "float")
     cap: list[str] = []
-    if width > 0:
-        cap += ["--width", str(width)]
-    if height > 0:
-        cap += ["--height", str(height)]
-    if fps > 0:
-        cap += ["--fps", str(fps)]
+    cap += _positive_int("--width", width)
+    cap += _positive_int("--height", height)
+    cap += _positive("--fps", fps)
     # 高速档与内参段同口径（同一次标定的所有图必须是同一档）。
     if high_speed:
         cap += ["--high-speed"]
-    if str(exposure_us or "").strip():
-        cap += ["--exposure-us", str(exposure_us).strip()]
+    cap += _nonneg("--exposure-us", exposure_us)
     return _argv(
         _TOOLS / "capture_board.py",
         "--out",
         str(d["pair"]),
         "--camera",
-        str(camera or "left").strip() or "left",
+        _clean_text(camera) or "left",
         "--cols",
-        str(cols),
+        cols,
         "--rows",
-        str(rows),
+        rows,
         "--square",
-        str(square),
+        square,
         # 5 张同框图（2026-11-05 用户：单张有风险；2026-11-11 用户明确 ④ 保持 5 张
         # —— 改成 3 张的是 ③ 参考对，不是这里）。T_AB 只用其中一张，
         # 但多拍几张能在"哪张两板都检全"上留选择余地，也防单张糊掉。
@@ -1367,6 +1672,10 @@ def check_chain_inputs(
     """
     d = dirs if dirs is not None else chain_dirs()
     m = str(mode or "single")
+    _board = {"cols": cols, "rows": rows, "square": square}
+    cols = _board_text(_board, "cols", BOARD_DEFAULTS["cols"], "int")
+    rows = _board_text(_board, "rows", BOARD_DEFAULTS["rows"], "int")
+    square = _board_text(_board, "square", BOARD_DEFAULTS["square"], "float")
     extra: list[str] = []
     if m == "dual" and str(pair_camera or "").strip() == "right":
         extra += ["--pair-camera", "right"]
@@ -1375,11 +1684,11 @@ def check_chain_inputs(
         "--root",
         str(Path(d["left"]).parent),
         "--cols",
-        str(cols),
+        cols,
         "--rows",
-        str(rows),
+        rows,
         "--square",
-        str(square),
+        square,
         "--mode",
         m,
         *extra,
@@ -1395,6 +1704,10 @@ def check_setup_args(
     width: str = "",
     height: str = "",
     fps: str = "",
+    high_speed: bool = False,
+    exposure_us: str = "",
+    left_dir: str = "",
+    right_dir: str = "",
 ) -> list[str]:
     """「检查装置」的 argv（2026-10-31 修，缺陷 #4）。
 
@@ -1406,26 +1719,38 @@ def check_setup_args(
     相机取值可以是角色名（``left``/``right``，查 ``config/cameras.json``）
     或索引，与 ``calibrate_stereo`` 同一套解析 —— 界面里那两个框就原样下传。
     """
-    cmd = [
-        sys.executable,
-        str(ROOT / "apps" / "tools" / "check_stereo_setup.py"),
-        "--left",
-        str(left or "").strip() or "left",
-        "--right",
-        str(right or "").strip() or "right",
-    ]
-    b = board or {}
-    # 棋盘参数只下传用户真填了的：留空 = 脚本默认 8×5 / 25mm（同 `board_args` 的口径）
-    for key, flag in (("cols", "--cols"), ("rows", "--rows"), ("square", "--square")):
-        raw = str(b.get(key) or "").strip()
-        if raw:
-            cmd += [flag, raw]
+    _ld = str(left_dir or "").strip()
+    _rd = str(right_dir or "").strip()
+    cmd = [sys.executable, str(ROOT / "apps" / "tools" / "check_stereo_setup.py")]
+    if _ld and _rd:
+        cmd += ["--left-dir", _ld, "--right-dir", _rd]
+    else:
+        cmd += [
+            "--left",
+            _clean_text(left) or "left",
+            "--right",
+            _clean_text(right) or "right",
+        ]
+    b = board if isinstance(board, dict) else {}
+    # 棋盘参数只下传用户真填了的合法值：留空 = 脚本默认 8×5 / 25mm
+    _cols = _positive_int("--cols", b.get("cols"))
+    if _cols:
+        cmd += _cols
+    _rows = _positive_int("--rows", b.get("rows"))
+    if _rows:
+        cmd += _rows
+    _sq = _positive("--square", b.get("square"))
+    if _sq:
+        cmd += _sq
     sm = str(stereo_mode or "").strip()
     if sm in ("parallel", "angled"):
         cmd += ["--stereo-mode", sm]
-    cmd += _positive("--width", width)
-    cmd += _positive("--height", height)
+    cmd += _positive_int("--width", width)
+    cmd += _positive_int("--height", height)
     cmd += _positive("--fps", fps)
+    if high_speed:
+        cmd.append("--high-speed")
+    cmd += _nonneg("--exposure-us", exposure_us)
     return cmd
 
 
@@ -1443,24 +1768,39 @@ def verify_stereo(
     height: str = "",
     fps: str = "",
     no_show: bool = False,
+    high_speed: bool = False,
+    exposure_us: str = "",
+    left_dir: str = "",
+    right_dir: str = "",
+    fov_input_normalized: bool = False,
 ) -> list[str]:
     """双目标定复检（`apps/verify_stereo.py`）的 argv。"""
-    cmd = _argv(
-        _APPS / "verify_stereo.py",
-        "--left",
-        str(left or "").strip() or "left",
-        "--right",
-        str(right or "").strip() or "right",
-    )
+    _ld = str(left_dir or "").strip()
+    _rd = str(right_dir or "").strip()
+    cmd = _argv(_APPS / "verify_stereo.py")
+    if _ld and _rd:
+        cmd += ["--left-dir", _ld, "--right-dir", _rd]
+    else:
+        cmd += [
+            "--left",
+            _clean_text(left) or "left",
+            "--right",
+            _clean_text(right) or "right",
+        ]
     cmd += _flag("--calib", calib)
-    cmd += _positive("--cols", cols)
-    cmd += _positive("--rows", rows)
+    cmd += _positive_int("--cols", cols)
+    cmd += _positive_int("--rows", rows)
     cmd += _positive("--square", square)
-    cmd += _positive("--samples", samples)
+    cmd += _positive_int("--samples", samples)
     cmd += _positive("--tolerance", tolerance)
-    cmd += _positive("--width", width)
-    cmd += _positive("--height", height)
+    cmd += _positive_int("--width", width)
+    cmd += _positive_int("--height", height)
     cmd += _positive("--fps", fps)
+    if high_speed:
+        cmd += ["--high-speed"]
+    cmd += _nonneg("--exposure-us", exposure_us)
+    if fov_input_normalized:
+        cmd += ["--fov-input-normalized"]
     if no_show:
         cmd += ["--no-show"]
     return cmd
@@ -1496,8 +1836,10 @@ def capture_world_floor_image(
 ) -> list[str]:
     """用左相机拍一张地面棋盘图（`capture_board.py --target 1 --auto`）。"""
     cap: list[str] = []
-    if width > 0 and height > 0:
-        cap += ["--width", str(int(width)), "--height", str(int(height))]
+    _w = _positive_int("--width", width)
+    _h = _positive_int("--height", height)
+    if _w and _h:
+        cap += _w + _h
     return _argv(
         _TOOLS / "capture_board.py",
         "--out",
@@ -1505,9 +1847,9 @@ def capture_world_floor_image(
         "--side",
         "left",
         "--camera",
-        str(camera or "").strip() or "left",
-        *_positive("--cols", cols),
-        *_positive("--rows", rows),
+        _clean_text(camera) or "left",
+        *_positive_int("--cols", cols),
+        *_positive_int("--rows", rows),
         *_positive("--square", square),
         "--target",
         "1",
@@ -1542,9 +1884,9 @@ def make_board(
     """
     return _argv(
         _TOOLS / "make_calibration_board.py",
-        *_flag("--cols", cols),
-        *_flag("--rows", rows),
-        *_flag("--square", square),
+        *_positive_int("--cols", cols),
+        *_positive_int("--rows", rows),
+        *_positive("--square", square),
         *_flag("--page", page),
         *_flag("--out", out),
     )
@@ -1559,7 +1901,7 @@ def calibrate_color(
     自己去开默认相机（比返回空 argv 好：空 argv 会让 `TaskRunner` 起一个
     立刻退出的进程，用户只看到"闪一下就没了"）。
     """
-    src = _flag("--image", image) or ["--camera", str(camera).strip() or "0"]
+    src = _flag("--image", image) or ["--camera", _clean_text(camera) or "0"]
     return _argv(_TOOLS / "calibrate_color.py", *src, *_flag("--save", save))
 
 
@@ -1587,13 +1929,22 @@ def set_world_frame(
     结果世界系的 Z 朝上/朝下只能靠改配置文件 —— 而符号写错的矩阵
     "看起来完全正常"。
     """
+    _bc = _positive_int("--board-cols", cols)
+    _br = _positive_int("--board-rows", rows)
+    _bs = _positive("--board-square", square)
+    out_flags: list[str] = []
+    # 复用同一族 helper 但保留原来 --board-* 的参数名（值顺序不变）。
+    if _bc:
+        out_flags += ["--board-cols", _bc[1]]
+    if _br:
+        out_flags += ["--board-rows", _br[1]]
+    if _bs:
+        out_flags += ["--board-square", _bs[1]]
     return _argv(
         _TOOLS / "set_world_frame.py",
         "--image",
         str(image),
-        *_flag("--board-cols", cols),
-        *_flag("--board-rows", rows),
-        *_flag("--board-square", square),
+        *out_flags,
         *_flag("--note", note),
         *_flag("--ground-axis", ground_axis),
         *_flag("--rig", rig),
@@ -1631,8 +1982,8 @@ def export_ball_dataset(
     不用手画框。``session`` 给了就只导那一段（**优先于** ``all_sessions``）；
     否则按 ``all_sessions`` 决定是全导还是干脆不传（脚本会要求至少给一个）。
     """
-    if session:
-        src = ["--session", str(session)]
+    if _clean_text(session):
+        src = ["--session", _clean_text(session)]
     elif all_sessions:
         src = ["--all"]
     else:
@@ -1641,7 +1992,7 @@ def export_ball_dataset(
         _TOOLS / "export_ball_dataset.py",
         *_flag("--out", out),
         *src,
-        *_flag("--val-sessions", val_sessions),
+        *_positive_int("--val-sessions", val_sessions),
         *(["--dry-run"] if dry_run else []),
     )
 
@@ -1663,9 +2014,9 @@ def train_ball_detector(
     return _argv(
         _TOOLS / "train_ball_detector.py",
         *_flag("--data", data),
-        *_flag("--epochs", epochs),
-        *_flag("--imgsz", imgsz),
-        *_flag("--batch", batch),
+        *_positive_int("--epochs", epochs),
+        *_positive_int("--imgsz", imgsz),
+        *_positive_int("--batch", batch),
         *_flag("--device", device),
         *_flag("--out", out),
     )

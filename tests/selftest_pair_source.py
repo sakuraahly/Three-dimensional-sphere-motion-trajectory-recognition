@@ -9,7 +9,7 @@
 做法：把每一帧的**帧号编进画面**（左下、右下两个色块分别存帧号的低字节和高字节），
 于是"取到的是第几帧"可以直接从像素里读回来比对，不依赖任何相机或标定。
 
-验证十件事：
+验证十五件事：
   1. `sync_offset=0`：左第 i 帧 配 右第 i 帧；
   2. `sync_offset=+k`：左第 i 帧 配 右第 i+k 帧；
   3. `sync_offset=-k`：左第 i 帧 配 右第 i-k 帧；
@@ -26,17 +26,29 @@
   10. **A3 真帧守卫**（驱动真实的 `_negotiate`）：两路**上报一致但真帧不一致**
       必须被**拒绝**（不能静默接受一对尺寸不一致的相机），任一路取不到真帧
       也必须被拒绝；对照"都一致"要被接受。
+  11. **失败打开的资源释放**：右路打不开时，已打开的左路与失败的那一路都要 release；
+  12. **采集线程 stop 不许并发 release**：read 阻塞时 stop 只置位不 release，
+      线程退出后释放恰好一次；
+  13. **手改/换编码的配置**：cameras.json / camera_modes.json / AppConfig 的
+      UTF-8 BOM / GBK / UTF-16 / 非对象条目都不崩、不丢绑定；
+  14. **release 之后不许回放冻结帧**：read()/read_pair() 必须报 ok=False；
+  15. **坏 session.json**：语法/编码/形状错误统一 SessionError，validate 不抛。
+  16. **并行能力查询 + 逐路打开耗时**：`_negotiate` 同时查询左右能力表
+      （Barrier 证明并发，串行会超时回退）；`_try_open_pair` 汇总行打印
+      左/右各自打开耗时与并行总用时。
 
 图片文件夹与视频两条路径都测（两者的取帧实现完全不同：
 文件夹是随机访问，视频要按帧号定位）。
 
     python tests/selftest_pair_source.py
     python tests/selftest_pair_source.py --keep     # 保留合成素材，便于人工排查
+    python tests/selftest_pair_source.py --live     # 显式允许真机相机探测（默认不碰硬件）
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 import tempfile
@@ -66,6 +78,7 @@ from stereo import (
     find_offset,
     load_session,
     plan_timestamp_pairs,
+    read_time_sidecar,
     save_session,
     sha256_file,
     validate_session,
@@ -710,9 +723,18 @@ def test_sessions(base: Path) -> bool:
     return all(ok for _n, ok in checks)
 
 
-def test_live_camera_skipped() -> bool:
-    """实时相机只做一次试探：没有相机就跳过（不算不达标）。"""
+def test_live_camera_skipped(live: bool = False) -> bool:
+    """实时相机只做一次试探：没有相机就跳过（不算不达标）。
+
+    默认**不碰真实相机**：自动化测试进程里混用 CAP_DSHOW / CAP_MSMF 或反复
+    打开物理 UVC 设备，会把相机采集会话打进
+    MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED（-2147483638），本机相机必须
+    拔插才能恢复。真机探测只由 `--live` 显式开启。
+    """
     print("----- 实时相机（有相机才测） -----")
+    if not live:
+        print("  [跳过] 真机相机探测默认关闭（避免测试混用 DSHOW/MSMF 污染本机 UVC 会话；需要时显式传 --live）")
+        return True
     try:
         src = PairSource(camera=(0, 1), width=640, height=480)
     except Exception as e:                           # noqa: BLE001
@@ -756,6 +778,22 @@ def test_timestamp_pairing(base: Path) -> bool:
     low = plan_timestamp_pairs(lt, rt[:10], tolerance_s=0.02)
     checks.append(("覆盖率太低时金丝雀拒绝接管", not canary_safe(low)[0]))
     print(f"  {plan.summary()}")
+
+    # 非有限 / 不递增的时间戳必须明确报错。NaN 与任何数比较都是 False，
+    # 旧的"严格递增"检查会静默放过它，plan 再无声跳过一半帧。
+    for label, vals in (("NaN", [0.0, float("nan"), 1.0]),
+                        ("inf", [0.0, float("inf"), 1.0]),
+                        ("不递增", [0.0, 1.0, 0.5])):
+        bad = base / f"bad_ts_{label}.csv"
+        lines = ["frame,perf_counter_s,unix_time_s"]
+        lines += [f"{i},{v!r},0" for i, v in enumerate(vals)]
+        bad.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        raised = False
+        try:
+            read_time_sidecar(bad)
+        except ValueError:
+            raised = True
+        checks.append((f"{label} 时间戳 -> ValueError（不静默配对）", raised))
 
     # 视频 + sidecar 集成：左 40 帧 / 右 40 帧，但右路时间戳缺第 10 帧
     left = write_video(base / "ts_left.mp4", N)
@@ -925,13 +963,13 @@ def test_auto_negotiate_helpers() -> bool:
             return object()
 
     # 成对帧率 = **两路较小者**：快的 100、慢的 20 -> 结果 ≈20，而不是 ≈60。
-    rate = _pair_fps_sample([_FakeCam(100.0), _FakeCam(20.0)], budget=0.4)
+    rate = _pair_fps_sample([_FakeCam(100.0), _FakeCam(20.0)], budget=0.2)
     checks.append((f"成对帧率取两路较小者（测得 {rate:.0f}，应 ≈20 而非 ≈60）",
                    10.0 <= rate <= 30.0))
 
-    # A5：刚打开（首个 0.8s 不出帧）短测会得到 0 -> 必须先等首帧再测。
-    rate2 = _measure_pair_fps([_FakeCam(25.0, first_delay=0.8)],
-                              budget=0.2, settle_max=2.0)
+    # A5：刚打开（首个 0.3s 不出帧）短测会得到 0 -> 必须先等首帧再测。
+    rate2 = _measure_pair_fps([_FakeCam(25.0, first_delay=0.3)],
+                              budget=0.1, settle_max=1.0)
     checks.append((f"刚打开测不到时先等首帧再测（测得 {rate2:.0f}，应 > 0）",
                    rate2 > 1.0))
 
@@ -951,11 +989,13 @@ def test_auto_negotiate_guards() -> bool:
     一个 1920x1080 时会被**静默接受**一对尺寸不一致的相机。
 
     这里**驱动真实的 `_negotiate`**（不复制逻辑）：只把"打开两路"替身掉，
-    A3/A2/A5 守卫本身照走产品代码。
+    A3/A2/A5 守卫本身照走产品代码。能力查询也打桩成 None（否则会按索引去查
+    真实 MF 设备），帧率短测给确定性 60fps 值（A5/A2 短测本身在 helper 测试里单测）。
     """
     print("----- 自适应成对协商：A3 真帧守卫（驱动真实 _negotiate） -----")
     import time
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from stereo.pair_source import CameraPairReader
 
@@ -1003,12 +1043,19 @@ def test_auto_negotiate_guards() -> bool:
 
     checks: list[tuple[str, bool]] = []
 
+    def _run_negotiate(reader, errs: list[str]) -> None:
+        with patch("sphere_tracker.camera_capabilities.query_usb_capabilities",
+                   return_value=None), \
+                patch("stereo.pair_source._measure_pair_fps",
+                      return_value=60.0):
+            reader._negotiate([("指定", None)], errs)
+
     # ① 上报一致（都报 1920x1080）但**真帧不一致**（左 1920x1080 / 右 1280x1080）
     #    -> 每一档都必须被拒；全档走完 -> cams 空 + attempts 写明真帧尺寸不一致。
     r1 = _StubReader(lambda rw, rh: [_FakeCam((1920, 1080), _frame(1920, 1080)),
                                      _FakeCam((1920, 1080), _frame(1280, 1080))])
     errs1: list[str] = []
-    r1._negotiate([("指定", None)], errs1)
+    _run_negotiate(r1, errs1)
     joined1 = "\n".join(errs1)
     checks.append(("上报一致、真帧不一致 -> **拒绝**（cams 为空，未静默接受）",
                    r1.cams == []))
@@ -1020,7 +1067,7 @@ def test_auto_negotiate_guards() -> bool:
     r2 = _StubReader(lambda rw, rh: [_FakeCam((1920, 1080), _frame(1920, 1080)),
                                      _FakeCam((1920, 1080), None)])
     errs2: list[str] = []
-    r2._negotiate([("指定", None)], errs2)
+    _run_negotiate(r2, errs2)
     joined2 = "\n".join(errs2)
     checks.append(("任一路取不到真帧 -> **拒绝**（cams 为空）", r2.cams == []))
     checks.append(("拒绝原因写明「取不到真帧」", "取不到真帧" in joined2))
@@ -1029,7 +1076,7 @@ def test_auto_negotiate_guards() -> bool:
     r3 = _StubReader(lambda rw, rh: [_FakeCam((1920, 1080), _frame(1920, 1080)),
                                      _FakeCam((1920, 1080), _frame(1920, 1080))])
     errs3: list[str] = []
-    r3._negotiate([("指定", None)], errs3)
+    _run_negotiate(r3, errs3)
     checks.append(("对照：上报/真帧都一致、帧率够 -> **接受**", len(r3.cams) == 2))
     checks.append(("接受时 resolved_size / actual_sizes 记的是**真帧**尺寸",
                    r3.resolved_size == (1920, 1080)
@@ -1122,6 +1169,121 @@ def test_auto_negotiate_hardware_intersection() -> bool:
     from sphere_tracker.video_profiles import probe_order
     checks.append(("能力查询失败 -> 回退 probe_order(None)（仍试 4K 起点）",
                    r2.attempted == list(probe_order(None))))
+
+    ok_all = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok_all = ok_all and passed
+    return ok_all
+
+
+def test_auto_negotiate_parallel_caps_and_timings() -> bool:
+    """并行能力查询 + 逐路打开耗时汇总（不依赖真相机）。
+
+    - Barrier(2) 逼两路能力查询**同时**到齐：串行实现第一路就会超时抛错，
+      回退 `probe_order(None)`，候选队列断言立刻报红；
+    - `_try_open_pair` 的汇总行必须同时给出左/右各自耗时与并行总用时
+      （格式 `[name] 两路都已打开（左 #0 0.2s / 右 #1 0.4s，并行总用时 0.4s）`）。
+    """
+    print("----- 并行能力查询 / 逐路打开耗时汇总 -----")
+    import contextlib
+    import io
+    import re
+    import threading
+    import time
+    from unittest.mock import patch
+
+    from sphere_tracker.camera_capabilities import (
+        CameraCapabilities,
+        NativeMode,
+        shared_hardware_modes,
+    )
+    from stereo.pair_source import CameraPairReader
+
+    checks: list[tuple[str, bool]] = []
+
+    def _mode(w: int, h: int) -> NativeMode:
+        return NativeMode(width=w, height=h, fps=30.0,
+                          pixel_format="MJPG", compressed=True)
+
+    def _caps(*modes) -> CameraCapabilities:
+        return CameraCapabilities(device_id="test", name="test", backend="MSMF",
+                                  modes=tuple(modes), source="mf")
+
+    left = (_mode(1920, 1080), _mode(1280, 720))
+    right = (_mode(1920, 1080), _mode(1280, 720))
+    expected = shared_hardware_modes(left, right)
+
+    barrier = threading.Barrier(2)
+    q_calls: list[int] = []
+    q_lock = threading.Lock()
+
+    def _barrier_query(*, index=None, **_kw):
+        with q_lock:
+            q_calls.append(int(index))
+        # 两路必须并行到达；串行时第一路在这里超时 → 异常 → 回退 probe_order。
+        barrier.wait(timeout=1.5)
+        return _caps(*(left if int(index) == 0 else right))
+
+    class _Reader(CameraPairReader):
+        def __init__(self) -> None:
+            self._left_index, self._right_index = 0, 1
+            self._auto = True
+            self.requested_size = "auto"
+            self.resolved_size = None
+            self.actual_sizes = []
+            self.pair_fps = None
+            self._fps = 30
+            self._backup_camera = None
+            self.cams = []
+            self.attempted: list[tuple[int, int]] = []
+
+        def _try_open_pair(self, name, api, rw, rh, errors, deadline=None):
+            self.attempted.append((rw, rh))
+            return None
+
+    reader = _Reader()
+    errs: list[str] = []
+    with patch("sphere_tracker.camera_capabilities.query_usb_capabilities",
+               side_effect=_barrier_query):
+        reader._negotiate([("指定", None)], errs)
+    checks.append(("左右能力查询并行（两路都到达 Barrier，未超时回退）",
+                   sorted(q_calls) == [0, 1]
+                   and len(q_calls) == 2
+                   and reader.attempted == expected))
+
+    class _TimingReader(CameraPairReader):
+        def __init__(self) -> None:
+            self._left_role = ""
+            self._right_role = ""
+            self._left_index, self._right_index = 0, 1
+            self._backup_camera = None
+
+        def _open_one(self, role, role_name, idx, api, rw, rh):
+            time.sleep(0.06 if role == "左" else 0.12)
+
+            class _FakeCam:
+                def stop(self) -> None:
+                    pass
+
+            return _FakeCam()
+
+    tr = _TimingReader()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        opened = tr._try_open_pair("指定", None, 1920, 1080, [])
+    out = buf.getvalue()
+    m = re.search(
+        r"\[指定\] 两路都已打开（左 #0 ([0-9.]+)s / 右 #1 ([0-9.]+)s，"
+        r"并行总用时 ([0-9.]+)s）", out)
+    t_l = float(m.group(1)) if m else -1.0
+    t_r = float(m.group(2)) if m else -1.0
+    tot = float(m.group(3)) if m else -1.0
+    checks.append(("汇总行打印左/右各自耗时 + 并行总用时（格式匹配）",
+                   opened is not None and len(opened) == 2 and m is not None))
+    checks.append((f"耗时数值合理（左 {t_l}s / 右 {t_r}s / 总 {tot}s）",
+                   t_l >= 0.03 and t_r >= 0.08 and tot >= min(t_r, 0.08)
+                   and tot < t_l + t_r + 0.05))
 
     ok_all = True
     for name, passed in checks:
@@ -1232,10 +1394,627 @@ def test_gentl_from_args() -> bool:
 
 
 # --------------------------------------------------------------------------
+def test_video_open_failure_releases(base: Path) -> bool:
+    """右路打不开时，已打开的左路必须被 release（Windows 句柄/删除锁）。
+
+    证伪点：改前 `PairSource(video=...)` 先建左路 `VideoCapture`，右路构造抛
+    异常时左路既不 release 也不进任何列表 —— 同一进程里重试、删除/重命名
+    这段素材都会失败。失败打开的那一路自己也要 release。
+    """
+    from unittest.mock import patch
+
+    import stereo.pair_source as ps
+
+    print("----- 视频打开失败：已打开的另一路必须释放 -----")
+    left = base / "rel_left.mp4"
+    right = base / "rel_right_bad.mp4"
+    left.write_bytes(b"x")
+    right.write_bytes(b"x")
+
+    class _FakeCap:
+        def __init__(self, path, *a, **k) -> None:
+            self.path = str(path)
+            self.opened = not self.path.endswith("bad.mp4")
+            self.released = False
+            made[self.path] = self
+
+        def isOpened(self) -> bool:
+            return self.opened
+
+        def release(self) -> None:
+            self.released = True
+
+        def get(self, prop):                     # noqa: ARG002
+            return 0
+
+    made: dict[str, _FakeCap] = {}
+    raised = False
+    with patch.object(ps.cv2, "VideoCapture", _FakeCap):
+        try:
+            ps.PairSource(video=(left, right))
+        except RuntimeError:
+            raised = True
+    lcap = made.get(str(left))
+    rcap = made.get(str(right))
+    checks = [
+        ("右路打不开 -> 构造抛 RuntimeError", raised),
+        ("已打开的左路被 release", lcap is not None and lcap.released),
+        ("打不开的右路也 release（不占句柄）", rcap is not None and rcap.released),
+    ]
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+    return all(p for _n, p in checks)
+
+
+def test_latest_stop_never_releases_while_reading() -> bool:
+    """`LatestFrameCamera.stop`：read 阻塞时不许并发 release；退出后释放恰好一次。
+
+    证伪点：改前 join(1.5) 超时后照样 release，而设备失效时 read 实测可阻塞
+    ~10 s —— 主线程与采集线程对同一个 VideoCapture 并发 release/read。
+    """
+    import threading
+    import time
+
+    from sphere_tracker.sources import LatestFrameCamera
+
+    print("----- 采集线程：read 阻塞时 stop 不并发 release -----")
+    gate = threading.Event()
+
+    class _SlowSource:
+        def __init__(self) -> None:
+            self.release_count = 0
+            self.reading = threading.Event()
+
+        def read(self):
+            self.reading.set()
+            gate.wait(5.0)
+            return False, None, 0.0
+
+        def release(self) -> None:
+            self.release_count += 1
+
+    src = _SlowSource()
+    cam = LatestFrameCamera(src)
+    checks: list[tuple[str, bool]] = []
+    started = src.reading.wait(2.0)
+    t0 = time.perf_counter()
+    cam.stop()
+    stop_dt = time.perf_counter() - t0
+    checks.append(("read 确实正在阻塞（前置条件）", started))
+    checks.append(("stop 在 join 超时后返回（不永久挂住）", stop_dt < 2.5))
+    checks.append(("read 阻塞期间没有并发 release", src.release_count == 0))
+    gate.set()
+    cam._thread.join(2.0)
+    checks.append(("采集线程退出后释放**恰好一次**", src.release_count == 1))
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+    return all(p for _n, p in checks)
+
+
+def test_config_encoding_and_cache_shape(base: Path) -> bool:
+    """手改/换编码的相机配置与模式缓存：不崩、不丢绑定、坏条目只丢自己。
+
+    证伪点：`cameras.json` 带 UTF-8 BOM 会让 `json.loads` 失败 -> 返回空
+    Registry（**所有角色绑定被静默清空**，下次保存写回空表）；UTF-16 则抛
+    `UnicodeDecodeError`（不是 JSONDecodeError，没被捕获）。模式缓存同理，
+    且非对象条目会让 `cached.get` 抛 AttributeError。
+    """
+    from unittest.mock import patch
+
+    import sphere_tracker.camera_registry as cr
+    import sphere_tracker.sources as src
+
+    print("----- 相机配置 / 模式缓存：编码与形状容错 -----")
+    d = base / "cfg_enc"
+    d.mkdir(parents=True, exist_ok=True)
+    reg_path = d / "cameras.json"
+    payload = {"v": 1, "roles": {"left": {
+        "name": "左相机", "index": 0, "capture_index": 2, "verified": True}}}
+    checks: list[tuple[str, bool]] = []
+    for enc in ("utf-8", "utf-8-sig", "gbk", "utf-16"):
+        reg_path.write_bytes(json.dumps(payload, ensure_ascii=False).encode(enc))
+        reg = cr.load_registry(reg_path)
+        role = reg.roles.get("left")
+        checks.append((f"cameras.json {enc}: 角色/编号读得回来（不被清空）",
+                       role is not None and role.capture_index == 2))
+
+    cache_path = d / "camera_modes.json"
+    mode = {"v": 2, "backend": "MSMF", "width": 1920, "height": 1080}
+    with patch.object(src, "_MODE_CACHE", cache_path):
+        for enc in ("utf-8", "utf-8-sig", "gbk", "utf-16"):
+            cache_path.write_bytes(json.dumps({"0": mode}, ensure_ascii=False).encode(enc))
+            got = src._load_mode_cache().get("0", {})
+            checks.append((f"camera_modes.json {enc}: 缓存读得回来",
+                           got.get("width") == 1920 and got.get("backend") == "MSMF"))
+        cache_path.write_text(json.dumps({"0": ["not", "a", "dict"],
+                                          "1": mode}), encoding="utf-8")
+        loaded = src._load_mode_cache()
+        checks.append(("缓存里的非对象条目只丢自己，另一条仍可用",
+                       "0" not in loaded and loaded.get("1", {}).get("width") == 1920))
+
+    # AppConfig：记事本存成 UTF-8 BOM 时 `json.loads(read_text)` 会直接失败
+    from sphere_tracker.config import load_config
+
+    app_cfg = d / "app_config.json"
+    app_cfg.write_bytes(json.dumps(
+        {"camera": {"ball_diameter_m": 0.04}}).encode("utf-8-sig"))
+    try:
+        cfg = load_config(app_cfg)
+        cfg_ok = cfg.camera.ball_diameter_m == 0.04
+    except Exception as exc:                                  # noqa: BLE001
+        cfg_ok = False
+        print(f"    BOM 配置读取失败：{type(exc).__name__}: {exc}")
+    checks.append(("AppConfig 带 UTF-8 BOM 仍可读", cfg_ok))
+
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+    return all(p for _n, p in checks)
+
+
+def test_released_pair_source_reports_closed() -> bool:
+    """`release()` 之后 `read()` / `read_pair()` 必须报 ok=False（不回放冻结帧）。
+
+    证伪点：`latest()` 在停止后仍返回最后那对帧，`read()` 以前只判
+    `a is not None and b is not None` —— 调用方拿到的 ok=True 与"画面冻住"
+    无法区分；`read_pair()` 给了 max_skew 时更会空转到 deadline。
+    """
+    from stereo.pair_source import CameraPairReader
+
+    print("----- release 之后不得回放冻结帧 -----")
+    cam = CameraPairReader.__new__(CameraPairReader)
+    cam.cams = [type("_C", (), {"latest": lambda self, last_seq=-1: (
+        7, np.zeros((2, 2, 3), np.uint8), 0.0)})() for _ in range(2)]
+    cam._closed = True
+    cam.max_skew_ms = 1.0
+    ok, a, b = cam.read()
+    ok2 = cam.read_pair()[0]
+    checks = [
+        ("release 后 read() -> False 且不给帧", not ok and a is None and b is None),
+        ("release 后 read_pair() -> False（不空转）", not ok2),
+    ]
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+    return all(p for _n, p in checks)
+
+
+def test_bad_session_json_never_crashes(base: Path) -> bool:
+    """手改坏的 session.json：`load_session` 统一 SessionError，`validate` 不抛。
+
+    证伪点：改前只捕 `JSONDecodeError`；顶层 `null`/数组会抛 AttributeError，
+    GBK/UTF-16 抛 UnicodeDecodeError，`left` 缺字段抛 TypeError ——
+    `validate_session` 只捕 SessionError，于是 `check_dataset` 在**它本该
+    诊断的那个文件**上崩掉。
+    """
+    import stereo.sessions as ss
+
+    print("----- 坏 session.json：读/校验都不许抛裸异常 -----")
+    d = base / "bad_sessions"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / "session.json"
+    schema = {"schema": ss.SCHEMA, "version": 1}
+    cases = [
+        ("顶层 null", "null"),
+        ("顶层数组", "[]"),
+        ("语法坏", "{ not json"),
+        ("left 缺字段", json.dumps({**schema, "left": {"video": "l.mkv"}})),
+        ("left 不是对象", json.dumps({**schema, "left": "x"})),
+        ("rig 是字符串", json.dumps({**schema, "rig": "x"})),
+    ]
+    checks: list[tuple[str, bool]] = []
+    for label, text in cases:
+        p.write_text(text, encoding="utf-8")
+        try:
+            ss.load_session(p)
+            load_verdict = "没报错"
+        except ss.SessionError:
+            load_verdict = "SessionError"
+        except Exception as exc:                              # noqa: BLE001
+            load_verdict = f"漏出 {type(exc).__name__}"
+        try:
+            errs, _warns = ss.validate_session(p)
+            validate_ok = bool(errs)
+            validate_verdict = "返回错误列表" if validate_ok else "没报错"
+        except Exception as exc:                              # noqa: BLE001
+            validate_ok = False
+            validate_verdict = f"漏出 {type(exc).__name__}"
+        checks.append((f"{label}: load={load_verdict} / validate={validate_verdict}",
+                       load_verdict == "SessionError" and validate_ok))
+
+    # 合法国会（GBK 编码）必须能读，且中文逐字正确
+    p.write_bytes(json.dumps({**schema, "label": "中文会话"}, ensure_ascii=False)
+                  .encode("gbk"))
+    try:
+        _dir, sess = ss.load_session(p)
+        gbk_ok = sess.label == "中文会话"
+    except Exception as exc:                                  # noqa: BLE001
+        gbk_ok = False
+        print(f"    GBK 合法国会读取失败：{type(exc).__name__}: {exc}")
+    checks.append(("GBK 编码的合法国会：读得出来且中文正确", gbk_ok))
+
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+    return all(p for _n, p in checks)
+
+
+# --------------------------------------------------------------------------
+def _try_open_slot_late_cancel() -> tuple[bool, list[tuple[str, bool]]]:
+    """超时收场后**迟到**打开的那台相机必须被立刻释放（2026-12-14）。
+
+    证伪点：旧实现超时时只 stop 了"那一刻已写进 results 的"相机；慢线程
+    几秒后才把 `results[slot]` 填上，此时主线程早走了 —— 那台相机就再也没人
+    释放（后台读线程继续跑、句柄一直被占），下一次协商再开同一台会报"设备被占用"。
+
+    这里用**产品代码** `_try_open_pair`（不复制逻辑），只把 `_open_one` 替身掉：
+    左路立刻返回、右路睡到超过 join 预算（`_join_all` 的最小预算 1.0 s）再返回。
+    然后等右路线程把"迟到相机"交出来，断言它已经被 `stop()`。
+    """
+    print("----- 并行打开：超时收场后迟到的相机必须被释放 -----")
+    import threading
+    import time
+
+    from stereo.pair_source import CameraPairReader
+
+    checks: list[tuple[str, bool]] = []
+
+    class _FakeCam:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.stopped = threading.Event()
+            self.info = type("Info", (), {"width": 640, "height": 480})()
+
+        def stop(self) -> None:
+            self.stopped.set()
+
+    fast = _FakeCam("left")
+    slow = _FakeCam("right")
+
+    reader = object.__new__(CameraPairReader)
+    reader._left_role = ""
+    reader._right_role = ""
+    reader._left_index = 0
+    reader._right_index = 1
+
+    def _open_one(role, role_name, idx, api, rw, rh):
+        if idx == 0:
+            time.sleep(0.02)
+            return fast
+        time.sleep(1.1)                  # 晚于 join 预算（最小 1.0 s）
+        return slow
+
+    reader._open_one = _open_one            # type: ignore[method-assign]
+    errors: list[str] = []
+    t0 = time.perf_counter()
+    got = reader._try_open_pair("late-cancel", None, 640, 480, errors,
+                                deadline=time.perf_counter() + 0.05)
+    dt = time.perf_counter() - t0
+    checks.append((f"主线程按预算返回（{dt:.2f}s < 1.3s，没有等慢线程）", dt < 1.3))
+    checks.append(("超时判失败（返回 None 并带一句话原因）",
+                   got is None and any("超时" in e for e in errors)))
+    checks.append(("超时那一刻已开好的相机被释放（既有行为）", fast.stopped.is_set()))
+
+    deadline = time.perf_counter() + 3.0
+    while not slow.stopped.is_set() and time.perf_counter() < deadline:
+        time.sleep(0.02)
+    checks.append(("迟到打开的那台相机也被释放（旧实现会漏成活句柄）",
+                   slow.stopped.is_set()))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok, checks
+
+
+def test_open_slot_late_cancel() -> bool:
+    ok, _checks = _try_open_slot_late_cancel()
+    return ok
+
+
+# --------------------------------------------------------------------------
+def test_save_session_atomic(tmp: Path) -> bool:
+    """`save_session` 原子写 + **唯一**临时文件名 + 失败不动原文件（2026-12-14）。
+
+    证伪点：旧实现用固定的 `session.json.tmp`。两个写入者同时保存时，它们
+    写的是**同一个**临时文件：A 写一半、B 从 0 截断再写，最后 `replace` 谁先
+    谁后都可能把混合内容当成合法 JSON 落盘 —— `load_session` 只校验 schema/类型，
+    混合体完全可能通过。
+
+    判据（每条都打印实测值）：
+
+    1. 写出的文本与旧格式一致（2 空格缩进 / 中文不转义 / 末尾一个换行）；
+    2. 两个线程同时保存时，**两个临时文件名互不相同**（用 `os.replace` 打桩
+       在替换点上汇合观察）；固定 `.tmp` 时这里会是同一个名字；
+    3. `os.replace` 失败 → 异常照抛、原文件逐字节不变、没有残留临时文件；
+    4. 8 线程并发保存 → 最终 `session.json` 是某个**完整**会话（`load_session` 能读），
+       且没有残留临时文件。
+    """
+    print("----- session.json：原子写 / 唯一临时文件 / 失败不动原文件 -----")
+    import threading
+    from unittest.mock import patch
+
+    import stereo.sessions as sessions_mod
+    from stereo.sessions import SESSION_FILE, create_session, load_session
+
+    checks: list[tuple[str, bool]] = []
+    root = tmp / "sessions_atomic"
+    d, session = create_session(root, label="atomic")
+    path = d / SESSION_FILE
+    original = path.read_bytes()
+
+    # ① 与旧格式逐字节相同（换行归一后比较；Windows 上 text 模式会写 CRLF）
+    text = original.decode("utf-8").replace("\r\n", "\n")
+    checks.append(("写出的文本以 2 空格缩进、中文不转义、末尾一个换行",
+                   text.startswith('{\n  "schema":')
+                   and '\\u' not in text and text.endswith("}\n")))
+    checks.append(("能被 load_session 原样读回", load_session(d)[1].label == "atomic"))
+    checks.append(("默认写没有残留临时文件",
+                   list(d.glob(f".{SESSION_FILE}.*.tmp")) == []))
+
+    # ② 两个线程同时保存：临时文件名必须不同（固定 .tmp 会撞成同一个）
+    seen: list[str] = []
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+    # Windows 并发替换同一目标时可能瞬时 sharing violation，`_replace_atomic`
+    # 会拿同一临时文件名重试 —— 汇合点只等每个写入者的**第一次**尝试，
+    # 否则重试会独自卡在 Barrier 上 3 秒并把判据误判成"名字重复"。
+    met_lock = threading.Lock()
+    met_threads: set[int] = set()
+
+    def _meet_at_replace(src, dst):
+        with met_lock:
+            first = threading.get_ident() not in met_threads
+            if first:
+                met_threads.add(threading.get_ident())
+                seen.append(Path(src).name)
+        if first:
+            try:
+                barrier.wait(timeout=3)
+            except threading.BrokenBarrierError:
+                pass
+        return real_replace(src, dst)
+
+    real_replace = sessions_mod.os.replace
+
+    def _saver() -> None:
+        try:
+            save_session(session, d)
+        except BaseException as exc:              # noqa: BLE001
+            errors.append(exc)
+
+    with patch.object(sessions_mod.os, "replace", side_effect=_meet_at_replace):
+        ths = [threading.Thread(target=_saver, daemon=True) for _ in range(2)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join(timeout=6)
+    checks.append((f"两个并发写入者的临时文件名互不相同（{seen}）",
+                   len(seen) == 2 and seen[0] != seen[1] and not errors))
+    checks.append(("并发写完后 session.json 仍可读（没有混合体）",
+                   load_session(d)[1].id == d.name))
+    checks.append(("并发写完后没有残留临时文件",
+                   list(d.glob(f".{SESSION_FILE}.*.tmp")) == []))
+    before_fail = path.read_bytes()
+
+    # ③ os.replace 失败：原文件逐字节不变、临时文件清掉、异常照抛
+    raised = False
+    try:
+        with patch.object(sessions_mod.os, "replace",
+                          side_effect=OSError("模拟替换失败")):
+            save_session(session, d)
+    except OSError:
+        raised = True
+    checks.append(("os.replace 失败 -> 异常照抛（不吞）", raised))
+    checks.append(("os.replace 失败 -> 原 session.json 逐字节不变",
+                   path.read_bytes() == before_fail))
+    checks.append(("os.replace 失败 -> 临时文件已清理",
+                   list(d.glob(f".{SESSION_FILE}.*.tmp")) == []))
+
+    # ④ 8 线程并发保存：最终文件必须是某个完整会话
+    def _worker(i: int) -> None:
+        s = load_session(d)[1]
+        s.notes = f"writer-{i}"
+        save_session(s, d)
+
+    ths = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(8)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join(timeout=10)
+    try:
+        final = load_session(d)[1]
+        ok_final = bool(final.id) and final.label == "atomic"
+    except Exception:                             # noqa: BLE001
+        final, ok_final = None, False
+    checks.append(("8 线程并发保存 -> 最终文件是完整会话（不是混合体）", ok_final))
+    checks.append((f"并发赢家的 notes 是某一个完整写入（{getattr(final, 'notes', '')}）",
+                   ok_final and str(final.notes).startswith("writer-")))
+    checks.append(("并发保存后没有残留临时文件",
+                   list(d.glob(f".{SESSION_FILE}.*.tmp")) == []))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
+# --------------------------------------------------------------------------
+def test_angled_batch_parity() -> bool:
+    """批量三角化（一次原生 FFI）与逐对解**逐项一致**（2026-12-14）。
+
+    背景（bench_stage8 实测）：单对走原生 FFI 是 8 us/对，纯 Python 标量解
+    只要 1.3 us/对 —— 3 元素向量的线性代数远小于 ctypes 打包开销，所以
+    "原生单对更快"不成立。真正该用原生的是**批量**：一次 FFI 300 对只要
+    0.017 ms。这里守三件事：
+
+    1. `_closest_rays_scalar` 与 `_closest_rays_numpy`（参考实现）逐项一致；
+    2. `triangulate_pixels_batch` 与逐对 `triangulate_pixels` 分类完全一致
+       （有限 / 平行 / 退化 / 相机后方 / 非有限输入），数值差 < 1e-9；
+    3. 批量路径**真的只调一次**原生批量 FFI；DLL 不可用时退回逐对解且结果不变。
+       （反向自证：逐对循环实现会让计数变成 N。）
+
+    另测原生**单对**路径（`_USE_NATIVE_SINGLE_RAYS=True`，默认关）与标量解一致；
+    DLL 不存在时打印 `[跳过]` 并如实说明这一层没验证。
+    """
+    print("----- angled 三角化：批量 FFI vs 逐对解 -----")
+    import stereo.angled_geometry as ag
+    from sphere_tracker import _native_core
+
+    checks: list[tuple[str, bool]] = []
+
+    def ck(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}"
+              + (f"（{detail}）" if detail else ""))
+        checks.append((label, ok))
+
+    K1 = np.array([[800.0, 0.0, 320.0], [0.0, 810.0, 240.0], [0.0, 0.0, 1.0]])
+    K2 = np.array([[780.0, 0.0, 330.0], [0.0, 790.0, 235.0], [0.0, 0.0, 1.0]])
+    D = np.array([-0.08, 0.02, 0.0, 0.0, 0.0])
+    R = cv2.Rodrigues(np.array([0.05, np.deg2rad(30.0), -0.02]))[0]
+    T = np.array([-0.6, 0.03, 0.2])
+
+    rng = np.random.default_rng(20261214)
+    n = 120
+    X = np.column_stack([rng.uniform(-0.8, 0.8, n), rng.uniform(-0.6, 0.6, n),
+                         rng.uniform(0.7, 3.0, n)])
+    left = np.array([ag._project_pixel(p, K1, D) for p in X])
+    right = np.array([ag._project_pixel(R @ p + T, K2, D) for p in X])
+    left = left + rng.normal(0.0, 0.4, left.shape)
+    right = right + rng.normal(0.0, 0.4, right.shape)
+    # 退化行：平行（左右同像素）。
+    left[3] = right[3] = np.array([320.0, 240.0])
+
+    # ① 标量解 vs NumPy 参考（同一对射线，100 组）
+    max_scalar = 0.0
+    cls_bad = 0
+    for i in range(100):
+        ray_l = ag.normalized_ray(K1, D, left[i])
+        ray_r = ag.normalized_ray(K2, D, right[i])
+        d1 = ray_l
+        d2 = R.T @ ray_r
+        o2 = -R.T @ T
+        ref = ag._closest_rays_numpy(d1, o2, d2)
+        got = ag._closest_rays_scalar(d1, o2, d2)
+        if (ref is None) != (got is None):
+            cls_bad += 1
+            continue
+        if ref is None:
+            continue
+        max_scalar = max(max_scalar, float(np.max(np.abs(ref[0] - got[0]))),
+                         abs(ref[1] - got[1]), abs(ref[2] - got[2]),
+                         abs(ref[3] - got[3]), abs(ref[4] - got[4]))
+    ck(f"标量解与 NumPy 参考分类一致且数值差 {max_scalar:.2e}（< 1e-12）",
+       cls_bad == 0 and max_scalar < 1e-12, f"分类不一致 {cls_bad} 组")
+
+    # ② 逐对 vs 批量：分类 + 数值
+    single = [ag.triangulate_pixels(K1, D, K2, D, R, T, left[i], right[i])
+              for i in range(n)]
+    calls = {"n": 0}
+    real_batch = _native_core.triangulate_rays_batch
+
+    def _counted(*a, **k):
+        calls["n"] += 1
+        return real_batch(*a, **k)
+
+    _native_core.triangulate_rays_batch = _counted
+    try:
+        batch = ag.triangulate_pixels_batch(K1, D, K2, D, R, T, left, right)
+    finally:
+        _native_core.triangulate_rays_batch = real_batch
+    bad = [i for i in range(n) if (single[i] is None) != (batch[i] is None)]
+    max_diff = 0.0
+    for a, b in zip(single, batch):
+        if a is None or b is None:
+            continue
+        max_diff = max(max_diff, float(np.max(np.abs(a.xyz - b.xyz))),
+                       abs(a.angle_deg - b.angle_deg),
+                       abs(a.residual_m - b.residual_m),
+                       abs(a.reproj_left_px - b.reproj_left_px),
+                       abs(a.reproj_right_px - b.reproj_right_px))
+    ck(f"逐对 {n} 组 vs 批量：分类完全一致（不一致 {len(bad)} 组）",
+       not bad, f"None 数 单={sum(x is None for x in single)} "
+                f"批={sum(x is None for x in batch)}")
+    ck(f"逐对 vs 批量的最大数值差 {max_diff:.2e}（< 1e-9）", max_diff < 1e-9)
+    ck(f"{n} 组只调 1 次原生批量 FFI（实测 {calls['n']} 次）", calls["n"] == 1)
+
+    # ③ 相机后方：左右像素互换 -> 解在相机后面 -> 必须拒
+    R_id = np.eye(3)
+    T_neg = np.array([-0.5, 0.0, 0.0])
+    p_behind_l = np.array([[320.0, 240.0]])
+    p_behind_r = np.array([[600.0, 240.0]])
+    s_behind = ag.triangulate_pixels(K1, D, K1, D, R_id, T_neg,
+                                     p_behind_l[0], p_behind_r[0])
+    b_behind = ag.triangulate_pixels_batch(K1, D, K1, D, R_id, T_neg,
+                                           p_behind_l, p_behind_r)
+    ck("相机后方的解：逐对与批量都给 None（不静默出错数）",
+       s_behind is None and b_behind == [None])
+
+    # ③b 非有限像素：逐对与批量都判 None（同一契约，不静默跳过、也不崩）
+    bad = left.copy()
+    bad[0, 0] = np.nan
+    bad_right = right.copy()
+    bad_right[1, 1] = np.inf
+    single_bad = [ag.triangulate_pixels(K1, D, K2, D, R, T, bad[i], bad_right[i])
+                  for i in (0, 1)]
+    batch_bad = ag.triangulate_pixels_batch(K1, D, K2, D, R, T, bad[:2], bad_right[:2])
+    ck("非有限像素：逐对与批量都判 None（不静默跳过、也不崩）",
+       single_bad == [None, None] and batch_bad == [None, None])
+
+    # ④ 原生批量不可用时退回逐对解，结果不变（透明降级）
+    _native_core.triangulate_rays_batch = lambda *a, **k: None
+    try:
+        fallback = ag.triangulate_pixels_batch(K1, D, K2, D, R, T, left, right)
+    finally:
+        _native_core.triangulate_rays_batch = real_batch
+    same = all((a is None and b is None)
+               or (a is not None and b is not None
+                   and np.array_equal(a.xyz, b.xyz))
+               for a, b in zip(single, fallback))
+    ck("批量 FFI 不可用 -> 退回逐对解且结果逐位相同", same)
+
+    # ⑤ 原生单对路径（默认关，opt-in）与标量解一致；没有 DLL 时如实跳过
+    if _native_core.available():
+        orig_flag = ag._USE_NATIVE_SINGLE_RAYS
+        max_native = 0.0
+        cls_native = 0
+        try:
+            ag._USE_NATIVE_SINGLE_RAYS = True
+            for i in range(100):
+                ray_l = ag.normalized_ray(K1, D, left[i])
+                ray_r = ag.normalized_ray(K2, D, right[i])
+                d1 = ray_l
+                d2 = R.T @ ray_r
+                o2 = -R.T @ T
+                nat = ag._closest_rays(d1, o2, d2)
+                sca = ag._closest_rays_scalar(d1, o2, d2)
+                if (nat is None) != (sca is None):
+                    cls_native += 1
+                    continue
+                if nat is None:
+                    continue
+                max_native = max(max_native,
+                                 float(np.max(np.abs(nat[0] - sca[0]))),
+                                 abs(nat[1] - sca[1]), abs(nat[2] - sca[2]))
+        finally:
+            ag._USE_NATIVE_SINGLE_RAYS = orig_flag
+        ck(f"原生单对路径与标量解一致（差 {max_native:.2e} < 1e-12）",
+           cls_native == 0 and max_native < 1e-12,
+           f"DLL={_native_core.dll_path()}")
+    else:
+        print("  [跳过] 没有 sphere_core.dll：原生单对/批量路径这一层**没有验证**"
+              "（逐对 NumPy 回退已由上面的 ①②③ 覆盖）")
+
+    return all(passed for _label, passed in checks)
+
+
+# --------------------------------------------------------------------------
 def main() -> int:
     ap = argparse.ArgumentParser(description="成对帧源自测")
     ap.add_argument("--keep", action="store_true",
                     help="保留合成的素材目录（默认跑完删掉），便于人工排查")
+    ap.add_argument("--live", action="store_true",
+                    help="显式允许真机相机探测（默认不碰物理相机，避免混用 "
+                         "DSHOW/MSMF 污染本机 UVC 会话）")
     args = ap.parse_args()
 
     print("=" * 62)
@@ -1256,12 +2035,21 @@ def main() -> int:
             test_short_side(base),
             test_timestamp_pairing(base),
             test_open_join_timeout(),
+            test_open_slot_late_cancel(),
+            test_save_session_atomic(base),
+            test_angled_batch_parity(),
             test_auto_negotiate_helpers(),
             test_auto_negotiate_guards(),
             test_auto_negotiate_hardware_intersection(),
+            test_auto_negotiate_parallel_caps_and_timings(),
+            test_video_open_failure_releases(base),
+            test_latest_stop_never_releases_while_reading(),
+            test_config_encoding_and_cache_shape(base),
+            test_released_pair_source_reports_closed(),
+            test_bad_session_json_never_crashes(base),
         ]
         print()
-        results.append(test_live_camera_skipped())
+        results.append(test_live_camera_skipped(live=args.live))
     finally:
         if args.keep:
             print(f"\n已保留素材目录：{base}")

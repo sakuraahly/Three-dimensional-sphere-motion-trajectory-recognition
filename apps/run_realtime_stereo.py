@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import logging
 import math
@@ -80,6 +81,7 @@ import statistics
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -123,16 +125,32 @@ from stereo.pair_source import (
     HIGH_SPEED_HEIGHT,
     HIGH_SPEED_WIDTH,
 )
+from stereo.predict3d import (
+    PredictConfig,
+    detect_bounce,
+    fit_ballistic,
+    predict,
+)
+from stereo.quality import (
+    geometry_kind as _geometry_kind,
+    quality_from_record,
+    user_visible_status,
+)
 from stereo.stereo_mode import mode_label, normalize_mode
 from stereo.triangulate import epipolar_gate_px, geometry_verdict
 from apps._common import (
     add_stereo_source_args,
+    atomic_write_json,
+    atomic_write_text,
     current_calibration,
     log_environment,
     open_pair_source,
     setup_logging,
 )
 from apps._window import WindowManager
+# 异步写帧的**唯一实现**在 record_stereo.py（录制入口与实时入口共用，
+# 不在这里再写一份队列/线程/异常收口逻辑）。
+from apps.record_stereo import _AsyncVideoWriter
 
 _log = logging.getLogger("realtime_stereo")
 
@@ -176,6 +194,11 @@ DEFAULT_DETECT_WIDTH = DEFAULT_STEREO_DETECT_WIDTH
 #: 显示宽度（**整幅并排图**的宽度，对半给每路）。imshow 一张 1920x1080 实测 17.74 ms，
 #: 先缩到 960x540 只要 1.84 ms —— 这是单目实时里最有效的一步（见 `run_realtime.py:110-118`）。
 DEFAULT_DISPLAY_WIDTH = 1600
+#: 显示/渲染节流到 ~30 Hz。`pipe_l.process` / `pipe_r.process` 仍**每一对**都跑
+#: （500+ FPS 的处理能力不受影响），但 render / compose_canvas / wins.show /
+#: waitKey 是同步 GDI 开销，每对都做会把双目主循环拖到 ~30 fps。
+#: 0 = 每对都渲染（判据/离线语义不变）；实时入口传 1/30。
+PREVIEW_EVERY_S = 1.0 / 30.0
 #: 连续取不到成对帧这么多对之后放弃。相机真掉线时 `read_pair()` 每次内部要等 5 s，
 #: 50 次 = 4 分钟，足够人反应过来；而单纯"这次没新帧"不会连续累积（成功一次就清零）。
 MAX_CONSECUTIVE_READ_FAILS = 50
@@ -259,12 +282,201 @@ def should_drop(skew_ms: float | None, stalled_l: bool, stalled_r: bool,
     return False, ""
 
 
+#: 实时三维预测的默认/最大前向时长（秒）。默认 0.4 s 与旧 `--horizon` 缺省
+#: 口径一致；封顶 1.0 s，避免把小球外推到画面/物理都不再有意义的远未来。
+PREDICT_DEFAULT_HORIZON_S = 0.4
+PREDICT_MAX_HORIZON_S = 1.0
+#: 拟合窗口只取最近这么多点（实时轨迹可以跑很久，不能每帧拟合整条历史）。
+PREDICT_MAX_WINDOW = 60
+PREDICT_STEPS = 16
+
+
+def _entry_t_xyz(entry) -> tuple[float, np.ndarray] | None:
+    """把一个轨迹条目读成 ``(t, xyz)``；非有限 / 畸形返回 ``None``（跳过）。
+
+    接受 ``StereoPoint``/``AngledPoint`` 这类带 ``.t`` / ``.xyz`` 的对象，
+    也接受 ``(t, xyz)`` 二元组。
+    """
+    try:
+        if hasattr(entry, "t") and hasattr(entry, "xyz"):
+            t = float(entry.t)
+            xyz = np.asarray(entry.xyz, dtype=np.float64)
+        else:
+            t = float(entry[0])
+            xyz = np.asarray(entry[1], dtype=np.float64)
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    if xyz.shape != (3,):
+        try:
+            xyz = xyz.reshape(3)
+        except Exception:                                   # noqa: BLE001
+            return None
+    if not (math.isfinite(t) and bool(np.all(np.isfinite(xyz)))):
+        return None
+    return t, xyz
+
+
+def realtime_predict_3d(trajectory, *,
+                        horizon_s: float = PREDICT_DEFAULT_HORIZON_S,
+                        cfg: PredictConfig | None = None,
+                        max_window: int = PREDICT_MAX_WINDOW,
+                        steps: int = PREDICT_STEPS
+                        ) -> tuple[np.ndarray | None, dict]:
+    """实时三维弹道预测（纯函数、绝不向主循环抛异常）。
+
+    双目三维里重力是**已知常向量** ``g=(0, +9.81, 0)``（本项目相机系 Y 向下，
+    与 ``stereo.predict3d`` 的约定一致），所以 ``p(t)=p0+v0·τ+0.5·g·τ²`` 每条轴
+    只剩 ``(p0, v0)`` 两个未知数，不需要 ``--gravity-fit`` 的单目耦合估计。
+
+    流程：
+      1. 从尾部向前取最近 ``max_window`` 个**有限**点（兼容 ``StereoPoint``
+         或 ``(t, xyz)`` 元组；NaN/Inf 跳过，不含进窗口）；
+      2. 少于 ``cfg.min_samples``（默认 5）→ ``(None, {"status": "few"})``；
+      3. ``detect_bounce`` 检出反弹/击打切分点 ``b`` 且后段仍够样本时，
+         **只拟合后段** ``[b:]``（反弹前那段是另一条弹道，混进去必错）；
+      4. ``fit_ballistic`` 拟合（残差超门限 / 时间跨度太短 / 矩阵退化 → None）；
+      5. 按等间隔 ``(horizon_s / steps) * k`` 调用 ``predict`` 采样 ``steps`` 点，
+         返回 ``(N, 3) float64`` 与元数据
+         ``{"speed_ms", "rms_mm", "bounced"}``。
+
+    ``horizon_s`` 非有限/非正时回落到 0.4 s，封顶 1.0 s；其他任何失败都返回
+    ``(None, {...})``，不会把异常抛进实时循环。
+    """
+    try:
+        cfg = cfg or PredictConfig()
+        try:
+            limit = max(1, int(max_window))
+        except (TypeError, ValueError):
+            limit = PREDICT_MAX_WINDOW
+
+        # 从尾部扫描：只取最近 max_window 个有限点（O(max_window)，不整条复制）。
+        try:
+            it = reversed(trajectory)
+        except TypeError:
+            it = reversed(list(trajectory))
+        window: list[tuple[float, np.ndarray]] = []
+        for entry in it:
+            parsed = _entry_t_xyz(entry)
+            if parsed is None:
+                continue
+            window.append(parsed)
+            if len(window) >= limit:
+                break
+        window.reverse()
+
+        min_samples = int(getattr(cfg, "min_samples", 5))
+        if len(window) < min_samples:
+            return None, {"status": "few"}
+
+        t = np.array([w[0] for w in window], dtype=np.float64)
+        p = np.array([w[1] for w in window], dtype=np.float64)
+        # 与 predict3d._prepare 同口径：按时间稳定排序、重复时间戳去重、
+        # 大间隙处截断到最后一段连续数据（这样 detect_bounce 返回的下标才与
+        # 这里的 t/p 一一对应）。
+        order = np.argsort(t, kind="stable")
+        t, p = t[order], p[order]
+        keep = np.ones(t.size, dtype=bool)
+        if t.size > 1:
+            keep[1:] = np.diff(t) > 1e-9
+        t, p = t[keep], p[keep]
+        if t.size > 1:
+            max_gap = float(getattr(cfg, "max_gap_s", 0.25))
+            breaks = np.nonzero(np.diff(t) > max_gap)[0]
+            if breaks.size:
+                start = int(breaks[-1]) + 1
+                t, p = t[start:], p[start:]
+        if t.size < min_samples:
+            return None, {"status": "few"}
+
+        why_b: list[str] = []
+        bounce_idx = detect_bounce(t, p, cfg, why_b)
+        bounced = bounce_idx is not None
+        if bounce_idx is not None:
+            t_fit, p_fit = t[bounce_idx:], p[bounce_idx:]
+            if t_fit.size < min_samples:
+                return None, {
+                    "status": "few", "bounced": True,
+                    "reason": (f"反弹后段只有 {t_fit.size} 点 < {min_samples}，"
+                               "不拿混段硬拟合")}
+        else:
+            t_fit, p_fit = t, p
+
+        why: list[str] = []
+        state = fit_ballistic(t_fit, p_fit, cfg, why)
+        if state is None:
+            return None, {
+                "status": "rejected",
+                "reason": why[0] if why else "弹道拟合失败",
+                "bounced": bool(bounced)}
+
+        try:
+            h = float(horizon_s)
+        except (TypeError, ValueError):
+            h = PREDICT_DEFAULT_HORIZON_S
+        if not math.isfinite(h) or h <= 0.0:
+            h = PREDICT_DEFAULT_HORIZON_S
+        h = min(h, PREDICT_MAX_HORIZON_S)
+        try:
+            n_steps = int(steps)
+        except (TypeError, ValueError):
+            n_steps = PREDICT_STEPS
+        if n_steps < 1:
+            n_steps = PREDICT_STEPS
+        horizons = tuple((h / n_steps) * k for k in range(1, n_steps + 1))
+        table = predict(state, horizons)
+        pts = np.asarray([table[hh] for hh in horizons], dtype=np.float64)
+        if pts.shape != (n_steps, 3) or not bool(np.all(np.isfinite(pts))):
+            return None, {"status": "rejected", "reason": "预测结果非有限",
+                          "bounced": bool(bounced)}
+
+        meta = {
+            "status": "ok",
+            "speed_ms": float(np.linalg.norm(state.v0)),
+            "rms_mm": float(state.rms_m * 1000.0),
+            "bounced": bool(bounced),
+            "n": int(state.n),
+            "horizon_s": float(h),
+        }
+        if bounce_idx is not None:
+            meta["bounce_idx"] = int(bounce_idx)
+        return pts, meta
+    except Exception as exc:                                # noqa: BLE001
+        return None, {"status": "error",
+                      "reason": f"{type(exc).__name__}: {exc}"}
+
+
+#: HUD 画面文案：内部英文码 -> 简短中文（**只用于顶栏显示**，机器 JSON
+#: 的 `status` / `geometry_kind` / `coverage` 字段一字不改，仍是英文码）。
+#: 四态用词刻意区分：``low`` = 「覆盖偏低」（值得复查，**不是**精度结论）、
+#: ``adequate`` = 「覆盖尚可」（**不是**「精度可靠」）；几何 ``unknown`` 保持中性
+#: 「几何未判读」，绝不冒充「正常」。
+_COVERAGE_HUD_LABELS = {
+    "insufficient_samples": "样本不足",
+    "zero_match": "零匹配",
+    "low": "覆盖偏低",
+    "adequate": "覆盖尚可",
+    # ``user_visible_status`` 几何异常优先时可能直接给几何结论：
+    "geometry_mismatch": "几何异常",
+    "detection_quality": "几何异常",
+}
+_GEOM_HUD_LABELS = {
+    "unknown": "几何未判读",
+    "ok": "守卫未见异常",
+    "geometry_mismatch": "几何异常",
+}
+
+
 def compose_hud(*, match_rate: float | None = None,
                 residual_px: float | None = None,
                 disparity_px: float | None = None,
                 skew_ms: float | None = None,
                 dropped: int = 0,
-                note: str = "") -> str:
+                note: str = "",
+                status: str | None = None,
+                geom: str | None = None,
+                n_no_left: int | None = None,
+                n_no_right: int | None = None,
+                n_rejected: int | None = None) -> str:
     """拼双目那一行 HUD（**纯函数**，只格式化）。
 
     为什么单独一行、不用 `viz.hud_lines`：那个函数拿的是 `FrameResult`，
@@ -273,6 +485,17 @@ def compose_hud(*, match_rate: float | None = None,
 
     五个键固定出现（`match` / `res` / `disp` / `skew` / `drop`），
     取不到真值时写 ``n/a`` —— 宁可显示"不知道"，也不要显示 0 让人以为测到了。
+
+    质量段（可选，与离线同一套语义）：``status`` 是**几何异常优先**之后的用户
+    可见结论；``geom`` 是几何三档（``ok`` / ``unknown`` / ``geometry_mismatch``）；
+    ``n_no_left`` / ``n_no_right`` 是左右漏检计数、``n_rejected`` 是门限拒绝计数。
+    取不到（``None``）就整段不出现，不拿 0 冒充测量。
+
+    **画面文案是简短中文**（内部英文码如 ``low`` / ``unknown`` 用户看不懂）：
+    覆盖 ``样本不足 / 零匹配 / 覆盖偏低 / 覆盖尚可``，几何 ``几何未判读 /
+    守卫未见异常 / 几何异常``，以及 ``漏检 左N/右N``、``门限拒绝 N``。
+    这只改顶栏显示，落盘 JSON 的 ``status`` / ``geometry_kind`` / ``coverage``
+    与 ``match/res/disp/skew/drop`` 五个性能指标**保持原样**。
     """
     match = "  n/a" if match_rate is None else f"{match_rate * 100:3.0f}%"
     res = " n/a" if residual_px is None else f"{residual_px:4.1f} px"
@@ -280,7 +503,54 @@ def compose_hud(*, match_rate: float | None = None,
     skew = "   n/a" if skew_ms is None else f"{skew_ms:+6.1f} ms"
     line = (f"stereo  match {match}  res {res}  disp {disp}  "
             f"skew {skew}  drop {int(dropped)}")
+    extras: list[str] = []
+    status_label = _COVERAGE_HUD_LABELS.get(status, status) if status else None
+    geom_label = _GEOM_HUD_LABELS.get(geom, geom) if geom else None
+    if status_label:
+        extras.append(status_label)
+    # 几何异常优先时 ``status`` 本身已经是「几何异常」，同文重复一遍没有意义。
+    if geom_label and geom_label != status_label:
+        extras.append(geom_label)
+    if n_no_left is not None or n_no_right is not None:
+        extras.append(f"漏检 左{int(n_no_left or 0)}/右{int(n_no_right or 0)}")
+    if n_rejected:
+        extras.append(f"门限拒绝 {int(n_rejected)}")
+    if extras:
+        line += "  " + "  ".join(extras)
     return line + (f"  {note}" if note else "")
+
+
+def _quality_block(stats, rec) -> dict:
+    """实时会话的 ``quality`` 块：与离线共用覆盖率四态 / 计数 / 几何优先口径。
+
+    纯计算、只在**退出落盘**时调一次（不在主循环里跑 JSON / 图表）。
+    返回的键与离线 ``traj3d.json`` 的 ``quality`` 同名同义，另加两项实时专属：
+    ``source="realtime"`` 与一句话 ``note``（明确「几何 ok ≠ 精度可靠」）。
+    """
+    q = quality_from_record(rec, match_rate=getattr(stats, "match_rate", None))
+    geom = _geometry_kind(getattr(stats, "verdict", None))
+    suspect = geom == "geometry_mismatch"
+    # ``verdict`` 沿用离线既有契约（``ok`` / ``geometry_mismatch``）：没有几何
+    # 证据时写 ``ok``（与离线「守卫未判出可疑（或未启用）」同义），**不新造
+    # ``unknown``** —— GUI 消费者把任何非 ok 的 verdict 当几何硬结论。
+    # 「是否有几何证据 / 是否中性」另用 ``geometry_kind`` + ``geometry_evidence``。
+    q["verdict"] = "geometry_mismatch" if suspect else "ok"
+    q["geometry_kind"] = geom
+    q["geometry_evidence"] = getattr(stats, "verdict", None) is not None
+    q["status"] = user_visible_status(
+        coverage_status=q["coverage"]["status"],
+        geometry_status=geom, geometry_suspect=suspect)
+    q["source"] = "realtime"
+    if geom == "unknown":
+        q["note"] = ("实时：无几何证据（样本不足或大角度），结论中性；"
+                     "覆盖率偏低/为零时先查左右检出与配对")
+    elif suspect:
+        q["note"] = ("实时：几何判读与标定对不上（suspect）—— 结果仅供参考，"
+                     "建议重新标定，不要靠放宽门限")
+    else:
+        q["note"] = ("实时：几何守卫未判出可疑 ≠ 精度可靠；以覆盖率为复核提示，"
+                     "样本不足 / 零配对优先于几何 ok")
+    return q
 
 
 def compose_canvas(vis_l: np.ndarray, vis_r: np.ndarray, hud_line: str,
@@ -449,6 +719,11 @@ class LoopStats:
     last_vis: np.ndarray | None = None
     last_left: np.ndarray | None = None
     last_right: np.ndarray | None = None
+    #: 这一对帧**各自的采集时刻**（`PairSource.read_pair()` 的 ``t_l`` / ``t_r``，
+    #: perf_counter 秒）。原始录像的 sidecar 与逐路 fps 都用它 —— 容器标称 fps
+    #: 只是写盘参数，真实时间轴只能来自这里（两路可以合法地跑不同帧率）。
+    last_t_left: float = 0.0
+    last_t_right: float = 0.0
     stop_reason: str = ""
 
     def note(self, values: list[float], value: float, cap: int = 300) -> None:
@@ -526,6 +801,13 @@ def _feed_health(health: Health, t_abs: float, seq: int, *,
     health.end_frame(detect_ms=detect_ms, process_ms=process_ms)
 
 
+def _timed_process(pipe, frame, t):
+    """Run one ``pipe.process`` and return ``(result, elapsed_ms)``."""
+    t_start = time.perf_counter()
+    res = pipe.process(frame, t)
+    return res, (time.perf_counter() - t_start) * 1000.0
+
+
 def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
              rec, *,
              stats: LoopStats | None = None,
@@ -535,7 +817,50 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
              display_width: int | None = None, panel_on=True,
              hint_fn=None, badge_fn=None,
              on_frame=None, log_every: float = 5.0,
-             frame_sink=None, collect_rows: bool = True) -> LoopStats:
+             frame_sink=None, collect_rows: bool = True,
+             render_every_s: float = 0.0,
+             render_all_fn=None,
+             predict_horizon_s: float = PREDICT_DEFAULT_HORIZON_S,
+             predict_enabled: bool = True) -> LoopStats:
+    """逐对帧跑完整条双目链路。**不打开任何窗口**，显示交给 ``on_frame``（见 ``_run_loop_impl``）。
+
+    A dedicated 2-worker ThreadPoolExecutor is created per call; each pair
+    submits ``pipe_r.process`` to the pool while the main thread runs
+    ``pipe_l.process``, then joins immediately. The pool is always shut down in
+    ``finally`` (normal exit, early stop or exception).
+    """
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rt-stereo")
+    try:
+        return _run_loop_impl(
+            source, pipe_l, pipe_r, rec, pool,
+            stats=stats, health_l=health_l, health_r=health_r,
+            skew_fix=skew_fix, max_skew_ms=max_skew_ms, min_hits=min_hits,
+            max_frames=max_frames, display_width=display_width,
+            panel_on=panel_on, hint_fn=hint_fn, badge_fn=badge_fn,
+            on_frame=on_frame, log_every=log_every, frame_sink=frame_sink,
+            collect_rows=collect_rows, render_every_s=render_every_s,
+            render_all_fn=render_all_fn,
+            predict_horizon_s=predict_horizon_s,
+            predict_enabled=predict_enabled,
+        )
+    finally:
+        pool.shutdown(wait=True)
+
+
+def _run_loop_impl(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
+                   rec, pool: ThreadPoolExecutor, *,
+                   stats: LoopStats | None = None,
+                   health_l: Health | None = None, health_r: Health | None = None,
+                   skew_fix: bool = True, max_skew_ms: float | None = DEFAULT_MAX_SKEW_MS,
+                   min_hits: int = SKEW_MIN_HITS, max_frames: int = 0,
+                   display_width: int | None = None, panel_on=True,
+                   hint_fn=None, badge_fn=None,
+                   on_frame=None, log_every: float = 5.0,
+                   frame_sink=None, collect_rows: bool = True,
+                   render_every_s: float = 0.0,
+                   render_all_fn=None,
+                   predict_horizon_s: float = PREDICT_DEFAULT_HORIZON_S,
+                   predict_enabled: bool = True) -> LoopStats:
     """逐对帧跑完整条双目链路。**不打开任何窗口**，显示交给 ``on_frame``。
 
     返回累加器；``on_frame(canvas, stats)`` 返回 ``False`` 时立即收尾（按 q）。
@@ -552,6 +877,15 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
     用来边跑边写 `annotated.mp4`。写与不写都不影响帧序号 ——
     序号由 `stats.frame_index` 单独记，`traj3d.csv` 的 `frame` 列用的就是它。
     ``collect_rows``：是否把 matched 行攒进 `stats.session_rows`（不落盘时省内存）。
+
+    ``render_every_s``：>0 时把 render / compose / ``on_frame`` 节流到该周期，
+    **处理仍逐对全速跑**。`frame_sink`（会话视频）或 ``render_all_fn()`` 为真时
+    强制每对渲染 —— 录制不能只录 30 fps 的显示帧；这样节流只作用于"给人看的"那条路。
+
+    ``predict_horizon_s`` / ``predict_enabled``：渲染 tick 上用
+    :func:`realtime_predict_3d` 做三维弹道外推（双眼三维里重力是已知的），
+    成功时把预测线画进三维小窗，并在 HUD 里附一个紧凑的 ``v3d`` 速度；
+    任何拟合失败都只是"这一帧没有预测"，绝不影响主循环。
     """
     if callable(source) and not hasattr(source, "read_pair"):
         source = source()
@@ -566,15 +900,31 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
     prev_t = [0.0, 0.0]
     prev_seq = [-1, -1]
     next_report = time.perf_counter() + max(float(log_every), 0.0)
+    last_render = 0.0
+    throttle_s = max(float(render_every_s), 0.0)
 
     while True:
         if max_frames and stats.pairs >= max_frames:
             stats.stop_reason = f"max_frames={max_frames}"
             break
-        ok, left, right, t_l, t_r, skew, seq_l, seq_r = source.read_pair()
+        try:
+            ok, left, right, t_l, t_r, skew, seq_l, seq_r = source.read_pair()
+        except Exception as exc:                            # noqa: BLE001
+            stats.failed_reads += 1
+            if stats.failed_reads == 1 or stats.failed_reads % 10 == 0:
+                _log.warning("取帧异常（连续第 %d 次）：%s",
+                             stats.failed_reads, exc)
+            if on_frame is None or stats.failed_reads >= MAX_CONSECUTIVE_READ_FAILS:
+                stats.stop_reason = f"取帧异常（相机掉线/被占用？）：{exc}"
+                break
+            time.sleep(0.002)
+            continue
         if not ok or left is None or right is None:
             # 取不到成对帧**不产出三维点**（冻结帧硬算出来的点比没有点更糟）。
             stats.failed_reads += 1
+            if stats.failed_reads == 1 or stats.failed_reads % 10 == 0:
+                _log.warning("取不到成对帧（连续第 %d 次）——检查相机连接/占用",
+                             stats.failed_reads)
             if on_frame is None or stats.failed_reads >= MAX_CONSECUTIVE_READ_FAILS:
                 stats.stop_reason = "取不到成对帧（相机掉线/被占用？）"
                 break
@@ -594,12 +944,15 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
         # 换来的是时间轴单调、不随 skew 的正负跳来跳去。
         t_pair = max(t_l_rel, t_r_rel)
 
-        t_a = time.perf_counter()
-        res_l = pipe_l.process(left, t_l_rel)
-        proc_l = (time.perf_counter() - t_a) * 1000.0
-        t_a = time.perf_counter()
-        res_r = pipe_r.process(right, t_r_rel)
-        proc_r = (time.perf_counter() - t_a) * 1000.0
+        # Left and right pipelines are independent stateful instances (their
+        # detections/trackers never share mutable state; Rust/OpenCV/NumPy
+        # release the GIL), so run them concurrently on two workers: right is
+        # submitted first, main thread processes left, then join immediately.
+        t_proc0 = time.perf_counter()
+        fut_r = pool.submit(_timed_process, pipe_r, right, t_r_rel)
+        res_l, proc_l = _timed_process(pipe_l, left, t_l_rel)
+        res_r, proc_r = fut_r.result()
+        pair_ms = (time.perf_counter() - t_proc0) * 1000.0
 
         det_l, det_r = _as_detection(res_l), _as_detection(res_r)
         det_l2, det_r2, fix_note = compensate_detections(
@@ -663,7 +1016,9 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
             h.skew_ms = float(skew) if skew is not None else 0.0
             h.skew_ms_valid = skew is not None
         stats.pairs += 1
-        stats.note(stats.process_ms, proc_l + proc_r)
+        # Wall-clock pair processing time (parallel overlap means this is the
+        # real per-pair latency, not the sum of both CPU-side timings).
+        stats.note(stats.process_ms, pair_ms)
         if skew is not None:
             stats.note(stats.skews, skew)
 
@@ -679,6 +1034,9 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
                 stats.verdict_suspect = bool(v.suspect)
 
         stats.last_left, stats.last_right = left, right
+        # 绝对采集时刻（不是 t_l_rel）：原始录像的 sidecar / 逐路 fps 需要真实
+        # 时间轴，两路各记自己的时钟，绝不拿一个共享 fps 冒充两侧。
+        stats.last_t_left, stats.last_t_right = float(t_l), float(t_r)
         if not display_width:
             half = None
             pscale = 1.0
@@ -690,62 +1048,103 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
             _ps = 1.0 if max(2, dw // 2) >= 700 else 0.65
             half = max(2, (dw - int(320 * _ps)) // 2)
             pscale = 1.0 if half >= 700 else 0.65
-        vis_l = pipe_l.render(left, res_l, health=health_l, display_width=half)
-        vis_r = pipe_r.render(right, res_r, health=health_r, display_width=half)
-        # 会话视频：**一对帧写一帧**，写的是纯并排（不带顶栏/小窗）——
-        # 查看器按 2:1 从中间切成左右两路，带顶栏或右侧小窗的合成画布切出来是歪的。
-        # 序号与 `session_rows` 的 `frame` 列共用 `stats.frame_index`。
-        if frame_sink is not None:
-            frame_sink(vis_l, vis_r)
-        # 小窗的尺寸/字号用**固定档**，不跟显示缩放走：`draw_3d_panel` 的 `scale`
-        # 同时管画布与字号，跟到 0.4 倍时里面的字只有 6 px 高，等于没有。
-        # `pscale` 已经在上面按每路宽度定过一次，这里不再重算（重算会与预留的
-        # 那一列对不上，总宽就又不守恒了）。
-        panel = None
-        want_panel = panel_on() if callable(panel_on) else panel_on
-        if want_panel and rec is not None and rec.trajectory:
-            hist = np.array([p.xyz for p in rec.trajectory[-PANEL_POINTS:]],
-                            dtype=np.float64)
-            panel = draw_3d_panel(
-                size=(int(320 * pscale), int(240 * pscale)), history=hist,
-                title=("3D angled (raw pixels)" if angled
-                       else "3D stereo (triangulated)"), scale=pscale)
-        # 大角度没有"视差"，但有两个自己的量：极线距离与交会角。
-        # 它们**另起名字** (epi / ang)，不塞进 disp —— 那是不同的几何量，
-        # 共用一个名字会让人以为"视差 42 px" 在大角度下也有同样含义。
-        notes = [fix_note]
-        if angled:
-            if stats.epipolars:
-                notes.append("epi %.1f px" % statistics.median(stats.epipolars))
-            if stats.angles:
-                notes.append("ang %.0f°" % statistics.median(stats.angles))
-        hud = compose_hud(
-            match_rate=stats.match_rate,
-            residual_px=(statistics.median(stats.residuals)
-                         if stats.residuals else None),
-            disparity_px=(None if angled else
-                          (statistics.median(stats.disparities)
-                           if stats.disparities else None)),
-            skew_ms=skew, dropped=stats.dropped,
-            # `pts` 是**已攒的三维点数**：落盘门槛 30，到了才存会话。
-            # 不显示它，用户只能在退出后才发现"什么都没留下"（2026-11-17）。
-            note="  ".join([*notes, f"pts {stats.points}"]))
-        # 顶栏：指标靠左、按键提示右对齐（**同一行**，谁也别顶掉谁）。
-        # 瞬时回显走左上角那块角标 —— 它不占顶栏，录制时也不会把提示挤没。
-        # 两处都只是"体验"，坏了不许拖垮主循环。
-        _hint, _badge = REALTIME_HINT, ""
-        if hint_fn is not None:
-            try:
-                _hint = hint_fn() or REALTIME_HINT
-            except BaseException:                        # noqa: BLE001
-                pass
-        if badge_fn is not None:
-            try:
-                _badge = badge_fn() or ""
-            except BaseException:                        # noqa: BLE001
-                pass
-        stats.last_vis = compose_canvas(vis_l, vis_r, hud, panel=panel,
-                                        alert=drop, hint=_hint, badge=_badge)
+        # 渲染节流：处理/重建/统计在上面**每一对**都全速跑完了，这里只决定
+        # "给人看的"那条路要不要画。会话视频 / 用户按 v 录画面时必须每对渲染，
+        # 否则录出来的视频会只剩 30 fps；其余情况按 ~30 Hz 节流。
+        now_render = time.perf_counter()
+        hud = ""
+        need_render = (
+            throttle_s <= 0.0
+            or frame_sink is not None
+            or (render_all_fn is not None and bool(render_all_fn()))
+            or (now_render - last_render) >= throttle_s
+        )
+        if need_render:
+            last_render = now_render
+            vis_l = pipe_l.render(left, res_l, health=health_l, display_width=half)
+            vis_r = pipe_r.render(right, res_r, health=health_r, display_width=half)
+            # 会话视频：**一对帧写一帧**，写的是纯并排（不带顶栏/小窗）——
+            # 查看器按 2:1 从中间切成左右两路，带顶栏或右侧小窗的合成画布切出来是歪的。
+            # 序号与 `session_rows` 的 `frame` 列共用 `stats.frame_index`。
+            if frame_sink is not None:
+                frame_sink(vis_l, vis_r)
+            # 三维弹道预测：只在渲染 tick 上算（≈30 Hz），纯函数、失败返回 None。
+            # 拟合不合格（样本不足/残差超门限/反弹后段太短）时**不画预测线**，
+            # 也不影响面板里的历史轨迹 —— 绝不硬凑一条"看起来像在飞"的线。
+            pred_pts = None
+            pred_meta: dict = {}
+            if predict_enabled and rec is not None and rec.trajectory:
+                pred_pts, pred_meta = realtime_predict_3d(
+                    rec.trajectory, horizon_s=predict_horizon_s)
+            # 小窗的尺寸/字号用**固定档**，不跟显示缩放走：`draw_3d_panel` 的 `scale`
+            # 同时管画布与字号，跟到 0.4 倍时里面的字只有 6 px 高，等于没有。
+            # `pscale` 已经在上面按每路宽度定过一次，这里不再重算（重算会与预留的
+            # 那一列对不上，总宽就又不守恒了）。
+            panel = None
+            want_panel = panel_on() if callable(panel_on) else panel_on
+            if want_panel and rec is not None and rec.trajectory:
+                hist = np.array([p.xyz for p in rec.trajectory[-PANEL_POINTS:]],
+                                dtype=np.float64)
+                panel = draw_3d_panel(
+                    size=(int(320 * pscale), int(240 * pscale)), history=hist,
+                    prediction=pred_pts,
+                    title=("3D angled (raw pixels)" if angled
+                           else "3D stereo (triangulated)"), scale=pscale)
+            # 大角度没有"视差"，但有两个自己的量：极线距离与交会角。
+            # 它们**另起名字** (epi / ang)，不塞进 disp —— 那是不同的几何量，
+            # 共用一个名字会让人以为"视差 42 px" 在大角度下也有同样含义。
+            notes = [fix_note]
+            if angled:
+                if stats.epipolars:
+                    notes.append("epi %.1f px" % statistics.median(stats.epipolars))
+                if stats.angles:
+                    notes.append("ang %.0f°" % statistics.median(stats.angles))
+            if pred_pts is not None and pred_meta.get("status") == "ok":
+                # 紧凑速度：预测是否可信由 `rms_mm` 门限（fit_ballistic）把关，
+                # HUD 只显示"这一帧真的有一条合格弹道"时的速度。
+                notes.append(f"v3d {pred_meta['speed_ms']:.1f}m/s")
+            # 质量段：与离线同一套语义（覆盖率四态 + 左右漏检 + 门限拒绝 +
+            # 几何三档，几何异常优先）。每帧只是纯算术格式化，不写盘、不算中位。
+            q_status = q_geom = None
+            q_nl = q_nr = q_rej = None
+            if rec is not None:
+                _q = quality_from_record(rec, match_rate=stats.match_rate)
+                q_geom = _geometry_kind(getattr(stats, "verdict", None))
+                _suspect = q_geom in ("geometry_mismatch", "detection_quality")
+                q_status = user_visible_status(
+                    coverage_status=_q["coverage"]["status"],
+                    geometry_status=q_geom, geometry_suspect=_suspect)
+                q_nl, q_nr = _q["n_no_left"], _q["n_no_right"]
+                q_rej = _q["n_rejected"]
+            hud = compose_hud(
+                match_rate=stats.match_rate,
+                residual_px=(statistics.median(stats.residuals)
+                             if stats.residuals else None),
+                disparity_px=(None if angled else
+                              (statistics.median(stats.disparities)
+                               if stats.disparities else None)),
+                skew_ms=skew, dropped=stats.dropped,
+                status=q_status, geom=q_geom,
+                n_no_left=q_nl, n_no_right=q_nr, n_rejected=q_rej,
+                # `pts` 是**已攒的三维点数**：落盘门槛 30，到了才存会话。
+                # 不显示它，用户只能在退出后才发现"什么都没留下"（2026-11-17）。
+                note="  ".join([*notes, f"pts {stats.points}"]))
+            # 顶栏：指标靠左、按键提示右对齐（**同一行**，谁也别顶掉谁）。
+            # 瞬时回显走左上角那块角标 —— 它不占顶栏，录制时也不会把提示挤没。
+            # 两处都只是"体验"，坏了不许拖垮主循环。
+            _hint, _badge = REALTIME_HINT, ""
+            if hint_fn is not None:
+                try:
+                    _hint = hint_fn() or REALTIME_HINT
+                except BaseException:                    # noqa: BLE001
+                    pass
+            if badge_fn is not None:
+                try:
+                    _badge = badge_fn() or ""
+                except BaseException:                    # noqa: BLE001
+                    pass
+            stats.last_vis = compose_canvas(vis_l, vis_r, hud, panel=panel,
+                                            alert=drop, hint=_hint, badge=_badge)
 
         if log_every and time.perf_counter() >= next_report:
             next_report = time.perf_counter() + float(log_every)
@@ -756,7 +1155,8 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
         # CSV 的 `frame` 就是它。放到 `if pt is not None` 里面就会变成"按点计数"，
         # 一旦有帧没配对上，视频与轨迹就整体错位（查看器 seek 到错的画面）。
         stats.frame_index += 1
-        if on_frame is not None and on_frame(stats.last_vis, stats) is False:
+        if need_render and on_frame is not None \
+                and on_frame(stats.last_vis, stats) is False:
             stats.stop_reason = "用户退出"
             break
     return stats
@@ -765,8 +1165,17 @@ def run_loop(source, pipe_l: SpherePipeline, pipe_r: SpherePipeline,
 # ---------------------------------------------------------------------------
 # 配置 / 参数
 # ---------------------------------------------------------------------------
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(
+    p = _CliParser(
         description="双目实时球体检测：两路相机 -> 三角测量 -> 三维轨迹",
         epilog="检测方法只有 color / motion 能跟上实时"
                "（hough 4.4 s/帧、fusion 3.7 s/帧，B-16 已定性）。")
@@ -791,6 +1200,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--detect-width", type=int, default=DEFAULT_DETECT_WIDTH,
                    help=f"检测跑在多宽的图上（默认 {DEFAULT_DETECT_WIDTH}；0=原图）。"
                         "全分辨率 color 17.8ms/路，两路 35.6ms 达不到 >=20fps")
+    p.add_argument("--no-roi", action="store_true",
+                   help="关闭自适应 ROI 跟踪（默认开：两路跟踪稳定后只在球附近检测，"
+                        "0 检出自动回退整帧）")
     p.add_argument("--display-width", type=int, default=DEFAULT_DISPLAY_WIDTH,
                    help=f"**并排整幅**的显示宽度（默认 {DEFAULT_DISPLAY_WIDTH}，"
                         "对半给每路；0=不缩放）")
@@ -839,6 +1251,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # 让它漏进 run_loop，高帧率下就会一对都不丢 —— 比门限偏松危险得多。
     if args.max_skew_ms is None:
         args.max_skew_ms = default_max_skew_ms(args.fps)
+    # 门限必须是**有限正数**：nan 与任何数比较都是 False → `abs(skew) > nan`
+    # 永远不成立，等于静默关掉了 skew 门（高帧率下会拿错位的两帧算三维点）；
+    # 负数则每一对都会被丢，界面只会显示“相机掉线/被占用”，根因完全看不见。
+    if not math.isfinite(args.max_skew_ms) or args.max_skew_ms <= 0.0:
+        p.error(f"--max-skew-ms 必须是有限正数（收到 {args.max_skew_ms!r}）；"
+                "nan/0/负数会让门禁静默失效或丢掉每一对帧")
+    if args.max_frames < 0:
+        p.error(f"--max-frames 不能是负数（0 = 不限），收到 {args.max_frames}")
+    # 其余数值参数同样在开相机前校验：nan/inf/负数会让取帧、缩放或日志节流
+    # 静默失效或在相机打开之后才抛异常（用户白等一轮相机超时）。
+    if not math.isfinite(args.exposure_us) or args.exposure_us < 0:
+        p.error(f"--exposure-us 必须是有限非负数（0=不改），收到 {args.exposure_us!r}")
+    if args.width < 0 or args.height < 0:
+        p.error(f"--width/--height 不能是负数（0=自动档），收到 "
+                f"{args.width}x{args.height}")
+    if args.detect_width < 0:
+        p.error(f"--detect-width 不能是负数（0=原图），收到 {args.detect_width}")
+    if args.display_width < 0:
+        p.error(f"--display-width 不能是负数（0=不缩放），收到 {args.display_width}")
+    if args.horizon is not None and (
+            not math.isfinite(args.horizon) or args.horizon <= 0):
+        p.error(f"--horizon 必须是有限正数（秒），收到 {args.horizon!r}")
+    if not math.isfinite(args.log_every) or args.log_every < 0:
+        p.error(f"--log-every 必须是有限非负数（0=不写），收到 {args.log_every!r}")
 
     if args.cams:
         if len(args.cams) != 2:
@@ -850,7 +1286,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             args.right = args.cams[1]
 
     # ---- 一个相机参数都没给 -> 按"成对自动挑"跑 -------------------------
-    # 为什么必须有这一条（2026-11-16）：GUI 的「实时 3D（不落盘）」按钮调
+    # 为什么必须有这一条（2026-11-16）：GUI 的「实时 3D」按钮调
     # `_actions.stereo_realtime_args()`，**全部用默认值**（不带 --left/--right）。
     # 没有这个默认，`stereo.from_args()` 会走到"请指定 --left/--right 或
     # --left-video ..."并让进程退出 1 —— 用户点一次按钮只看到一句参数错误，
@@ -871,8 +1307,11 @@ def build_config(args: argparse.Namespace) -> AppConfig:
         cfg.detector.color = ColorConfig.preset(args.preset)
     if args.predict:
         cfg.predict.method = args.predict
-    if args.horizon:
-        cfg.predict.horizon_s = args.horizon
+    # 本入口的三维预测不是单目"半径反推深度"那条链：三维点来自三角测量，
+    # 重力在相机系里是**已知常向量**（Y 向下 +9.81）。--horizon 控制外推跨度，
+    # 缺省 0.4 s（不是 AppConfig 给单目 2D 用的 0.6 s）。
+    cfg.predict.horizon_s = (float(args.horizon) if args.horizon is not None
+                             else PREDICT_DEFAULT_HORIZON_S)
     if args.gravity_fit:
         cfg.predict.use_gravity = True
     if args.no_3d:
@@ -1026,19 +1465,43 @@ class _Ui:
         self.paused = False
         self.panel_on = not args.no_3d
         self.record_wanted = False
-        self.writer: cv2.VideoWriter | None = None
+        #: 画布录制用**异步 + 允许丢帧**的 writer：磁盘慢时宁可少一帧预览，
+        #: 也不能把实时跟踪/界面卡住（会话视频/原始录像走严格 1:1，见各自位置）。
+        self.writer: _AsyncVideoWriter | None = None
+        #: 画布录制因队列满丢掉的帧数（只影响 `v`/`b` 的预览画面，不影响会话轨迹）。
+        self.dropped_frames = 0
         self.record_path: Path | None = None
         #: 录制模式：""（没录）/ "canvas"（只检测画面）/ "both"（+原始两路）。
         self.record_mode = ""
-        #: 原始两路的 writer（只在 "both" 模式里非空）。
-        self.raw_writers: list[cv2.VideoWriter] = []
+        #: 原始两路的 writer（只在 "both" 模式里非空，固定两项，缺的一路为 None）。
+        #: 存的是 `_AsyncVideoWriter`（严格 1:1），不是裸 `cv2.VideoWriter`。
+        self.raw_writers: list[_AsyncVideoWriter | None] = [None, None]
         self.raw_paths: tuple[Path, Path] = ()
+        #: 原始两路是否写进**本次会话目录**（`data/stereo/...`，退出后可离线重跑）。
+        #: 没有会话（`--no-3d` / `--no-save-session`）时按旧行为写 `outputs/videos`。
+        self.raw_in_session = False
+        #: 逐路逐帧时间戳 `[[(frame, perf, unix)...], [...]]`，写 sidecar 用。
+        self.raw_times: list[list[tuple[int, float, float]]] = [[], []]
+        self.raw_sizes: list[tuple[int, int] | None] = [None, None]
+        self.raw_frames: list[int] = [0, 0]
+        self.raw_opened: list[bool] = [False, False]
+        #: 这一路是否已**隔离**（编码器打不开 / `VideoWriter.write` 抛异常）。
+        #: 置真后不再重开 writer，最终也不把这个坏文件写进 session.json。
+        self.raw_failed: list[bool] = [False, False]
+        #: 每路**实际容器头 fps**（`VideoWriter` 里写的值，关闭后回读确认）。
+        #: 它可能与 sidecar 实测 fps 不同 —— sidecar 才是真实时间基。
+        self.raw_header_fps: list[float | None] = [None, None]
+        self._raw_active = False
+        #: 同一次运行里按了多次 b：每次换一组文件名，避免覆盖上一次的录像。
+        self._raw_seq = 0
         # 按键回显（2026-11-17 用户："按下了没有提示很可恶"）。
         self._toast = ""
         self._toast_until = 0.0
         self._rec_frames = 0
         #: 会话记录器（`main` 建好后挂上来），按 v 时告诉它"这段要留住"。
         self.recorder = None
+        #: show/waitKey 的 30 Hz 节流时间戳（见 show()）。
+        self._last_show = 0.0
 
     def toast(self, text: str, ttl: float = 2.2, log: bool = True) -> None:
         """在顶栏第二行亮一条短提示，`ttl` 秒后自动退回按键说明。
@@ -1069,6 +1532,12 @@ class _Ui:
             return True
         if self.paused:
             return self._pause_loop(canvas, stats)
+        # 录制时 on_frame 每对都来（writer 必须逐帧写），但 show / waitKey 是同步
+        # GDI 开销，节流到 ~30 Hz；按键在节流点统一轮询，对人工反应足够快。
+        now = time.perf_counter()
+        if now - getattr(self, "_last_show", 0.0) < PREVIEW_EVERY_S:
+            return True
+        self._last_show = now
         self.wins.show(WINDOW, canvas)
         key = cv2.waitKey(1) & 0xFF
         if self.wins.handle_key(WINDOW, key, canvas):
@@ -1172,20 +1641,64 @@ class _Ui:
             / f"stereo_{time.strftime('%Y%m%d_%H%M%S')}.mp4")
         self.record_path = base
         self.record_mode = "both" if mode == "both" else "canvas"
-        self.raw_paths = self._raw_paths(base) if self.record_mode == "both" else ()
         self._rec_frames = 0
+        self.dropped_frames = 0
         self.record_wanted = True
         if self.recorder is not None:
+            # 用户按过 v/b：明确要留东西，就不该被"三维点 < 30"删掉整段会话。
             self.recorder.keep_anyway = True
+        self.raw_in_session = False
+        self.raw_paths = ()
+        self.raw_writers = [None, None]
+        self.raw_times = [[], []]
+        self.raw_sizes = [None, None]
+        self.raw_frames = [0, 0]
+        self.raw_opened = [False, False]
+        self.raw_failed = [False, False]
+        self.raw_header_fps = [None, None]
+        self._raw_active = False
+        if self.record_mode == "both":
+            # 优先写进**本次会话目录**（不可再生的 data/）：退出后 `run_stereo_video`
+            # 能直接读 session.json 的 left/right video 重跑。没有会话（--no-3d /
+            # --no-save-session）时退回旧行为，写 outputs/videos 旁边。
+            session_dir = None
+            if self.recorder is not None:
+                try:
+                    session_dir = self.recorder.ensure_dir()
+                except OSError as exc:                  # noqa: BLE001
+                    _log.warning("会话目录建不出来（%s），原始录像退回 outputs", exc)
+                    session_dir = None
+            if session_dir is not None:
+                self.raw_in_session = True
+                self._raw_seq += 1
+                tag = "" if self._raw_seq <= 1 else f"_{self._raw_seq}"
+                self.raw_paths = (session_dir / f"left{tag}.mp4",
+                                  session_dir / f"right{tag}.mp4")
+            else:
+                self.raw_paths = self._raw_paths(base)
+            self._raw_active = True
         # **writer 尺寸必须取实际写入帧的 shape**，所以这里不能先开：
         # `run_realtime.py:403-419` 那个老坑是"writer 用 960 小图尺寸，写入全分辨率图"，
         # `VideoWriter.write` 对尺寸不符只丢弃 + 警告，默认参数下录出来是**空文件**。
         # 现在改为"下一帧真拿到画面时按它的 shape 开"，从结构上不可能对不上。
         if self.record_mode == "both":
+            # 口径必须写实：主循环每处理**一对**就写一帧原始画面，所以存下来的是
+            # `read_pair()` 消费到的配对原画帧，**不是**相机产生的全部原始帧
+            # （`LatestFrameCamera` 只留最新帧，采集与消费不同步时中间帧会丢）。
+            # 说清楚"这次存不存会话"：`--no-save-session` 下 b 仍会把两路原画写到
+            # outputs/videos（不丢），但**不关联会话**、退出后不能离线重跑 —— 不写这句
+            # 用户会以为按 b 就等于存了一段可复算的会话（2026-12-13 审计卡 1）。
+            no_session = self.recorder is None
+            where = ("（本次未保存会话：原始两路写到 outputs/videos，"
+                     "退出后不能离线重跑）" if no_session else "")
             print(f"开始录制（检测 + 原始两路）：{self.record_path}；"
-                  f"{self.raw_paths[0].name} / {self.raw_paths[1].name}")
+                  f"{self.raw_paths[0].name} / {self.raw_paths[1].name}"
+                  f"（配对原画帧 = 主循环消费到的 read_pair 输出，不是设备全部原始帧）"
+                  f"{where}")
             _log.info("开始录制（both）：%s + %s", self.record_path, self.raw_paths)
-            self.toast("● 录制中：检测 + 原始两路（多两路 1080p 编码，帧率会掉）",
+            self.toast("● 录制中：检测 + 配对原画帧（主循环消费的 read_pair 输出，"
+                       "非设备全帧；多两路 1080p 编码，帧率会掉）"
+                       + ("；本次未保存会话，原画写到 outputs/videos" if no_session else ""),
                        ttl=3.0)
         else:
             print(f"开始录制：{self.record_path}（尺寸取自实际画面）")
@@ -1193,25 +1706,205 @@ class _Ui:
             self.toast(f"● 录制画面 → {self.record_path.name}（不是会话）")
 
     def _close_writer(self) -> None:
-        for w in (self.writer, *self.raw_writers):
-            if w is not None:
-                w.release()
+        w = getattr(self, "writer", None)
         self.writer = None
-        self.raw_writers = []
+        if w is not None:
+            err = None
+            try:
+                if isinstance(w, _AsyncVideoWriter):
+                    w.close()                 # 排空队列 -> 逐帧写完 -> 释放
+                    err = w.error
+                else:
+                    w.release()               # 判据里注入的假 writer
+            except Exception as exc:          # noqa: BLE001
+                err = exc
+            if err is not None:
+                print(f"[警告] 录制画面写入失败：{err}"
+                      "（已停止录制；预览画面可能不完整）")
+                _log.warning("录制画面写入失败：%s", err)
+        # `getattr` 兜底：判据里有用 `object.__new__(_Ui)` 手工装配的实例
+        # （不经 `__init__`），不能假设新属性一定存在。
+        if getattr(self, "_raw_active", False):
+            self._finalize_raw()
 
-    def _open_raw(self, side: int, frame: np.ndarray) -> cv2.VideoWriter | None:
+    @staticmethod
+    def _measure_fps(times: list[tuple[int, float, float]]) -> float:
+        """由**这一路自己的**逐帧时间戳算实测 fps（不是抄另一个值）。"""
+        ts = [t[1] for t in times]
+        if len(ts) >= 2 and ts[-1] > ts[0]:
+            return (len(ts) - 1) / (ts[-1] - ts[0])
+        return 0.0
+
+    @staticmethod
+    def _perf_to_unix(perf: float, now_perf: float, now_unix: float) -> float:
+        """把 perf_counter 时刻映射到墙钟时刻（sidecar 的第二列只是参考）。"""
+        return now_unix - (now_perf - float(perf))
+
+    def _open_raw(self, side: int, frame: np.ndarray) -> _AsyncVideoWriter | None:
         """懒开原始那一路的 writer —— 尺寸一律取**这一路真实帧**的 shape。"""
         path = self.raw_paths[side]
         path.parent.mkdir(parents=True, exist_ok=True)
         h, w = frame.shape[:2]
-        vw = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"),
-                             self.fps, (w, h))
-        if not vw.isOpened():
-            print(f"[警告] 原始视频打不开编码器（{path.name}）—— 这一路不录了")
-            _log.warning("原始录制失败：%s", path)
+        try:
+            vw = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"),
+                                 self.fps, (w, h))
+        except Exception as exc:                         # noqa: BLE001
+            self._isolate_raw(side, f"打不开编码器：{exc}")
             return None
+        if not vw.isOpened():
+            try:
+                vw.release()
+            except Exception:                            # noqa: BLE001
+                pass
+            # 打不开 = 这一路隔离，别每帧都重试（会刷屏且拖慢主循环）。
+            self._isolate_raw(side, "打不开编码器（mp4v）")
+            return None
+        self.raw_sizes[side] = (w, h)
+        self.raw_opened[side] = True
         _log.info("原始视频 %s（%dx%d @ %.1f fps）", path, w, h, self.fps)
-        return vw
+        # 原始录像**严格 1:1**：times sidecar 每一行必须对应视频里同一帧，
+        # 队列满时阻塞（背压）而不丢帧 —— 丢帧会让离线重跑的时间轴整体错位。
+        return _AsyncVideoWriter(vw, maxsize=64, drop=False,
+                                 name=f"realtime-raw-{side}-writer")
+
+    def _isolate_raw(self, side: int, why: str) -> None:
+        """**隔离**某一路：关掉 writer、置 failed，之后既不重开也不写进会话。
+
+        触发点：编码器打不开，或 `VideoWriter.write` 抛异常。只有这一路受影响；
+        另一路与**其他已成功片段**绝不被牵连（各自独立的 writer 与路径）。
+        """
+        self.raw_failed[side] = True
+        vw = self.raw_writers[side]
+        if vw is not None:
+            try:
+                vw.release()
+            except Exception:                            # noqa: BLE001
+                pass
+        self.raw_writers[side] = None
+        name = self.raw_paths[side].name if self.raw_paths else f"side{side}"
+        print(f"[录制][警告] 原始视频第{side + 1}路（{name}）已隔离：{why}"
+              "；这一路不写进 session.json，另一路照常")
+        _log.warning("原始录制隔离 side=%d（%s）：%s", side, name, why)
+
+    @staticmethod
+    def _container_fps(path: Path) -> float:
+        """回读 mp4 **容器头**里的 fps（写进 file header 的标称值）。"""
+        cap = cv2.VideoCapture(str(path))
+        try:
+            return float(cap.get(cv2.CAP_PROP_FPS))
+        finally:
+            cap.release()
+
+    def _finalize_raw(self) -> None:
+        """关掉两路原始 writer、写逐路 sidecar，并把真实路径交给会话记录器。
+
+        **在 VideoWriter 关闭之后**才把引用交给 session.json —— 没关的 mp4 是坏的
+        （moov 没落盘），把它的路径写进会话等于留一个读不了的链接。任何一路没写成
+        （0 帧 / 编码器打不开）就**删掉那个空文件、不写它的路径**，绝不留下坏链接。
+        """
+        self._raw_active = False
+        for side, w in enumerate(list(self.raw_writers)):
+            if w is None:
+                continue
+            err = None
+            try:
+                if isinstance(w, _AsyncVideoWriter):
+                    w.close()                    # 排空 -> 写完 -> 释放
+                    err = w.error
+                else:
+                    w.release()
+            except Exception as exc:                 # noqa: BLE001
+                err = exc
+            if err is not None and not self.raw_failed[side]:
+                # 后台写线程捕获的异常在这里落地：隔离该路（删除坏文件、
+                # 不写进 session.json），绝不静默吞掉。
+                self._isolate_raw(side, f"写帧抛异常：{err}")
+        info: list[dict | None] = [None, None]
+        for side in range(2):
+            path = self.raw_paths[side] if self.raw_paths else None
+            path = Path(path) if path is not None else None
+            # ① 已隔离（`VideoWriter.write` 抛异常 / 编码器打不开）：**绝不**把它
+            #    写进 session.json。只删这一路自己的坏文件，不碰别的已成功片段。
+            if self.raw_failed[side]:
+                if path is not None:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                continue
+            if not self.raw_opened[side]:
+                continue                      # 这一路从未开过 writer：文件不是我们的，别动
+            n = self.raw_frames[side]
+            times = self.raw_times[side]
+            if path is None:
+                continue
+            if n <= 0 or not path.exists():
+                # 编码器打不开 / 一帧都没写：留下的是 0 字节坏 mp4，删掉。
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                continue
+            try:
+                from stereo.timestamp_pair import write_time_sidecar
+                # sidecar 落在视频旁边：`left.mp4` -> `left_times.csv`
+                # （与 `sidecar_for_video` / `record_stereo` 同一命名契约）。
+                write_time_sidecar(path.with_name(f"{path.stem}_times.csv"), times)
+            except Exception as exc:                     # noqa: BLE001
+                print(f"[警告] 原始视频时间戳 sidecar 写不出来（{path.name}）：{exc}")
+            fps_measured = self._measure_fps(times) or self.fps
+            # 容器头写的是统一 pair_fps，回读确认它**实际**落进去的值；它与
+            # sidecar 实测可以合法地不同 —— 真实时间基一律以 sidecar 为准。
+            try:
+                fps_header = self._container_fps(path)
+            except Exception:                            # noqa: BLE001
+                fps_header = 0.0
+            self.raw_header_fps[side] = float(fps_header) or None
+            w, h = self.raw_sizes[side] or (0, 0)
+            info[side] = {"video": path.name, "width": int(w), "height": int(h),
+                          "frame_count": int(n), "fps_measured": float(fps_measured),
+                          "fps_requested": float(self.fps),
+                          "fps_header": float(fps_header),
+                          "capture_scope": "read_pair_paired_frames"}
+            if fps_header > 0 and fps_measured > 0:
+                ratio = abs(fps_header - fps_measured) / fps_measured
+                if ratio > 0.05:
+                    label = path.name
+                    print(f"[录制][提示] {label} 容器头 fps={fps_header:.2f} 与 "
+                          f"sidecar 实测 {fps_measured:.2f} 不一致（差 "
+                          f"{ratio * 100:.0f}%）；分析以 sidecar 真实时间基为准，"
+                          "容器头只是播放器标称")
+                    _log.warning("容器头 fps 与 sidecar 不一致 %s：头 %.2f / 实测 %.2f",
+                                 label, fps_header, fps_measured)
+                    info[side]["fps_header_note"] = (
+                        "容器头 fps 与 sidecar 实测不一致；sidecar 是真实时间基")
+        if self.raw_in_session and self.recorder is not None and any(info):
+            self.recorder.link_raw_videos(info[0], info[1])
+        self.raw_writers = [None, None]
+        self.raw_times = [[], []]
+        self.raw_sizes = [None, None]
+        self.raw_frames = [0, 0]
+        self.raw_opened = [False, False]
+        self.raw_failed = [False, False]
+
+    def _abort_recording(self, why: str) -> None:
+        """录制中出错：收尾 writer / 原始两路并停掉录制，绝不让异常掀翻主循环。"""
+        print(f"[警告] 录制失败，已停止录制：{why}")
+        _log.warning("录制失败，已停止录制：%s", why)
+        self.record_wanted = False
+        self.record_mode = ""
+        w = getattr(self, "writer", None)
+        if w is not None:
+            try:
+                w.release()
+            except Exception:                               # noqa: BLE001
+                pass
+        self.writer = None
+        if getattr(self, "_raw_active", False):
+            try:
+                self._finalize_raw()
+            except Exception:                               # noqa: BLE001
+                pass
 
     def write_frame(self, canvas: np.ndarray, stats: LoopStats | None = None) -> None:
         """写一帧录制。``both`` 模式下额外写两路**原始**画面（未绘制）。"""
@@ -1220,31 +1913,68 @@ class _Ui:
         if self.writer is None:
             if self.record_path is None:
                 return
-            self.record_path.parent.mkdir(parents=True, exist_ok=True)
-            h, w = canvas.shape[:2]
-            self.writer = cv2.VideoWriter(
-                str(self.record_path), cv2.VideoWriter.fourcc(*"mp4v"),
-                self.fps, (w, h))
-            if not self.writer.isOpened():
-                print("[警告] 录制打不开编码器（mp4v）—— 已停止录制")
-                _log.warning("录制失败：编码器不可用")
+            try:
+                self.record_path.parent.mkdir(parents=True, exist_ok=True)
+                h, w = canvas.shape[:2]
+                raw_writer = cv2.VideoWriter(
+                    str(self.record_path), cv2.VideoWriter.fourcc(*"mp4v"),
+                    self.fps, (w, h))
+            except Exception as exc:                        # noqa: BLE001
                 self.writer = None
-                self.record_wanted = False
+                self._abort_recording(f"打不开录制文件：{exc}")
                 return
+            if not raw_writer.isOpened():
+                try:
+                    raw_writer.release()
+                except Exception:                           # noqa: BLE001
+                    pass
+                self._abort_recording("打不开编码器（mp4v）")
+                self.writer = None
+                return
+            # 画布预览录制**允许丢帧**：磁盘/编码一时跟不上时，宁可少一帧
+            # 给人看的画面，也不要把实时跟踪循环卡在 `VideoWriter.write` 上。
+            # （会话视频与原始两路是严格 1:1，见 `_open_raw` / `_SessionRecorder`。）
+            self.writer = _AsyncVideoWriter(
+                raw_writer, maxsize=64, drop=True, name="realtime-canvas-writer")
             _log.info("录制画布 %dx%d @ %.1f fps", w, h, self.fps)
-        self.writer.write(canvas)
+        try:
+            accepted = self.writer.write(canvas)
+        except Exception as exc:                            # noqa: BLE001
+            self._abort_recording(f"写帧抛异常：{exc}")
+            return
+        if accepted is False:
+            # 队列满：这一帧在**画布预览**里被丢弃（不计入帧数）；同时不再
+            # 写本帧的两路原始画面，保证 sidecar 行数与原始视频帧数仍一一对应。
+            self.dropped_frames = getattr(self, "dropped_frames", 0) + 1
+            return
 
         if self.record_mode == "both" and stats is not None:
             raws = (getattr(stats, "last_left", None),
                     getattr(stats, "last_right", None))
+            ts = (getattr(stats, "last_t_left", 0.0),
+                  getattr(stats, "last_t_right", 0.0))
+            now_p, now_u = time.perf_counter(), time.time()
             for side, frame in enumerate(raws):
-                if frame is None:
+                # 已经隔离的一路不再碰；另一路照常写（单侧失败不牵连对侧）。
+                if frame is None or self.raw_failed[side]:
                     continue
-                if side >= len(self.raw_writers):
-                    self.raw_writers.append(self._open_raw(side, frame))
+                if self.raw_writers[side] is None:
+                    self.raw_writers[side] = self._open_raw(side, frame)
                 vw = self.raw_writers[side]
-                if vw is not None:
+                if vw is None:
+                    continue
+                try:
                     vw.write(frame)
+                except Exception as exc:                 # noqa: BLE001
+                    # `write` 抛异常 = 这一路写坏了：立刻关闭/隔离，绝不把它的
+                    # 路径写进会话。对侧与其他片段不受影响。
+                    self._isolate_raw(side, f"write 抛异常：{exc}")
+                    continue
+                # 记**这一路自己的**采集时刻；两路 fps 可以合法地不同。
+                self.raw_times[side].append(
+                    (self.raw_frames[side], float(ts[side]),
+                     self._perf_to_unix(float(ts[side]), now_p, now_u)))
+                self.raw_frames[side] += 1
 
         self._rec_frames += 1
         if self._rec_frames % 15 == 1:
@@ -1256,12 +1986,18 @@ class _Ui:
         """存快照：并排标注图 + 两路原图。**只在按键时写盘**（outputs 其余不动）。"""
         stamp = time.strftime("%Y%m%d_%H%M%S")
         out_dir = ROOT / "outputs" / "images"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(out_dir / f"snapshot_{stamp}.png"), canvas)
-        if stats.last_left is not None:
-            cv2.imwrite(str(out_dir / f"raw_{stamp}_left.png"), stats.last_left)
-        if stats.last_right is not None:
-            cv2.imwrite(str(out_dir / f"raw_{stamp}_right.png"), stats.last_right)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(out_dir / f"snapshot_{stamp}.png"), canvas)
+            if stats.last_left is not None:
+                cv2.imwrite(str(out_dir / f"raw_{stamp}_left.png"), stats.last_left)
+            if stats.last_right is not None:
+                cv2.imwrite(str(out_dir / f"raw_{stamp}_right.png"), stats.last_right)
+        except (OSError, cv2.error) as exc:
+            print(f"[警告] 快照保存失败：{exc}")
+            _log.warning("快照保存失败：%s", exc)
+            self.toast(f"快照保存失败：{exc}", ttl=3.0)
+            return
         print(f"已保存快照：outputs/images/snapshot_{stamp}.png"
               f"（+ raw_{stamp}_left/right.png）")
         _log.info("用户保存快照 %s", stamp)
@@ -1315,13 +2051,26 @@ class _SessionRecorder:
         self.created = time.strftime("%Y-%m-%d %H:%M:%S", now)
         self.label = time.strftime("实时 %H:%M:%S", now)
         self.dir: Path | None = None
-        self.writer: cv2.VideoWriter | None = None
+        self.writer: _AsyncVideoWriter | None = None
+        # 异步写：每帧独立缓冲，不再复用 `_body_buf`（见 write_frame 的说明）。
         self.video_frames = 0
         self.video_failed = False
         #: 用户按过 `v`（手动录画面）。他既然明确要留东西，就不该因为
         #: "三维点不够 30" 把整段会话连同录像一起删掉（2026-11-17 用户：
         #: "我刚刚录制了，数据管理里根本没有"）。
         self.keep_anyway = False
+        #: 用户按过 `b` 时写进会话的**原始左右视频**元数据（退出后可离线重跑）。
+        #: ``{"left": {...}, "right": {...}}`` 或 None（没按 b / 没写成）。
+        #: 同一次运行可按多次 `b`，这里取**最近一个含左右两路的片段**，让离线
+        #: 默认重跑指向一段完整录像；所有片段另记在 `segments`。
+        self.raw: dict | None = None
+        #: 同一次运行里按过多次 `b` 的**所有**片段（每段 ``{"left":..., "right":...}``）。
+        #: 写进 `session.json` 的 `segments`（向后兼容的附加键），保证每段录像都
+        #: 有引用、不留孤儿文件。旧读取方忽略该键，行为不变。
+        self.segments: list[dict] = []
+        #: 标定快照的会话内相对路径与 sha256（`save` 时拷贝进 `calib/` 后填）。
+        self._cal_rel = ""
+        self._cal_sha = ""
 
     # -- 目录 / 视频 ----------------------------------------------------
     def _ensure_dir(self) -> Path:
@@ -1337,47 +2086,122 @@ class _SessionRecorder:
         self.dir = d
         return d
 
+    def ensure_dir(self) -> Path:
+        """对外暴露会话目录：按 `b` 时原始两路要写进它（同一次运行共用一个目录）。"""
+        return self._ensure_dir()
+
+    def link_raw_videos(self, left: dict | None, right: dict | None) -> None:
+        """把**已关闭的**原始左右视频关联进会话（一段一调用）。
+
+        只接收真实写成的文件（`_finalize_raw` 已删掉 0 帧/坏/隔离文件）；这里只存
+        元数据，`save()` 写 `session.json` 时才落盘。任何一路缺失就如实留空，不编造路径。
+
+        同一次运行可多次按 `b`：每次都是**新的一段**，全部进入 `segments`；
+        `raw`（主 `left`/`right` 字段）指向**最近一个左右都写成的片段**，让离线
+        默认重跑落到一段完整录像上（没有完整段时退回最近一段）。
+        """
+        segment = {"left": left, "right": right}
+        self.segments.append(segment)
+        complete = [s for s in self.segments if s.get("left") and s.get("right")]
+        self.raw = complete[-1] if complete else segment
+
     def write_frame(self, vis_l: np.ndarray, vis_r: np.ndarray) -> None:
         """写一帧**纯并排**（不带顶栏、不带三维小窗）。
 
         查看器要求左右并排并从中间切（`view_3d.py` 的 2:1 校验），
         `compose_canvas` 那种带顶栏+右侧小窗的画布切出来是歪的，所以这里
         只用两路 `pipe.render` 出来的图。
+
+        写线程是**异步**的：消费线程在下一次编码前随时可能读这帧，所以不能像
+        同步写那样复用同一块 `_body_buf`（会被下一帧覆盖、视频内容错乱）。
+        每帧新分配一块并排缓冲（开销与一次 `hstack` 同级），换来写出去的帧
+        与 `stats.frame_index` 严格一一对应；写失败只停录会话视频，不让主循环崩掉。
         """
         if self.video_failed:
             return
-        d = self._ensure_dir()
+        try:
+            d = self._ensure_dir()
+        except OSError as exc:
+            self.video_failed = True
+            print(f"[会话][警告] 会话目录建不出来：{exc}（本次只跑不落视频）")
+            _log.warning("会话目录建不出来：%s", exc)
+            return
         if vis_l.shape[:2] != vis_r.shape[:2]:
             vis_r = cv2.resize(vis_r, (vis_l.shape[1], vis_l.shape[0]),
                                interpolation=cv2.INTER_AREA)
-        body = np.hstack([vis_l, vis_r])
+        h, wl = vis_l.shape[:2]
+        shape = (h, wl + vis_r.shape[1], 3)
+        # 每帧独立缓冲：异步写线程读它时，主循环可能已经在拼下一帧了。
+        body = np.empty(shape, dtype=np.uint8)
+        body[:, :wl] = vis_l
+        body[:, wl:] = vis_r
         if self.writer is None:
-            h, w = body.shape[:2]
             path = d / "derived" / "annotated.mp4"
-            self.writer = cv2.VideoWriter(
-                str(path), cv2.VideoWriter.fourcc(*"mp4v"), self.fps, (w, h))
-            if not self.writer.isOpened():
-                # 编码器不可用不该让整次运行白跑：会话照落，只是没有视频。
-                print("[会话][警告] 打不开 annotated.mp4 编码器（mp4v）——"
-                      "本次只存 session.json 与轨迹，不存视频")
+            try:
+                raw_writer = cv2.VideoWriter(
+                    str(path), cv2.VideoWriter.fourcc(*"mp4v"),
+                    self.fps, (shape[1], shape[0]))
+            except Exception as exc:                        # noqa: BLE001
+                print(f"[会话][警告] 打不开 annotated.mp4：{exc}")
                 self.writer = None
                 self.video_failed = True
                 return
-            _log.info("会话视频 %s（%dx%d @ %.1f fps）", path, w, h, self.fps)
-        self.writer.write(body)
+            if not raw_writer.isOpened():
+                # 编码器不可用不该让整次运行白跑：会话照落，只是没有视频。
+                print("[会话][警告] 打不开 annotated.mp4 编码器（mp4v）——"
+                      "本次只存 session.json 与轨迹，不存视频")
+                try:
+                    raw_writer.release()
+                except Exception:                           # noqa: BLE001
+                    pass
+                self.writer = None
+                self.video_failed = True
+                return
+            # 会话视频**严格 1:1**：`traj3d.csv` 的 frame 列与视频帧号必须
+            # 同一个数（查看器按它 seek），所以队列满时阻塞而不是丢帧。
+            self.writer = _AsyncVideoWriter(
+                raw_writer, maxsize=64, drop=False,
+                name="session-annotated-writer")
+            _log.info("会话视频 %s（%dx%d @ %.1f fps）", path,
+                      shape[1], shape[0], self.fps)
+        try:
+            self.writer.write(body)
+        except Exception as exc:                            # noqa: BLE001
+            print(f"[会话][警告] 写会话视频失败：{exc}（后续不再写视频）")
+            _log.warning("写会话视频失败：%s", exc)
+            self.close()
+            self.video_failed = True
+            return
         self.video_frames += 1
 
     def close(self) -> None:
-        if self.writer is not None:
-            self.writer.release()          # 不 release 就是坏 mp4（moov 没落盘）
-            self.writer = None
+        w = self.writer
+        self.writer = None
+        if w is None:
+            return
+        err = None
+        try:
+            if isinstance(w, _AsyncVideoWriter):
+                w.close()          # 排空队列 -> 逐帧写完 -> release（moov 落盘）
+                err = w.error
+            else:
+                w.release()
+        except Exception as exc:                            # noqa: BLE001
+            err = exc
+        if err is not None:
+            print(f"[会话][警告] 写会话视频失败：{err}（视频可能不完整）")
+            _log.warning("写会话视频失败：%s", err)
+            self.video_failed = True
 
     # -- 落盘 ------------------------------------------------------------
-    def save(self, stats: LoopStats, *,
+    def save(self, stats: LoopStats, *, rec=None,
              min_points: int = MIN_SESSION_POINTS) -> Path | None:
         """写 session.json / traj3d.csv / seeds.json /（导出）traj3d.json+visualization.json。
 
         返回会话目录；点数不够 / 写不了时返回 ``None``。
+
+        ``rec`` 给了就把与离线同口径的 ``quality`` 块补进两个导出 JSON ——
+        **只在退出时算一次**（``_quality_block`` 是纯算术），不占用主循环。
         """
         self.close()
         if stats.points < int(min_points) and not self.keep_anyway:
@@ -1385,31 +2209,62 @@ class _SessionRecorder:
             print(f"[会话] 三维点 {stats.points} < {min_points}，本次不落盘"
                   "（避免在数据管理里留一堆空会话；想留档就多跑一会儿）")
             return None
-        d = self._ensure_dir()
         try:
-            (d / "session.json").write_text(
-                json.dumps(self._payload(stats), ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8")
+            d = self._ensure_dir()
+        except OSError as exc:
+            print(f"[会话][错误] 会话目录建不出来：{exc}")
+            return None
+        # 标定快照先落进 `calib/`：离线 `validate_session` 要求 `calibration.path`
+        # 是**会话里真实存在**的文件，只写标定基名会让离线复检直接报"标定文件不存在"。
+        try:
+            self._snapshot_calibration(d)
+        except OSError as exc:                          # noqa: BLE001
+            print(f"[会话][警告] 标定快照失败：{exc}（session.json 仍会写出）")
+        try:
+            # 原子写：退出时进程可能被任务管理器 3 秒后强杀，半截 session.json
+            # 会让数据管理/离线入口直接报“不是合法 JSON”。
+            atomic_write_json(d / "session.json", self._payload(stats))
             self._write_csv(d, stats)
             self._write_seeds(d, stats)
-        except OSError as exc:
+        except (OSError, ValueError, TypeError) as exc:
             print(f"[会话][错误] 会话写不进去：{exc}")
             return None
         # 导出轨迹 JSON：**放在最后**且单独兜住 —— 它读 session.json + CSV，
         # 出问题只该让"3D 查看器降级"，不该把已经写好的元数据/视频一起废掉。
         try:
             from stereo.visualization import export_session_visualization
-            export_session_visualization(
+            exported = export_session_visualization(
                 d, stereo_mode=self.mode,
                 # 实时入口**不做**世界系：这里显式给一个不存在的路径，让导出
                 # 保持相机系。不传参就会去读 config/world_frame.json ——
                 # 用户一旦建了那个文件，parallel 的导出会直接抛错（校正系不能乘
                 # T_world_cam），那时整条会话就白存了。
                 world_frame_path=d / "derived" / "__no_world__.json")
+            # 质量块与离线同名同义（覆盖率四态 + 计数 + 几何优先）。导出是
+            # **重建**，quality 重建不出来，所以在这里一次性补进两个 JSON ——
+            # 与离线 `run_stereo_video` 事后补写的做法一致。
+            if rec is not None:
+                self._inject_quality(exported, _quality_block(stats, rec))
         except Exception as exc:                        # noqa: BLE001
             print(f"[会话][警告] 轨迹 JSON 没生成：{exc}"
                   "（session.json 与 CSV 还在；3D 查看器会降级成空场景）")
         return d
+
+    @staticmethod
+    def _inject_quality(exported, quality: dict) -> None:
+        """把 ``quality`` 补进导出 JSON（traj3d.json / visualization.json）。
+
+        导出函数返回 ``{"trajectory": Path, "visualization": Path}``；逐个读回、
+        加键、写回。只补 ``quality`` 这一键，其余字段逐字不动。单份失败不影响
+        另一份（3D 查看器读的是 visualization.json）。
+        """
+        for path in (exported or {}).values():
+            try:
+                payload = json.loads(Path(path).read_text(encoding="utf-8"))
+                payload["quality"] = quality
+                atomic_write_json(path, payload, newline=False)
+            except (OSError, ValueError) as exc:        # noqa: BLE001
+                print(f"[会话][警告] {Path(path).name} 补 quality 失败：{exc}")
 
     def _discard(self) -> None:
         """删掉**本次自己建**的目录（点数不够 / 中途失败）。别人的数据不碰。"""
@@ -1417,6 +2272,86 @@ class _SessionRecorder:
         if self.dir is not None:
             shutil.rmtree(self.dir, ignore_errors=True)
             self.dir = None
+
+    def _snapshot_calibration(self, d: Path) -> None:
+        """把当前标定拷进会话 `calib/`，记录会话内相对路径与 sha256。
+
+        没有真实标定文件（判据里的假 rig / `calib_base="<test>"`）时**什么都不做**，
+        `calibration.path` 保持原值 —— 既有单元测试照旧可读，只有真机/真文件才补快照。
+        """
+        if not self.calib_base:
+            return
+        base = Path(self.calib_base)
+        if not base.is_absolute():
+            base = ROOT / base          # 相对基名按仓库根解析（不依赖当前目录）
+        stem = base.with_suffix("") if base.suffix.lower() in (".npz", ".json") else base
+        npz = stem.with_suffix(".npz")
+        if not npz.is_file():
+            return
+        calib_dir = d / "calib"
+        calib_dir.mkdir(parents=True, exist_ok=True)
+        dst = calib_dir / npz.name
+        try:
+            if not dst.exists() or dst.stat().st_size != npz.stat().st_size:
+                shutil.copy2(npz, dst)
+        except OSError:
+            return
+        json_src = stem.with_suffix(".json")
+        if json_src.is_file():
+            try:
+                shutil.copy2(json_src, calib_dir / json_src.name)
+            except OSError:
+                pass
+        from stereo.sessions import sha256_file
+        self._cal_rel = dst.relative_to(d).as_posix()
+        self._cal_sha = sha256_file(dst)
+
+    def _cam_payload(self, side: str, stats: LoopStats) -> dict:
+        """一路的 session 记录：有原始录像就写真实路径/帧数/逐路 fps，
+        没有就保持旧行为（空 ``video``、标称 fps）—— 绝不编造一个不存在的路径。"""
+        w, h = self.image_size
+        frames = int(stats.frame_index)
+        info = (self.raw or {}).get(side) if self.raw else None
+        if info:
+            return {"role": side, "video": str(info["video"]),
+                    "width": int(info["width"]), "height": int(info["height"]),
+                    "frame_count": int(info["frame_count"]),
+                    "fps_requested": round(float(info.get("fps_requested",
+                                                           self.fps)), 3),
+                    "fps_measured": round(float(info["fps_measured"]), 3),
+                    "fps_header": round(float(info.get("fps_header", 0.0) or 0.0), 3),
+                    # 口径写进字段：存的是主循环 `read_pair()` 消费到的配对原画帧，
+                    # **不是**设备产生的全部原始帧；不宣称 full capture。
+                    "capture_scope": str(info.get("capture_scope")
+                                         or "read_pair_paired_frames")}
+        return {"role": side, "video": "", "width": w, "height": h,
+                "frame_count": frames, "fps_measured": round(self.fps, 3),
+                "capture_scope": ""}
+
+    def _sync_block(self, stats: LoopStats) -> dict:
+        """实时成对取帧的同步口径 —— **不硬编码**置信度。
+
+        主循环按对取帧（`read_pair` 一次给一左一右），所以 offset 结构上为 0；
+        但它**不是**离线互相关求解出来的偏移，不能拿 `confidence=1.0` 冒充"测得"。
+        这里给一个有明确计算证据的量：**实测帧对时间差 |skew| ≤ 半帧周期的比例**。
+        没有时间差样本时如实写 0（不声称置信度）。真实时间基始终是 sidecar。
+        """
+        skews = [abs(float(s)) for s in getattr(stats, "skews", [])
+                 if s is not None]
+        base = ("实时按对取帧：offset 由 read_pair 结构保证为 0"
+                "（不是离线互相关求解的偏移）；逐帧时间戳见 left_times.csv / "
+                "right_times.csv，sidecar 是真实时间基")
+        period_ms = 1000.0 / self.fps if self.fps > 0 else 0.0
+        if not skews or period_ms <= 0:
+            return {"method": "timestamp", "offset": 0, "confidence": 0.0,
+                    "note": base + "；本次没有时间差样本，未声称测得置信度"}
+        half = period_ms / 2.0
+        conf = sum(1 for s in skews if s <= half) / len(skews)
+        med = statistics.median(skews)
+        return {"method": "timestamp", "offset": 0,
+                "confidence": round(float(conf), 3),
+                "note": (base + f"；置信度=实测 |skew|≤半帧({half:.1f}ms) "
+                         f"的帧对比例，|skew| 中位 {med:.1f}ms，共 {len(skews)} 对")}
 
     def _payload(self, stats: LoopStats) -> dict:
         w, h = self.image_size
@@ -1427,29 +2362,40 @@ class _SessionRecorder:
             angle = float(getattr(self.rig, "angle_deg", 0.0) or 0.0)
         except (TypeError, ValueError):
             baseline = angle = 0.0
-        frames = int(stats.frame_index)
+        has_raw = bool(self.raw and (self.raw.get("left") or self.raw.get("right")))
+        if has_raw:
+            notes = ("实时双目采集：按 b 保存的是主循环 read_pair() 消费到的"
+                     "配对原画帧（不是设备全部原始帧，非 full capture）；"
+                     "退出后可离线重跑")
+            sync = self._sync_block(stats)
+        else:
+            notes = "实时双目采集（无原始录像，不能重跑）"
+            sync = {"method": "none", "offset": 0, "confidence": 0}
         return {
             "schema": "sphere-stereo-session",
             "version": 1,
             "id": self.dir.name,
             "created": self.created,
             "label": self.label,
-            "notes": "实时双目采集（无原始录像，不能重跑）",
+            "notes": notes,
             "stereo_mode": self.mode,
             "source": "realtime",
             # 两路的 width/height 是**必填**：`load_session` 重建 CameraInfo 时
             # 少了它们直接 TypeError（不是 SessionError），宁可少写字段也别写半个对象。
-            "left": {"role": "left", "video": "", "width": w, "height": h,
-                     "frame_count": frames, "fps_measured": round(self.fps, 3)},
-            "right": {"role": "right", "video": "", "width": w, "height": h,
-                      "frame_count": frames, "fps_measured": round(self.fps, 3)},
-            "calibration": {"path": self.calib_base, "image_size": [w, h],
+            "left": self._cam_payload("left", stats),
+            "right": self._cam_payload("right", stats),
+            # 同一次运行多次按 b 的**所有**片段（旧读取方忽略此键，向后兼容）。
+            # 主 left/right 字段已指向最近一段完整录像，离线默认重跑它。
+            "segments": list(self.segments),
+            "calibration": {"path": self._cal_rel or self.calib_base,
+                            "sha256": self._cal_sha,
+                            "image_size": [w, h],
                             "baseline_mm": baseline,
                             "created": str(meta.get("created") or ""),
                             "verdict": str(q.get("verdict") or "")},
             "rig": {"stereo_mode": self.mode, "baseline_mm": baseline,
                     "angle_deg": angle},
-            "sync": {"method": "none", "offset": 0, "confidence": 0},
+            "sync": sync,
             "codec": "mp4v",
             "container": "mp4",
             "lossless": False,
@@ -1466,11 +2412,13 @@ class _SessionRecorder:
             print(f"[会话][错误] {len(bad)} 行列数与表头不一致（{len(CSV_HEADER)} 列），"
                   "跳过 traj3d.csv")
             return
-        with open(d / "derived" / "traj3d.csv", "w", newline="",
-                  encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(CSV_HEADER)
-            writer.writerows(rows)
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf)
+        writer.writerow(CSV_HEADER)
+        writer.writerows(rows)
+        # 原子写：退出时进程被强杀也不会留下半截 CSV。
+        atomic_write_text(d / "derived" / "traj3d.csv", buf.getvalue(),
+                          newline="")
 
     def _write_seeds(self, d: Path, stats: LoopStats) -> None:
         if stats.seed is None:
@@ -1508,9 +2456,17 @@ class _SessionRecorder:
 # 入口
 # ---------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     quiet_repeated_grab_warnings()
     args = parse_args(argv)
-    cfg = build_config(args)
+    try:
+        cfg = build_config(args)
+    except (OSError, ValueError) as exc:
+        print(f"[错误] 配置文件不可用：{args.config}")
+        print(f"       原因：{exc}")
+        return 2
 
     if cfg.detector.method not in REALTIME_METHODS:
         # 配置里可能是 hough/fusion（其它入口允许）。**不静默替换**：
@@ -1576,7 +2532,11 @@ def main(argv: list[str] | None = None) -> int:
               "视频/图片请用 apps/run_stereo_video.py")
         src.release()
         return 2
-    src.report_warnings()
+    try:
+        src.report_warnings()
+    except Exception as exc:                                # noqa: BLE001
+        print(f"[警告] 相机能力告警读取失败：{exc}")
+        _log.warning("src.report_warnings 失败：%s", exc)
 
     size = getattr(src, "resolved_size", None) or getattr(src, "image_size", None)
     if size and tuple(rig.image_size) != tuple(size):
@@ -1611,11 +2571,28 @@ def main(argv: list[str] | None = None) -> int:
         src.release()
         return 2
 
-    pipe_l = make_pipeline(cfg, rig, "left")
-    pipe_r = make_pipeline(cfg, rig, "right")
-    # 缩图逻辑与离线共用同一个 `apply_detect_width`（坐标换算只在
-    # `SpherePipeline.set_detect_width` 一处实现，两端不会漂移）。
-    apply_detect_width((pipe_l, pipe_r), args.detect_width)
+    try:
+        pipe_l = make_pipeline(cfg, rig, "left")
+        pipe_r = make_pipeline(cfg, rig, "right")
+        # 缩图逻辑与离线共用同一个 `apply_detect_width`（坐标换算只在
+        # `SpherePipeline.set_detect_width` 一处实现，两端不会漂移）。
+        apply_detect_width((pipe_l, pipe_r), args.detect_width)
+        for _pipe in (pipe_l, pipe_r):
+            _set_roi = getattr(_pipe, "set_roi_tracking", None)
+            if callable(_set_roi):
+                _set_roi(not args.no_roi)
+        if not args.no_roi:
+            print("自适应 ROI 跟踪：开（两路跟踪稳定后只在球附近检测，"
+                  "0 检出自动回退整帧；--no-roi 可关）")
+    except Exception as exc:                                # noqa: BLE001
+        print(f"[错误] 初始化流水线失败：{exc}")
+        print("[退出码] 2（配置/标定不可用）")
+        _log.exception("初始化流水线失败")
+        src.release()
+        return 2
+    except BaseException:                                   # noqa: BLE001
+        src.release()
+        raise
     if args.detect_width:
         print(f"检测跑在 {args.detect_width}px 宽的图上（坐标会自动换算回原图）。"
               f"\n  代价：小目标的定位精度会下降；换来的是两路都能留在实时。"
@@ -1653,7 +2630,9 @@ def main(argv: list[str] | None = None) -> int:
           f"{wins.fullscreen_hint()}，按 q 退出。")
 
     def _on_frame(canvas: np.ndarray, stats: LoopStats) -> bool:
-        ui.write_frame(canvas)
+        # stats 必须传：原始两路写的是 `stats.last_left/right` + 各自时间戳，
+        # 漏传就退化成"只录检测画面"，而按钮看起来一切正常。
+        ui.write_frame(canvas, stats)
         return ui.show(canvas, stats)
 
     # ---- 会话落盘：边跑边写视频，退出时补元数据/轨迹 ----
@@ -1668,15 +2647,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[会话][警告] 无法确定会话根目录（stereo_mode="
                   f"{rig_stereo_mode(rig)!r}），本次不落盘")
         if root is not None:
-            base = str(args.calib) if args.calib else str(
-                current_calibration(need_existing=True)[0])
-            recorder = _SessionRecorder(
-                root=root, mode=rig_stereo_mode(rig), image_size=rig.image_size,
-                fps=getattr(src, "pair_fps", None) or args.fps,
-                calib_base=base, rig=rig,
-                detector_method=str(getattr(cfg.detector, "method", "") or ""))
-            print(f"[会话] 退出时会存到 {_display_path(root)}/"
-                  f"<时间戳>/（三维点 < {MIN_SESSION_POINTS} 不落盘）")
+            try:
+                base = str(args.calib) if args.calib else str(
+                    current_calibration(need_existing=True)[0])
+                recorder = _SessionRecorder(
+                    root=root, mode=rig_stereo_mode(rig), image_size=rig.image_size,
+                    fps=getattr(src, "pair_fps", None) or args.fps,
+                    calib_base=base, rig=rig,
+                    detector_method=str(getattr(cfg.detector, "method", "") or ""))
+                print(f"[会话] 退出时会存到 {_display_path(root)}/"
+                      f"<时间戳>/（三维点 < {MIN_SESSION_POINTS} 不落盘）")
+            except Exception as exc:            # noqa: BLE001
+                recorder = None
+                print(f"[会话][警告] 无法创建会话记录器：{exc}（本次不落盘）")
+                _log.warning("创建会话记录器失败：%s", exc)
     elif args.save_session and rec is None:
         print("[会话] --no-3d：没有三维点，本次不落会话")
     else:
@@ -1688,6 +2672,7 @@ def main(argv: list[str] | None = None) -> int:
 
     stats = LoopStats()
     health_l, health_r = Health(), Health()
+    exit_code = 0
     try:
         stats = run_loop(src, pipe_l, pipe_r, rec, stats=stats,
                          health_l=health_l, health_r=health_r,
@@ -1700,15 +2685,33 @@ def main(argv: list[str] | None = None) -> int:
                          on_frame=_on_frame, log_every=args.log_every,
                          frame_sink=(recorder.write_frame
                                      if recorder is not None else None),
-                         collect_rows=collect_rows)
+                         collect_rows=collect_rows,
+                         # 显示/渲染节流；录制中（按 v/b）强制每对渲染，
+                         # 保证写进 video 的帧数不被 30 Hz 显示节流砍掉。
+                         render_every_s=PREVIEW_EVERY_S,
+                         render_all_fn=lambda: ui.record_wanted,
+                         # 双目三维的重力已知；--horizon 只控制外推跨度
+                         #（缺省 0.4 s，见 build_config），--no-3d 时没有 rec，
+                         # 预测自然不参与。
+                         predict_horizon_s=cfg.predict.horizon_s,
+                         predict_enabled=bool(getattr(cfg.predict, "enable", True)))
     except KeyboardInterrupt:
         stats.stop_reason = "用户中断（Ctrl-C）"
+    except Exception as exc:                                # noqa: BLE001
+        # 单帧/窗口异常不该把会话一起丢掉：记清原因，照常走 finally 收尾、
+        # 落盘已经攒下的轨迹，并以非 0 退出码告诉调用方这次不完整。
+        stats.stop_reason = f"运行异常：{type(exc).__name__}: {exc}"
+        exit_code = 1
+        _log.exception("实时双目主循环异常：%s", exc)
+        print(f"[错误] 实时双目主循环异常：{type(exc).__name__}: {exc}")
     finally:
-        src.release()
-        ui.close()
-        if recorder is not None:
-            recorder.close()        # 中途异常也要 release，否则 mp4 是坏的
-        cv2.destroyAllWindows()
+        for _step in (lambda: src.release(), ui.close,
+                      (recorder.close if recorder is not None else (lambda: None)),
+                      cv2.destroyAllWindows):
+            try:
+                _step()
+            except Exception as exc:                        # noqa: BLE001
+                _log.warning("收尾步骤失败：%s", exc)
 
     print(f"\n[收尾] 结束原因：{stats.stop_reason or '正常退出'}")
     for line in stats.summary_lines():
@@ -1749,18 +2752,23 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- 落会话（放在最后：上面那些统计先落到终端，用户已看到结果）----
     if recorder is not None:
-        saved = recorder.save(stats)
+        saved = recorder.save(stats, rec=rec)
         if saved is not None:
             print(f"[会话] 已存 {_display_path(saved)}（三维点 {stats.points} / 帧 "
                   f"{stats.frame_index}"
                   + (f" / 视频 {recorder.video_frames} 帧"
                      if recorder.video_frames else " / 无视频")
                   + "，可在数据管理里打开，3D 查看器可看轨迹）")
-            print("[会话] 没有原始录像：数据管理里那一步「重跑」点不了"
-                  "（没有 left/right.mkv），只能看这条实时轨迹")
+            if recorder.raw and (recorder.raw.get("left") or recorder.raw.get("right")):
+                print("[会话] 已关联原始左右视频（按 b 录制）："
+                      "离线重跑 → python apps/run_stereo_video.py "
+                      f"{_display_path(saved)}")
+            else:
+                print("[会话] 没有原始录像（本次没按 b）：数据管理里那一步「重跑」点不了，"
+                      "只能看这条实时轨迹；要可重跑请在运行时按 b")
         _log.info("会话落盘：%s", saved)
     _log.info("运行结束。%s", " | ".join(stats.summary_lines()))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

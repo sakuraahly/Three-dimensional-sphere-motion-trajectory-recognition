@@ -28,6 +28,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from . import _native_core
+
 
 @dataclass
 class MotionEstimate:
@@ -39,8 +41,9 @@ class MotionEstimate:
     scale: float = 1.0              # 缩放
     response: float = 0.0           # 置信度：特征点法的内点比例 / 相位相关的响应
     inliers: int = 0                # 参与估计的内点数
-    method: str = "none"            # "features" | "phase" | "none"
+    method: str = "none"            # "features" | "grid" | "phase" | "static_fast" | "none"
     matrix: np.ndarray | None = None  # 2x3（全分辨率），把"上一帧"对齐到"当前帧"
+    confidence: float = 0.0         # 额外置信度（static_fast = 1.0）
 
     @property
     def magnitude(self) -> float:
@@ -72,6 +75,12 @@ class GlobalMotionEstimator:
         max_features: int = 250,
         min_inliers: int = 20,
         hysteresis: float = 0.5,
+        *,
+        static_fast: bool = True,
+        static_change_ratio: float = 0.06,
+        static_mean_abs_diff: float = 4.0,
+        static_compact_ratio: float = 0.20,
+        static_sparse_ratio: float = 0.0015,
     ) -> None:
         self.work_width = int(work_width)
         self.threshold_px = float(threshold_px)
@@ -79,9 +88,24 @@ class GlobalMotionEstimator:
         self.max_features = int(max_features)
         self.min_inliers = int(min_inliers)
         self.hysteresis = float(hysteresis)
+        # Static-scene fast path (v10): before running feature tracking / grid
+        # LK / phase correlation, measure the changed-pixel fraction between the
+        # two downscaled work frames. A static camera with a small moving ball
+        # changes only a compact patch (our 1080p bench: ~0.4 %, bbox area
+        # ~0.01), whereas genuine camera motion changes the whole texture.
+        # The compactness guard exists because a horizontally-uniform synthetic
+        # background panned by the camera changes only ~0.6 % of the 320x180
+        # work frame (still spread across the frame: bbox area ~0.49) — without
+        # it the synthetic panning test would be misclassified as static!
+        self.static_fast = bool(static_fast)
+        self.static_change_ratio = float(static_change_ratio)
+        self.static_mean_abs_diff = float(static_mean_abs_diff)
+        self.static_compact_ratio = float(static_compact_ratio)
+        self.static_sparse_ratio = float(static_sparse_ratio)
         self._prev_small: np.ndarray | None = None
         self._scale = 1.0
         self._moving = False
+        self._hann: dict[tuple[int, int], np.ndarray] = {}
 
     def reset(self) -> None:
         self._prev_small = None
@@ -90,12 +114,71 @@ class GlobalMotionEstimator:
     # ------------------------------------------------------------------
     def _prepare(self, gray: np.ndarray) -> np.ndarray:
         h, w = gray.shape[:2]
-        self._scale = self.work_width / float(w)
+        target_width = min(self.work_width, w)
+        self._scale = target_width / float(w)
+        if target_width == w:
+            return gray
         small = cv2.resize(
-            gray, (self.work_width, max(1, int(round(h * self._scale)))),
+            gray, (target_width, max(1, int(round(h * self._scale)))),
             interpolation=cv2.INTER_AREA,
         )
         return small
+
+    def _static_scene_check(self, prev_small: np.ndarray, small: np.ndarray) -> bool:
+        """True when the work pair is provably "static camera + compact change"."""
+        if not self.static_fast:
+            return False
+        if (
+            not isinstance(prev_small, np.ndarray) or not isinstance(small, np.ndarray)
+            or prev_small.dtype != np.uint8 or small.dtype != np.uint8
+            or prev_small.ndim != 2 or small.ndim != 2
+            or prev_small.shape != small.shape
+            or small.size == 0
+        ):
+            return False
+        diff_thr = 6
+        stats = _native_core.static_scene_diff_stats_u8(small, prev_small, diff_thr)
+        n = int(small.size)
+        if stats is None:
+            d = np.abs(small.astype(np.int16) - prev_small.astype(np.int16))
+            changed = int(np.count_nonzero(d > diff_thr))
+            total = float(d.sum())
+        else:
+            changed, total = stats
+        ratio = changed / float(n)
+        mean_abs = total / float(n)
+        if not (ratio < self.static_change_ratio and mean_abs < self.static_mean_abs_diff):
+            return False
+        if ratio <= self.static_sparse_ratio or changed == 0:
+            return True
+        # Ambiguous band (e.g. a moving ball on a static camera vs panning over
+        # a featureless horizontal gradient): require changed pixels to stay
+        # inside a compact bounding box instead of spanning the whole frame.
+        mask = np.abs(
+            small.astype(np.int16) - prev_small.astype(np.int16)
+        ) > diff_thr
+        rows = np.flatnonzero(mask.any(axis=1))
+        cols = np.flatnonzero(mask.any(axis=0))
+        if rows.size == 0 or cols.size == 0:
+            return True
+        h, w = mask.shape
+        bh = (int(rows[-1]) - int(rows[0]) + 1) / float(h)
+        bw = (int(cols[-1]) - int(cols[0]) + 1) / float(w)
+        if (bw * bh) > self.static_compact_ratio:
+            return False
+        # A static camera with one moving ball changes ONE compact connected
+        # region (old+new ball overlap; at most two if the ball jumps by more
+        # than its diameter). A synthetic pan over a horizontally uniform
+        # background near a distractor can have a small bounding box too, but
+        # its changed pixels form multiple separate blobs (ball + shifted
+        # distractor edges: measured 5-6 components). Require <= 2 blobs with
+        # area >= 8 (ignores downscaled noise specks).
+        n_lbl, _labels, stats, _cent = cv2.connectedComponentsWithStats(
+            mask.astype(np.uint8), 8)
+        big = 0
+        if n_lbl > 1:
+            big = int(np.count_nonzero(stats[1:, cv2.CC_STAT_AREA] >= 8))
+        return big <= 2
 
     def estimate(self, prev_gray: np.ndarray | None, gray: np.ndarray) -> MotionEstimate:
         """估计 prev_gray -> gray 的全局运动（即相机相对场景的位移）。"""
@@ -104,6 +187,11 @@ class GlobalMotionEstimator:
         self._prev_small = small
         if prev_gray is None or prev_small is None or prev_small.shape != small.shape:
             return MotionEstimate(method="none")
+        if self._static_scene_check(prev_small, small):
+            return MotionEstimate(
+                dx=0.0, dy=0.0, method="static_fast",
+                response=1.0, confidence=1.0, inliers=0, matrix=None,
+            )
 
         # 三级阶梯，越往下越"退而求其次"：
         #   1) 角点 + RANSAC 相似变换：最准，还能给出旋转/缩放（手持）；
@@ -128,6 +216,13 @@ class GlobalMotionEstimator:
         """
         h, w = prev_small.shape[:2]
         step = max(8, int(round(min(h, w) / 12.0)))
+        # 太小的图（1/8 采样后常见：96x64 的帧 -> 12x8）连一圈网格都放不下。
+        # 旧实现直接 `np.mgrid[8:0:8]`，numpy 抛 `ValueError: negative
+        # dimensions are not allowed` —— 而这条路径现在也会被"非 motion 检测器"
+        # 的采样估计走到（2026-12-14），一个小分辨率视频就能把 `run_video` 弄崩。
+        # 放不下就如实返回 None，交给相位相关兜底 / 上层判"没有可用估计"。
+        if h <= 2 * step or w <= 2 * step:
+            return None
         ys, xs = np.mgrid[step:h - step:step, step:w - step:step]
         if xs.size < 12:
             return None
@@ -220,7 +315,11 @@ class GlobalMotionEstimator:
         """
         p = prev_small.astype(np.float32)
         c = small.astype(np.float32)
-        hann = cv2.createHanningWindow((c.shape[1], c.shape[0]), cv2.CV_32F)
+        shape = (c.shape[1], c.shape[0])
+        hann = self._hann.get(shape)
+        if hann is None:
+            hann = cv2.createHanningWindow(shape, cv2.CV_32F)
+            self._hann[shape] = hann
         try:
             (sx, sy), response = cv2.phaseCorrelate(p, c, hann)
         except cv2.error:

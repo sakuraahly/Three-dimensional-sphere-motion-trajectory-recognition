@@ -17,80 +17,83 @@
 
 from __future__ import annotations
 
-from .pair_source import PairSource, from_args
-from .sessions import (
-    CameraInfo,
-    CalibrationInfo,
-    Session,
-    SessionError,
-    SyncInfo,
-    create_session,
-    list_sessions,
-    load_session,
-    save_session,
-    sha256_file,
-    validate_session,
-)
-from .sync import (
-    SyncConfig,
-    SyncResult,
-    TimestampSync,
-    apply_offset,
-    brightness_jumps,
-    brightness_series,
-    find_offset,
-    timestamp_offset,
-)
-from .timestamp_pair import (
-    TimestampPairPlan,
-    canary_safe,
-    plan_timestamp_pairs,
-    read_time_sidecar,
-    sidecar_for_video,
-)
-from .trajectory import (
-    SMOOTH_METHODS,
-    Kalman3D,
-    jitter_rms,
-    savgol_trajectory,
-    smooth_trajectory,
-)
-from .predict3d import (
-    BallisticState,
-    PredictConfig,
-    detect_bounce,
-    fit_ballistic,
-    predict,
-)
-from .depth_fusion import fuse_depth, mono_depth, stereo_depth
-from .triangulate import (
-    GeometryVerdict,
-    MatchConfig,
-    StereoPoint,
-    StereoReconstructor,
-    epipolar_dy,
-    geometry_verdict,
-    match_epipolar,
-    triangulate_one,
-)
-from .angled import AngledMatchConfig, AngledPoint, AngledReconstructor
-from .angled_geometry import AngledTriangulation, triangulate_pixels
-from .stereo_mode import (
-    MODES,
-    geometry_advice,
-    infer_mode,
-    mode_label,
-    normalize_mode,
-    optical_axes_angle_deg,
-)
-from .visualization import (
-    build_trajectory_payload,
-    build_visualization_payload,
-    export_session_visualization,
-    load_seeds,
-    read_trajectory_csv,
-    write_seeds,
-)
+from importlib import import_module
+
+# Keep package exports while loading numerical and camera modules only when used.
+_EXPORT_MODULES = {
+    'AngledMatchConfig': 'angled',
+    'AngledPoint': 'angled',
+    'AngledReconstructor': 'angled',
+    'AngledTriangulation': 'angled_geometry',
+    'apply_offset': 'sync',
+    'BallisticState': 'predict3d',
+    'brightness_jumps': 'sync',
+    'brightness_series': 'sync',
+    'build_trajectory_payload': 'visualization',
+    'build_visualization_payload': 'visualization',
+    'CalibrationInfo': 'sessions',
+    'CameraInfo': 'sessions',
+    'canary_safe': 'timestamp_pair',
+    'create_session': 'sessions',
+    'detect_bounce': 'predict3d',
+    'epipolar_dy': 'triangulate',
+    'export_session_visualization': 'visualization',
+    'find_offset': 'sync',
+    'fit_ballistic': 'predict3d',
+    'from_args': 'pair_source',
+    'fuse_depth': 'depth_fusion',
+    'geometry_advice': 'stereo_mode',
+    'geometry_verdict': 'triangulate',
+    'GeometryVerdict': 'triangulate',
+    'infer_mode': 'stereo_mode',
+    'jitter_rms': 'trajectory',
+    'Kalman3D': 'trajectory',
+    'list_sessions': 'sessions',
+    'load_seeds': 'visualization',
+    'load_session': 'sessions',
+    'match_epipolar': 'triangulate',
+    'MatchConfig': 'triangulate',
+    'mode_label': 'stereo_mode',
+    'MODES': 'stereo_mode',
+    'mono_depth': 'depth_fusion',
+    'normalize_mode': 'stereo_mode',
+    'optical_axes_angle_deg': 'stereo_mode',
+    'PairSource': 'pair_source',
+    'plan_timestamp_pairs': 'timestamp_pair',
+    'predict': 'predict3d',
+    'PredictConfig': 'predict3d',
+    'read_time_sidecar': 'timestamp_pair',
+    'read_trajectory_csv': 'visualization',
+    'save_session': 'sessions',
+    'savgol_trajectory': 'trajectory',
+    'Session': 'sessions',
+    'SessionError': 'sessions',
+    'sha256_file': 'sessions',
+    'sidecar_for_video': 'timestamp_pair',
+    'SMOOTH_METHODS': 'trajectory',
+    'smooth_trajectory': 'trajectory',
+    'stereo_depth': 'depth_fusion',
+    'StereoPoint': 'triangulate',
+    'StereoReconstructor': 'triangulate',
+    'SyncConfig': 'sync',
+    'SyncInfo': 'sessions',
+    'SyncResult': 'sync',
+    'timestamp_offset': 'sync',
+    'TimestampPairPlan': 'timestamp_pair',
+    'TimestampSync': 'sync',
+    'triangulate_one': 'triangulate',
+    'triangulate_pixels': 'angled_geometry',
+    'validate_session': 'sessions',
+    'write_seeds': 'visualization',
+}
+
+def __getattr__(name):
+    module = _EXPORT_MODULES.get(name)
+    if module is None:
+        raise AttributeError(name)
+    value = getattr(import_module(f'.{module}', __name__), name)
+    globals()[name] = value
+    return value
 
 __all__ = [
     "PairSource",

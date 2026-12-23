@@ -1444,6 +1444,359 @@ def test_force_save_backup_and_dialog() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def _cv_gate_real_res():
+    """真实照片只读回放 → 一份真实 `StereoCalibrationResult`（含真实 CV 结论）。
+
+    数据不在时返回 ``None``（调用方退回合成 res，并明说这一层没验证）。
+    只读：不写任何文件、不改 `data/`、不改 `config/`。
+    """
+    import cv2
+
+    from calib import BoardSpec, CalibConfig, calibrate_stereo, detect_board
+    import apps.calibrate_stereo as cs
+
+    root = Path(__file__).resolve().parents[1]
+    base = root / "data" / "calib_pairs" / "20261019_1852"
+    if not (base / "left").is_dir() or not (base / "right").is_dir():
+        return None
+    # 物理方格边长没有元数据（§6.9）：这里只求 CV 比值，尺度对 ratio 无影响，
+    # 故用一个中性占位值，**不**把它当成真实的 15/25 mm。
+    spec = BoardSpec(cols=8, rows=5, square_mm=25.0)
+
+    def _read_one(p: Path):
+        gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            return None
+        obs = detect_board(gray, spec, exhaustive=True)
+        if obs.found and obs.corners is not None:
+            return obs.corners.reshape(-1, 2).astype(np.float32)
+        return None
+
+    def _read(d: Path) -> list[np.ndarray]:
+        files = sorted(d.glob("*.png"))
+        if len(files) <= 1:
+            got = [_read_one(p) for p in files]
+        else:
+            # 帧级独立检测（cv2 释放 GIL）；pool.map 保序，结果与串行逐位相同。
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, len(files))) as pool:
+                got = list(pool.map(_read_one, files))
+        return [c for c in got if c is not None]
+
+    ip1 = _read(base / "left")
+    ip2 = _read(base / "right")
+    if len(ip1) < 12 or len(ip1) != len(ip2):
+        return None
+    first = cv2.imread(str(sorted((base / "left").glob("*.png"))[0]))
+    size = (first.shape[1], first.shape[0])
+    objp = spec.object_points()
+    cfg = CalibConfig()
+    res = calibrate_stereo(objp, ip1, ip2, size, cfg, spec, stereo_mode="parallel")
+    cv_idx = list(res.used_index) if res.used_index else list(range(len(ip1)))
+    if len(cv_idx) >= cs.CV_MIN_PAIRS:
+        res.cv = cs._cross_validate_joint(
+            objp, [ip1[i] for i in cv_idx], [ip2[i] for i in cv_idx],
+            size, cfg, spec, "parallel")
+    return res
+
+
+def _synthetic_calib_res():
+    """一份最小但可 `StereoRig.from_result` 的合成结果（数据缺失时的确定性兜底）。"""
+    from calib.stereo_calib import StereoCalibrationResult
+
+    r = StereoCalibrationResult(image_size=(1280, 720))
+    r.K1 = np.array([[900, 0, 640], [0, 900, 360], [0, 0, 1]], float)
+    r.K2 = r.K1.copy()
+    r.D1 = np.zeros(5)
+    r.D2 = np.zeros(5)
+    r.R = np.eye(3)
+    r.T = np.array([[0.12], [0.0], [0.0]])
+    r.rms = 0.40
+    r.err_left = 0.40
+    r.err_right = 0.40
+    r.epipolar_rms = 0.30
+    r.epipolar_max = 0.50
+    r.n_pairs_in = 25
+    r.n_pairs_used = 25
+    r.board_desc = "8x5@25mm(合成)"
+    r.grade = "可用"
+    r.verdict = "可用 —— 合成测试结果"
+    r.ok = True
+    r.rectification = "stereo_rectify"
+    r.stereo_mode = "parallel"
+    return r
+
+
+def test_cv_generalization_gate() -> bool:
+    """§6.9 CV 泛化闸门：**唯一判定入口** + **最终保存路径**（2026-12-13）。
+
+    守的是源码风险 ②：「CV 只打印、不影响随后保存」。这里不只测 helper，而是
+    走 `apply_cv_gate → StereoRig.from_result → finalize_and_save` 整条保存链：
+
+      * ratio > 2.5 / 全折失败 / **部分折失败** / CV 抛异常 / ratio 非有限 /
+        **未验证**（--no-cv / 有效对不足 / 泄漏 / 退化）→ 默认**旁路保存**，
+        正式 `--out` 不被写；`--force-save` 显式采用时**先备份旧标定、保留原始告警**；
+      * 良好（≤1.5）直接正式保存；轻度过拟合（1.5–2.5）只警告仍可保存；
+      * 真实 20261019 照片 ratio≈1.519 → 轻度过拟合（仍正式保存）；
+      * 部分折失败：成功折 ratio 再好也不自动采用（保守旁路，不发明比例门限）；
+      * chain（cv=None）→ not_run，零副作用。
+
+    真实照片只读回放一次（`data/calib_pairs/20261019_1852`），再在同一份真实
+    res 上注入合成 `res.cv` 覆盖各业务场景；数据不在时退回合成 res 并明说。
+    """
+    import copy
+    import json
+    import logging
+    import tempfile
+    from types import SimpleNamespace
+
+    import apps.calibrate_stereo as cs
+    from calib.validation import GOOD_RATIO_MAX, WARN_RATIO_MAX
+    from calib.stereo_calib import apply_cv_gate
+    from calib.params import StereoRig
+
+    checks: list[tuple[str, bool]] = []
+    log = logging.getLogger("selftest_cv_gate")
+
+    real = _cv_gate_real_res()
+    if real is not None:
+        base = copy.deepcopy(real)
+        ratio = (base.cv or {}).get("ratio")
+        dec_real = apply_cv_gate(base)
+        if ratio is None or not np.isfinite(ratio):
+            expect = "unverifiable"
+        elif (base.cv.get("n_folds_ok") or 1) == 0:
+            expect = "all_folds_failed"
+        elif ratio > WARN_RATIO_MAX:
+            expect = "overfit"
+        elif ratio > GOOD_RATIO_MAX:
+            expect = "mild_overfit"
+        else:
+            expect = "good"
+        real_ok = (dec_real["status"] == expect
+                   and base.cv_gate["status"] == expect
+                   and dec_real["forced"] == (ratio is not None and np.isfinite(ratio)
+                                               and ratio > WARN_RATIO_MAX))
+        print(f"  [真实] 检出 {base.n_pairs_in} 对，有效 {base.n_pairs_used}；"
+              f"真实 ratio={ratio if ratio is None else round(ratio, 3)} → "
+              f"闸门 {dec_real['status']}（期望 {expect}）")
+        checks.append(("真实照片回放：闸门状态与真实 ratio 一致", real_ok))
+    else:
+        base = _synthetic_calib_res()
+        print("  [跳过] 真实照片回放：data/calib_pairs/20261019_1852 不在 —— "
+              "这一层（真实 CV 比值）没有验证，下面全是合成 res.cv")
+
+    def run_case(cv, *, ok_seed=True, force_save=False):
+        res = copy.deepcopy(base)
+        res.ok = ok_seed
+        res.grade = "可用" if ok_seed else "不可用"
+        res.verdict = ("可用 —— 满足三维重建要求" if ok_seed
+                       else "不可用 —— 求解发散（首要原因）")
+        res.warnings = []
+        res.cv = copy.deepcopy(cv)
+        dec = apply_cv_gate(res)
+        rig = StereoRig.from_result(res, allow_unusable=not res.ok)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "calib.npz"
+            args = SimpleNamespace(out=str(out), force_save=force_save)
+            npz, js, bypassed = cs.finalize_and_save(
+                rig, args, unusable=not res.ok, log=log)
+            formal_written = out.is_file()
+            artifact_exists = Path(npz).is_file()   # 临时目录在 return 后即删除，先量
+            saved = json.loads(Path(js).read_text(encoding="utf-8"))
+        return res, dec, bypassed, formal_written, saved, artifact_exists
+
+    def run_seed_case(cv, *, force_save):
+        """**预置一份正式标定文件**，验证最终保存路径的真实后果：
+
+        * 默认（未验证/部分折失败）→ 正式 `.npz` 字节不变、旁路文件出现、未产生备份；
+        * ``--force-save`` → 旧正式文件被备份到 `_before_force_`、写正式路径，
+          且 `quality` 保留 `original_verdict` / `cv_gate`。
+        """
+        res = copy.deepcopy(base)
+        res.ok = True
+        res.grade = "可用"
+        res.verdict = "可用 —— 满足三维重建要求"
+        res.warnings = []
+        res.cv = copy.deepcopy(cv)
+        dec = apply_cv_gate(res)
+        rig = StereoRig.from_result(res, allow_unusable=not res.ok)
+        old_npz = b"OLD-FORMAL-NPZ-PAYLOAD"
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "calib.npz"
+            out.write_bytes(old_npz)
+            out.with_suffix(".json").write_text('{"old": true}', encoding="utf-8")
+            args = SimpleNamespace(out=str(out), force_save=force_save)
+            npz, js, bypassed = cs.finalize_and_save(
+                rig, args, unusable=not res.ok, log=log)
+            formal_kept = out.read_bytes() == old_npz
+            bypass_file = Path(npz).is_file() and Path(npz) != out
+            backups = sorted(Path(td).glob("calib_before_force_*"))
+            n_backups = len(backups)
+            # 临时目录在 return 后即删除，先把"备份是否保留了旧字节"量出来。
+            backup_kept_old = any(b.suffix == ".npz" and b.read_bytes() == old_npz
+                                   for b in backups)
+            saved = json.loads(Path(js).read_text(encoding="utf-8"))
+        return (res, dec, bypassed, formal_kept, bypass_file,
+                n_backups, backup_kept_old, saved)
+
+    def good_cv(ratio):
+        return {"k": 4, "n_folds_ok": 4, "failed_folds": [], "degenerate": False,
+                "leak_check": "ok", "ratio": ratio,
+                "train_rms_median": 0.40, "test_rms_median": 0.40 * ratio,
+                "verdict": "测试"}
+
+    # ① ratio > 2.5 → 默认旁路、正式路径不被写
+    res, dec, bp, formal, saved, artifact = run_case(good_cv(3.2))
+    ok = (dec["status"] == "overfit" and dec["forced"] and not res.ok
+          and bp and not formal and "泛化闸门" in res.verdict
+          and artifact
+          and saved["quality"]["cv_gate"]["status"] == "overfit"
+          and saved["quality"]["forced_unusable"] is True)
+    print(f"  [过拟合] status={dec['status']} 旁路={bp} 正式写={formal} "
+          f"旁路产物存在={artifact} "
+          f"落盘 cv_gate={saved['quality'].get('cv_gate', {}).get('status')}")
+    checks.append(("ratio 3.2 → ok=False、默认旁路、正式路径未写、旁路文件带证据", ok))
+
+    # ② 过拟合 + --force-save → 写正式，**保留原始告警**
+    res, dec, bp, formal, saved, _artifact = run_case(good_cv(3.2), force_save=True)
+    q = saved["quality"]
+    force_ok = (dec["status"] == "overfit" and formal and not bp
+                and q.get("user_adopted") is True and q.get("forced_override") is True
+                and "泛化闸门" in q.get("original_verdict", "")
+                and any("泛化闸门" in w for w in q.get("warnings", [])))
+    print(f"  [强制采用] 正式写={formal} user_adopted={q.get('user_adopted')} "
+          f"original_verdict 含闸门={'泛化闸门' in q.get('original_verdict', '')}")
+    checks.append(("过拟合 + --force-save → 仍写正式且保留原始告警", force_ok))
+
+    # ③ 全部折失败 → ok=False 旁路
+    res, dec, bp, formal, saved, _ = run_case(
+        {"k": 4, "n_folds_ok": 0, "failed_folds": [{"fold": i} for i in range(4)],
+         "ratio": None, "verdict": "全部折失败"})
+    checks.append(("全部折失败 → 强制不可用、旁路",
+                   dec["status"] == "all_folds_failed" and dec["forced"]
+                   and not res.ok and bp and not formal))
+
+    # ④ CV 抛异常 → ok=False 旁路
+    res, dec, bp, formal, _s, _ = run_case({"error": "RuntimeError: boom"})
+    checks.append(("CV 自身出错 → 强制不可用、旁路",
+                   dec["status"] == "error" and dec["forced"] and not res.ok
+                   and bp and not formal))
+
+    # ⑤ ratio 非有限（无法评估）→ 不冒充良好、旁路
+    res, dec, bp, formal, _s, _ = run_case(good_cv(float("nan")))
+    checks.append(("ratio 非有限 → 不判良好、强制旁路",
+                   dec["status"] == "unverifiable" and dec["forced"]
+                   and not res.ok and bp and not formal))
+
+    # ⑥ 泛化良好（≤1.5）→ 不改 ok，正式保存
+    res, dec, bp, formal, saved, _ = run_case(good_cv(1.2))
+    checks.append(("ratio 1.2 → 泛化良好、ok 保持、正式保存",
+                   dec["status"] == "good" and not dec["forced"] and res.ok
+                   and formal and not bp
+                   and saved["quality"]["cv_gate"]["status"] == "good"))
+
+    # ⑦ 轻度过拟合（1.5–2.5）→ 仅警告、仍可正式保存
+    res, dec, bp, formal, _s, _ = run_case(good_cv(2.0))
+    checks.append(("ratio 2.0 → 轻度过拟合仅警告、ok 保持、正式保存",
+                   dec["status"] == "mild_overfit" and not dec["forced"] and res.ok
+                   and formal and not bp
+                   and any("轻度过拟合" in w for w in res.warnings)))
+
+    # ⑧ --no-cv → 未验证即「无泛化证据」→ ok=False、默认旁路（2026-12-13 修正）
+    res, dec, bp, formal, saved, artifact = run_case(
+        {"skipped": "--no-cv", "reason": "no_cv"})
+    checks.append(("--no-cv → forced 不可用、默认旁路、正式路径未写、旁路带证据",
+                   dec["status"] == "unverified_no_cv" and dec["forced"]
+                   and not res.ok and bp and not formal and artifact
+                   and saved["quality"]["cv_gate"]["status"] == "unverified_no_cv"))
+
+    # ⑨ 有效对不足 12 → 同样未验证即旁路
+    res, dec, bp, formal, _s, _ = run_case(
+        {"skipped": "有效对 n=9 < 12，4 折拆不开", "reason": "insufficient_pairs"})
+    checks.append(("有效对不足 12 → forced 不可用、默认旁路",
+                   dec["status"] == "unverified_insufficient" and dec["forced"]
+                   and not res.ok and bp and not formal))
+
+    # ⑨b 泄漏未验证 → 旁路
+    res, dec, bp, formal, _s, _ = run_case(
+        dict(good_cv(1.2), leak_check="unverified"))
+    checks.append(("泄漏未验证（leak_check=unverified）→ forced 旁路",
+                   dec["status"] == "unverified_leak" and dec["forced"]
+                   and not res.ok and bp and not formal))
+
+    # ⑨c 退化（k=1 训练集自评）→ 旁路
+    res, dec, bp, formal, _s, _ = run_case(
+        dict(good_cv(1.0), k=1, n_folds_ok=1, degenerate=True))
+    checks.append(("退化为训练集自评 → forced 旁路",
+                   dec["status"] == "degenerate" and dec["forced"]
+                   and not res.ok and bp and not formal))
+
+    # ⑨d 部分折失败：成功折 ratio 1.2（很好）也不自动采用，保守旁路
+    partial = dict(good_cv(1.2))
+    partial.update({"n_folds_ok": 3, "failed_folds": [{"fold": 3, "error": "boom"}]})
+    res, dec, bp, formal, saved, _ = run_case(partial)
+    checks.append(("部分折失败（3/4 成功、成功折 ratio 1.2）→ 不自动采用、旁路",
+                   dec["status"] == "partial_folds_failed" and dec["forced"]
+                   and not res.ok and bp and not formal
+                   and saved["quality"]["cv_gate"]["status"] == "partial_folds_failed"
+                   and "部分折失败" in res.verdict))
+
+    # ⑨e 最终保存路径（真实后果）：未验证 → 正式文件字节不变 + 旁路文件存在
+    res, dec, bp, kept, bypass_file, n_bak, _old, _s = run_seed_case(
+        {"skipped": "--no-cv", "reason": "no_cv"}, force_save=False)
+    checks.append(("未验证默认保存：正式文件字节不变、旁路文件出现、未产生备份",
+                   dec["status"] == "unverified_no_cv" and dec["forced"]
+                   and kept and bp and bypass_file and n_bak == 0))
+
+    # ⑨f 部分折失败 → 正式文件不变 + 旁路存在
+    res, dec, bp, kept, bypass_file, n_bak, _old, _s = run_seed_case(
+        partial, force_save=False)
+    checks.append(("部分折失败默认保存：正式文件字节不变、旁路存在、未备份",
+                   dec["status"] == "partial_folds_failed" and dec["forced"]
+                   and kept and bp and bypass_file and n_bak == 0))
+
+    # ⑨g 未验证 + --force-save → 先备份旧标定、写正式、保留 original_verdict/cv_gate
+    res, dec, bp, _kept, _bypass_file, n_bak, old_kept, saved = run_seed_case(
+        {"skipped": "--no-cv", "reason": "no_cv"}, force_save=True)
+    q = saved["quality"]
+    checks.append(("未验证 + --force-save：备份旧标定、写正式、保留 original_verdict/cv_gate",
+                   dec["status"] == "unverified_no_cv" and dec["forced"]
+                   and not bp and old_kept and n_bak >= 2
+                   and q.get("user_adopted") is True
+                   and "泛化闸门" in q.get("original_verdict", "")
+                   and q.get("cv_gate", {}).get("status") == "unverified_no_cv"))
+
+    # ⑩ chain / 未跑 → not_run，零副作用
+    before = (base.ok, base.grade, base.verdict)
+    res = copy.deepcopy(base)
+    res.cv = None
+    dec = apply_cv_gate(res)
+    checks.append(("cv=None（chain）→ not_run，不改 ok/grade/verdict",
+                   dec["status"] == "not_run" and not dec["forced"]
+                   and (res.ok, res.grade, res.verdict) == before))
+
+    # ⑪ 已经不可用（主因是求解发散）+ 过拟合 → 不允许次要原因盖掉主因
+    res, dec, _bp, _f, _s, _ = run_case(good_cv(3.2), ok_seed=False)
+    checks.append(("原本不可用 + 过拟合 → 保留首要原因，仅追加闸门证据",
+                   dec["status"] == "overfit" and dec["prior_unusable"] is True
+                   and res.verdict.startswith("不可用 —— 求解发散")
+                   and "泛化闸门" in res.verdict))
+
+    # ⑫ 唯一入口 + 位置正确（静态）：应用里只有一处调用，且在 res.report() 之前
+    src = (Path(__file__).resolve().parents[1] / "apps" / "calibrate_stereo.py").read_text(
+        encoding="utf-8")
+    n_calls = src.count("apply_cv_gate(res)")
+    call_at = src.find("apply_cv_gate(res)")
+    report_at = src.find("print(res.report())", call_at)
+    checks.append(("应用里仅一处 apply_cv_gate(res)，且在 res.report() 之前",
+                   n_calls == 1 and 0 <= call_at < report_at))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
 def test_chain_triangulation_closure() -> bool:
     """chain 的 `P1/P2` 必须**真的能三角化**，且确实对应"未校正坐标系"（2026-10-24）。
 
@@ -3445,6 +3798,429 @@ def test_wide_angle_meta_and_setup_checks() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_calib_input_guard_messages() -> bool:
+    """坏输入必须是**点名**的 ValueError/MonoCalibError，不是 OpenCV 断言原文。
+
+    真实来源：标定图来自外部目录。漏检/多检一张（点数与板规格差一个）、板规格
+    cols/rows 写错、image_size 给了 0，都会让 `cv2.calibrateCamera*` /
+    `stereoCalibrate` 抛 `objectPoints.size() == imagePoints.size()` 这类断言 ——
+    用户既不知道是哪一张图，也不知道该丢图还是该改板规格。
+    """
+    print("----- 标定坏输入的报错质量（点数/尺寸/坏图） -----")
+    import tempfile
+
+    from calib.board import BoardSpec
+    from calib.mono_calib import MonoCalibError, calibrate_mono
+    from calib.stereo_calib import calibrate_mono_points, calibrate_stereo
+
+    spec = BoardSpec(cols=8, rows=5, square_mm=25.0)
+    objp = spec.object_points()
+    n = spec.n_points
+    img_ok = [np.full((n, 1, 2), 100.0, np.float32) for _ in range(4)]
+    img_bad = list(img_ok)
+    img_bad[1] = img_bad[1][:-1].copy()          # 第 1 个视图少一个角点
+
+    mono_msg = ""
+    try:
+        calibrate_mono_points(objp, img_bad, (1280, 720))
+    except ValueError as exc:
+        mono_msg = str(exc)
+
+    size_msg = ""
+    try:
+        calibrate_mono_points(objp, img_ok, (0, 720))
+    except ValueError as exc:
+        size_msg = str(exc)
+
+    stereo_msg = ""
+    try:
+        calibrate_stereo(objp, img_ok, img_bad, (1280, 720))
+    except ValueError as exc:
+        stereo_msg = str(exc)
+
+    few_msg = ""
+    try:
+        calibrate_mono_points(objp, img_ok[:2], (1280, 720))
+    except ValueError as exc:
+        few_msg = str(exc)
+
+    mono_file_msg = ""
+    with tempfile.TemporaryDirectory(prefix="dsh_calib_guard_") as tmp:
+        bad = Path(tmp) / "not_an_image.png"
+        bad.write_text("这不是图片", encoding="utf-8")
+        try:
+            calibrate_mono([bad], spec)
+        except MonoCalibError as exc:
+            mono_file_msg = str(exc)
+
+    checks = [
+        (f"单目点数不一致：点名第 1 个视图与 40/39（{mono_msg[:34]}…）",
+         "第 1 个视图" in mono_msg and "40" in mono_msg and "39" in mono_msg),
+        (f"image_size=(0,720)：点名 image_size（{size_msg[:28]}…）",
+         "image_size" in size_msg and "正数" in size_msg),
+        (f"双目右路点数不一致：点名右路第 1 个视图（{stereo_msg[:30]}…）",
+         "右路" in stereo_msg and "第 1 个视图" in stereo_msg),
+        (f"只有 2 个姿态：说清至少要 3 个（{few_msg[:24]}…）",
+         "至少" in few_msg and "3" in few_msg),
+        (f"读不出来的图片 -> MonoCalibError 说『一张图都读不出来』（{mono_file_msg[:20]}…）",
+         "一张图都读不出来" in mono_file_msg),
+        ("正常 4 视图（点数匹配）不会被误拦：能走到 cv2 求解",
+         _can_reach_cv2(objp, img_ok)),
+    ]
+    ok = True
+    for label, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {label}")
+        ok = ok and passed
+    return ok
+
+
+def _can_reach_cv2(objp, img: list[np.ndarray]) -> bool:
+    """点数/尺寸都合法时，守卫必须放行（错误来自 cv2 而不是我们的前置检查）。"""
+    from calib.stereo_calib import calibrate_mono_points
+
+    try:
+        calibrate_mono_points(objp, img, (1280, 720))
+    except ValueError as exc:
+        return "第" not in str(exc) and "image_size" not in str(exc)
+    except Exception:                                   # noqa: BLE001
+        return True                                     # cv2 自己报错 = 守卫放行了
+    return True
+
+
+def test_parallel_calib_and_input_guards() -> bool:
+    """并行标定/细化对拍串行基线 + NaN/空/退化输入守卫（Wave 8）。
+
+    覆盖：
+      * `calibrate_stereo`（joint 与 chain）在线程池并行左右单目/左右路标定时，
+        与把 `_parallel_map` 换成串行 map 的结果一致（K/D/R/T/RMS/判定全同）；
+      * `_refine_chain_cross_path` 的空帧 / NaN / 角点数不符 / NaN 初值；
+      * 角点、物体点、image_size 含 NaN/Inf 时抛点名 ValueError；
+      * `apply_cv_gate` 收到非 dict 的 res.cv 判 error 而不是 AttributeError；
+      * `joint_refine`：`_ray_support` 射线表缓存与逐次重算逐位一致；
+        NaN 检测/图像/标定参数、零基线、空图、尺寸不一致都干净拒绝；
+      * `device90`：零步距不崩且判不可用；NaN offset / 缺检测 / NaN 内参明确报错；
+        `detect_device90_board` 对 None/空图/NaN 图返回未检出。
+    """
+    print("\n----- 并行标定对拍 + NaN/空/退化输入守卫 -----")
+    import calib.stereo_calib as sc
+    import calib.relative_pose as rp
+    from calib import device90_calib as d90
+    from calib.device90_calib import (
+        Device90BoardObservation, Device90CalibError, Device90StationObservation,
+        detect_device90_board, solve_device90_sequence,
+    )
+    from calib.mono_calib import MonoCalibError  # noqa: F401 - 保持导入面一致
+    from calib.stereo_calib import (
+        apply_cv_gate, calibrate_mono_points, reprojection_rms_px,
+        _refine_chain_cross_path,
+    )
+    from stereo import joint_refine as jr
+    from sphere_tracker.types import Detection
+
+    checks: list[tuple[str, bool]] = []
+    spec = BoardSpec(cols=8, rows=5, square_mm=25.0)
+    objp = spec.object_points().astype(np.float32)
+    K1 = _K(900.0, 900.0, 640.0, 360.0)
+    K2 = _K(880.0, 882.0, 620.0, 355.0)
+    D1 = np.array([-0.11, 0.045, 0.0012, -0.0009, 0.0])
+    D2 = np.array([-0.09, 0.030, -0.0010, 0.0011, 0.0])
+    R_true, _ = cv2.Rodrigues(np.radians([0.8, -1.2, 0.5]))
+    T_true = np.array([[-0.100], [0.0015], [0.002]])
+    rng = np.random.default_rng(20261215)
+    rngp = np.random.default_rng(7)
+    ip1, ip2 = [], []
+    for i in range(10):
+        z = 0.45 + 0.30 * ((i % 5) / 4.0)
+        x = -0.12 + 0.24 * ((i // 5) % 2)
+        y = -0.08 + 0.16 * ((i // 3) % 2)
+        rvec = np.radians([rng.uniform(-20, 20), rng.uniform(-20, 20),
+                           rng.uniform(-20, 20)])
+        tvec = np.array([x, y, z]) + rng.normal(0, 0.005, 3)
+        p1, _ = cv2.projectPoints(objp, rvec.reshape(3, 1), tvec.reshape(3, 1), K1, D1)
+        Rb = cv2.Rodrigues(rvec.reshape(3, 1))[0]
+        p2, _ = cv2.projectPoints(
+            objp, cv2.Rodrigues(R_true @ Rb)[0],
+            R_true @ tvec.reshape(3, 1) + T_true, K2, D2)
+        ip1.append((p1 + rngp.normal(0, 0.25, p1.shape)).astype(np.float32))
+        ip2.append((p2 + rngp.normal(0, 0.25, p2.shape)).astype(np.float32))
+    size = (1280, 720)
+    cfg = CalibConfig()
+
+    def _close_rms(a: float, b: float) -> bool:
+        if not (np.isfinite(a) or np.isfinite(b)):
+            return bool(np.isnan(a) and np.isnan(b))
+        return abs(a - b) < 1e-6
+
+    def _same_calib(a, b) -> bool:
+        # cv2 内部 TBB 归约在并发负载下 LM 终止点有 ~1e-8 抖动（实测 D1 ~1.89e-8）；
+        # 取 rtol=1e-5/atol=1e-6 仍能以 ≥1e4 余量抓出任何顺序错/左右对调/漏传。
+        return (all(np.allclose(u, v, rtol=1e-5, atol=1e-6)
+                    for u, v in ((a.K1, b.K1), (a.D1, b.D1), (a.K2, b.K2),
+                                 (a.D2, b.D2), (a.R, b.R), (a.T, b.T)))
+                and _close_rms(a.rms, b.rms)
+                and _close_rms(a.epipolar_rms, b.epipolar_rms)
+                and a.n_pairs_used == b.n_pairs_used
+                and a.grade == b.grade and a.verdict == b.verdict)
+
+    # ---- joint：并行 vs 串行基线 ----
+    res_par = calibrate_stereo([objp] * len(ip1), ip1, ip2, size, cfg, spec)
+    orig_pm = sc._parallel_map
+    sc._parallel_map = lambda fn, items, max_workers=4: [fn(it) for it in list(items)]
+    try:
+        res_ser = calibrate_stereo([objp] * len(ip1), ip1, ip2, size, cfg, spec)
+    finally:
+        sc._parallel_map = orig_pm
+    res_par2 = calibrate_stereo([objp] * len(ip1), ip1, ip2, size, cfg, spec)
+    checks.append(("calibrate_stereo(joint)：左右单目并行与串行基线一致",
+                   _same_calib(res_par, res_ser)))
+    checks.append(("calibrate_stereo(joint)：连续两次并行结果一致",
+                   _same_calib(res_par, res_par2)))
+
+    # ---- chain：并行 vs 串行基线 ----
+    mono_l = calibrate_mono_points(objp, ip1, size, cfg)
+    mono_r = calibrate_mono_points(objp, ip2, size, cfg)
+    T_camL_A = rp.rt_to_T(cv2.Rodrigues(mono_l["rvecs"][0])[0], mono_l["tvecs"][0])
+    T_camR_B = rp.rt_to_T(cv2.Rodrigues(mono_r["rvecs"][0])[0], mono_r["tvecs"][0])
+    cfg_chain = CalibConfig(method="chain")
+    chain_kw = dict(stereo_mode="angled", T_camL_A=T_camL_A, T_AB=np.eye(4),
+                    T_camR_B=T_camR_B, T_AB_samples=[np.eye(4), np.eye(4)],
+                    cross_poses=[(T_camL_A, T_camR_B)])
+    res_c_par = calibrate_stereo(objp, ip1, ip2, size, cfg_chain, spec, **chain_kw)
+    sc._parallel_map = lambda fn, items, max_workers=4: [fn(it) for it in list(items)]
+    try:
+        res_c_ser = calibrate_stereo(objp, ip1, ip2, size, cfg_chain, spec, **chain_kw)
+    finally:
+        sc._parallel_map = orig_pm
+    checks.append(("calibrate_stereo(chain)：左右单目并行与串行基线一致",
+                   _same_calib(res_c_par, res_c_ser)))
+
+    # ---- 坏输入：NaN/Inf 角点、物体点、image_size、空数组 ----
+    bad1 = [p.copy() for p in ip1]
+    bad1[1] = bad1[1].copy()
+    bad1[1][0, 0, 0] = np.nan
+    msg = ""
+    try:
+        calibrate_mono_points(objp, bad1, size, cfg)
+    except ValueError as exc:
+        msg = str(exc)
+    checks.append(("单目角点含 NaN → ValueError 点名第 1 个视图/NaN",
+                   "第 1 个视图" in msg and "NaN" in msg))
+    msg = ""
+    try:
+        calibrate_stereo([objp] * len(ip1), ip1, bad1, size, cfg, spec)
+    except ValueError as exc:
+        msg = str(exc)
+    checks.append(("双目右路角点含 NaN → ValueError 点名右路第 1 个视图",
+                   "右路" in msg and "第 1 个视图" in msg and "NaN" in msg))
+    bad_objp = objp.astype(np.float64).copy()
+    bad_objp[0, 0] = np.nan
+    msg = ""
+    try:
+        calibrate_stereo(bad_objp, ip1[:8], ip2[:8], size, cfg, spec)
+    except ValueError as exc:
+        msg = str(exc)
+    checks.append(("物体点含 NaN → ValueError", "NaN" in msg))
+    size_msgs = []
+    for bad_size in ((float("inf"), 720), (float("nan"), 720), (0, 720)):
+        m = ""
+        try:
+            calibrate_mono_points(objp, ip1, bad_size, cfg)
+        except ValueError as exc:
+            m = str(exc)
+        size_msgs.append(m)
+    checks.append(("image_size=inf/nan/0 → ValueError 点名 image_size",
+                   all("image_size" in m for m in size_msgs)))
+    res_few = calibrate_stereo(objp, [], [], size, cfg, spec)
+    res_mis = calibrate_stereo([objp] * 4, ip1[:4], ip2[:3], size, cfg, spec)
+    checks.append(("空输入/左右数量不一致 → 返回不可用结果而不崩溃",
+                   (not res_few.ok) and "数据不足" in res_few.verdict
+                   and (not res_mis.ok) and "数据不足" in res_mis.verdict))
+    msg = ""
+    try:
+        reprojection_rms_px(objp, ip1[:4], ip2[:3], K1, D1, K2, D2, R_true, T_true)
+    except ValueError as exc:
+        msg = str(exc)
+    checks.append(("reprojection_rms_px 左右数量不一致 → ValueError", "不一致" in msg))
+
+    # ---- _refine_chain_cross_path 守卫 ----
+    o64 = objp.astype(np.float64)
+    cases = {
+        "empty": lambda: _refine_chain_cross_path(
+            o64, [], K1, D1, np.eye(4), np.eye(4), np.eye(3), np.zeros((3, 1))),
+        "nan": lambda: _refine_chain_cross_path(
+            o64, [(np.full((len(o64), 2), np.nan), np.zeros((len(o64), 2)))],
+            K1, D1, np.eye(4), np.eye(4), np.eye(3), np.zeros((3, 1))),
+        "mismatch": lambda: _refine_chain_cross_path(
+            o64, [(np.zeros((len(o64) - 1, 2)), np.zeros((len(o64) - 1, 2)))],
+            K1, D1, np.eye(4), np.eye(4), np.eye(3), np.zeros((3, 1))),
+        "nan_init": lambda: _refine_chain_cross_path(
+            o64, [(np.zeros((len(o64), 2)), np.zeros((len(o64), 2)))],
+            K1, D1, np.eye(4), np.eye(4), np.eye(3), np.full((3, 1), np.nan)),
+    }
+    errs = {}
+    for tag, fn in cases.items():
+        try:
+            fn()
+            errs[tag] = ""
+        except ValueError as exc:
+            errs[tag] = str(exc)
+    checks.append(("跨路精化：空帧 / NaN / 角点数不符 / NaN 初值 → ValueError",
+                   "空" in errs["empty"] and "NaN" in errs["nan"]
+                   and "不一致" in errs["mismatch"] and "NaN" in errs["nan_init"]))
+
+    # ---- apply_cv_gate 非 dict ----
+    import copy as _copy
+    dummy = _copy.deepcopy(res_par)
+    dummy.cv = ["not", "a", "dict"]
+    dec = apply_cv_gate(dummy)
+    checks.append(("apply_cv_gate 收到非 dict 的 cv → status=error、forced、ok=False",
+                   dec["status"] == "error" and dec["forced"] and not dummy.ok))
+
+    # ---- joint_refine：射线表缓存逐位一致 + 守卫 ----
+    K = _K(320.0, 320.0, 160.0, 120.0)
+    Dz = np.zeros(5)
+    Rj, Tj = np.eye(3), np.array([[0.1], [0.0], [0.0]])
+    R1, R2, P1, P2, Q, _roi1, _roi2 = cv2.stereoRectify(
+        K, Dz, K, Dz, (320, 240), Rj, Tj,
+        flags=cv2.CALIB_ZERO_DISPARITY, alpha=0.0)
+    rig_kw = dict(K1=K, D1=Dz, K2=K, D2=Dz, R=Rj, image_size=(320, 240),
+                  R1=R1, R2=R2, P1=P1, P2=P2, Q=Q)
+    rig = StereoRig(T=Tj, **rig_kw)
+    yy, xx = np.mgrid[0:240, 0:320]
+    base = (80.0 + 40.0 * np.sin(xx / 7.0) * np.cos(yy / 9.0)).astype(np.float32)
+    dl = np.clip(base + 180.0 * np.exp(
+        -((np.hypot(xx - 150.0, yy - 120.0) - 22.0) ** 2) / (2 * 1.8 ** 2)),
+        0, 255).astype(np.uint8)
+    dr = np.clip(base + 180.0 * np.exp(
+        -((np.hypot(xx - 115.0, yy - 118.0) - 22.0) ** 2) / (2 * 1.8 ** 2)),
+        0, 255).astype(np.uint8)
+    det_l = Detection(x=148.0, y=116.0, radius=22.0)
+    det_r = Detection(x=116.0, y=121.0, radius=22.0)
+
+    gx, gy, mag = jr._grad_tables(dl)
+    floor = float(np.median(mag[::2, ::2]))
+    got = jr._ray_support(gx, gy, floor, 150.0, 120.0, 22.0)
+    ang = np.linspace(0.0, 2.0 * np.pi, jr._SUPPORT_ANGLES, endpoint=False)
+    cos_a, sin_a = np.cos(ang), np.sin(ang)
+    band = jr._support_band(22.0)
+    rr = np.arange(22.0 - band, 22.0 + band + 1e-6, jr._SUPPORT_STEP_PX)
+    xs = np.clip(150.0 + np.outer(rr, cos_a), 0.0, gx.shape[1] - 1.0).astype(np.float32)
+    ys = np.clip(120.0 + np.outer(rr, sin_a), 0.0, gx.shape[0] - 1.0).astype(np.float32)
+    gxs = cv2.remap(gx, xs, ys, cv2.INTER_LINEAR)
+    gys = cv2.remap(gy, xs, ys, cv2.INTER_LINEAR)
+    gr = gxs * cos_a[None, :] + gys * sin_a[None, :]
+    pick = np.argmax(np.abs(gr), axis=0)
+    best = gr[pick, np.arange(len(ang))]
+    strong = np.abs(best) >= max(3.0 * floor, 8.0)
+    if int(strong.sum()) < 3:
+        ref = (0.0, 0.0)
+    else:
+        sign = 1.0 if float(np.median(best[strong])) >= 0.0 else -1.0
+        okm = strong & (best * sign > 0.0)
+        ref = ((0.0, 0.0) if int(okm.sum()) == 0
+               else (float(int(okm.sum()) / len(ang)), float(np.abs(best[okm]).mean())))
+    checks.append(("_ray_support 缓存射线表与逐次重算逐位一致", got == ref))
+
+    r1 = jr.refine_pair(dl, dr, det_l, det_r, rig)
+    r2 = jr.refine_pair(dl, dr, det_l, det_r, rig)
+    checks.append(("refine_pair 连续两次结果逐位一致（含 reason/support/dv）",
+                   r1 == r2 and bool(r1.reason)))
+
+    rig_zero = StereoRig(T=np.zeros((3, 1)), **rig_kw)
+    rig_nanT = StereoRig(T=np.full((3, 1), np.nan), **rig_kw)
+    Knan = K.copy()
+    Knan[0, 0] = np.nan
+    rig_nanK = StereoRig(K1=Knan, T=Tj, **{k: v for k, v in rig_kw.items() if k != "K1"})
+    guard_cases = [
+        ("NaN 检测坐标", jr.refine_pair(dl, dr, Detection(float("nan"), 120.0, 22.0),
+                                        det_r, rig), "非有限"),
+        ("NaN 浮点灰度图", jr.refine_pair(dl.astype(np.float32) * np.nan, dr,
+                                          det_l, det_r, rig), "非有限"),
+        ("零基线", jr.refine_pair(dl, dr, det_l, det_r, rig_zero), "基线"),
+        ("NaN T", jr.refine_pair(dl, dr, det_l, det_r, rig_nanT), "标定参数"),
+        ("NaN K", jr.refine_pair(dl, dr, det_l, det_r, rig_nanK), "标定参数"),
+        ("空图", jr.refine_pair(np.zeros((0, 0), np.uint8), dr, det_l, det_r, rig),
+         "灰度图为空"),
+        ("尺寸不一致", jr.refine_pair(dl, dr[:, :100], det_l, det_r, rig), "尺寸不一致"),
+    ]
+    checks.append(("refine_pair 守卫：NaN/零基线/空图/尺寸不一致都干净拒绝",
+                   all((not r.applied) and (tok in r.reason)
+                       and (tag == "NaN 检测坐标"
+                            or (r.left == (det_l.x, det_l.y)
+                                and r.right == (det_r.x, det_r.y)))
+                       for tag, r, tok in guard_cases)))
+
+    # ---- device90 守卫 ----
+    objc, _c = d90._center_object_points(spec)
+    Kd1 = _K(900.0, 900.0, 640.0, 360.0)
+    Kd2 = _K(880.0, 882.0, 628.0, 365.0)
+    Dd = np.zeros(5)
+    R_AB = d90.R_AB_matrix("y", 90.0)
+    T_AB = rp.rt_to_T(R_AB, np.zeros(3))
+    R_rt, _ = cv2.Rodrigues(np.radians([0.0, 90.0, 0.0]))
+    T_rt = (-R_rt @ np.array([0.50, 0.0, 0.50])).reshape(3, 1)
+    T_cr_cl = rp.rt_to_T(R_rt, T_rt)
+
+    def _station(k: int, offset: float):
+        Q = np.array([0.0, 0.0, 0.50]) + np.array([0.0, k * 0.01, 0.0])
+        T_cA_A = rp.rt_to_T(cv2.Rodrigues(np.radians([3.0, -2.0, 1.0]))[0], Q)
+        T_cB_B = rp.compose(T_cr_cl, T_cA_A, rp.invert(T_AB))
+        pa, _ = cv2.projectPoints(objc, cv2.Rodrigues(T_cA_A[:3, :3])[0],
+                                  T_cA_A[:3, 3], Kd1, Dd)
+        pb, _ = cv2.projectPoints(objc, cv2.Rodrigues(T_cB_B[:3, :3])[0],
+                                  T_cB_B[:3, 3], Kd2, Dd)
+        pa, pb = pa.reshape(-1, 2), pb.reshape(-1, 2)
+        oa = Device90BoardObservation(
+            detection_mode="full_board", corners=pa, obj_points=objc,
+            has_center_origin=True, corner_count=len(pa),
+            grid_shape=(spec.rows, spec.cols))
+        ob = Device90BoardObservation(
+            detection_mode="full_board", corners=pb, obj_points=objc,
+            has_center_origin=True, corner_count=len(pb),
+            grid_shape=(spec.rows, spec.cols))
+        return Device90StationObservation(position_index=k, offset_mm=offset, A=oa, B=ob)
+
+    res_zero = solve_device90_sequence(
+        [_station(0, 5.0), _station(1, 5.0)], Kd1, Dd, Kd2, Dd, spec, size)
+    checks.append(("device90 零步距（相同 offset_mm）不崩、判不可用并说明原因",
+                   res_zero.ok is False and res_zero.grade == "不可用"
+                   and "步距" in res_zero.verdict
+                   and any("offset_mm" in w for w in res_zero.warnings)))
+
+    bad_calls = {
+        "nan_offset": lambda: solve_device90_sequence(
+            [_station(0, float("nan")), _station(1, 10.0)],
+            Kd1, Dd, Kd2, Dd, spec, size),
+        "missing": lambda: solve_device90_sequence(
+            [Device90StationObservation(0, 0.0, Device90BoardObservation(),
+                                        _station(0, 0.0).B),
+             _station(1, 10.0)], Kd1, Dd, Kd2, Dd, spec, size),
+        "nan_K": lambda: solve_device90_sequence(
+            [_station(0, 0.0), _station(1, 10.0)],
+            np.array([[np.nan, 0, 640], [0, 900.0, 360], [0, 0, 1]]),
+            Dd, Kd2, Dd, spec, size),
+    }
+    raised = {}
+    for tag, fn in bad_calls.items():
+        try:
+            fn()
+            raised[tag] = False
+        except Device90CalibError:
+            raised[tag] = True
+    checks.append(("device90：NaN offset / 缺检测 / NaN 内参 → Device90CalibError",
+                   all(raised.values())))
+    obs_bad = [detect_device90_board(x, spec) for x in (
+        None, np.zeros((0, 0), np.uint8), np.full((32, 32), np.nan, dtype=np.float32))]
+    checks.append(("detect_device90_board：None/空图/NaN 图返回未检出（不崩溃）",
+                   all(not o.found for o in obs_bad)))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="双目标定自测（合成真值）")
     ap.add_argument("--views", type=int, default=25,
@@ -3493,6 +4269,7 @@ def main() -> int:
     all_ok = test_pair_frame_T_AB_roundtrip() and all_ok
     all_ok = test_pair_prior_guard_double_flip() and all_ok
     all_ok = test_force_save_backup_and_dialog() and all_ok
+    all_ok = test_cv_generalization_gate() and all_ok
     all_ok = test_chain_triangulation_closure() and all_ok
     all_ok = test_angled_weighted_triangulation() and all_ok
     all_ok = test_chain_mode_guard() and all_ok
@@ -3512,6 +4289,8 @@ def main() -> int:
     all_ok = test_cli_axial_device90_parsing() and all_ok
     all_ok = test_device90_intrinsics_sanity() and all_ok
     all_ok = test_wide_angle_meta_and_setup_checks() and all_ok
+    all_ok = test_calib_input_guard_messages() and all_ok
+    all_ok = test_parallel_calib_and_input_guards() and all_ok
     print()
     print("判定结果：" + ("全部通过" if all_ok else "有不达标项"))
     return 0 if all_ok else 1

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -191,6 +192,8 @@ class FovDialog(tk.Toplevel):
             text=i18n.tf("当前装置：{name}　模式：{mode}", name=name, mode=mode))
 
         fov = getattr(prof, "fov", None)
+        if not isinstance(fov, dict):
+            fov = None
         applied = bool(getattr(prof, "fov_apply", False))
         # 管理器不需要标定文件：轻量逻辑直接读档案的 fov_apply 即可。
         self.var_apply.set(applied and bool(fov))
@@ -205,9 +208,12 @@ class FovDialog(tk.Toplevel):
             return
 
         scale = fov.get("scale")
+        scale_num = (isinstance(scale, (int, float))
+                     and not isinstance(scale, bool)
+                     and math.isfinite(float(scale)))
         self._rows["scale"].configure(
-            text=f"{scale:.4f}" if isinstance(scale, (int, float)) else "—")
-        if isinstance(scale, (int, float)) and scale > 0:
+            text=f"{scale:.4f}" if scale_num else "—")
+        if scale_num and scale > 0:
             if abs(scale - 1.0) <= 0.02:
                 zoom = "两路视场基本一致"
             else:
@@ -215,23 +221,31 @@ class FovDialog(tk.Toplevel):
         else:
             zoom = "—"
         self._rows["zoom"].configure(text=zoom)
-        rect = fov.get("crop_rect") or []
+        rect = fov.get("crop_rect")
         self._rows["crop"].configure(
             text=f"{tuple(rect)}（在 {fov.get('crop_side', '?')} 的像素系里）"
-            if len(rect) == 4 else "—")
-        target = fov.get("target_size") or []
+            if isinstance(rect, (list, tuple)) and len(rect) == 4 else "—")
+        target = fov.get("target_size")
         self._rows["target"].configure(
-            text=f"{target[0]} × {target[1]}" if len(target) == 2 else "—")
+            text=f"{target[0]} × {target[1]}"
+            if isinstance(target, (list, tuple)) and len(target) == 2 else "—")
         ls, rs = fov.get("left_size"), fov.get("right_size")
+        valid_sizes = (
+            isinstance(ls, (list, tuple)) and len(ls) == 2
+            and isinstance(rs, (list, tuple)) and len(rs) == 2
+        )
         self._rows["sizes"].configure(
             text=(f"左 {ls[0]}x{ls[1]} / 右 {rs[0]}x{rs[1]}"
-                  if ls and rs else "未记录（换分辨率后无法核对）"))
+                  if valid_sizes else "未记录（换分辨率后无法核对）"))
         q, inl = fov.get("quality"), fov.get("inliers")
+        q_num = (isinstance(q, (int, float)) and not isinstance(q, bool)
+                 and math.isfinite(float(q)))
         self._rows["quality"].configure(
             text=(f"{fov.get('method', '?')} / inliers {inl} / quality {q:.3f}"
-                  if isinstance(q, (int, float)) else "—"))
-        self._rows["seen"].configure(text=fov.get("measured_at") or "—")
-        self._rows["source"].configure(text=fov.get("source") or "—")
+                  if q_num else "—"))
+        seen, src = fov.get("measured_at"), fov.get("source")
+        self._rows["seen"].configure(text=str(seen) if seen else "—")
+        self._rows["source"].configure(text=str(src) if src else "—")
         if applied:
             self.status.configure(
                 text="已应用到当前装置的左右相机：平行标定复用这份参数、"
@@ -251,9 +265,14 @@ class FovDialog(tk.Toplevel):
             self.status.configure(text=i18n.t("先选一个装置档案"),
                                   foreground=WARN)
             return
-        json_path = _fov_store.calibration_json_path(
-            self.app.state._stereo_calib_path())
-        payload = _fov_store.fov_payload_from_calibration(json_path)
+        try:
+            json_path = _fov_store.calibration_json_path(
+                self.app.state._stereo_calib_path())
+            payload = _fov_store.fov_payload_from_calibration(json_path)
+        except (profiles.ProfileError, OSError, ValueError) as exc:
+            self.status.configure(
+                text=i18n.tf("写档案失败：{err}", err=exc), foreground=WARN)
+            return
         if payload is None:
             # 运行期按钮触发：骨架用 tf 翻，文件名是用户数据不翻。
             self.status.configure(
@@ -264,10 +283,15 @@ class FovDialog(tk.Toplevel):
             return
         try:
             _fov_store.save_to_profile(prof, payload)
-        except profiles.ProfileError as exc:
+        except (profiles.ProfileError, OSError, ValueError) as exc:
             self.status.configure(text=i18n.tf("写档案失败：{err}", err=exc), foreground=WARN)
             return
-        self.app.state.reload()
+        try:
+            self.app.state.reload()
+        except Exception as exc:                            # noqa: BLE001
+            self.status.configure(
+                text=i18n.tf("写档案失败：{err}", err=exc), foreground=WARN)
+            return
         self._load()
         self.status.configure(text=i18n.tf("已从 {name} 读入并写进档案", name=json_path.name),
                              foreground=MUTED)
@@ -328,20 +352,33 @@ class FovDialog(tk.Toplevel):
                        "（若这段录像已裁剪，会被拒绝而不是给假值）",
                        name=sess.name)
         self.status.configure(text=note, foreground=MUTED)
-        self.app.tasks.start(cmd, f"取 FOV（{sess.name}）",
-                             on_done=self._on_measured,
-                             owner=self.task_owner)
+        try:
+            self.app.tasks.start(cmd, f"取 FOV（{sess.name}）",
+                                 on_done=self._on_measured,
+                                 owner=self.task_owner)
+        except Exception as exc:                            # noqa: BLE001
+            self.status.configure(
+                text=i18n.tf("失败：{exc}", exc=exc), foreground=WARN)
 
     def _on_measured(self, task) -> None:
         if not self._alive():
             return
         code = getattr(task, "exit_code", None)
-        self.app.state.reload()
+        try:
+            self.app.state.reload()
+        except Exception as exc:                            # noqa: BLE001
+            self.status.configure(
+                text=i18n.tf("失败：{exc}", exc=exc), foreground=WARN)
+            return
         self._load()
         if code == 0:
             self.status.configure(text=i18n.t("取到了，已写进档案"), foreground=MUTED)
             if self.on_changed:
                 self.on_changed()
+        elif code is None:
+            self.status.configure(
+                text=i18n.t("量 FOV 已中断，档案未改"),
+                foreground=WARN)
         else:
             self.status.configure(
                 text="没取到。常见原因：① 这段会话没记 FOV，且两路没有共同视场"
@@ -358,10 +395,15 @@ class FovDialog(tk.Toplevel):
             # 清了记录就不能还开着应用开关：一起置 False。
             profiles.upsert(dataclasses.replace(prof, fov=None, fov_apply=False),
                             replace_existing=True)
-        except profiles.ProfileError as exc:
+        except (profiles.ProfileError, OSError, ValueError) as exc:
             self.status.configure(text=i18n.tf("清除失败：{err}", err=exc), foreground=WARN)
             return
-        self.app.state.reload()
+        try:
+            self.app.state.reload()
+        except Exception as exc:                            # noqa: BLE001
+            self.status.configure(
+                text=i18n.tf("写档案失败：{err}", err=exc), foreground=WARN)
+            return
         self._load()
         self.status.configure(text=i18n.t("已清除；应用开关已一并关闭"), foreground=MUTED)
         if self.on_changed:
@@ -381,19 +423,31 @@ class FovDialog(tk.Toplevel):
         try:
             profiles.upsert(dataclasses.replace(prof, fov_apply=want),
                             replace_existing=True)
-        except profiles.ProfileError as exc:
+        except (profiles.ProfileError, OSError, ValueError) as exc:
             self._load()                       # 把勾选框回滚到档案实际值
             self.status.configure(text=i18n.tf("写应用开关失败：{err}", err=exc), foreground=WARN)
             return
-        self.app.state.reload()
+        try:
+            self.app.state.reload()
+        except Exception as exc:                            # noqa: BLE001
+            self._load()
+            self.status.configure(
+                text=i18n.tf("写应用开关失败：{err}", err=exc), foreground=WARN)
+            return
         self._load()
         if self.on_changed:
             self.on_changed()
 
     def _on_close(self) -> None:
         """按 X：先停本窗起的任务，再销毁（不经 App.close_window）。"""
-        self.app.tasks.stop_by_owner(self.task_owner)
-        self.destroy()
+        try:
+            self.app.tasks.stop_by_owner(self.task_owner)
+        except Exception:                                   # noqa: BLE001
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
 
 def main() -> int:

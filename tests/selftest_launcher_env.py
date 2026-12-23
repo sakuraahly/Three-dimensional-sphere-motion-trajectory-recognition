@@ -92,6 +92,21 @@ ck("`probe()` 已删除（重复了 bat 的 import cv2 判定）",
 ck("findPython 调 `run.bat env`",
    '"env"' in go and '"cmd", "/c", bat' in go)
 ck("findPython 解析 `PY=` 行", 'HasPrefix(line, "PY=")' in go)
+worker = go.split("func guiWorker(", 1)[-1].split("\nfunc ", 1)[0]
+fast = worker.split("py, _ := findPython(root)", 1)[0]
+ck("guiWorker 指针快路径直接启动 GUI", "pointerPython(root)" in fast
+   and "exec.Command(guiPython(py), script)" in fast
+   and "c.Start()" in fast and "run.bat" not in fast)
+app_source = (ROOT / "apps/_gui_app.py").read_text(encoding="utf-8")
+import ast
+app_tree = ast.parse(app_source)
+eager_stereo = [node for node in app_tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+                and ((isinstance(node, ast.ImportFrom) and
+                      (node.module == "stereo" or (node.module or "").startswith("stereo.")))
+                     or (isinstance(node, ast.Import) and
+                         any(alias.name == "stereo" or alias.name.startswith("stereo.")
+                             for alias in node.names)))]
+ck("App 顶层不急切导入 stereo", not eager_stereo)
 
 # ----------------------------------------------------------------------
 print("\n----- 4. 失败语义不再被抹平 -----")
@@ -184,6 +199,34 @@ ck("wmAppStage 在主 UI 线程按消息更新 stage（后台不直接写）",
    "activeSplash.stage = int(wParam)" in stage_block
    and "s.stage = id" not in sp,
    f"块长 {len(stage_block)}")
+
+# 防纳秒/毫秒频闪回归：elapsed 是 time.Duration（纳秒），
+# 周期若写成 `elapsed%1400` 会每 1.4 微秒绕回一次（714kHz），光束逐帧狂抖。
+ck("splash 进度条不再用 elapsed%1400（纳秒取模=714kHz 频闪）",
+   "elapsed%1400" not in sp and "elapsed % 1400" not in sp)
+ck("barCycle 用 time.Millisecond 周期且 elapsed%barCycle 取模",
+   re.search(r"barCycle\s*=\s*\d+\s*\*\s*time\.Millisecond", sp) is not None
+   and "elapsed%barCycle" in sp)
+
+# GDI 生命周期：位图仍被 memDC 选中时 DeleteObject 会失败（返回 0），
+# 必须在 dispose 里先把 memDC 原来的位图选回去，再删位图、最后删 DC。
+dispose_block = sp.split("func (s *splash) dispose()", 1)[-1].split("\nfunc ", 1)[0]
+ck("dispose 先选回原始位图再删 memBmp（选中的位图删不掉）",
+   "oldBmp, _, _ := selectObject.Call(memDC, memBmp)" in sp
+   and "selectObject.Call(s.memDC, s.oldBmp)" in dispose_block
+   and dispose_block.index("selectObject.Call(s.memDC, s.oldBmp)")
+   < dispose_block.index("deleteObject.Call(s.memBmp)"))
+ck("窗口 DC 与内存 DC 都被释放（ReleaseDC / DeleteDC 都在）",
+   "releaseDC.Call(hwnd, dc)" in sp
+   and "deleteDC.Call(s.memDC)" in dispose_block
+   and "destroyWindow.Call(hwnd)" in sp)
+
+# 真·launcher.exe 必须带管理员清单（与上面的 asInvoker 测试 exe 正好相反）。
+shipped_exe = ROOT / "launcher.exe"
+ck("根目录 launcher.exe 存在", shipped_exe.exists())
+if shipped_exe.exists():
+    ck("launcher.exe 含 requireAdministrator 清单（真机提权生效）",
+       b"requireAdministrator" in shipped_exe.read_bytes())
 
 
 def _splash_pixels(hwnd: int) -> tuple[int, int, int]:

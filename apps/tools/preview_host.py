@@ -86,6 +86,13 @@ for _p in (ROOT / "src",):
         sys.path.insert(0, str(_p))
 
 from apps._stdin_pipe import watch_windows_stdin_pipe  # noqa: E402
+from apps._common import ensure_utf8_stdio  # noqa: E402
+
+# 让 stdout/stderr 在无控制台 GBK 码页下也不因 ✔/✘/中文 崩溃（2026-12-14）。
+# 必须在「把 print 转到 stderr」之前调用：ensure_utf8_stdio 只 reconfigure 现有
+# 流对象（不换引用），PROTO 捕获的仍是原始 stdout 对象；二进制协议走 PROTO.buffer
+# （不受编码 reconfigure 影响），JSON 协议走 ensure_ascii=True（纯 ASCII），都安全。
+ensure_utf8_stdio()
 
 #: 协议通道。任何库的 print 都必须去 stderr，否则一行日志就能把 JSON 流打断。
 PROTO = sys.stdout
@@ -328,7 +335,7 @@ def _resolve_target(role: str, identity: str, pnp_index: int) -> PreviewTarget:
                          label=f"采集索引 {index}")
 
 
-def _open(index: int, width: int, height: int):
+def _open(index: int, width: int, height: int, fps: float = 0.0):
     """按**采集索引**打开相机。
 
     ## 为什么必须显式给 backend（2026-11-26）
@@ -339,11 +346,22 @@ def _open(index: int, width: int, height: int):
     和全项目其它调用点同口径，显式传 `INDEX_BACKEND`。
 
     `selftest_config_wiring` 有 AST 闸门：用编号开相机却不给 backend 就判红。
+
+    ## fps（2026-12-16 任务 1）
+
+    装置档案的 fps 要一路下到预览：`CameraSource(fps=...)` 是**请求档**，
+    0 = 不请求（走后端默认）。这里不拿 `--fps` 的默认 12.0 顶上 ——
+    那个 12 是**预览回放节奏**（见 `period = 1.0 / args.fps`），不是相机档。
     """
     from sphere_tracker.sources import INDEX_BACKEND, CameraSource
-    return CameraSource(
-        index=index, width=width, height=height, backend=INDEX_BACKEND,
-        optimize=False, search_budget_s=14.0, first_frame_timeout_s=7.0)
+    kwargs: dict = dict(index=index, width=width, height=height,
+                        backend=INDEX_BACKEND,
+                        optimize=False, search_budget_s=14.0,
+                        first_frame_timeout_s=7.0)
+    if fps and fps > 0:
+        kwargs["fps"] = float(fps)
+        kwargs["target_fps"] = float(fps)
+    return CameraSource(**kwargs)
 
 
 def _open_gentl(serial: str, width: int, height: int, fps: float):

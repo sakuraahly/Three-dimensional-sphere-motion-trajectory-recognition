@@ -33,6 +33,7 @@ import time
 import cv2
 import numpy as np
 
+from apps._common import ensure_utf8_stdio  # noqa: E402
 from apps._window import WindowManager  # noqa: E402
 from sphere_tracker.config import AppConfig, ColorConfig, save_config
 from sphere_tracker.detectors import ColorBlobDetector
@@ -59,15 +60,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     args = parse_args()
     cfg = AppConfig()
     if args.config:
         from sphere_tracker.config import load_config
 
-        cfg = load_config(args.config)
+        try:
+            cfg = load_config(args.config)
+        except (OSError, ValueError) as exc:
+            # load_config 对显式 --config 是**报错**（不静默用默认值）；这里把它
+            # 翻成一句人话。半截 JSON / 把单目标定文件当 --config 都走这条。
+            print(f"\n[错误] 配置文件读不出来：{args.config}（{exc}）")
+            return 2
 
     path = args.image or args.video
-    src = open_source(path, camera=args.camera)
+    try:
+        src = open_source(path, camera=args.camera)
+    except (RuntimeError, FileNotFoundError, ValueError) as exc:
+        # 图片不存在 / 相机打不开：open_source 抛的是给人看的原因，别让它变成 traceback。
+        print(f"\n[错误] 打不开输入：{exc}")
+        return 1
     print(f"输入：{src.info.kind} {src.info.width}x{src.info.height} @ {src.info.fps:.1f} fps")
 
     def nothing(_: int) -> None:

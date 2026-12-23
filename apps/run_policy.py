@@ -75,18 +75,20 @@ def _query_diagnostics(command: str = "diagnostics") -> dict:
     主循环拿不到时间片。子进程还必须带 ``CREATE_NO_WINDOW``，否则 Windows
     会为每次自检闪一个控制台黑框。
     """
+    from sphere_tracker.camera_registry import no_window_kwargs
+
     script = ROOT / "apps" / "tools" / "query_app_state.py"
     if not script.is_file():
         raise RuntimeError(f"query_app_state.py not found: {script}")
     cmd = [sys.executable or "python", "-B", str(script), command]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         proc = subprocess.run(
             cmd, cwd=str(ROOT), capture_output=True, text=True,
             encoding="utf-8", errors="replace",
-            timeout=DIAGNOSTICS_TIMEOUT_S, creationflags=flags, env=env,
+            timeout=DIAGNOSTICS_TIMEOUT_S, env=env,
             stdin=subprocess.DEVNULL,
+            **no_window_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(

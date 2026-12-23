@@ -6,7 +6,7 @@ rem
 rem  前置：装好 Inno Setup 6（https://jrsoftware.org/isinfo.php）
 rem        winget 用户可先跑： winget install --id JRsoftware.InnoSetup -e
 rem  用法：双击本文件，或命令行 build_installer.bat
-rem  产物：outputs\releases\SphereMotion-0.3.4-setup.exe
+rem  产物：outputs\releases\SphereMotion-0.3.5-setup.exe
 rem        内嵌 Python 3.14.10 + 依赖（约 390 MB，开箱即用）
 rem
 rem  设计要点（与项目其它入口保持一致）：
@@ -58,6 +58,31 @@ if errorlevel 1 (
 )
 
 echo [3/5] 展开到 staging 并放入 launcher.exe...
+rem 2026-12-16：launcher.exe 是编译产物，源码更新后忘记重建会把旧启动器打进
+rem 安装包（旧版不清 PYTHONHOME/TCL_LIBRARY、不认相对指针，装到中文路径直接打不开）。
+rem 不存在、或 main.go / splash_windows.go 比它新时，自动尝试用本机工具链重编。
+set "NEED_LAUNCHER_BUILD="
+if not exist "launcher.exe" set "NEED_LAUNCHER_BUILD=1"
+if defined NEED_LAUNCHER_BUILD goto :rebuild_launcher
+"%PY%" -c "import os,sys; exe=os.path.getmtime('launcher.exe'); src=max(os.path.getmtime(p) for p in ('native/launcher/main.go','native/launcher/splash_windows.go')); sys.exit(1 if src > exe + 1.0 else 0)"
+if not errorlevel 1 goto :launcher_ready
+:rebuild_launcher
+echo       检测到 launcher.exe 不存在或比 Go 源码旧，尝试自动重建 ...
+where go >nul 2>nul
+if errorlevel 1 (
+    echo [失败] launcher.exe 过期且找不到 Go 编译器，无法重建。
+    echo        请安装 Go 后运行 native\launcher\build.bat，再重新执行本脚本。
+    goto :fail
+)
+where windres >nul 2>nul
+if errorlevel 1 (
+    echo [失败] launcher.exe 过期且找不到 windres，无法生成带管理员清单和图标的重建版本。
+    echo        请安装 MSYS2/mingw64 并把 windres 加入 PATH 后重跑。
+    goto :fail
+)
+call :build_launcher
+if errorlevel 1 goto :fail
+:launcher_ready
 if not exist "launcher.exe" (
     echo [失败] 根目录没有 launcher.exe，请先编译：
     echo        cd native\launcher ^&^& build.bat
@@ -71,6 +96,12 @@ pushd outputs\release_stage
 tar -xf ..\release_payload_src.zip
 copy /y ..\..\launcher.exe launcher.exe >nul
 popd
+if not exist native\core_rs\target\x86_64-pc-windows-gnu\release\sphere_core.dll (
+    echo [失败] Rust v5 sphere_core.dll 不存在，请先构建 release DLL。
+    goto :fail
+)
+mkdir outputs\release_stage\native\core_rs\target\x86_64-pc-windows-gnu\release
+copy /y native\core_rs\target\x86_64-pc-windows-gnu\release\sphere_core.dll outputs\release_stage\native\core_rs\target\x86_64-pc-windows-gnu\release\sphere_core.dll >nul
 if exist outputs\runtime_cache\staged move /y outputs\runtime_cache\staged outputs\release_stage\runtime >nul
 if not exist outputs\release_stage\runtime\python\python.exe (
     echo [失败] staging 里没有内嵌运行时。
@@ -94,7 +125,7 @@ rem .iss 里的相对路径已带 ..\ 回退到仓库根（ISCC 以脚本所在�
 if errorlevel 1 goto :fail
 
 echo.
-echo   完成： outputs\releases\SphereMotion-0.3.4-setup.exe
+echo   完成： outputs\releases\SphereMotion-0.3.5-setup.exe
 echo   只生成本地文件，未发布到 GitHub。
 if not defined CI pause
 exit /b 0
@@ -104,3 +135,11 @@ echo.
 echo [失败] 安装程序未生成，请看上面的报错。
 if not defined CI pause
 exit /b 1
+
+:build_launcher
+rem 在子 setlocal 里设 CI=1，避免 build.bat 末尾 pause 卡住自动打包。
+setlocal
+set "CI=1"
+call native\launcher\build.bat
+set "RC=%ERRORLEVEL%"
+endlocal & exit /b %RC%

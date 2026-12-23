@@ -74,6 +74,15 @@ def check_one(session_dir: Path, *, strict: bool) -> tuple[int, int, int]:
 
 def main() -> int:
     args = parse_args()
+    # 显式 --root 写错 ≠ “这个根下还没有会话”。以前两者都走“没有找到会话，
+    # return 0”，于是一个拼错的根会被 run_all/GUI 当成**校验通过**（退出码 0）。
+    # 默认根（不传 --root）仍允许为空：第一次使用时确实还没有任何会话。
+    if args.root:
+        root_arg = Path(args.root)
+        if not root_arg.is_dir():
+            print(f"[错误] --root 指向的目录不存在：{root_arg}")
+            print("       根目录写错不等于“没有会话”；请核对路径，或直接给会话目录。")
+            return 2
     paths = [Path(p) for p in args.paths]
     if not paths:
         # 新的根在前（stereo_roots 的返回顺序）：同一个会话名两边都有时，只查新的那份，

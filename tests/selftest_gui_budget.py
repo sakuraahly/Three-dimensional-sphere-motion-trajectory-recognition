@@ -456,10 +456,9 @@ def _stereo_param_checks() -> list[tuple[str, bool]]:
     check("录制：默认不传 --container（空 = 跟随后端默认 mkv）",
           "--container" not in r, " ".join(r))
     _gui_src = (ROOT / "apps" / "_gui_stereo.py").read_text(encoding="utf-8")
-    check("③ 录制卡有 mkv/avi 格式下拉（没有 mp4）",
+    check("③ 录制卡支持 auto/mp4/mkv/avi",
           "var_container" in _gui_src
-          and 'values=("mkv", "avi")' in _gui_src
-          and 'values=("mkv", "avi", "mp4")' not in _gui_src)
+          and 'values=("auto", "mp4", "mkv", "avi")' in _gui_src)
     check("_start_record 把 var_container 传给 record_args",
           "container=self.var_container.get()" in _gui_src)
     check("录制：带 --left left --right right --duration 10 --out <目录>",
@@ -760,6 +759,7 @@ def _background_delete_check(app) -> list[tuple[str, bool]]:
     而 sleep 与 unlink 对事件循环是同一件事：都占着调用它的那个线程。
     """
     import time
+    import tkinter as tk
     from tkinter import messagebox
 
     import apps.junk_dialog as jd
@@ -775,6 +775,7 @@ def _background_delete_check(app) -> list[tuple[str, bool]]:
     last = [time.monotonic()]
     checks: list[tuple[str, bool]] = []
     dlg = None
+    beat_state = {"id": None, "stop": False}
     try:
         jd.clean_junk = slow_clean
         messagebox.askyesno = lambda *a, **k: True
@@ -796,16 +797,22 @@ def _background_delete_check(app) -> list[tuple[str, bool]]:
             return checks
 
         def beat() -> None:
+            beat_state["id"] = None
+            if beat_state["stop"]:
+                return
             now = time.monotonic()
             gaps.append(now - last[0])
             last[0] = now
-            app.after(30, beat)
+            try:
+                beat_state["id"] = app.after(30, beat)
+            except tk.TclError:
+                beat_state["id"] = None
 
         # 先把积压的首次布局 / idle 排空：那是建窗成本，不是"删除卡住主线程"。
         for _ in range(3):
             app.update()
         last[0] = time.monotonic()
-        app.after(30, beat)
+        beat_state["id"] = app.after(30, beat)
         started = time.monotonic()
         button.invoke()
         invoke_cost = time.monotonic() - started
@@ -825,6 +832,86 @@ def _background_delete_check(app) -> list[tuple[str, bool]]:
     finally:
         jd.clean_junk = orig_clean
         messagebox.askyesno, messagebox.showinfo = orig_ask, orig_info
+        beat_state["stop"] = True
+        if beat_state["id"] is not None:
+            try:
+                app.after_cancel(beat_state["id"])
+            except tk.TclError:
+                pass
+            beat_state["id"] = None
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except Exception:                               # noqa: BLE001
+                pass
+    return checks
+
+
+def _junk_scan_background_check(app) -> list[tuple[str, bool]]:
+    """扫盘也必须在后台（2026-12-14，与删除同一类「点按钮卡死」的另一半）。
+
+    2026-11-28 只把**删除**挪进了 ``Background``；``scan_junk`` 仍然同步跑在
+    建窗 / 「重新扫描」/ 切时间范围 / 删完重扫里。本机实测 1.9 s（递归
+    ``outputs/``、``__pycache__``、``data/`` 里的 ``session.json.bak``），
+    期间窗口整片空白、标题栏「未响应」。这里把扫描打桩成 1.2 秒量主线程间隔；
+    **不真扫**（真实扫盘耗时随仓库增长，会让判据不稳定）。
+    """
+    import time
+    import tkinter as tk
+
+    import apps.junk_dialog as jd
+
+    orig_scan = jd.scan_junk
+    gaps: list[float] = []
+    last = [time.monotonic()]
+    checks: list[tuple[str, bool]] = []
+    dlg = None
+    beat_state = {"id": None, "stop": False}
+    try:
+        def slow_scan(*_a, **_k):
+            time.sleep(1.2)                 # 与 unlink 对事件循环是同一件事
+            return jd.JunkPlan(items=[])
+
+        jd.scan_junk = slow_scan
+        dlg = jd.JunkDialog(app.hub)
+        app.update()
+        checks.append(("扫描中立刻有提示（不空白等 1.2 秒）",
+                       "正在扫描" in str(dlg.lbl_sum.cget("text"))))
+
+        def beat() -> None:
+            beat_state["id"] = None
+            if beat_state["stop"]:
+                return
+            now = time.monotonic()
+            gaps.append(now - last[0])
+            last[0] = now
+            try:
+                beat_state["id"] = app.after(30, beat)
+            except tk.TclError:
+                beat_state["id"] = None
+
+        for _ in range(3):                  # 排空建窗的首次布局成本
+            app.update()
+        last[0] = time.monotonic()
+        beat_state["id"] = app.after(30, beat)
+        deadline = time.monotonic() + 1.7
+        while time.monotonic() < deadline:
+            app.update()
+            time.sleep(0.01)
+        worst = max(gaps) if gaps else 99.0
+        checks.append(("扫描 1.2 秒期间界面仍响应（主线程间隔 < 0.4 s）",
+                       worst < 0.4))
+        checks.append(("扫描完成后结果回到界面（不再停在「正在扫描」）",
+                       "正在扫描" not in str(dlg.lbl_sum.cget("text"))))
+    finally:
+        jd.scan_junk = orig_scan
+        beat_state["stop"] = True
+        if beat_state["id"] is not None:
+            try:
+                app.after_cancel(beat_state["id"])
+            except tk.TclError:
+                pass
+            beat_state["id"] = None
         if dlg is not None:
             try:
                 dlg.destroy()
@@ -1199,9 +1286,9 @@ def _ball_settings_checks() -> list[tuple[str, bool]]:
     literals = "".join(n.value for n in _ast.walk(force_tree)
                        if isinstance(n, _ast.Constant)
                        and isinstance(n.value, str))
-    ck("强制通过二次确认文案三点齐全（正式路径 / 产物不可用 / 仅链路测试）",
+    ck("强制采用二次确认说明正式路径与质量风险",
        all(k in literals for k in (
-           "正式标定路径", "forced_unusable", "仅链路测试", "不得用于数据结论")))
+           "正式标定路径", "质量未达自动门限", "原始质量告警")))
     ck("--force-save 只在二次确认通过之后才下传（先问、取消就 return）",
        "askyesno(" in force_src and "if not" in force_src
        and "return" in force_src
@@ -1545,8 +1632,755 @@ def _realtime_source_checks() -> list[tuple[str, bool]]:
     return out
 
 
+def _realtime_offline_gate_checks() -> list[tuple[str, bool]]:
+    """卡2 的业务判据：带原始录像的实时会话要能走到离线重建，没录像的仍被拦。
+
+    前一条 ``_realtime_source_checks`` 只钉"实时会话在 UI 里怎么显示、闸门接线在
+    哪"；这里走**真实的** ``StereoWindow._start_offline``（用等效桩替掉 Tk 控件与
+    ``TaskRunner``），并用**真实最小 mp4** 造会话，证明：
+
+    ① 主 ``left/right`` 指向存在且可读的录像 → ``tasks.start`` 被调用，命令行就是
+       ``run_stereo_video.py <会话>``，且 ``validate_session`` 判它无错（后端合法输入）；
+    ② 没有 raw 的实时会话 → **起进程之前**被拦（``tasks.start`` 没被调），状态条给
+       "不能重跑"；
+    ③ 缺一侧 / 一侧是坏文件 → 同样不被误放行；
+    ④ 只有 ``segments`` 有完整一段、主字段为空 → **不静默放行**（后端不会挑
+       ``segments``，放行只会读空主字段），状态条说清下一步。
+
+    不用真 TaskRunner、不启动子进程、不碰 ``data/`` 或 ``config/``（全会话建在系统
+    临时目录，结束即删）。``_start_offline`` 里除 ``self`` 外只读几个控件/任务桩，
+    所以用一个 ``SimpleNamespace`` 当 ``self`` 就能走完整条启动逻辑。
+    """
+    import json
+    import shutil
+    import tempfile
+    from types import SimpleNamespace
+
+    out: list[tuple[str, bool]] = []
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}")
+        if not ok and detail:
+            print(f"      实际：{detail}")
+        out.append((label, ok))
+
+    import cv2
+    import numpy as np
+
+    def write_mp4(path: Path, *, w: int = 64, h: int = 48, n: int = 5) -> bool:
+        """写一段真实可解码的最小 mp4（够 validate_session 打开）。"""
+        vw = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"),
+                             10.0, (w, h))
+        if not vw.isOpened():
+            return False
+        frame = np.full((h, w, 3), 160, np.uint8)
+        for _ in range(n):
+            vw.write(frame)
+        vw.release()
+        return path.is_file() and path.stat().st_size > 0
+
+    CAM = {"role": "", "width": 64, "height": 48, "frame_count": 5,
+           "fps_measured": 10.0, "capture_scope": "read_pair_paired_frames"}
+
+    def make_rig(d: Path) -> dict:
+        """在会话里放一份**自洽的**合成标定（64x48、平行），供 validate_session 用。
+
+        只造假标定是本测试内的一次性输入，写到系统临时目录，不碰仓库 config/。
+        """
+        from calib import StereoRig
+        w, h = 64, 48
+        f = 80.0
+        K = np.array([[f, 0, w / 2.0], [0, f, h / 2.0], [0, 0, 1]], np.float64)
+        D = np.zeros(5, np.float64)
+        R = np.eye(3, dtype=np.float64)
+        T = np.array([[-0.06], [0.0], [0.0]], np.float64)
+        rig = StereoRig(K1=K, D1=D, K2=K, D2=D, R=R, T=T, image_size=(w, h),
+                        meta={"stereo_mode": "parallel",
+                              "rectification": "stereo_rectify"})
+        calib_dir = d / "calib"
+        calib_dir.mkdir(parents=True, exist_ok=True)
+        rig.save(calib_dir / "synthetic")
+        return {"path": "calib/synthetic.npz", "sha256": "",
+                "image_size": [w, h], "baseline_mm": 0.0,
+                "created": "", "verdict": ""}
+
+    def session_json(d: Path, *, left, right, segments=None,
+                     calibration=None) -> None:
+        payload = {
+            "schema": "sphere-stereo-session", "version": 1, "id": d.name,
+            "created": "2026-12-13T10:00:00", "source": "realtime",
+            "stereo_mode": "parallel", "label": "实时测试", "notes": "",
+            "left": left, "right": right,
+        }
+        if segments is not None:
+            payload["segments"] = segments
+        if calibration is not None:
+            payload["calibration"] = calibration
+        (d / "session.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    def cam(video: str, role: str = "left") -> dict:
+        return {**CAM, "role": role, "video": video}
+
+    class _Var:
+        def __init__(self, v):
+            self._v = v
+
+        def get(self):
+            return self._v
+
+    class _Status:
+        def __init__(self):
+            self.calls: list[tuple[str, str]] = []
+
+        def set_status(self, msg, level="info"):
+            self.calls.append((msg, level))
+
+        def last(self) -> str:
+            return self.calls[-1][0] if self.calls else ""
+
+    class _Tasks:
+        def __init__(self):
+            self.started: list[dict] = []
+
+        def start(self, cmd, title, on_done=None, owner=None):
+            self.started.append({"cmd": cmd, "title": title,
+                                 "on_done": on_done, "owner": owner})
+            return "tid"
+
+    class _Ball:
+        def problem(self):
+            return ""
+
+        def method(self):
+            return "color"
+
+        def kind(self):
+            return "plastic"
+
+        def preset(self):
+            return ""
+
+        def min_radius(self):
+            return ""
+
+        def max_radius(self):
+            return ""
+
+        def radius_auto(self):
+            return True
+
+        def hint(self):
+            return ""
+
+    def fake_self(session: Path):
+        tasks = _Tasks()
+        status = _Status()
+        obj = SimpleNamespace(
+            var_session=_Var(str(session)), var_anchor=_Var(False),
+            var_anchor_diameter=_Var(""), status=status, tasks=tasks,
+            app=SimpleNamespace(tasks=tasks), ball=_Ball(), mode="parallel",
+            task_owner="stereo_parallel")
+        return obj, tasks, status
+
+    from apps._gui_stereo import StereoWindow
+    from apps._stereo_session_helpers import realtime_session_blocker
+    from stereo.sessions import validate_session
+
+    print("\n----- 实时会话离线重跑闸门（卡2）：带 raw 放行 / 无 raw 拦 / 不误放行 -----")
+    base = Path(tempfile.mkdtemp(prefix="selftest-rt-gate-"))
+    try:
+        # ① 主 left/right 指向真实可读 mp4：放行，且是后端的合法输入。
+        ok_rt = base / "parallel" / "20261213-100000"
+        ok_rt.mkdir(parents=True)
+        assert write_mp4(ok_rt / "left.mp4") and write_mp4(ok_rt / "right.mp4")
+        session_json(ok_rt, left=cam("left.mp4"), right=cam("right.mp4", "right"),
+                     calibration=make_rig(ok_rt))
+        check("带真实左右的实时会话：闸门放行", realtime_session_blocker(ok_rt) == "",
+              repr(realtime_session_blocker(ok_rt)))
+        errs = validate_session(ok_rt)[0]
+        check("带真实左右的实时会话：validate_session 判为合法输入（无 errors）",
+              errs == [], repr(errs))
+        fake, tasks, status = fake_self(ok_rt)
+        StereoWindow._start_offline(fake)
+        started = tasks.started
+        check("带 raw：_start_offline 真的起了离线重建任务", len(started) == 1,
+              repr(started))
+        cmd = started[0]["cmd"] if started else []
+        check("带 raw：命令行指向 run_stereo_video 且带该会话目录",
+              bool(cmd) and cmd[0] == sys.executable
+              and any("run_stereo_video.py" in str(x) for x in cmd)
+              and str(ok_rt) in [str(x) for x in cmd], repr(cmd))
+        check("带 raw：状态条不是拦截告警（走到了“正在解算”）",
+              status.calls and status.calls[-1][1] == "info",
+              repr(status.calls))
+
+        # ② 没有 raw 的实时会话：spawn 之前拦住，文案说真话。
+        no_raw = base / "parallel" / "20261213-110000"
+        no_raw.mkdir(parents=True)
+        session_json(no_raw, left={}, right={})
+        fake, tasks, status = fake_self(no_raw)
+        StereoWindow._start_offline(fake)
+        check("无 raw：启动前被拦（tasks.start 未被调用）",
+              tasks.started == [], repr(tasks.started))
+        check("无 raw：状态条告警且含「不能重跑」",
+              status.calls and status.calls[-1][1] == "warn"
+              and "不能重跑" in status.last(), repr(status.calls))
+
+        # ③ 缺一侧（只有 left 真实文件）。
+        miss = base / "parallel" / "20261213-120000"
+        miss.mkdir(parents=True)
+        assert write_mp4(miss / "left.mp4")
+        session_json(miss, left=cam("left.mp4"), right={})
+        fake, tasks, status = fake_self(miss)
+        StereoWindow._start_offline(fake)
+        check("缺一侧：不被误放行（tasks.start 未调用）", tasks.started == [],
+              repr(tasks.started))
+
+        # ③b 一侧是坏文件（0 字节）。
+        bad = base / "parallel" / "20261213-130000"
+        bad.mkdir(parents=True)
+        assert write_mp4(bad / "left.mp4")
+        (bad / "right.mp4").write_bytes(b"")
+        session_json(bad, left=cam("left.mp4"), right=cam("right.mp4"))
+        fake, tasks, status = fake_self(bad)
+        StereoWindow._start_offline(fake)
+        check("坏文件一侧：不被误放行（tasks.start 未调用）", tasks.started == [],
+              repr(tasks.started))
+
+        # ④ 主字段为空、但 segments 有完整一段：不静默放行，说清下一步。
+        seg_only = base / "parallel" / "20261213-140000"
+        seg_only.mkdir(parents=True)
+        assert write_mp4(seg_only / "left.mp4") and write_mp4(seg_only / "right.mp4")
+        session_json(seg_only, left={}, right={}, segments=[
+            {"left": cam("left.mp4"), "right": cam("right.mp4")}])
+        why = realtime_session_blocker(seg_only)
+        fake, tasks, status = fake_self(seg_only)
+        StereoWindow._start_offline(fake)
+        check("segments 有完整段但主字段为空：不静默放行（tasks.start 未调用）",
+              tasks.started == [], repr(tasks.started))
+        check("segments 有完整段但主字段为空：提示提到 segments 且说主字段为空",
+              bool(why) and "segments" in why and "主 left/right" in why, repr(why))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    return out
+
+
+def _realtime_done_checks() -> list[tuple[str, bool]]:
+    """卡4：实时三维的 ``on_done`` 回写与分类（2026-12-13）。
+
+    守三件事，全部不依赖真机：
+    ① 纯分类函数 ``_actions.realtime_exit_category``：成功 / 中断 / 相机打不开 /
+       相机掉线 / 标定不匹配 / 普通失败各自归位，**非 0 码单独不足以判成占用**；
+    ② 回写行为：用真 ``StereoWindow._on_realtime_done`` + 桩 Status/Task，成功态
+       不出现误导警告、中断态说中断、未知非 0 态给中性"任务日志"且不硬指占用；
+    ③ 接线：桩掉 ``current_calibration`` / 门禁 / 模式字段后调用**真**
+       ``_start_realtime_3d``，断言 ``tasks.start`` 收到的 ``on_done`` 可调用，
+       并在被非 0 任务触发后把状态条从"已启动（策略）"改成失败回写；
+       另用 AST 钉住函数体里确实传了 ``on_done=self._on_realtime_done``。
+    """
+    import ast
+    from types import SimpleNamespace
+
+    from apps import _actions as _act
+    from apps import i18n
+    from apps._gui_stereo import StereoWindow
+
+    out: list[tuple[str, bool]] = []
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}")
+        if not ok and detail:
+            print(f"      实际：{detail}")
+        out.append((label, ok))
+
+    print("\n----- 实时三维退出分类（卡4）：非 0 码不许硬指相机占用 -----")
+    cat = _act.realtime_exit_category
+    check("返回码 0、无异常标记 → ok", cat(0, "", "") == "ok", cat(0, "", ""))
+    check("返回码 0 但日志有「取不到成对帧」→ camera_busy（正常退出也可能掉线）",
+          cat(0, "", "[结束] 取不到成对帧（相机掉线/被占用？）") == "camera_busy",
+          cat(0, "", "取不到成对帧（相机掉线/被占用？）"))
+    check("被中断（stop_reason 非空）→ stopped，即使返回码 0",
+          cat(0, "用户中断（优雅）", "") == "stopped")
+    check("普通非 0 且无相机/标定标记 → failed（绝不硬指占用）",
+          cat(1, "", "[错误] 参数不对") == "failed")
+    check("非 0 + 「无法打开摄像头」→ camera_open",
+          cat(1, "", "无法打开摄像头 0，已尝试全部后端与分辨率。\n"
+                     "  1) 被别的程序占用（QQ / 微信）") == "camera_open")
+    check("非 0 + 「内参对不上」→ calibration",
+          cat(2, "", "[错误] 相机给的是 1280x720，标定是 1920x1080 —— 内参对不上。")
+          == "calibration")
+
+    class _Status:
+        def __init__(self):
+            self.calls: list[tuple[str, str]] = []
+
+        def set_status(self, msg, level="info"):
+            self.calls.append((msg, level))
+
+        def last(self):
+            return self.calls[-1][0] if self.calls else ""
+
+        def last_level(self):
+            return self.calls[-1][1] if self.calls else ""
+
+    class _Var:
+        def __init__(self, v):
+            self._v = v
+
+        def get(self):
+            return self._v
+
+    class _Ball:
+        def method(self):
+            return "color"
+
+        def preset(self):
+            return ""
+
+    class _Tasks:
+        def __init__(self):
+            self.started: list[dict] = []
+
+        def start(self, cmd, title, on_done=None, owner=None):
+            self.started.append({"cmd": cmd, "title": title,
+                                 "on_done": on_done, "owner": owner})
+            return "tid"
+
+    class _FakeWindow(StereoWindow):
+        pass
+
+    def make_win(**attrs):
+        w = _FakeWindow.__new__(_FakeWindow)
+        w.__dict__.update(attrs)
+        return w
+
+    def task(exit_code=None, stop_reason="", tail=None, log_path=None):
+        return SimpleNamespace(exit_code=exit_code, stop_reason=stop_reason,
+                               tail=list(tail or []), log_path=log_path)
+
+    # 断言用 i18n 现场生成的期望句，避免本测试受当前语言影响。
+    msg_ok = i18n.t("实时三维已结束（相机已释放）")
+    msg_stopped = i18n.t("实时三维已被中断，没有正常结束；需要时重新打开相机再试")
+    msg_unknown = i18n.tf(
+        "实时三维未正常完成（退出码 {code}）：查看任务日志了解原因；"
+        "若怀疑相机问题，打开相机管理确认设备能出画面", code=1)
+    msg_open = i18n.tf(
+        "实时三维没能打开相机（退出码 {code}）：先关闭占用相机的其它程序，"
+        "再点「相机管理」确认两台都能出画面；详情看任务日志", code=1)
+
+    print("\n----- 实时三维结束回写（卡4）：成功 / 中断 / 相机 / 未知 -----")
+    status = _Status()
+    make_win(status=status)._on_realtime_done(task(0, "", ["[结束] 用户按 q"]))
+    check("正常退出：状态条为 ok 且是「已结束」那句",
+          status.last_level() == "ok" and status.last() == msg_ok,
+          repr(status.calls))
+    check("正常退出：不落进任何相机/中断提示",
+          status.last() != msg_open and status.last() != msg_stopped,
+          status.last())
+
+    status = _Status()
+    make_win(status=status)._on_realtime_done(
+        task(1, "用户中断（优雅）", []))
+    check("被中断：状态条 warn 且是「被中断」那句（不报失败）",
+          status.last_level() == "warn" and status.last() == msg_stopped,
+          repr(status.calls))
+
+    status = _Status()
+    make_win(status=status)._on_realtime_done(
+        task(1, "", ["[错误] 参数不对"]))
+    check("未知非 0：中性「查看任务日志」那句，不是相机归因",
+          status.last_level() == "warn" and status.last() == msg_unknown
+          and status.last() != msg_open, repr(status.calls))
+
+    status = _Status()
+    make_win(status=status)._on_realtime_done(
+        task(1, "", ["无法打开摄像头 0，已尝试全部后端与分辨率。",
+                     "  1) 被别的程序占用（QQ / 微信）"]))
+    check("相机打不开：走「相机管理」那句",
+          status.last_level() == "warn" and status.last() == msg_open,
+          repr(status.calls))
+
+    # ---- 接线：真 `_start_realtime_3d` 必须把 on_done 交给 TaskRunner ----
+    print("\n----- 启动入口接线（卡4）：tasks.start 收到 _on_realtime_done -----")
+    import apps._common as _common
+    orig_cc = _common.current_calibration
+    orig_args = _act.stereo_realtime_args
+    try:
+        _common.current_calibration = lambda need_existing=True: ("probe", "")
+        _act.stereo_realtime_args = lambda **kw: [sys.executable, "run_realtime_stereo.py"]
+        tasks, status = _Tasks(), _Status()
+        win = make_win(
+            var_left=_Var("left"), var_right=_Var("right"),
+            var_exposure_us=_Var(""), var_no_save_session=_Var(False),
+            ball=_Ball(),
+            app=SimpleNamespace(state=SimpleNamespace(rig=None), tasks=tasks),
+            status=status, task_owner="stereo_parallel",
+            _record_gate=lambda: (True, ""),
+            _cap_mode_fields=lambda: (None, None, None, ""),
+            _high_speed_on=lambda: False)
+        win._start_realtime_3d()
+    finally:
+        _common.current_calibration = orig_cc
+        _act.stereo_realtime_args = orig_args
+
+    started = tasks.started
+    check("启动入口真的起了任务", len(started) == 1, f"起了 {len(started)} 个")
+    on_done = started[0]["on_done"] if started else None
+    # 注意：不要 repr(on_done) —— 它绑在未初始化 _w 的 Tk 子类实例上，repr 会抛。
+    check("tasks.start 收到可调用的 on_done（不是漏传）", callable(on_done),
+          type(on_done).__name__)
+    policy = i18n.t("本次会保存会话（退出时写入 data/stereo；三维点不足 30 不落盘）")
+    startup = i18n.tf(
+        "已启动双目实时三维检测（{policy}）；按键与指标说明在画面顶栏和「操作说明」",
+        policy=policy)
+    check("启动后状态条保留保存策略（直到任务结束）",
+          status.last() == startup, repr(status.calls))
+    if callable(on_done):
+        on_done(task(1, "", ["[错误] 参数不对"]))
+        check("on_done 触发后状态条改为失败回写（中性「任务日志」那句）",
+              status.last_level() == "warn" and status.last() == msg_unknown,
+              repr(status.calls))
+
+    src = (ROOT / "apps" / "_gui_stereo.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn = next((n for n in ast.walk(tree)
+               if isinstance(n, ast.FunctionDef) and n.name == "_start_realtime_3d"),
+              None)
+    body = ast.get_source_segment(src, fn) if fn is not None else ""
+    check("AST：_start_realtime_3d 函数体里确实接了 on_done=self._on_realtime_done",
+          "on_done=self._on_realtime_done" in (body or ""))
+    start_calls = [n for n in ast.walk(fn)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == "start"] if fn is not None else []
+    check("AST：函数体里的 tasks.start 调用带 on_done 关键字",
+          any(k.arg == "on_done" for c in start_calls for k in c.keywords))
+
+    # ---- 性能缺口回归：失败归类只读日志末尾，不把整份日志拉进主线程 ----
+    # 真实症状：长时间实时日志到几十 MB，旧的 `Path(log).read_text()` 每次结束
+    # 都把整份读进 Tk 主线程，违反"单次阻塞 ≤ 150 ms"。这里造一份 >4 MB 的
+    # 合成日志，在 `open` 上挂字节计数器，断言**实际读取字节**有上限、且与整份
+    # 大小无关；同时断言尾部证据仍被读到、归类不变（不能为省 IO 丢证据）。
+    print("\n----- 实时失败归类：只读日志末尾（不整份读，主线程预算）-----")
+    import builtins
+    import tempfile
+    from unittest import mock as _mock
+
+    from apps import _gui_stereo as _G
+    max_bytes = _G._REALTIME_LOG_TAIL_BYTES
+
+    class _CountingFile:
+        """包一层真实文件，统计 ``read`` 返回的字节数（不改文件对象属性）。"""
+
+        def __init__(self, fh, sink):
+            self._fh, self._sink = fh, sink
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+            return False
+
+        def seek(self, *a):
+            return self._fh.seek(*a)
+
+        def tell(self):
+            return self._fh.tell()
+
+        def read(self, n=-1):
+            data = self._fh.read(n)
+            self._sink.append(len(data) if data else 0)
+            return data
+
+    with tempfile.TemporaryDirectory() as _td:
+        log_path = Path(_td) / "big.log"
+        head_mark = "[HEAD-ONLY] 这句在文件开头，尾部读取不该看到"
+        pad = "0123456789" * 12 + "\n"           # ~121 字节/行
+        n_pad = (5 * 1024 * 1024) // len(pad)    # 合成 >5 MB 头部
+        tail = ["无法打开摄像头 0，已尝试全部后端与分辨率。",
+                "  1) 被别的程序占用（QQ / 微信）"]
+        log_path.write_text(head_mark + "\n" + pad * n_pad
+                            + "\n".join(tail) + "\n", encoding="utf-8")
+        full_size = log_path.stat().st_size
+
+        reads: list[int] = []
+        _real_open = builtins.open
+
+        def _spy(f, mode="r", *a, **k):
+            fh = _real_open(f, mode, *a, **k)
+            if "b" in mode and str(Path(f)) == str(log_path):
+                return _CountingFile(fh, reads)
+            return fh
+
+        with _mock.patch("builtins.open", side_effect=_spy):
+            status = _Status()
+            win = make_win(status=status)
+            text = win._realtime_failure_text(task(1, "", [], log_path=log_path))
+            reads_text = list(reads)          # 单次取值 invocation 的读取字节
+            reads.clear()
+            win._on_realtime_done(task(1, "", [], log_path=log_path))
+            reads_done = list(reads)          # 单次回写 invocation 的读取字节
+
+        check("合成长日志（>4MB）：单次读日志字节数 ≤ 上限（与整份大小无关）",
+              bool(reads_text) and sum(reads_text) <= max_bytes
+              and bool(reads_done) and sum(reads_done) <= max_bytes,
+              f"取值 {sum(reads_text)} 字节 / 回写 {sum(reads_done)} 字节，"
+              f"上限 {max_bytes}")
+        check("合成长日志：整份远大于读取上限（证明上限判据不空转）",
+              full_size > 4 * max_bytes, f"文件 {full_size} 字节，上限 {max_bytes}")
+        check("合成长日志：只读尾部证据，未读到开头 HEAD 标记",
+              "[HEAD-ONLY]" not in text and "无法打开摄像头" in text,
+              text[-120:].replace("\n", " "))
+        check("合成长日志：归类仍为相机打不开（省 IO 不丢关键证据）",
+              status.last_level() == "warn" and status.last() == msg_open,
+              repr(status.calls))
+
+    return out
+
+
+def _workbench_csv_fallback_checks() -> list[tuple[str, bool]]:
+    """traj3d.json 坏了时，工作台必须回退 traj3d.csv（卡6，2026-12-13）。
+
+    为什么放在 GUI 预算测试：④「看三维」/⑤「导出 JSON」的可用性由
+    ``_gui_bench.step_states()`` 决定，而它只在 GUI 层被调用。这里用真实
+    ``summarize_session()`` 造摘要、再走真实 ``step_states()``，不测内部辅助函数，
+    也不依赖相机/显示器。只读：临时目录里的坏 json / csv 前后字节不变。
+    """
+    import json
+    import tempfile
+
+    from apps._gui_bench import step_states
+    from apps._workbench import summarize_session
+
+    out: list[tuple[str, bool]] = []
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}")
+        if not ok and detail:
+            print(f"      实际：{detail}")
+        out.append((label, ok))
+
+    header = ("frame,t,matched,X,Y,Z,u_left,v_left,u_right,v_right,"
+              "epipolar_px,residual_px,confident,method_left,method_right")
+    rows = [header]
+    for i in range(300):
+        rows.append(
+            f"{i},0,1,0.1,0.05,0.25,100,100,200,100,0.2,1.5,1,specular,specular"
+            if i < 250 else
+            f"{i},0,0,,,,,,,,,0,0,0,none,none")
+    csv_text = "\n".join(rows) + "\n"
+
+    def make(sess: Path, json_text: str, csv_text_: str) -> None:
+        (sess / "derived").mkdir(parents=True)
+        (sess / "session.json").write_text(json.dumps({
+            "id": sess.name,
+            "left": {"frame_count": 300},
+            "right": {"frame_count": 300},
+        }), encoding="utf-8")
+        (sess / "derived" / "traj3d.json").write_text(
+            json_text, encoding="utf-8")
+        (sess / "derived" / "traj3d.csv").write_text(
+            csv_text_, encoding="utf-8")
+
+    print("\n----- 工作台：traj3d.json 损坏时回退 traj3d.csv（卡6）-----")
+    with tempfile.TemporaryDirectory(prefix="gui_wb_csv_") as td:
+        root = Path(td)
+        good_csv_sess = root / "20251219-120000"
+        make(good_csv_sess, "{ this is not json", csv_text)
+        json_before = (good_csv_sess / "derived" / "traj3d.json").read_bytes()
+        csv_before = (good_csv_sess / "derived" / "traj3d.csv").read_bytes()
+        s = summarize_session(good_csv_sess)
+        states = step_states(s)
+        check("坏 json + 好 csv：摘要点数来自 CSV（300/250）且状态为 traj ✓",
+              s.has_traj and s.n_samples == 300 and s.n_matched == 250
+              and s.status == "traj",
+              f"status={s.status!r} n={s.n_samples}/{s.n_matched}")
+        check("坏 json + 好 csv：工作台 ④看三维 / ⑤导出JSON 均可点（3D 路径可进入）",
+              states["view"][0] and states["export"][0],
+              repr(states))
+        check("只读：坏 json / csv 的字节在 summarize_session 前后不变",
+              (good_csv_sess / "derived" / "traj3d.json").read_bytes()
+              == json_before
+              and (good_csv_sess / "derived" / "traj3d.csv").read_bytes()
+              == csv_before)
+
+        bad_both_sess = root / "20251218-120000"
+        make(bad_both_sess, "{ this is not json",
+             "not,a,trajectory\n1,2,3\n")
+        s2 = summarize_session(bad_both_sess)
+        states2 = step_states(s2)
+        check("坏 json + 坏 csv：不误判成功（has_traj=False、⑤导出不可点）",
+              (not s2.has_traj) and s2.can_view is False
+              and s2.status not in
+              ("traj", "traj_realtime", "traj_low_coverage", "traj_thin")
+              and not states2["export"][0],
+              f"status={s2.status!r} states={states2!r}")
+    return out
+
+
+def _viewer_entry_checks() -> list[tuple[str, bool]]:
+    """§6.16：数据管理「3D+视频」与工作台 ④/⑤ 必须走**真实入口**。
+
+    `_workbench_csv_fallback_checks()` 只证明「摘要判成可查看、按钮可点」；
+    Codex 复核指出这还不够：点下去后 `view_3d.load_view()` 仍可能抛
+    `JSONDecodeError`。这里用临时会话（坏 JSON + 好 CSV）捕获两条入口真正
+    启动的 argv，再用 argv 跑真实 `view_3d.py --check`，不以 `step_states`
+    代替。
+    """
+    import json
+    import subprocess
+    import tempfile
+    import types
+    from unittest import mock
+
+    from apps._gui_bench import BenchWindow, step_states
+    from apps._workbench import summarize_session
+
+    out: list[tuple[str, bool]] = []
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}")
+        if not ok and detail:
+            print(f"      实际：{detail}")
+        out.append((label, ok))
+
+    header = ("frame,t,matched,X,Y,Z,u_left,v_left,u_right,v_right,"
+              "epipolar_px,residual_px,confident,method_left,method_right")
+    rows = [header]
+    for i in range(300):
+        rows.append(
+            f"{i},{i / 30.0:.4f},1,0.1,0.05,0.25,100,100,200,100,0.2,1.5,1,"
+            "specular,specular" if i < 250 else
+            f"{i},{i / 30.0:.4f},0,,,,,,,,,0,0,0,none,none")
+    csv_text = "\n".join(rows) + "\n"
+
+    class _Tasks:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def start(self, argv, _title="", **_kw) -> None:
+            self.calls.append(list(argv))
+
+    class _Status:
+        def set_status(self, *_a, **_kw) -> None:
+            return
+
+    def _run_check(argv: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            list(argv) + ["--check", "--no-video"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=180)
+
+    print("\n----- 数据管理 / 工作台 ④⑤：真实查看器入口（§6.16）-----")
+    with tempfile.TemporaryDirectory(prefix="viewer_entry_") as td:
+        sess = Path(td) / "20260101-120000"
+        (sess / "derived").mkdir(parents=True)
+        (sess / "session.json").write_text(json.dumps({
+            "id": sess.name,
+            "left": {"frame_count": 300},
+            "right": {"frame_count": 300},
+        }), encoding="utf-8")
+        (sess / "derived" / "traj3d.json").write_text(
+            "{ this is not json", encoding="utf-8")
+        (sess / "derived" / "traj3d.csv").write_text(csv_text, encoding="utf-8")
+        json_before = (sess / "derived" / "traj3d.json").read_bytes()
+        csv_before = (sess / "derived" / "traj3d.csv").read_bytes()
+
+        summary = summarize_session(sess)
+        states = step_states(summary)
+        check("坏 json + 好 csv：摘要 traj ✓、④看三维 / ⑤导出 可点",
+              summary.status == "traj" and states["view"][0]
+              and states["export"][0],
+              f"status={summary.status!r} states={states!r}")
+
+        # ---- 工作台 ④：真实 _open_viewer（只 stub 任务启动器）----
+        tasks = _Tasks()
+        bench = types.SimpleNamespace(
+            _summary=summary, task_owner="test",
+            app=types.SimpleNamespace(tasks=tasks), status=_Status())
+        BenchWindow._open_viewer(bench)
+        bench_argv = tasks.calls[0] if tasks.calls else []
+        check("工作台④ _open_viewer 把会话目录交给查看器（不再先拒绝）",
+              len(bench_argv) >= 3 and Path(bench_argv[2]) == sess,
+              repr(bench_argv))
+        bench_run = _run_check(bench_argv)
+        bench_out = (bench_run.stdout or "") + (bench_run.stderr or "")
+        check("工作台④ 启动的 argv 真实 --check 退出 0 且 points=250",
+              bench_run.returncode == 0 and "points=250" in bench_out,
+              f"rc={bench_run.returncode} out={bench_out[-300:]}")
+
+        # ---- 数据管理「查看 3D + 视频」：真实 _open_viewer ----
+        import apps.data_manager as dm
+
+        captured: list[list[str]] = []
+
+        class _Proc:
+            pid = 987654
+
+        def _fake_popen(args, **_kw):
+            captured.append(list(args))
+            return _Proc()
+
+        item = types.SimpleNamespace(id=summary.id, path=sess, source="")
+        manager = object.__new__(dm.DataManager)
+        manager._focused_item = lambda: item
+        manager._log_line = lambda _msg: None
+        manager._viewer_procs = []
+        manager._viewer_tasks = {}
+        manager._next_ext_tid = lambda: "ext:test"
+        manager._registry_task = lambda tid, _name, pid=None: types.SimpleNamespace(
+            tid=tid, pid=pid)
+        with mock.patch.object(dm.subprocess, "Popen", side_effect=_fake_popen), \
+                mock.patch.object(dm, "register_start", lambda *_a, **_k: None), \
+                mock.patch.object(dm, "realtime_viewer_note", lambda _it: ""), \
+                mock.patch.object(dm.messagebox, "askyesno", return_value=True):
+            dm.DataManager._open_viewer(manager)
+        manager_argv = captured[0] if captured else []
+        check("数据管理「3D+视频」_open_viewer 把会话目录交给查看器",
+              len(manager_argv) >= 3 and Path(manager_argv[2]) == sess,
+              repr(manager_argv))
+        manager_run = _run_check(manager_argv)
+        manager_out = (manager_run.stdout or "") + (manager_run.stderr or "")
+        check("数据管理入口真实 --check 退出 0 且 points=250",
+              manager_run.returncode == 0 and "points=250" in manager_out,
+              f"rc={manager_run.returncode} out={manager_out[-300:]}")
+        check("两条入口选择同一查看器脚本与会话（避免一条可用一条失败）",
+              bench_argv[:3] == manager_argv[:3],
+              f"bench={bench_argv[:3]} manager={manager_argv[:3]}")
+        check("④/数据管理 查看路径不改坏 JSON 与原 CSV 的字节",
+              (sess / "derived" / "traj3d.json").read_bytes() == json_before
+              and (sess / "derived" / "traj3d.csv").read_bytes() == csv_before)
+
+        # ---- 工作台 ⑤：真实导出 argv（用户显式 rebuild，允许写 temp）----
+        tasks2 = _Tasks()
+        bench2 = types.SimpleNamespace(
+            _summary=summary, task_owner="test",
+            _on_done=lambda *_a, **_kw: (lambda *_x, **_y: None),
+            app=types.SimpleNamespace(tasks=tasks2), status=_Status())
+        BenchWindow._run_export(bench2)
+        export_argv = tasks2.calls[0] if tasks2.calls else []
+        export_run = subprocess.run(export_argv, capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace",
+                                    timeout=240)
+        check("工作台⑤ 真实导出退出 0",
+              export_run.returncode == 0,
+              f"rc={export_run.returncode} "
+              f"out={((export_run.stdout or '') + (export_run.stderr or ''))[-300:]}")
+        from apps.view_3d import load_view
+        after = load_view(sess)
+        check("⑤ 后 load_view 读到重新生成的 JSON（250 点，不再靠回退）",
+              len(after.get("trajectory") or []) == 250
+              and not after.get("csv_fallback"),
+              f"points={len(after.get('trajectory') or [])} "
+              f"csv_fallback={after.get('csv_fallback')}")
+        check("⑤ 导出不重写原 CSV（字节不变）",
+              (sess / "derived" / "traj3d.csv").read_bytes() == csv_before)
+    return out
+
+
 def _status_symbol_checks() -> list[tuple[str, bool]]:
-    """数据管理的状态符号要覆盖「◑ 三维点过少」（2026-11-18 用户报的 bug）。
+    """数据管理的状态符号 / 筛选要覆盖全部 status 键（◑ / ◒ / ✦ 含实时自动）。
 
     用户原话是"有 3D 处理后的数据和视频的没有 ✔ 的状态符号，没有的反而有"。
     根因有两层：① `seeds.json`（输入）被当成 ✓ 的闸门；② 匹配点只有一两个
@@ -1554,11 +2388,14 @@ def _status_symbol_checks() -> list[tuple[str, bool]]:
     筛选下拉 + 图例 + 过滤映射三处都要跟上，否则用户按「✓ 有3D」筛，
     那些根本画不出轨迹的会话仍然混在里面。
 
-    这里用源码扫描（这些文案是 `data_manager.py` 方法内的局部常量，
-    没有模块级符号可 import），符号源仍从 `_workbench.STATUS_SYMBOLS` 取，
-    保证"两套图标各说各话"不会再发生。
+    后续又加了更轻一档的 `traj_low_coverage`（◒，覆盖偏低但仍可打开），
+    以及实时双目自动落盘的 `traj_realtime`（✦，无人工 seeds 但三维可用）。
+    这里直接调 `status_keys_for_filter`（过滤口径的唯一产地）核对映射，
+    符号源仍从 `_workbench.STATUS_SYMBOLS` 取，保证"两套图标各说各话"不会再发生；
+    图例文案仍是方法内局部常量，用源码扫描核对其出现。
     """
     from apps._workbench import STATUS_SYMBOLS
+    from apps.data_manager import STATUS_FILTER_OPTIONS, status_keys_for_filter
 
     src = (ROOT / "apps" / "data_manager.py").read_text(encoding="utf-8")
     out: list[tuple[str, bool]] = []
@@ -1569,18 +2406,45 @@ def _status_symbol_checks() -> list[tuple[str, bool]]:
             print(f"      实际：{detail}")
         out.append((label, ok))
 
-    print("\n----- 数据管理状态符号（◑ 三维点过少）-----")
+    print("\n----- 数据管理状态符号（◑ / ◒ / ✦ 实时自动）-----")
     start = src.find("self.status_legend")
-    legend = src[start:start + 1200] if start != -1 else ""
-    has_option = '"◑ 三维点过少"' in src
-    has_mapping = '"◑ 三维点过少": "traj_thin"' in src
-    legend_ok = "◑ 三维点过少 →" in legend
-    symbol_ok = STATUS_SYMBOLS.get("traj_thin") == "◑"
-    check("状态下拉含「◑ 三维点过少」，图例文本含 ◑，过滤映射到 traj_thin，"
-          "符号与 STATUS_SYMBOLS 一致",
-          has_option and has_mapping and legend_ok and symbol_ok,
-          f"option={has_option} mapping={has_mapping} legend={legend_ok} "
-          f"symbol={STATUS_SYMBOLS.get('traj_thin')!r}")
+    legend = src[start:start + 1400] if start != -1 else ""
+
+    check("状态下拉含「◑ 三维点过少」，图例含 ◑，过滤到 traj_thin，符号一致",
+          "◑ 三维点过少" in STATUS_FILTER_OPTIONS
+          and status_keys_for_filter("◑ 三维点过少") == {"traj_thin"}
+          and "◑ 三维点过少 →" in legend
+          and STATUS_SYMBOLS.get("traj_thin") == "◑",
+          f"option={'◑ 三维点过少' in STATUS_FILTER_OPTIONS} "
+          f"legend={'◑ 三维点过少 →' in legend}")
+    # `◒ 匹配覆盖偏低` 是比 ◑ 轻一档的告警态（三维有了但覆盖不足，仍可打开）。
+    check("状态下拉含「◒ 匹配覆盖偏低」，图例含 ◒，过滤到 traj_low_coverage，"
+          "符号一致",
+          "◒ 匹配覆盖偏低" in STATUS_FILTER_OPTIONS
+          and status_keys_for_filter("◒ 匹配覆盖偏低") == {"traj_low_coverage"}
+          and "◒ 匹配覆盖偏低" in legend
+          and STATUS_SYMBOLS.get("traj_low_coverage") == "◒",
+          f"option={'◒ 匹配覆盖偏低' in STATUS_FILTER_OPTIONS} "
+          f"legend={'◒ 匹配覆盖偏低' in legend}")
+    # `✦ 实时自动`（traj_realtime）：实时双目自动落盘、无人工 seeds 但三维可用。
+    check("状态下拉含「✦ 实时自动」，图例含 ✦ 与「实时自动」，过滤到 "
+          "traj_realtime，符号一致",
+          "✦ 实时自动" in STATUS_FILTER_OPTIONS
+          and status_keys_for_filter("✦ 实时自动") == {"traj_realtime"}
+          and "✦" in legend and "实时自动" in legend
+          and STATUS_SYMBOLS.get("traj_realtime") == "✦",
+          f"option={'✦ 实时自动' in STATUS_FILTER_OPTIONS} "
+          f"legend_skip={'✦' in legend and '实时自动' in legend} "
+          f"symbol={STATUS_SYMBOLS.get('traj_realtime')!r}")
+    # 「✓ 有3D」必须同时覆盖普通三维与实时自动三维，否则用户按「有3D」筛会漏掉实时会话。
+    check("「✓ 有3D」同时覆盖 traj 与 traj_realtime",
+          status_keys_for_filter("✓ 有3D") == {"traj", "traj_realtime"},
+          f"actual={status_keys_for_filter('✓ 有3D')!r}")
+    # 每个下拉项（除「全部」）都要映射到非空集合；「全部」返回 None（不过滤）。
+    check("每个状态下拉项都映射到非空 status 集合，「全部」= 不过滤（None）",
+          all(status_keys_for_filter(o) for o in STATUS_FILTER_OPTIONS
+              if o != "全部")
+          and status_keys_for_filter("全部") is None)
     # 2026-11-18：`—` 从"空目录"改成真会出现的"没录成（0 帧且零产物）"。
     # 图例必须跟着判据一起改，否则用户按老说法去翻空目录，永远找不到那段会话。
     check("图例把「—」解释为「没录成」而不是「空目录」（与 empty 判据同步）",
@@ -1743,6 +2607,1021 @@ def _legacy_deprecation_checks() -> list[tuple[str, bool]]:
     return results
 
 
+def _entrypoint_and_import_checks() -> list[tuple[str, bool]]:
+    """入口与导入的两条「坏输入」回归判据（2026-12-14）。不依赖 Tk。
+
+    ① ``_gui_app.run()`` 的第二实例分支读 ``os.getpid()``，而模块顶层没有
+       import ``os``（本文件只在各函数内按需 import）。单实例锁命中时抛
+       ``NameError`` —— 用户看到的是"被挡住、连一句解释都没有"，比静默退出更糟。
+    ② ``package_export.import_package()`` 只把非法 ``folder`` 记进 ``problems``
+       （``read_package`` 不中止），随后 ``dest / "../evil"`` 会把文件写到
+       **用户没指定的目录**。包是人与人之间传的，必须自己再拒一次。
+    """
+    import inspect as _inspect
+    import json as _json
+    import shutil as _shutil
+    import tempfile as _tempfile
+
+    results: list[tuple[str, bool]] = []
+
+    def ck(label: str, ok: bool, detail: str = "") -> None:
+        results.append((label, ok))
+        print(f"  [{'通过' if ok else '不达标'}] {label}")
+        if not ok and detail:
+            print(f"      实际：{detail}")
+
+    print("\n----- 入口/导入：坏输入不许把错误藏起来（2026-12-14）-----")
+
+    # ---- ① 第二实例：必须返回 2 并说明原因，不许 NameError ----
+    from apps import _gui_app as gui
+
+    saved = (gui._claim_single_instance, gui._raise_existing_window,
+             gui._offer_kill_stale_instance, gui._log_launch_context,
+             gui._explain_already_running)
+    explained: list[bool] = []
+    try:
+        gui._claim_single_instance = lambda: False
+        gui._raise_existing_window = lambda: True
+        gui._offer_kill_stale_instance = lambda **_k: False
+        gui._log_launch_context = lambda note="": None
+        gui._explain_already_running = lambda: explained.append(True)
+        try:
+            rc = gui.run()
+            err = ""
+        except Exception as exc:                            # noqa: BLE001
+            rc, err = None, f"{type(exc).__name__}: {exc}"
+    finally:
+        (gui._claim_single_instance, gui._raise_existing_window,
+         gui._offer_kill_stale_instance, gui._log_launch_context,
+         gui._explain_already_running) = saved
+    ck("第二实例被锁挡住时 run() 返回 2（不抛 NameError）",
+       rc == 2, f"rc={rc!r} {err}")
+    ck("第二实例会说出原因（不是静默退出）", explained == [True],
+       f"explained={explained}")
+
+    run_src = _inspect.getsource(gui.run)
+    import ast as _ast
+    _fn = next(n for n in _ast.walk(_ast.parse(run_src))
+               if isinstance(n, _ast.FunctionDef) and n.name == "run")
+    _imp = [n.lineno for n in _ast.walk(_fn)
+            if isinstance(n, _ast.Import) and any(a.name == "os" for a in n.names)]
+    _use = [n.lineno for n in _ast.walk(_fn)
+            if isinstance(n, _ast.Name) and n.id == "os"]
+    ck("run() 在 os.getpid() 之前绑定 os（删掉 import 即 NameError）",
+       bool(_imp) and bool(_use) and min(_imp) < min(_use),
+       f"import@{_imp} use@{_use}")
+
+    # ---- ② import_package：清单位置不许逃出目标目录 ----
+    from apps import package_export as pe
+
+    tmp = Path(_tempfile.mkdtemp(prefix="pkg_guard_"))
+    try:
+        pkg = tmp / "pkg"
+        (pkg / "sessions" / "ok").mkdir(parents=True)
+        (pkg / "sessions" / "ok" / "a.txt").write_text("x", encoding="utf-8")
+        (pkg / "package.json").write_text(_json.dumps({
+            "schema": "sphere-package", "version": 1,
+            "sessions": [
+                {"folder": "../evil", "files": []},
+                {"folder": "ok", "files": ["a.txt"]},
+                {"folder": "ghost", "files": []},      # 清单里有、包里没有
+            ],
+            "calibration": {"path": None, "json": None,
+                            "source": "none", "note": "x"},
+        }, ensure_ascii=False), encoding="utf-8")
+        dest = tmp / "dest"
+        rep = pe.import_package(pkg, dest, dry_run=True)
+        dsts = [str(p["dst"]) for p in rep["plan"]]
+        within = all(Path(d).resolve().is_relative_to(dest.resolve())
+                     for d in dsts)
+        ck("坏 folder（../evil）不会写进 dest 之外", within, f"plan={dsts}")
+        ck("坏 folder 被点名说明（不静默跳过）",
+           any("不安全" in p for p in rep["problems"]),
+           "；".join(rep["problems"]))
+        ck("正常会话仍按计划导入（拦截没有扩大化）",
+           any(Path(d).name == "ok" for d in dsts), f"plan={dsts}")
+        ck("清单里缺目录的会话被点名跳过（不空报「已导入」）",
+           any("ghost" in p for p in rep["problems"])
+           and not any(Path(d).name == "ghost" for d in dsts),
+           f"plan={dsts}；problems={'；'.join(rep['problems'])}")
+        escaped = (dest / "../evil").resolve()
+        ck("反向：未校验的 dest/../evil 确实落在 dest 之外",
+           not escaped.is_relative_to(dest.resolve()), str(escaped))
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+    return results
+
+
+def _board_square_gate_checks() -> list[tuple[str, bool]]:
+    """方格边长闸门：「空/非法不 spawn、合法原样下传、方法切换、会话规格」。
+
+    2026-12-13：之前 `board_args` 对空 square 静默回退 25、`check_setup_args` /
+    `verify_stereo` 对空值干脆不传（后端默认又是 25）、device90 采集对空值回落 15。
+    这一节守住「Tk 在 spawn 前统一拦截、不改写合法值」这条，不需要显示器。
+    """
+    import ast
+    import tempfile
+
+    from apps import _actions
+
+    out: list[tuple[str, bool]] = []
+
+    def ck(label: str, ok: bool, detail: str = "") -> None:
+        out.append((label, ok))
+        print(f"  [{'通过' if ok else '不达标'}] {label}")
+        if not ok and detail:
+            print(f"      实际：{detail}")
+
+    print("\n----- 方格边长闸门（空/非法不得静默回退 25mm）-----")
+
+    # 1) 分类纯函数：空 / 非数字 / 非有限 / ≤0 / 合法
+    expect = {
+        "": "empty", "   ": "empty", None: "empty",
+        "abc": "nonnumeric", "1.2.3": "nonnumeric", "1e": "nonnumeric",
+        "0": "nonpositive", "-5": "nonpositive",
+        "inf": "nonpositive", "nan": "nonpositive",
+        "15": None, "25": None, "15.0": None, " 25 ": None,
+    }
+    bad = {v: _actions.classify_board_square(v) for v in expect
+           if _actions.classify_board_square(v) != expect[v]}
+    ck("classify_board_square：空/非数字/≤0 分类正确，15/25 判合法",
+       not bad, str(bad))
+
+    # 2) 合法值原样下传，**不改写**
+    ba15 = " ".join(_actions.board_args(
+        {"cols": "8", "rows": "5", "square": "15", "target": "40"}))
+    ba25 = " ".join(_actions.board_args(
+        {"cols": "8", "rows": "5", "square": "25", "target": "40"}))
+    ck("board_args：显式 15 / 25 原样下传",
+       "--square 15" in ba15 and "--square 25" in ba25, f"{ba15} || {ba25}")
+
+    with tempfile.TemporaryDirectory(prefix="bsq_") as td:
+        dirs = _actions.chain_dirs(Path(td))
+        cap15 = " ".join(_actions.capture_chain_frames(
+            stage="left", cols="8", rows="5", square="15", target="3", dirs=dirs))
+        chi25 = " ".join(_actions.check_chain_inputs(
+            cols="8", rows="5", square="25", dirs=dirs))
+    ck("capture_chain_frames / check_chain_inputs：15 / 25 原样下传",
+       "--square 15" in cap15 and "--square 25" in chi25, f"{cap15} || {chi25}")
+
+    d90 = " ".join(_actions.calibrate_device90_args(
+        session_json="s.json", board={"cols": "8", "rows": "5", "square": "15"},
+        rot_axis="y", rot_angle="90"))
+    ck("calibrate_device90_args(--session)：带 --session 且 square 原样 15",
+       "--session s.json" in d90 and "--square 15" in d90, d90)
+
+    # 3) 闸门方法：非法 -> False + 状态条中文；合法 -> True 且不动状态
+    from apps._gui_stereo import StereoWindow
+
+    class _Var:
+        def __init__(self, v): self._v = v
+        def get(self): return self._v
+        def set(self, v): self._v = v
+
+    class _Status:
+        def __init__(self): self.text = None; self.level = None
+        def set_status(self, text, level="info"):
+            self.text = text; self.level = level
+
+    def _gate(v, level="info"):
+        fake = object.__new__(StereoWindow)
+        fake.var_square = _Var(v)
+        fake.status = _Status()
+        return StereoWindow._board_square_gate(fake), fake.status
+
+    empty_ok, empty_st = _gate("")
+    bad_ok, bad_st = _gate("abc")
+    zero_ok, zero_st = _gate("0")
+    valid_ok, valid_st = _gate("25")
+    ck("闸门：空/非数字/0 -> 拦住并写状态条；25 -> 放行且不改状态",
+       empty_ok is False and empty_st.level == "warn" and bool(empty_st.text)
+       and bad_ok is False and bad_st.level == "warn"
+       and zero_ok is False and zero_st.level == "warn"
+       and valid_ok is True and valid_st.text is None)
+
+    # 4) 方法切换：普通桶 25 / 中轴桶 15 各自恢复，互不污染
+    fake2 = object.__new__(StereoWindow)
+    fake2._square_values = {"normal": "25", "device90": "15"}
+    fake2._square_method_key = "normal"
+    fake2._square_suppress = False
+    fake2.var_square = _Var("25")
+    StereoWindow._sync_device90_square_default(fake2, "device90")
+    to_d90 = (fake2.var_square.get() == "15"
+              and fake2._square_method_key == "device90")
+    StereoWindow._sync_device90_square_default(fake2, "joint")
+    back = (fake2.var_square.get() == "25"
+            and fake2._square_method_key == "normal")
+    ck("方法切换：切到中轴=15、切回普通=25，互不污染", to_d90 and back)
+
+    # 5) 8 个入口都在 spawn 前调用闸门（AST：调用存在且早于首个 tasks.start）
+    src = (ROOT / "apps" / "_gui_stereo.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fns = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    entry = ["_check_setup", "_verify_calibration", "_start_calibrate",
+             "_capture_chain_frames", "_open_device90_capture_dialog",
+             "_reshoot_chain_stage", "_check_chain_inputs",
+             "_capture_d90_intrinsics"]
+
+    def _is_call(node, attr: str) -> bool:
+        return (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == attr)
+
+    def _is_tasks_start(node) -> bool:
+        # self.app.tasks.start(...) / self.tasks.start(...) —— 认尾名 start + tasks
+        return (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "start"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "tasks")
+
+    problems = []
+    for name in entry:
+        fn = fns.get(name)
+        if fn is None:
+            problems.append(f"{name}: 不存在")
+            continue
+        gate_lines = [n.lineno for n in ast.walk(fn) if _is_call(n, "_board_square_gate")]
+        if not gate_lines:
+            problems.append(f"{name}: 未调用闸门")
+            continue
+        start_lines = [n.lineno for n in ast.walk(fn) if _is_tasks_start(n)]
+        if start_lines and min(gate_lines) > min(start_lines):
+            problems.append(f"{name}: 闸门在 tasks.start 之后")
+    ck("8 个入口都在 spawn 前调用 _board_square_gate()", not problems,
+       "；".join(problems))
+
+    # 6) 已记录会话规格：device90 采集优先会话 board；标定后端按 session.board_spec
+    d90_src = (ROOT / "apps" / "calibrate_device90.py").read_text(encoding="utf-8")
+    ck("device90 标定后端：--session 走 session.board_spec（不靠 UI 的 --square）",
+       "session.board_spec" in d90_src)
+    cap_seg = ast.get_source_segment(
+        src, fns.get("_open_device90_capture_dialog")) or ""
+    ck("device90 采集窗：已有会话时用会话 board，不被界面共享值覆盖",
+       "_sess_board" in cap_seg and '_dev.get("board")' in cap_seg)
+
+    return out
+
+
+def _dialog_pure_guard_checks() -> list[tuple[str, bool]]:
+    """对话框的纯函数输入护栏（不需要 Tk）：NaN/Inf/坏 JSON 不崩不污染。"""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    checks: list[tuple[str, bool]] = []
+    from apps.seed_picker import MonoSeedPicker, z_estimate_m
+
+    checks.append((
+        "seed_picker.z_estimate_m 拒绝 NaN/Inf（不把 nan 当 Z 显示）",
+        z_estimate_m(float("nan"), 21.6, 60.0) is None
+        and z_estimate_m(1000.0, float("inf"), 60.0) is None
+        and z_estimate_m(1000.0, 21.6, float("nan")) is None
+        and z_estimate_m(-1.0, 21.6, 60.0) is None))
+    checks.append((
+        "z_estimate_m 正常值换算不变（fx=1000, D=21.6mm, r=90px）",
+        abs(z_estimate_m(1000.0, 21.6, 90.0) - 0.12) < 1e-9))
+    checks.append((
+        "MonoSeedPicker._finite_pos 拒绝 nan/inf/负数/非数字",
+        MonoSeedPicker._finite_pos(float("nan")) is None
+        and MonoSeedPicker._finite_pos(float("inf")) is None
+        and MonoSeedPicker._finite_pos(-1) is None
+        and MonoSeedPicker._finite_pos("abc") is None
+        and MonoSeedPicker._finite_pos("2.5") == 2.5))
+
+    from apps.fov_dialog import _session_has_fov_record
+
+    with tempfile.TemporaryDirectory(prefix="guard_dialog_") as td:
+        sess = Path(td) / "s"
+        sess.mkdir()
+        (sess / "session.json").write_text("{not json", encoding="utf-8")
+        bad_ok = not _session_has_fov_record(sess)
+        (sess / "session.json").write_text(
+            json.dumps({"rig": {"fov": {"scale": 1.0}}}), encoding="utf-8")
+        good_ok = _session_has_fov_record(sess)
+        checks.append((
+            "fov_dialog 会话记录检查：坏 JSON 返回 False 不崩、好记录 True",
+            bad_ok and good_ok))
+
+    from apps import data_manager as dm
+
+    with tempfile.TemporaryDirectory(prefix="guard_dm_") as td:
+        root = Path(td) / "stereo"
+        sess = root / "parallel" / "20260101-000000"
+        sess.mkdir(parents=True)
+        corrupt = "{broken json"
+        (sess / "session.json").write_text(corrupt, encoding="utf-8")
+        raised = False
+        try:
+            dm.update_session_meta(sess, label="x", sessions_root=root)
+        except ValueError:
+            raised = True
+        unchanged = (sess / "session.json").read_text(encoding="utf-8") == corrupt
+        checks.append((
+            "update_session_meta 坏 session.json：抛 ValueError 且原文件不动",
+            raised and unchanged))
+    return checks
+
+
+def _dialog_reliability_checks(app) -> list[tuple[str, bool]]:
+    """对话框后台化与关窗安全（2026-12-15）：扫描/导出/清理统计不卡主线程。"""
+    import tempfile
+    import time
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import apps.cleanup_dialog as cd
+    import apps.data_manager as dm
+    from apps import i18n
+    from _tksafe import ghost
+    from contextlib import nullcontext
+
+    checks: list[tuple[str, bool]] = []
+    with tempfile.TemporaryDirectory(prefix="dialog_bg_") as td:
+        root = Path(td) / "stereo"
+        root.mkdir()
+        orig_build = dm.build_index
+
+        def slow_build(*a, **k):
+            time.sleep(1.2)
+            return orig_build(*a, **k)
+
+        mgr = None
+        beat_state = {"id": None, "stop": False}
+        try:
+            with patch.object(dm, "build_index", slow_build), \
+                    patch.object(dm, "track_action",
+                                 lambda *a, **k: nullcontext()):
+                t0 = time.monotonic()
+                mgr = dm.DataManager(root)
+                ghost(mgr)
+                construct_cost = time.monotonic() - t0
+                loading = str(mgr.status.cget("text"))
+                gaps: list[float] = []
+                last = [time.monotonic()]
+
+                def beat() -> None:
+                    beat_state["id"] = None
+                    if beat_state["stop"]:
+                        return
+                    now = time.monotonic()
+                    gaps.append(now - last[0])
+                    last[0] = now
+                    try:
+                        beat_state["id"] = mgr.after(30, beat)
+                    except Exception:                       # noqa: BLE001
+                        beat_state["id"] = None
+
+                beat_state["id"] = mgr.after(30, beat)
+                deadline = time.monotonic() + 1.8
+                while time.monotonic() < deadline:
+                    t1 = time.monotonic()
+                    mgr.update()
+                    gaps.append(time.monotonic() - t1)
+                    time.sleep(0.01)
+            worst = max(gaps) if gaps else 99.0
+            checks.append((
+                f"DataManager 构造立即返回（扫描在后台，耗时 {construct_cost:.2f}s）",
+                construct_cost < 0.6))
+            checks.append((
+                f"DataManager 扫描 1.2s 期间主线程最大阻塞 {worst * 1000:.0f} ms < 400 ms",
+                worst < 0.4))
+            checks.append((
+                "DataManager 扫描开始时状态条提示正在扫描",
+                loading == i18n.t("正在扫描会话…")))
+            checks.append((
+                "DataManager 扫描完成后回到界面（结果已应用、不再 scanning）",
+                not getattr(mgr, "_scanning", True)
+                and not mgr._scan_job.busy))
+
+            # 「导出轨迹数据」也必须后台（以前同步跑在 UI 线程）
+            out_dir = Path(td) / "out"
+            out_dir.mkdir()
+
+            def slow_export(_path, _out):
+                time.sleep(0.8)
+                return Path("raw.csv"), Path("motion.csv")
+
+            mgr.items = [type("_It", (), {
+                "key": "k1", "id": "k1x", "path": root})()]
+            mgr.selected = {"k1"}
+            export_cost = 99.0
+            with patch.object(dm, "export_motion_pair", slow_export), \
+                    patch.object(dm, "register_start", lambda *a, **k: None), \
+                    patch.object(dm, "register_end", lambda *a, **k: None), \
+                    patch.object(dm.filedialog, "askdirectory",
+                                 return_value=str(out_dir)):
+                t0 = time.monotonic()
+                mgr._export_motion_pair()
+                export_cost = time.monotonic() - t0
+                deadline = time.monotonic() + 1.1
+                while time.monotonic() < deadline:
+                    mgr.update()
+                    time.sleep(0.01)
+            log_text = mgr.log.get("1.0", "end")
+            checks.append((
+                f"「导出轨迹数据」点击立即返回（后台导出，耗时 {export_cost:.2f}s）",
+                export_cost < 0.4))
+            checks.append((
+                "「导出轨迹数据」完成后结果回到日志/状态栏",
+                "[导出] k1x" in log_text
+                and "已导出 1 个会话" in str(mgr.status.cget("text"))))
+        finally:
+            beat_state["stop"] = True
+            if beat_state["id"] is not None and mgr is not None:
+                try:
+                    mgr.after_cancel(beat_state["id"])
+                except Exception:                               # noqa: BLE001
+                    pass
+                beat_state["id"] = None
+            if mgr is not None:
+                try:
+                    mgr.destroy()
+                except Exception:                               # noqa: BLE001
+                    pass
+
+        # 扫描还没回来就关窗：不得在已销毁窗口上回调/抛 TclError
+        closed_ok = False
+        mgr2 = None
+        try:
+            with patch.object(dm, "build_index",
+                              lambda *a, **k: (time.sleep(0.6) or orig_build(*a, **k))), \
+                    patch.object(dm, "track_action",
+                                 lambda *a, **k: nullcontext()):
+                mgr2 = dm.DataManager(root)
+                ghost(mgr2)
+                mgr2.destroy()
+            deadline = time.monotonic() + 0.9
+            while time.monotonic() < deadline:
+                app.update()
+                time.sleep(0.01)
+            closed_ok = True
+        except Exception:                                       # noqa: BLE001
+            closed_ok = False
+        finally:
+            if mgr2 is not None:
+                try:
+                    mgr2.destroy()
+                except Exception:                               # noqa: BLE001
+                    pass
+        checks.append((
+            "DataManager 扫描未完成就关窗：不抛异常（后台结果被丢弃）", closed_ok))
+
+        # CleanupDialog：plan_cleanup 递归 stat 也可能很慢 -> 后台
+        clean_root = Path(td) / "clean_root"
+        sess = clean_root / "s1"
+        sess.mkdir(parents=True)
+        (sess / "a.txt").write_text("hello", encoding="utf-8")
+        orig_plan = cd.plan_cleanup
+
+        def slow_plan(*a, **k):
+            time.sleep(1.0)
+            return orig_plan(*a, **k)
+
+        dlg = None
+        try:
+            with patch.object(cd, "plan_cleanup", slow_plan):
+                t0 = time.monotonic()
+                dlg = cd.CleanupDialog(app, clean_root, [sess])
+                ghost(dlg)
+                construct_cost = time.monotonic() - t0
+                loading = str(dlg.summary.cget("text"))
+                worst = 0.0
+                deadline = time.monotonic() + 1.4
+                while time.monotonic() < deadline:
+                    t1 = time.monotonic()
+                    app.update()
+                    worst = max(worst, time.monotonic() - t1)
+                    time.sleep(0.01)
+            checks.append((
+                f"CleanupDialog 构造立即返回（统计在后台，耗时 {construct_cost:.2f}s）",
+                construct_cost < 0.5))
+            checks.append((
+                "CleanupDialog 统计时摘要提示「正在统计待清理文件…」",
+                loading == i18n.t("正在统计待清理文件…")))
+            checks.append((
+                f"CleanupDialog 统计 1.0s 期间主线程最大阻塞 {worst * 1000:.0f} ms < 400 ms",
+                worst < 0.4))
+            checks.append((
+                "CleanupDialog 统计完成后 plan 就绪（1 个待清理会话）",
+                dlg.plan is not None and len(dlg.plan.items) == 1))
+        finally:
+            if dlg is not None:
+                try:
+                    dlg.destroy()
+                except Exception:                               # noqa: BLE001
+                    pass
+
+        # 清理窗口在统计未完成时被关掉：回调不得抛 TclError
+        dlg2 = None
+        closed_ok2 = False
+        try:
+            def slower_plan(*a, **k):
+                time.sleep(0.6)
+                return orig_plan(*a, **k)
+
+            with patch.object(cd, "plan_cleanup", slower_plan):
+                dlg2 = cd.CleanupDialog(app, clean_root, [sess])
+                dlg2.destroy()
+            deadline = time.monotonic() + 0.9
+            while time.monotonic() < deadline:
+                app.update()
+                time.sleep(0.01)
+            closed_ok2 = True
+        except Exception:                                       # noqa: BLE001
+            closed_ok2 = False
+        finally:
+            if dlg2 is not None:
+                try:
+                    dlg2.destroy()
+                except Exception:                               # noqa: BLE001
+                    pass
+        checks.append((
+            "CleanupDialog 统计未完成就关窗：不抛异常（后台结果被丢弃）", closed_ok2))
+    return checks
+
+
+class _Fd2Capture:
+    """捕获进程级 stderr（fd 2）：Tcl 的 ``invalid command name`` 走 C 层 stderr。"""
+
+    def __init__(self) -> None:
+        self.text = ""
+        self._tmp = None
+        self._saved = None
+
+    def __enter__(self):
+        import os
+        import tempfile
+
+        self._tmp = tempfile.TemporaryFile(mode="w+b")
+        try:
+            sys.stderr.flush()
+        except Exception:                                   # noqa: BLE001
+            pass
+        self._saved = os.dup(2)
+        os.dup2(self._tmp.fileno(), 2)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        import os
+
+        try:
+            sys.stderr.flush()
+        except Exception:                                   # noqa: BLE001
+            pass
+        try:
+            os.dup2(self._saved, 2)
+        finally:
+            try:
+                os.close(self._saved)
+            except OSError:
+                pass
+        self._tmp.seek(0)
+        self.text = self._tmp.read().decode("utf-8", errors="replace")
+        self._tmp.close()
+        return False
+
+
+def _after_info_ids(widget) -> set[str]:
+    """当前解释器里排队中的 after 令牌集合（``after info``）。"""
+    try:
+        info = widget.tk.call("after", "info")
+    except Exception:                                       # noqa: BLE001
+        return set()
+    if isinstance(info, tuple):
+        return {str(x) for x in info}
+    return {str(info)} if info else set()
+
+
+def _timer_leak_checks(app) -> list[tuple[str, bool]]:
+    """关闭 / 销毁窗口后不许留下无效 after 回调（2026-12-15）。
+
+    用户 / 判据里反复出现的 stderr 噪声：
+      - ``invalid command name "..._pump"``（相机管理轮询）
+      - ``invalid command name "..._signal_ready"``（门厅启动握手兜底）
+      - ``invalid command name "..._init_sash"``、``"..._poll_registry"``
+    根因是 ``after`` 把回调注册成控件的 Tcl 命令；控件销毁会删命令，但队列里
+    的计时器仍会触发。这里用真 Tk：① 断言定时器令牌从 ``after info`` 移除；
+    ② 销毁独立 Tk 根后再泵事件循环，断言 fd 2 上没有 ``invalid command name``。
+    """
+    import time
+    import tkinter as tk
+    from unittest.mock import patch
+
+    from apps._bg import Background
+    from apps._gui_app import App
+    from apps.cameras_dialog import CamerasDialog
+
+    checks: list[tuple[str, bool]] = []
+
+    def ck(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}"
+              + (f"（{detail}）" if detail else ""))
+        checks.append((label, ok))
+
+    print("\n----- 定时器泄漏：Background / App / CamerasDialog 关窗即撤 -----")
+
+    # ---- 1. Background：宿主 destroy 自动取消 _pump 定时器 ----
+    root = host = bg = None
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        host = tk.Toplevel(root)
+        host.withdraw()
+        bg = Background(host, poll_ms=5000)
+        before_info = _after_info_ids(root)
+        started = bg.start(lambda: 7)
+        aid = bg._after_id
+        pending_before = (started and bool(aid) and aid not in before_info
+                          and aid in _after_info_ids(root))
+        with _Fd2Capture() as cap:
+            host.destroy()
+            time.sleep(0.03)
+            root.update()
+        after_ids = _after_info_ids(root)
+        removed = aid is not None and aid not in after_ids
+        closed = bool(bg._closed) and bg._after_id is None
+        no_invalid = "invalid command name" not in cap.text
+        ck("Background 宿主 destroy：_pump 令牌从 after info 移除且标记关闭",
+           pending_before and removed and closed,
+           f"aid={aid!r} before={sorted(before_info)} after={sorted(after_ids)} "
+           f"closed={getattr(bg, '_closed', None)}")
+        ck("Background 宿主 destroy 后泵事件循环：无 invalid command name",
+           no_invalid, cap.text.strip()[:160])
+    finally:
+        for w in (host, root):
+            try:
+                if w is not None:
+                    w.destroy()
+            except Exception:                               # noqa: BLE001
+                pass
+
+    # 根窗直接 destroy（宿主不经过 Python destroy）：<Destroy> 也要撤掉定时器
+    root2 = host2 = bg2 = None
+    try:
+        root2 = tk.Tk()
+        root2.withdraw()
+        host2 = tk.Toplevel(root2)
+        host2.withdraw()
+        bg2 = Background(host2, poll_ms=25)
+        bg2.start(lambda: 8)
+        aid2 = bg2._after_id
+        with _Fd2Capture() as cap:
+            root2.destroy()
+            time.sleep(0.09)
+            app.update()
+        ck("Background 根窗间接销毁：<Destroy> 取消定时器（闭标记 + 无 invalid command name）",
+           aid2 is not None and bool(bg2._closed) and bg2._after_id is None
+           and "invalid command name" not in cap.text,
+           f"aid={aid2!r} closed={getattr(bg2, '_closed', None)} "
+           f"err={cap.text.strip()[:160]}")
+    finally:
+        for w in (host2, root2):
+            try:
+                if w is not None:
+                    w.destroy()
+            except Exception:                               # noqa: BLE001
+                pass
+
+    # ---- 2. App：destroy() 取消 _signal_ready 与全部登记过的定时器 ----
+    a = None
+    try:
+        a = App()
+        a.withdraw()
+        hub = a.hub
+        ready_id = getattr(hub, "_ready_after_id", None)
+        fired: list[str] = []
+        extra_id = a._tracked_after(5000, lambda: fired.append("late"))
+        ids_before = _after_info_ids(a)
+        scheduled = (bool(ready_id) and bool(extra_id)
+                     and ready_id in ids_before and extra_id in ids_before)
+        with _Fd2Capture() as cap:
+            a.destroy()
+            time.sleep(0.18)
+            app.update()
+        time.sleep(0.02)
+        app.update()
+        canceled = (getattr(hub, "_ready_after_id", "missing") is None
+                    and not getattr(a, "_after_ids", {"missing"}))
+        double_ok = True
+        try:
+            a.destroy()                                     # 幂等，不抛 TclError
+        except Exception:                                   # noqa: BLE001
+            double_ok = False
+        ck("App destroy()：_signal_ready 与登记定时器都撤掉（不触发回调）",
+           scheduled and canceled and double_ok and not fired,
+           f"ready={ready_id!r} extra={extra_id!r} hub_ready={getattr(hub, '_ready_after_id', '?')!r} "
+           f"after_ids={getattr(a, '_after_ids', '?')!r} fired={fired}")
+        ck("App destroy() 后泵事件循环：无 invalid command name",
+           "invalid command name" not in cap.text, cap.text.strip()[:160])
+    finally:
+        if a is not None:
+            try:
+                a.destroy()
+            except Exception:                               # noqa: BLE001
+                pass
+
+    # ---- 3. CamerasDialog：_close() 与直接 destroy() 都取消定时器、不抛 TclError ----
+    for label, mode in (("_close()", "close"), ("直接 destroy()", "destroy")):
+        dlg = None
+        try:
+            with patch.object(CamerasDialog, "_list_all_devices",
+                              lambda self: []), \
+                    patch.object(CamerasDialog, "_refresh_devices",
+                                 lambda self: None):
+                dlg = CamerasDialog(app)
+                pump_id = getattr(dlg, "_after_id", None)
+                sash_id = getattr(dlg, "_init_sash_id", None)
+                ids_before = _after_info_ids(app)
+                pending = (bool(pump_id) and bool(sash_id)
+                           and pump_id in ids_before and sash_id in ids_before)
+                raised = False
+                with _Fd2Capture() as cap:
+                    try:
+                        if mode == "close":
+                            dlg._close()
+                        else:
+                            dlg.destroy()
+                    except Exception:                       # noqa: BLE001
+                        raised = True
+                    time.sleep(0.1)
+                    app.update()
+                ids_after = _after_info_ids(app)
+                removed = (pump_id is not None and sash_id is not None
+                           and pump_id not in ids_after
+                           and sash_id not in ids_after)
+                state_ok = (getattr(dlg, "_after_id", "missing") is None
+                            and getattr(dlg, "_init_sash_id", "missing") is None
+                            and bool(getattr(dlg, "_closed", False)))
+                no_invalid = "invalid command name" not in cap.text
+                ck(f"CamerasDialog {label}：_pump/_init_sash 定时器都取消、0 TclError",
+                   pending and removed and state_ok and not raised,
+                   f"pump={pump_id!r} sash={sash_id!r} raised={raised} "
+                   f"after={sorted(ids_after)}")
+                ck(f"CamerasDialog {label} 后泵事件循环：无 invalid command name",
+                   no_invalid, cap.text.strip()[:160])
+        finally:
+            if dlg is not None:
+                try:
+                    dlg.destroy()
+                except Exception:                           # noqa: BLE001
+                    pass
+    return checks
+
+
+def _viewer_sequential_read_checks() -> list[tuple[str, bool]]:
+    """3D 查看器的顺序读快路径（2026-12-15）：能顺序读时**不 seek**。
+
+    压缩视频每帧 `cap.set(CAP_PROP_POS_FRAMES, n)` 要回关键帧再解码，实测
+    30–120 ms/帧；播放时绝大多数请求是 `last+1`，必须走 `read()`/`grab()`。
+    这条判据用替身 capture 数调用序列：顺序成功时**一次 set 都不许有**，
+    向后/大跳必须 set；顺序读失败要能退回 set 再读一次。
+    """
+    from apps.view_3d import SEQ_READ_MAX_GAP, _read_video_frame
+
+    out: list[tuple[str, bool]] = []
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}")
+        if not ok and detail:
+            print(f"      实际：{detail}")
+        out.append((label, ok))
+
+    class _FakeCap:
+        def __init__(self, *, grab_ok: bool = True, read_ok: bool = True,
+                     read_after_set: bool = False) -> None:
+            self.calls: list[tuple] = []
+            self.grab_ok = grab_ok
+            self.read_ok = read_ok
+            self.read_after_set = read_after_set
+
+        def set(self, _prop, value):
+            self.calls.append(("set", int(value)))
+            return True
+
+        def grab(self):
+            self.calls.append(("grab",))
+            return self.grab_ok
+
+        def read(self):
+            self.calls.append(("read",))
+            ok = self.read_ok
+            if self.read_after_set and any(c[0] == "set" for c in self.calls):
+                ok = True
+            return (True, {"frame": len(self.calls)}) if ok else (False, None)
+
+    def kinds(cap) -> list[str]:
+        return [c[0] for c in cap.calls]
+
+    cap = _FakeCap()
+    ok, _img, last = _read_video_frame(cap, 0, None)
+    check("首次读（last=None）走 set(0) + read（位置未知必须先定位）",
+          ok and last == 0 and cap.calls == [("set", 0), ("read",)],
+          repr(cap.calls))
+
+    cap = _FakeCap()
+    ok, _img, last = _read_video_frame(cap, 1, 0)
+    check("顺序下一帧 last+1：只 read，不 set",
+          ok and last == 1 and cap.calls == [("read",)], repr(cap.calls))
+
+    cap = _FakeCap()
+    ok, _img, last = _read_video_frame(cap, 4, 1)
+    check("向前跳 3 帧：grab×2 + read，不 set",
+          ok and last == 4
+          and cap.calls == [("grab",), ("grab",), ("read",)],
+          repr(cap.calls))
+
+    cap = _FakeCap()
+    ok, _img, last = _read_video_frame(cap, 1 + SEQ_READ_MAX_GAP, 1)
+    check(f"向前跳 {SEQ_READ_MAX_GAP} 帧仍走 grab 快路径（边界内）",
+          ok and last == 1 + SEQ_READ_MAX_GAP
+          and "set" not in kinds(cap), repr(cap.calls))
+
+    cap = _FakeCap()
+    ok, _img, last = _read_video_frame(cap, 2 + SEQ_READ_MAX_GAP, 1)
+    check(f"向前跳 {SEQ_READ_MAX_GAP + 1} 帧（边界外）→ set 定位",
+          ok and last == 2 + SEQ_READ_MAX_GAP
+          and cap.calls[0] == ("set", 2 + SEQ_READ_MAX_GAP)
+          and kinds(cap) == ["set", "read"], repr(cap.calls))
+
+    cap = _FakeCap()
+    ok, _img, last = _read_video_frame(cap, 2, 8)
+    check("向后 seek → set 定位（不能靠 read 退回）",
+          ok and last == 2 and kinds(cap) == ["set", "read"], repr(cap.calls))
+
+    cap = _FakeCap(grab_ok=False)
+    ok, _img, last = _read_video_frame(cap, 3, 1)
+    check("grab 失败 → 退回 set + read 仍能取到目标帧",
+          ok and last == 3
+          and cap.calls == [("grab",), ("set", 3), ("read",)],
+          repr(cap.calls))
+
+    cap = _FakeCap(read_ok=False, read_after_set=True)
+    ok, _img, last = _read_video_frame(cap, 2, 1)
+    check("顺序 read 失败（EOF 假象）→ set 重试成功",
+          ok and last == 2
+          and cap.calls == [("read",), ("set", 2), ("read",)],
+          repr(cap.calls))
+
+    cap = _FakeCap(read_ok=False)
+    ok, img, last = _read_video_frame(cap, 2, 1)
+    check("顺序与 set 重试都失败 → 返回 False 且 last=None（下次重新定位）",
+          (not ok) and img is None and last is None
+          and kinds(cap) == ["read", "set", "read"], repr(cap.calls))
+    return out
+
+
+def _viewer_inplace_checks(app) -> list[tuple[str, bool]]:
+    """3D 查看器播放 tick 只原地更新，不重建整幅 axes（2026-12-15）。
+
+    用户看到的判据：改帧号后**坐标轴范围/视角/参考平面/采样点都还在原处**，
+    球点与尾迹跟着走。用 artist 身份（`is`）证明没有 `ax.clear()` 重建：
+    完整重建会换掉 scatter/line 对象；原地更新则同一个对象改数据。
+
+    另含退化数据（1 个点）渲染不抛异常 —— 空/单点会话是用户真实会遇到的状态。
+    """
+    import tkinter as tk
+
+    import numpy as np
+
+    from apps import view_3d as v3
+
+    out: list[tuple[str, bool]] = []
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        print(f"  [{'通过' if ok else '不达标'}] {label}")
+        if not ok and detail:
+            print(f"      实际：{detail}")
+        out.append((label, ok))
+
+    pts = [{"frame": i, "t": i / 30.0,
+            "xyz": [0.10 * i, 0.02 * i, 1.00 + 0.05 * i]} for i in range(6)]
+    data = {"schema": v3.VIS_SCHEMA, "version": 1, "session": "bench-inplace",
+            "trajectory": pts, "coordinate_system": "left_camera",
+            "unit": "m", "stereo_mode": "parallel"}
+    root = tk.Toplevel(app)
+    viewer = None
+    single = None
+    try:
+        viewer = v3.Viewer3D(root, data, auto_video=False)
+        ball0 = viewer._ball_artist
+        trail0 = viewer._trail_line
+        stamp0 = viewer._last_scene_stamp
+        n_collections = len(viewer.ax.collections)
+        lims0 = (viewer.ax.get_xlim(), viewer.ax.get_ylim(),
+                 viewer.ax.get_zlim())
+        viewer.idx = 3
+        viewer._set_slider(3)
+        viewer._redraw()
+        offs = viewer._ball_artist._offsets3d
+        moved = (abs(float(offs[0][0]) - pts[3]["xyz"][0]) < 1e-9
+                 and abs(float(offs[1][0]) - pts[3]["xyz"][1]) < 1e-9
+                 and abs(float(offs[2][0]) - pts[3]["xyz"][2]) < 1e-9)
+        check("播放 tick 原地更新：ball/trail 还是同一批 artist、axes 没 clear",
+              viewer._ball_artist is ball0 and viewer._trail_line is trail0
+              and len(viewer.ax.collections) == n_collections
+              and viewer._last_scene_stamp == stamp0)
+        check("当前球点真的移到 points[3]（不是只改了标题）", moved,
+              f"offsets={offs}")
+        check("尾迹长度跟当前帧走（idx=3 → 4 个点）",
+              len(viewer._trail_line.get_xdata()) == 4,
+              f"len={len(viewer._trail_line.get_xdata())}")
+        check("坐标轴范围在播放 tick 后原样保留（视角不被重置）",
+              (viewer.ax.get_xlim(), viewer.ax.get_ylim(),
+               viewer.ax.get_zlim()) == lims0)
+        check("标题带当前帧号 4/6",
+              "4/6" in str(viewer.ax.get_title()),
+              repr(viewer.ax.get_title()))
+
+        # 静态条件变了一样要完整重建：平滑开关会换 P 数组与采样点。
+        old_ball = viewer._ball_artist
+        viewer.use_smooth.set(False)
+        viewer._on_toggle_smooth()
+        check("切「平滑」→ 完整重建（artist 换新，证明没走原地更新）",
+              viewer._ball_artist is not old_ball)
+
+        # 正视 2D 方格纸的播放 tick 也必须原地更新。
+        viewer.use_smooth.set(True)
+        viewer._on_toggle_smooth()
+        viewer.view_box.set("前视（相机看到的）")
+        viewer._on_view_preset()
+        flat_ball = viewer._ball_artist
+        flat_trail = viewer._trail_line
+        check("切正视 2D 后方格纸生效（ax2d 可见、3D 轴隐藏）",
+              viewer.ax2d.get_visible() and not viewer.ax.get_visible())
+        viewer.idx = 1
+        viewer._set_slider(1)
+        viewer._redraw()
+        h, v = viewer._ax2d_pair
+        flat_offs = np.asarray(flat_ball.get_offsets(), dtype=float)
+        check("正视 2D 播放 tick 原地更新：同一 artist + 球点移到 points[1]",
+              viewer._ball_artist is flat_ball
+              and viewer._trail_line is flat_trail
+              and flat_offs.shape[0] == 1
+              and abs(float(flat_offs[0][0]) - pts[1]["xyz"][h]) < 1e-9
+              and abs(float(flat_offs[0][1]) - pts[1]["xyz"][v]) < 1e-9,
+              f"offsets={flat_offs!r}")
+
+        # 退化数据：1 个点也要能画、能步进、能原地更新。
+        single = v3.Viewer3D(
+            tk.Toplevel(app),
+            {"schema": v3.VIS_SCHEMA, "version": 1, "session": "one-point",
+             "trajectory": [{"frame": 0, "t": 0.0, "xyz": [0.1, 0.2, 1.0]}]},
+            auto_video=False)
+        single._redraw()
+        single.idx = 0
+        single._redraw()
+        check("单点会话渲染 + 重复重绘不抛异常",
+              single.n == 1 and len(single.ax.collections) >= 1)
+    finally:
+        for _v in (single, viewer):
+            if _v is not None:
+                try:
+                    _v.close()
+                except Exception:                           # noqa: BLE001
+                    pass
+        try:
+            root.destroy()
+        except Exception:                                   # noqa: BLE001
+            pass
+    return out
+
+
+def _b150_ding_runtime_check(mono) -> tuple[str, bool]:
+    """B-150 丁的**运行时**判据：球径非法提前 return 时也清掉一次性覆盖。
+
+    静态判据（`selftest_window_mode`）只比较 `_start_video` 里两行的先后。
+    这里真调一次：`_retry_method_override="hough"` + 球径填坏 → 不许起任务，
+    且 override 必须已被取走；否则改好球径再点启动会**静默用 hough**。
+    """
+    real_start = mono._start
+    real_session = mono._session
+    started: list[str] = []
+    old_d = mono.var_diameter.get()
+    old_override = getattr(mono, "_retry_method_override", None)
+
+    def fake_start(_cmd, title, on_done=None):
+        started.append(title)
+
+    try:
+        mono._start = fake_start
+        mono._session = None              # 球径检查在 clip 之后、但这里不碰磁盘
+        mono._retry_method_override = "hough"
+        mono.var_diameter.set("0")
+        mono._start_video()
+        note = str(mono.status._label.cget("text"))
+        ok = (not started
+              and mono._retry_method_override is None
+              and "球径" in note and "已取消启动" in note)
+        return ("B-150 丁 runtime：球径非法取消启动时 override 已清空"
+                f"（started={len(started)}，状态={note[:24]!r}）", ok)
+    finally:
+        mono._start = real_start
+        mono._session = real_session
+        mono.var_diameter.set(old_d)
+        mono._retry_method_override = old_override
+
+
 def main() -> int:
     print("=" * 74)
     print("GUI 预算自测：分窗后的每一步都必须留在一屏之内")
@@ -1755,11 +3634,20 @@ def main() -> int:
     results += _argv_single_source_checks()
     results += _tools_action_checks()
     results += _realtime_source_checks()
+    results += _realtime_offline_gate_checks()
+    results += _realtime_done_checks()
+    results += _workbench_csv_fallback_checks()
+    results += _viewer_entry_checks()
     results += _status_symbol_checks()
     results += _mono_session_checks()
     results += _mono_seed_checks()
     results += _regression_2026_11_06_static()
+    results += _board_square_gate_checks()
     results += _legacy_deprecation_checks()
+    results += _entrypoint_and_import_checks()
+    results += _dialog_pure_guard_checks()
+    # 顺序读快路径不需要 Tk（替身 capture），所以无显示器也照跑。
+    results += _viewer_sequential_read_checks()
 
     try:
         from apps._gui_app import App
@@ -1781,6 +3669,14 @@ def main() -> int:
         app.update_idletasks()
         # ---- 2026-11-28：删除类动作必须在后台（用户报"点按钮卡死"）----
         results += _background_delete_check(app)
+        # ---- 2026-12-14：扫盘也必须后台（同一类卡死的另一半）----
+        results += _junk_scan_background_check(app)
+        # ---- 2026-12-15：数据管理 / 清理对话框的扫描与统计也必须在后台 ----
+        results += _dialog_reliability_checks(app)
+        # ---- 2026-12-15：关窗/销毁后不留无效 after 回调（invalid command name）----
+        results += _timer_leak_checks(app)
+        # ---- 2026-12-15：3D 查看器播放 tick 原地更新（不重建整幅 axes）----
+        results += _viewer_inplace_checks(app)
         app.update_idletasks()
         from apps._gui_stereo import StereoWindow
         # 两个双目模式窗互斥（App.open_stereo 会关另一个）；预算判据要同时
@@ -1795,6 +3691,8 @@ def main() -> int:
         for _name, _win in windows:
             if not hasattr(_win, "task_owner"):
                 _win.task_owner = "stereo_parallel" if "parallel" in _name else "stereo_angled"
+        # B-150 丁运行时：球径非法提前 return 时，一次性 override 不能漏到下一次。
+        results.append(_b150_ding_runtime_check(dict(windows)["mono"]))
         # 「标定与训练」工具台（2026-11-07 新窗口）：**必须进同一套预算与文案判据**。
         # 不进的话它就是"没人量的那一屏"—— 实测这条加进来之前，卡片说明里的
         # `**` 星号（B-96 同型）就原样印在截图上了。
@@ -1881,6 +3779,8 @@ def main() -> int:
                          and m["l1_buttons"] <= L1_BUTTONS_MAX)
                 l2_max = (ANGLED_L2_CLICKABLE_MAX
                           if name == "stereo(angled)" else L2_CLICKABLE_MAX)
+                if name.startswith("stereo") and "② 标定" in title:
+                    l2_max += 1  # 方法专属行与共享卷尺锚分开布局
                 ok_l2 = m["l2_clickable"] <= l2_max
                 ok_primary = m["primary"] <= 1
                 print(f"  {title[:26]:28s} L1 输入 {m['l1_inputs']}/{L1_INPUTS_MAX}"
@@ -1893,7 +3793,9 @@ def main() -> int:
 
             # 模式控件：窗口里不许有 auto/parallel/angled 作候选或文案
             texts = collect_texts(win)
-            bad = [t for t in texts if t.strip().lower() in MODE_WORDS]
+            bad = [t for t in texts if t.strip().lower() in MODE_WORDS
+                   and not (name.startswith("stereo") and t.strip().lower() == "auto"
+                            and win.var_container.get() == "auto")]
             print(f"  模式选择控件 = {len(bad)}（必须为 0）")
             results.append((f"{name} 无模式选择控件", not bad))
 
@@ -2059,6 +3961,13 @@ def main() -> int:
         real_find = mono_mod.find_clip
         real_sess = mono._session
         mono.app.tasks = _StubTasks()
+        # 隔离宿主机 config/cameras.json：真实配置里的 main 角色可能仍是
+        # capture_index=null（未实测），生产行为是在起子进程前拦住（见
+        # `_gui_mono.MonoWindow._common_camera_args`）。本节判的是焦距估计 /
+        # 来源分发有没有把参数拼对，不是相机注册表；选一个与下拉实测项同格式
+        # 的显式 `#0` 编号，让 `--camera` 走纯数字分支、不依赖本机相机状态。
+        real_camera = mono.var_camera.get()
+        mono.var_camera.set("#0 test camera")
         try:
             mono_mod.find_clip = lambda _p: Path("outputs/_fake_mono_session/clip.mkv")
             mono._session = _FakeSess()
@@ -2143,6 +4052,7 @@ def main() -> int:
             mono._session = real_sess
             mono.var_focal.set("")
             mono.var_diameter.set("21.6")   # 2026-11-03：球径无默认值，必须先填才能起任务
+            mono.var_camera.set(real_camera)
             mono.app.tasks = real_tasks
 
         # ---------- 单目窗：检测器下拉 / --vis-json / 「看 3D」（2026-10-29 增）----------
@@ -2156,6 +4066,8 @@ def main() -> int:
 
         captured.clear()
         mono.app.tasks = _StubTasks()
+        real_camera = mono.var_camera.get()
+        mono.var_camera.set("#0 test camera")   # 同上：不依赖宿主机相机注册表
         try:
             mono_mod.find_clip = lambda _p: Path("outputs/_fake_mono_session/clip.mkv")
             mono._session = _FakeSess()
@@ -2473,6 +4385,7 @@ def main() -> int:
             mono._session = real_sess
             mono.var_focal.set("")
             mono.var_diameter.set("21.6")   # 2026-11-03：球径无默认值，必须先填才能起任务
+            mono.var_camera.set(real_camera)
             mono.var_detector.set("color")
             mono.var_source.set(SOURCE_OFFLINE)
             mono._auto_retry_pending = False
@@ -2851,6 +4764,19 @@ def main() -> int:
         sw_ang = wins["stereo(angled)"]
         sw_ang.var_method.set(_M_REG["chain_dual"][0])
         sw_ang._on_method_changed()
+        sw_ang.var_method.set(_M_REG["device90"][0])
+        sw_ang._on_method_changed()
+        tcheck("Device90 显示专属内参/中轴/基线并隐藏分化线",
+               sw_ang._target_line.winfo_manager() != "pack"
+               and bool(sw_ang._device90_main.grid_info())
+               and all(sw_ang._method_rows[k].winfo_manager() == "pack"
+                       for k in ("device90_dual", "device90", "device90_extra")),
+               "layout")
+        sw_ang.var_method.set(_M_REG["chain_dual"][0])
+        sw_ang._on_method_changed()
+        tcheck("切回链式后恢复分化线并隐藏 Device90 参数",
+               sw_ang._target_line.winfo_manager() == "pack"
+               and not sw_ang._device90_main.grid_info(), "layout")
         started_tasks: list = []
         orig_start = app.tasks.start
         try:

@@ -1,6 +1,19 @@
 @echo off
 chcp 65001 >nul
-set "PYTHONPATH=%~dp0src;%~dp0;%PYTHONPATH%"
+rem 2026-12-16：清理宿主机 / 其它 Python 工程可能注入的环境变量，避免污染
+rem 内嵌 Python 3.14 / Tk 9.0。PYTHONHOME/TCL_LIBRARY/TK_LIBRARY 必须清空，
+rem 否则外部路径会把标准库或 Tk 指到不兼容版本（表现为导入 tkinter 失败）。
+rem PYTHONPATH 不继承外部值，只留本项目 src 与仓库根。
+set "PYTHONHOME="
+set "TCL_LIBRARY="
+set "TK_LIBRARY="
+set "PYTHONNOUSERSITE=1"
+set "PYTHONPATH=%~dp0src;%~dp0"
+rem 中文 Windows 的 ANSI 码页是 GBK：pythonw/管道里的 stdout 默认 GBK，进度行的
+rem ✔/✘ 编不出会直接把相机预览打成 UnicodeEncodeError。强制 Python 用 UTF-8
+rem （UTF-8 模式同时管住 stdout/stderr 与 open() 默认编码），2026-12-14。
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 rem ==========================================================================
 rem  球形物体三维运动轨迹识别 —— 【唯一入口】双击本文件即可
 rem
@@ -150,28 +163,44 @@ rem ---------- 0) 安装器登记过的环境优先 ----------
 rem config\python_env.txt 是纯文本 key=value（bat / Go / Python 三方都能读），
 rem 项目内写相对路径。命中后仍要真跑一次 import 才算数：.venv 被删了、
 rem 或整个仓库搬到别的机器，指针可能只剩一个空壳。
+rem 先清空 PY：避免继承外部环境 / 上一次残留的无效路径。
+set "PY="
 if exist "config\python_env.txt" (
     for /f "usebackq tokens=1,* delims==" %%A in ("config\python_env.txt") do (
         if "%%A"=="python" set "PY=%%B"
     )
 )
 if defined PY set "PY=%PY:/=\%"
-if defined PY if exist "%PY%" (
-    "%PY%" -c "import cv2,numpy" >nul 2>nul
-    if not errorlevel 1 (
-        set "PY_SOURCE=pointer"
-        echo       找到：%PY%（安装器登记的环境）
+rem 指针可以写相对路径（如 runtime\python\python.exe）：第 36 行已 cd 到仓库根，
+rem 这里统一还原成绝对路径，后面打印/传给子进程都稳定。
+if defined PY for %%I in ("%PY%") do set "PY=%%~fI"
+if defined PY (
+    if exist "%PY%" (
+        "%PY%" -c "import cv2,numpy" >nul 2>nul
+        if not errorlevel 1 (
+            set "PY_SOURCE=pointer"
+            echo       找到：%PY%（安装器登记的环境）
+            echo.
+            goto :launch
+        )
+        rem 指针在、但那个解释器跑不起来（被删了 / 仓库搬过机器 / 依赖坏了）。
+        rem 2026-12-01（B-244）：以前这里是**静默跳过**，用户只会看到"换了一个
+        rem Python"却不知道为什么 —— 而"登记的环境坏了"正是最该说出来的事。
+        echo       [警告] config\python_env.txt 登记的 Python 跑不起来：%PY%
+        echo              可能已删除、或当前账户无权访问。下面改用自动探测。
+        echo              修好之后跑：run.bat install（会重新登记）
         echo.
-        goto :launch
+        set "PY="
+    ) else (
+        rem 关键修复（2026-12-16）：指针指向的路径不存在（乱码 / 被删 / 搬移）时
+        rem 必须清空 PY，否则会带着无效路径继续走 —— :probe 因 if defined PY 直接
+        rem 跳过，最终把"没有 tkinter"误报出来并在命令行界面崩溃。
+        echo       [警告] config\python_env.txt 登记的 Python 不存在：%PY%
+        echo              可能路径已失效，或当前账户无权访问。下面改用自动探测。
+        echo              修好之后跑：run.bat install（会重新登记）
+        echo.
+        set "PY="
     )
-    rem 指针在、但那个解释器跑不起来（被删了 / 仓库搬过机器 / 依赖坏了）。
-    rem 2026-12-01（B-244）：以前这里是**静默跳过**，用户只会看到"换了一个
-    rem Python"却不知道为什么 —— 而"登记的环境坏了"正是最该说出来的事。
-    echo       [警告] config\python_env.txt 登记的 Python 跑不起来：%PY%
-    echo              可能已删除、或当前账户无权访问。下面改用自动探测。
-    echo              修好之后跑：run.bat install（会重新登记）
-    echo.
-    set "PY="
 )
 
 rem ---------- 1) 找一台真的能 import cv2 的 Python ----------
@@ -187,6 +216,8 @@ rem
 rem 顺序有讲究：先用户级（装在自己目录里的，权限最省），再系统级，
 rem 最后才是 PATH —— PATH 里的东西可能是 msys64 / Windows Store 的假货。
 set "PY_SOURCE="
+rem 优先探测安装包自带的内嵌运行时（相对安装目录，中文/空格路径都能用）。
+call :probe "%~dp0runtime\python\python.exe"
 call :probe "%USERPROFILE%\miniforge3\envs\myenv\python.exe"
 call :probe "%LOCALAPPDATA%\miniforge3\envs\myenv\python.exe"
 call :probe "%ProgramData%\miniforge3\envs\myenv\python.exe"
@@ -342,10 +373,17 @@ if /i "%MODE%"=="guiw" (
     )
 )
 endlocal & set "PYRUN=%PYRUN%"
+if not exist "%PYRUN%" set "PYRUN=%PY%"
 if not defined PYRUN set "PYRUN=%PY%"
-"%PYRUN%" -c "import tkinter" >nul 2>nul
+rem 用控制台解释器 %PY% 探测 tkinter：SphereMotion.exe / pythonw.exe 没有 stderr，
+rem 探测失败时会把真实异常吞掉，用户只能看到一句误导性的"没有 tkinter"。
+"%PY%" -c "import tkinter, _tkinter" >nul 2>nul
 if errorlevel 1 (
-    echo       这台机器没有 tkinter，自动改用命令行界面。
+    rem 再跑一次不带 2>nul 的探测，把真实异常（缺 _tkinter.pyd / tcl DLL 等）打出来。
+    echo       [诊断] tkinter 导入失败，原始报错如下：
+    "%PY%" -c "import tkinter, _tkinter"
+    echo.
+    echo       这台机器没有可用的 tkinter，自动改用命令行界面。
     goto :ui_cli
 )
 rem 界面脚本固定在 apps/ 下（英文名）。以前靠 glob 扫根目录里"含 tkinter 的 .py"
@@ -476,7 +514,7 @@ rem 输出格式对机器友好（`KEY=VALUE` 一行一个），人也能直接�
 rem   PY=<解释器绝对路径>      找不到就不打印这一行
 rem   VERSION=3.14.7           解释器版本（拿不到就 UNKNOWN）
 rem   OPENCV=5.0.0  NUMPY=2.x  （同上）
-rem   SOURCE=pointer|conda|path
+rem   SOURCE=pointer|bundled|conda|path
 rem
 rem 找不到时打印 `PY=`（空值）并 **exit /b 1** —— 调用方靠这个区分
 rem "没环境"与"有环境但版本旧"，不要只靠输出文本。
@@ -687,8 +725,17 @@ if defined SM_HANDOFF_TICKET (
 )
 
 rem 直接起 exe，不再经过 npm：npm 不在 PATH 时旧写法会"什么都不发生"。
+rem 先尝试仓库内直接启动（主机允许时最快）；失败再走临时目录暂存回退。
 "%EL_EXE%" . --no-sandbox
 set "RC=%ERRORLEVEL%"
+if "%RC%"=="0" goto :electron_done
+rem 仓库目录带 Low Mandatory Level 时，electron.exe 会以 0x80000003 静默崩溃。
+rem 不改任何 ACL：把 dist 同步到临时目录再启动（见 :electron_temp_launch）。
+echo   [回退] 仓库内直接启动失败（返回码 %RC%），改用临时目录暂存副本启动 ...
+call :electron_temp_launch
+set "RC=%ERRORLEVEL%"
+
+:electron_done
 cd /d "%~dp0"
 exit /b %RC%
 
@@ -696,6 +743,17 @@ exit /b %RC%
 rem 先通知旧实例启动前检查通过，再等它退出并释放单实例锁。
 powershell -NoProfile -Command ^
   "$ErrorActionPreference = 'Stop'; $oldId = 0; if ($env:SM_WAIT_PID -notmatch '^[1-9][0-9]{0,9}$' -or -not [int]::TryParse($env:SM_WAIT_PID, [ref]$oldId) -or $env:SM_HANDOFF_TICKET -notmatch '^[0-9a-f]{32}$') { exit 3 }; $old = Get-Process -Id $oldId; $signal = [Threading.EventWaitHandle]::OpenExisting(('Local\SphereMotionRestart-' + $env:SM_HANDOFF_TICKET), [Security.AccessControl.EventWaitHandleRights]::Modify); try { if (-not $signal.Set()) { exit 3 } } finally { $signal.Dispose() }; Wait-Process -InputObject $old -Timeout 20 -ErrorAction Stop"
+exit /b %ERRORLEVEL%
+
+:electron_temp_launch
+rem Low-IL 回退（不改主机 ACL）：把 electron\node_modules\electron\dist 同步到
+rem 临时目录下的 SphereMotion-electron-dist，再以 --no-sandbox 启动暂存副本。
+rem app 路径仍指向仓库 electron 目录，所以加载的还是本仓库 src/ 与 package.json。
+rem 路径经环境变量传入，避免空格 / 引号问题；robocopy 退出码 0-7 都算成功。
+set "SM_EL_SRC=%~dp0electron\%DIST%"
+set "SM_EL_APP=%~dp0electron"
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$ErrorActionPreference='Stop'; $src=$env:SM_EL_SRC; $dst=Join-Path $env:TEMP 'SphereMotion-electron-dist'; if (Get-Command robocopy -ErrorAction SilentlyContinue) { & robocopy $src $dst /E /NFL /NDL /NJH /NJS /NP /NS /NC | Out-Null; if ($LASTEXITCODE -ge 8) { throw 'robocopy failed' } } else { New-Item -ItemType Directory -Force -Path $dst | Out-Null; Copy-Item -LiteralPath (Join-Path $src '*') -Destination $dst -Recurse -Force }; $exe=Join-Path $dst 'SphereMotion.exe'; if (-not (Test-Path $exe)) { $exe=Join-Path $dst 'electron.exe' }; if (-not (Test-Path $exe)) { throw 'staged electron executable missing' }; & $exe $env:SM_EL_APP --no-sandbox; exit $LASTEXITCODE"
 exit /b %ERRORLEVEL%
 
 :direct
@@ -784,9 +842,12 @@ if errorlevel 1 exit /b 0
 set "PY=%~1"
 rem ⚠ 不用 `findstr ... && set A || set B`：`&&`/`||` 与块内展开的组合
 rem 会误判（2026-12-01 在提权逃生门上刚踩过）。拆成两句都一样结果。
+rem 管道左侧的路径务必加引号：路径含空格 / & / 括号时裸 echo 会把管道拆断。
 set "PY_SOURCE=path"
-echo %~1 | findstr /i /c:"\envs\myenv\" >nul
+echo "%~1" | findstr /i /c:"\envs\myenv\" >nul
 if not errorlevel 1 set "PY_SOURCE=conda"
+echo "%~1" | findstr /i /c:"\runtime\python\python.exe" >nul
+if not errorlevel 1 set "PY_SOURCE=bundled"
 exit /b 0
 
 :probe_base

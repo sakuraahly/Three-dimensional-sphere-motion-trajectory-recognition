@@ -74,16 +74,130 @@ PnP 位次 —— 因为那正是"用错相机却一切正常"的来源。写入
 
 from __future__ import annotations
 
+import functools
 import json
 import math
+import os
 import re
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from sphere_tracker.paths import ROOT as _REPO_ROOT
+
+def no_window_kwargs(*, extra_flags: int = 0, hide_window: bool = True) -> dict:
+    """GUI 可达的子进程统一用它：**一个黑框都不许闪**。
+
+    为什么需要它（2026-12-07 用户原话「打开相机管理的时候会先跳出黑色终端再
+    出现我们的界面」）：Windows 上从 ``pythonw`` / ``SphereMotion.exe`` 起
+    ``tasklist`` / ``pnputil`` / ``git`` 这类控制台程序时，只要没给
+    ``CREATE_NO_WINDOW``，系统就会**临时新建一个控制台窗口**；即使命令只跑
+    0.1 秒，用户也会看到一次黑框闪烁。更隐蔽的是"传递性"：GUI 起的子进程如果
+    自己再 spawn 别人，那个孙进程没有这个 flag 同样会闪。所以这条 helper 是
+    **所有 GUI 可达 subprocess 调用的单一出口**。
+
+    ``creationflags=CREATE_NO_WINDOW`` 只隐藏**控制台窗口**，不隐藏 GUI 窗口：
+    3D 查看器（Tk / Open3D）的窗口照常显示 —— 这点经实测确认，不要为了"防闪"
+    去改用 ``DETACHED_PROCESS`` 或 ``pythonw``，那会让真正需要的窗口消失。
+
+    ``STARTUPINFO(STARTF_USESHOWWINDOW, SW_HIDE)`` 是第二道保险：有些 Windows
+    API 路径只看 STARTUPINFO 而不完全尊重 creationflags。两者可以并用，互不
+    冲突。非 Windows 返回空 dict，调用方直接 ``**no_window_kwargs()`` 即可。
+
+    ``extra_flags`` 是给需要 CTRL_BREAK_EVENT 的 ``TaskRunner`` 用的
+    （``CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW``）。
+    """
+    if os.name != "nt":
+        return {}
+    kw: dict = {"creationflags": (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        | int(extra_flags))}
+    if hide_window and hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0                       # SW_HIDE
+        kw["startupinfo"] = si
+    return kw
+
+
+#: ``install_no_window_subprocess_default()`` 的进程内哨兵。幂等的第二道保险：
+#: 模块被重复 import / 多入口都调用时不能把 ``Popen.__init__`` 套娃。
+_NO_WINDOW_POPEN_LOCK = threading.Lock()
+_NO_WINDOW_POPEN_INSTALLED = False
+
+
+def install_no_window_subprocess_default() -> bool:
+    """Windows 上给 ``subprocess.Popen`` 装一层**兜底**无窗口默认值。
+
+    `no_window_kwargs()` 管得到本项目自己写的每次 spawn，但管不到第三方库
+    内部的 spawn —— 实测 ``harvesters/_version.py`` 在 ``import harvesters``
+    时会跑 ``git rev-parse``，它没给 ``CREATE_NO_WINDOW``，于是每个 GUI 进程
+    **第一次**打开中轴90°预览时闪一次黑色终端（之后被 ``sys.modules`` 缓存，
+    不再闪，所以极容易被当成偶发）。这里把"补窗口"下沉到 ``Popen.__init__``，
+    让所有漏写的调用点都被兜住。
+
+    **绝不混用**：``DETACHED_PROCESS`` / ``CREATE_NEW_CONSOLE`` 与
+    ``CREATE_NO_WINDOW`` 在 Win32 上语义冲突（前者要求新/无控制台，后者要求
+    复用当前控制台但隐藏窗口），按位或的行为未定义。所以只有调用方**没有**
+    指定这两种 Flag 时才补 ``CREATE_NO_WINDOW`` + ``STARTUPINFO/SW_HIDE``；
+    显式要独立控制台的调用点原样放行。
+
+    非 Windows 直接返回 ``False``，不做任何包装。重复调用返回 ``True``（已安装
+    或本次安装），且依靠模块级锁保证线程安全。
+    """
+    global _NO_WINDOW_POPEN_INSTALLED
+    if os.name != "nt":
+        return False
+    with _NO_WINDOW_POPEN_LOCK:
+        if _NO_WINDOW_POPEN_INSTALLED:
+            return True
+        popen_cls = subprocess.Popen
+        # 只有**真正的类**才谈得上给 __init__ 打补丁。测试/上层代码会把
+        # `subprocess.Popen` 换成替身（MagicMock、普通函数）来捕获 argv，
+        # 对它们赋值 `__init__` 会抛
+        # `AttributeError: Attempting to set unsupported magic method '__init__'`
+        # （unittest.mock 的硬限制）。无窗口兜底只对真实 Popen 有意义，
+        # 替身由调用方自己决定怎么处理，这里直接放行。
+        if not isinstance(popen_cls, type):
+            return False
+        original_init = popen_cls.__init__
+        if getattr(original_init, "_sphere_no_window", False):
+            # 同一个解释器里被别的副本（如 reload）先装好了：认它，别再套一层。
+            _NO_WINDOW_POPEN_INSTALLED = True
+            return True
+
+        CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+        DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        console_flags = CREATE_NEW_CONSOLE | DETACHED_PROCESS
+
+        @functools.wraps(original_init)
+        def _no_window_init(self, *args, **kwargs):
+            cflags = int(kwargs.get("creationflags", 0) or 0)
+            if (cflags & console_flags) == 0:
+                kwargs["creationflags"] = cflags | CREATE_NO_WINDOW
+                if (kwargs.get("startupinfo") is None
+                        and hasattr(subprocess, "STARTUPINFO")):
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0                   # SW_HIDE
+                    kwargs["startupinfo"] = si
+            original_init(self, *args, **kwargs)
+
+        _no_window_init._sphere_no_window = True         # type: ignore[attr-defined]
+        try:
+            popen_cls.__init__ = _no_window_init
+        except (AttributeError, TypeError):
+            # 不可写的类（内建 / 扩展类型）不强行改；本函数是"兜底"，
+            # 让调用方因为一个可选的加速措施而启动失败才是更大的问题。
+            return False
+        _NO_WINDOW_POPEN_INSTALLED = True
+    return True
+
 
 _CFG = _REPO_ROOT / "config" / "cameras.json"
 
@@ -415,15 +529,44 @@ def read_windows_registry_instances() -> list[str]:
 
 
 def _run_command(args: list[str], timeout: float = 8.0) -> tuple[int, str] | None:
-    """跑一个外部命令拿 (returncode, stdout)；没有该命令/超时/被拒一律 None，绝不抛。"""
+    """跑一个外部命令拿 (returncode, stdout)；没有该命令/超时/被拒一律 None，绝不抛。
+
+    编码用 **Windows ANSI（mbcs）**，不是 UTF-8：`pnputil` 把设备描述按控制台
+    OEM/ANSI 代码页写出来（本机实测 `Microsoft PnP 工具` 的字节是 GBK），用
+    UTF-8 解码会把中文设备名变成一串 `�`。而 `is_virtual()` / `is_avoided()`
+    正是拿中文名做匹配的 —— 名字被解坏，"虚拟相机一律不绑定"这条硬规则就会
+    失效。非 Windows 没有 mbcs，退回 UTF-8（那时也跑不到 pnputil）。
+    """
     try:
         proc = subprocess.run(
-            args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            args, capture_output=True, text=True,
+            encoding=("mbcs" if sys.platform == "win32" else "utf-8"),
+            errors="replace",
+            timeout=timeout, **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
     return proc.returncode, proc.stdout
+
+
+def _config_int(value: object) -> int | None:
+    """配置里的整数字段：非数字 / NaN / inf / 布尔一律 ``None``（不猜、不抛）。
+
+    为什么不能直接 ``int(v)``：``json.loads`` 接受 ``NaN`` / ``Infinity``
+    （手改过的配置很常见），而 ``int(float('inf'))`` 抛 ``OverflowError`` ——
+    一份坏配置会把 `load_registry()` 变成崩溃点，而它的契约是"损坏返回空表"。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(float(value)):
+        return None
+    return int(value)
+
+
+def _config_capture_index(value: object) -> int | None:
+    """``capture_index``：只接受有限、非负的整数（语义见 :class:`RoleSpec`）。"""
+    parsed = _config_int(value)
+    return parsed if parsed is not None and parsed >= 0 else None
 
 
 # `pnputil /enum-devices /connected` 只列**当前在线**的设备，且是原生命令（~0.1 s）；
@@ -535,8 +678,7 @@ def _run_powershell(script: str, timeout: float = 8.0) -> str | None:
             [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
              "-Command", script],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=timeout, **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -849,6 +991,114 @@ def camera_privacy_status() -> tuple[str, str]:
     if values:
         return "allowed", "Windows 相机隐私开关未禁止桌面应用"
     return "unknown", "注册表里没读到相机隐私开关（可能是旧版 Windows）"
+
+
+@dataclass(frozen=True)
+class UvcPipelineStatus:
+    """一台 UVC 相机「被系统强制走哪条采集管线」的只读快照。
+
+    背景（2026-12-14，VMware  guest 真机实测）：带 Windows Hello / Studio Effects
+    的相机（如 VID_30C9&PID_00EC 的 ``SpitCameraGroup`` 彩色+红外组合）会在设备
+    ``Device Parameters`` 里带上 ``UVC-EnablePlatformDmft=1`` /
+    ``EnableDshowRedirection=1`` / ``UVC-FSSensorGroupName``。这会把 **所有** 采集
+    （MSMF / DSHOW / WinRT / OpenCV）都强制绕道 Windows Camera Frame Server +
+    平台 Device-MFT。在虚拟机里平台 DMFT 常常初始化失败
+    （``FsProxy hr 0x80070490`` / ``DeviceMFT hr 0x80070490`` /
+    ``ActivateObject hr 0x8007041D`` 服务超时），于是 **任何程序都打不开这台相机**，
+    而 PnP 状态 OK、相机隐私也是 Allow —— 表象与「相机坏了 / 权限不足」完全一样。
+    把 ``UVC-EnablePlatformDmft`` 置 0 即可绕开平台 DMFT、回到普通 UVC 通路。
+    """
+
+    instance: str
+    platform_dmft: bool = False
+    dshow_redirection: bool = False
+    sensor_group: str = ""
+    readable: bool = False
+
+    @property
+    def routed_via_frameserver(self) -> bool:
+        """是否被强制走 Frame Server / 平台 DMFT（任一标志即成立）。"""
+        return self.platform_dmft or self.dshow_redirection or bool(self.sensor_group)
+
+
+def _read_uvc_device_params(instance: str) -> dict | None:
+    """只读 ``HKLM\\...\\Enum\\<instance>\\Device Parameters`` 里的 UVC 管线标志。
+
+    读不到（非 Windows / 无该键 / 无权限）返回 ``None``，绝不猜。
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    path = "SYSTEM\\CurrentControlSet\\Enum\\" + instance + "\\Device Parameters"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            out: dict = {}
+            for name in ("UVC-EnablePlatformDmft", "EnableDshowRedirection",
+                         "UVC-FSSensorGroupName"):
+                try:
+                    out[name], _ = winreg.QueryValueEx(key, name)
+                except OSError:
+                    continue
+            return out
+    except OSError:
+        return None
+
+
+def camera_uvc_pipeline_status(
+        identity: str, *, reader=_read_uvc_device_params) -> UvcPipelineStatus:
+    """只读判断这台相机是否被强制走 Frame Server / 平台 DMFT。
+
+    ``reader`` 可注入（单测用假注册表值），默认走 ``winreg``。读不到时
+    ``readable=False``、各标志为假 —— 调用方据此**不要**把「读不到」误报成
+    「就是 DMFT 的锅」。
+    """
+    instance = str(identity or "").strip()
+    params = reader(instance) if instance else None
+    if params is None:
+        return UvcPipelineStatus(instance=instance, readable=False)
+
+    def _flag(name: str) -> bool:
+        try:
+            return int(params.get(name, 0)) == 1
+        except (TypeError, ValueError):
+            return False
+
+    return UvcPipelineStatus(
+        instance=instance,
+        platform_dmft=_flag("UVC-EnablePlatformDmft"),
+        dshow_redirection=_flag("EnableDshowRedirection"),
+        sensor_group=str(params.get("UVC-FSSensorGroupName") or ""),
+        readable=True,
+    )
+
+
+def describe_uvc_pipeline(status: UvcPipelineStatus) -> list[str]:
+    """把 ``UvcPipelineStatus`` 翻成「为什么会打不开 + 怎么办」的几行指引。
+
+    只在 ``platform_dmft`` 为真时给出「禁用平台 DMFT」的处置；其余标志仅作佐证。
+    返回空列表表示「没有已知的管线级拦截」，调用方不必打印。
+    """
+    if not status.readable or not status.platform_dmft:
+        return []
+    lines = [
+        "⚠ 这台相机启用了 Windows「平台 Device-MFT / Studio Effects」"
+        "（UVC-EnablePlatformDmft=1），所有采集都被强制绕道 Camera Frame Server。",
+        "  在虚拟机 / 缺少数组件的机器上，平台 DMFT 常初始化失败"
+        "（0x80070490 / 服务超时 0x8007041D），表现为**任何程序都打不开相机**，"
+        "而 PnP 与相机隐私都正常。",
+    ]
+    if status.sensor_group:
+        lines.append(f"  该相机属于传感器组「{status.sensor_group}」（彩色+红外组合）。")
+    lines.append(
+        "  处置：禁用该相机的平台 DMFT（回到普通 UVC 通路）——"
+        "run.bat 之外可直接跑 `python apps/tools/cameras.py disable-platform-dmft`，")
+    lines.append(
+        "  或手动把注册表 `HKLM\\SYSTEM\\CurrentControlSet\\Enum\\<设备>\\Device Parameters`"
+        " 的 `UVC-EnablePlatformDmft` 置 0 后重新插拔 / 禁用再启用该设备。")
+    return lines
 
 
 def device_parent(identity: str, *, runner=_run_powershell,
@@ -1787,13 +2037,18 @@ def select_cameras(
 # 配置读写
 # --------------------------------------------------------------------------- #
 def load_registry(path: str | Path | None = None) -> Registry:
-    """读 `config/cameras.json`。文件不存在/损坏一律返回空 Registry（不抛）。"""
+    """读 `config/cameras.json`。文件不存在/损坏/编码不对一律返回空 Registry（不抛）。
+
+    编码走 `read_json_object`（UTF-8/BOM/UTF-16/GBK）：这个文件允许用户手改，
+    记事本存成 ANSI 或带 BOM 都很常见 —— 以前 BOM 会让 JSON 解析失败，
+    **整份角色绑定被静默清空**（下一次保存再把空表写回磁盘）；UTF-16 则直接
+    抛 `UnicodeDecodeError`。两种都不是"配置损坏"该有的表现。
+    """
+    from .config import read_json_object
+
     p = Path(path) if path else _CFG
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return Registry()
-    if not isinstance(data, dict):
+    data = read_json_object(p)
+    if data is None:
         return Registry()
 
     roles: dict[str, RoleSpec] = {}
@@ -1802,16 +2057,13 @@ def load_registry(path: str | Path | None = None) -> Registry:
         for name, spec in raw_roles.items():
             if not isinstance(spec, dict):
                 continue
-            idx = spec.get("index")
-            cap = spec.get("capture_index")
             roles[str(name)] = RoleSpec(
                 identity=str(spec.get("identity") or ""),
                 port=str(spec.get("port") or ""),
                 name=str(spec.get("name") or ""),
-                index=int(idx) if isinstance(idx, (int, float)) else None,
+                index=_config_int(spec.get("index")),
                 verified=bool(spec.get("verified", False)),
-                capture_index=(int(cap) if isinstance(cap, (int, float))
-                               and not isinstance(cap, bool) and int(cap) >= 0 else None),
+                capture_index=_config_capture_index(spec.get("capture_index")),
                 # 「位置」：旧配置没有这个键 -> 空串（= 未标注），**不报错、不改语义**。
                 location=str(spec.get("location") or "").strip(),
                 serial=str(spec.get("serial") or "").strip(),
@@ -1819,7 +2071,9 @@ def load_registry(path: str | Path | None = None) -> Registry:
                 or "opencv",
             )
     settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
-    return Registry(v=int(data.get("v") or 1), roles=roles,
+    version = _config_int(data.get("v"))
+    return Registry(v=(version if version is not None and version >= 1 else 1),
+                   roles=roles,
                    ignored=_parse_spec_list(data.get("ignored")), settings=dict(settings))
 
 
@@ -1834,16 +2088,13 @@ def _parse_spec_list(raw) -> list[RoleSpec]:
     for spec in raw:
         if not isinstance(spec, dict):
             continue
-        idx = spec.get("index")
-        cap = spec.get("capture_index")
         out.append(RoleSpec(
             identity=str(spec.get("identity") or ""),
             port=str(spec.get("port") or ""),
             name=str(spec.get("name") or ""),
-            index=int(idx) if isinstance(idx, (int, float)) else None,
+            index=_config_int(spec.get("index")),
             verified=bool(spec.get("verified", False)),
-            capture_index=(int(cap) if isinstance(cap, (int, float))
-                           and not isinstance(cap, bool) and int(cap) >= 0 else None),
+            capture_index=_config_capture_index(spec.get("capture_index")),
             location=str(spec.get("location") or "").strip(),
             serial=str(spec.get("serial") or "").strip(),
             backend=str(spec.get("backend") or "opencv").strip().lower()
@@ -1920,8 +2171,50 @@ def describe_identity(want: str | None) -> dict:
     return out
 
 
+#: Windows 上 ``os.replace`` 的**瞬时**失败重试次数/间隔。杀毒软件、索引服务或
+#: 另一个进程恰好打开着目标文件时，`MoveFileEx` 会返回 ERROR_ACCESS_DENIED(5)
+#: 或 ERROR_SHARING_VIOLATION(32) —— 这不是"配置写不了"，隔十几毫秒再试就好。
+#: 其它错误（磁盘满、路径不存在…）**原样抛出**，绝不吞。
+_REPLACE_RETRIES = 5
+_REPLACE_RETRY_S = 0.02
+_REPLACE_TRANSIENT_WINERRORS = (5, 32)
+
+
+def _replace_atomic(tmp: Path, target: Path) -> None:
+    """``os.replace(tmp, target)`` + Windows 瞬时占用重试（最多 5 次）。"""
+    for attempt in range(_REPLACE_RETRIES):
+        try:
+            os.replace(tmp, target)
+            return
+        except OSError as exc:
+            if (getattr(exc, "winerror", None) not in _REPLACE_TRANSIENT_WINERRORS
+                    or attempt == _REPLACE_RETRIES - 1):
+                raise
+            time.sleep(_REPLACE_RETRY_S)
+
+
 def save_registry(reg: Registry, path: str | Path | None = None) -> Path:
-    """写 `config/cameras.json`（这是用户显式动作，写不进去就让它报错）。"""
+    """原子写 `config/cameras.json`（这是用户显式动作，写不进去就让它报错）。
+
+    ## 为什么必须原子写（2026-12-14）
+
+    旧实现直接 ``p.write_text(...)``：文件先被截成 0 字节，再把 JSON 一段段写进去。
+    这中间**只要任何一步失败**（磁盘满、进程被杀、断电、另一个进程同时写），
+    磁盘上留下的就是半截 JSON —— 而 ``load_registry`` 的契约是"坏文件返回空
+    Registry"，于是下一次启动**角色绑定全没了**，用户看到的是"相机又要重绑"。
+
+    现在走同目录 ``tempfile.mkstemp`` + ``fsync`` + ``os.replace``：
+
+    * 临时文件与目标**同目录**（跨盘 ``os.replace`` 不是原子操作，还会失败）；
+    * ``fsync`` 保证内容真的落盘后再替换，断电也不会留下空文件；
+    * ``os.replace`` 在 NTFS/POSIX 上都是原子的 —— 要么旧内容、要么新内容，
+      **不存在"半份配置"这个状态**；
+    * 唯一文件名（mkstemp）让两个进程同时保存也不会互相踩，最后一个是赢家；
+    * 任何异常都先删临时文件再抛出去，原文件保持不动。
+
+    写出的字节与旧实现**逐字节相同**（``indent=2``、``ensure_ascii=False``、
+    末尾没有换行），判断依据在 ``tests/selftest_camera_registry.py``。
+    """
     p = Path(path) if path else _CFG
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -1930,7 +2223,23 @@ def save_registry(reg: Registry, path: str | Path | None = None) -> Path:
         "ignored": [asdict(s) for s in reg.ignored],
         "settings": reg.settings,
     }
-    p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    text = json.dumps(payload, indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_atomic(tmp, p)
+    except BaseException:
+        # 半截的临时文件不能留下来（会被垃圾清理当成"用户数据"或被误读）。
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     return p
 
 
@@ -2062,7 +2371,83 @@ def set_role(
             print(f"[警告] 「{entry.name or entry.order}」原来还挂着 "
                   f"{'、'.join(sorted(moved))}，已摘掉 —— "
                   f"同一台相机不能同时当两个角色。")
+
+    # left / right 的**实测采集索引**也必须互斥：同一个 OpenCV 编号不能同时
+    # 绑给两个双目角色。旧实现只在对话框里手动清对侧，工具 / 守护进程 /
+    # 换设备重绑走 set_role() 时，对侧（可能是另一台、甚至已离线的旧设备）
+    # 还留着撞号的 capture_index —— 下次按角色开相机两路会开到同一个编号。
+    # 不变量放在数据层：本次写入的是 left/right 的实测索引时，把对侧撞号的
+    # 清空（不论那台设备当前是否在线）。
+    if str(role) in ("left", "right") and new_capture is not None:
+        other_role = "right" if str(role) == "left" else "left"
+        other_spec = reg.roles.get(other_role)
+        if other_spec is not None and other_spec.capture_index == new_capture:
+            other_spec.capture_index = None
     return spec
+
+
+def prune_offline_roles(
+    reg: Registry,
+    devices: list[DeviceEntry],
+    *,
+    invalidate_drifted_capture: bool = True,
+) -> tuple[list[str], list[str]]:
+    """按当前在线设备清单清理 OpenCV 角色的离线绑定与漂移采集索引。
+
+    这是「选项 1」的数据层唯一实现：**重插回同一个 USB 口（或同一身份）仍保持
+    绑定**；但离线 / 换了 USB 口的 OpenCV 角色会被摘掉（避免死角色一直占着
+    角色名，界面里却还显示已绑定），在线设备的 ``capture_index`` 若随 PnP
+    位次漂移（``spec.index != d.order``）则失效置 ``None``，逼下一次 ``identify``。
+
+    规则（每条都有原因）：
+
+    * ``devices`` 为空（枚举失败 / 瞬态 PnP 不可用）时**完全不动**，返回
+      ``([], [])`` —— 绝不因为一次空枚举把用户配置清空；
+    * 只处理 ``backend != "gentl"`` 且有物理锚点（``identity`` 或 ``port``）的
+      角色：GenTL 角色靠 ``serial`` 寻址，不参与 OpenCV/PnP 枚举；没有
+      identity/port 的旧配置只剩索引，不属于「离线/换口」这一判断；
+    * 在线判定用 :func:`_spec_matches_device`（identity 优先、其次 port，绝不
+      按名字兜底 —— 同型号相机同名，按名字会误伤）；
+    * 在线且 ``invalidate_drifted_capture`` 为真时，若 PnP 位次漂了且
+      ``capture_index`` 有值，只清 ``capture_index``、保留角色绑定与旧
+      ``spec.index``（旧位次留给状态栏解释「为什么采集索引被清空」）。
+
+    本函数只改传入的 ``reg``，**不读写磁盘**；需要落盘的调用方（如相机管理
+    对话框）自己 ``save_registry(reg)``。``role_health()`` / ``resolve_role()``
+    仍严格只读，不调用本函数。
+
+    返回 ``(pruned, invalidated)``：被摘掉的角色名列表、被清空 ``capture_index``
+    的角色名列表（均按 ``reg.roles`` 原顺序）。
+    """
+    # 空枚举 = 不知道设备在不在（瞬态 PnP 失败 / 非 Windows）。什么都不动。
+    if not devices:
+        return [], []
+
+    pruned: list[str] = []
+    invalidated: list[str] = []
+    for role, spec in list(reg.roles.items()):
+        backend = str(getattr(spec, "backend", "opencv") or "opencv").strip().lower()
+        if backend == "gentl":
+            continue
+        # 没有物理锚点的旧索引记录不参与离线/换口判断（也不能凭空锚点误删）。
+        if not (getattr(spec, "identity", "") or getattr(spec, "port", "")):
+            continue
+        entry = next((d for d in devices
+                      if _spec_matches_device(spec, d)), None)
+        if entry is None:
+            # 相机离线或换到了别的 USB 口：身份/端口已不是这台，摘掉死角色。
+            reg.roles.pop(role, None)
+            pruned.append(str(role))
+            continue
+        if (invalidate_drifted_capture
+                and spec.index is not None
+                and spec.index != entry.order
+                and spec.capture_index is not None):
+            # PnP 位次漂了：旧的实测采集索引不再可信，清空 = 未实测。
+            # 保留角色绑定与旧 spec.index，状态栏能说明「位次 X → Y」。
+            spec.capture_index = None
+            invalidated.append(str(role))
+    return pruned, invalidated
 
 
 # --------------------------------------------------------------------------- #

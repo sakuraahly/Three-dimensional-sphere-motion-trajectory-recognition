@@ -48,8 +48,11 @@ import os
 import re
 import statistics
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -69,10 +72,14 @@ from sphere_tracker.geometry import CameraModel              # noqa: E402
 from sphere_tracker.pipeline import SpherePipeline           # noqa: E402
 from sphere_tracker.plugins import default as default_method, names as method_names  # noqa: E402
 from sphere_tracker.plugins import describe                  # noqa: E402
-from sphere_tracker.types import Detection                   # noqa: E402
+from sphere_tracker.types import Detection, FrameResult      # noqa: E402
 from stereo import (  # noqa: E402
-    SMOOTH_METHODS, MatchConfig, PairSource, PredictConfig, StereoReconstructor,
-    fit_ballistic, geometry_verdict, jitter_rms, predict, smooth_trajectory,
+    MatchConfig, PairSource, PredictConfig, StereoReconstructor,
+    fit_ballistic, geometry_verdict, predict,
+)
+from stereo.timestamp_pair import (  # noqa: E402
+    canary_safe, filter_isolated_3d_spikes, interpolate_async_detection,
+    plan_timestamp_pairs, read_time_sidecar, sidecar_for_video,
 )
 from stereo.stereo_mode import (  # noqa: E402
     mode_label, optical_axes_angle_deg, resolve_auto,
@@ -94,12 +101,24 @@ from stereo.visualization import (  # noqa: E402
     write_seeds,
 )
 from stereo.sessions import (  # noqa: E402
-    load_session, save_session, session_calibration_file, validate_session,
+    SessionError, load_session, save_session, session_calibration_file,
+    validate_session,
 )
 from stereo.angled_geometry import (  # noqa: E402
     MIN_TRIANGULATION_ANGLE_DEG,   # 几何核数值下限，CLI 文案要说它
 )
 from stereo.pipeline_setup import make_stereo_pipeline  # noqa: E402
+# 覆盖率四态的唯一实现在库里（两入口共用、不复制阈值）；这里保留同名导入，
+# 外部 `from apps.run_stereo_video import coverage_block` 仍可用。
+from stereo.quality import coverage_block  # noqa: E402,F401
+
+
+def __getattr__(name: str):
+    """按需暴露共享的 `_AsyncVideoWriter`（延迟 import，避免影响模块加载）。"""
+    if name == "_AsyncVideoWriter":
+        from apps.record_stereo import _AsyncVideoWriter
+        return _AsyncVideoWriter
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _as_detection(res) -> Detection | None:
@@ -242,6 +261,84 @@ def _joint_refine_summary(stats: dict, keep_floor: float | None = None) -> str:
     return head + "\n[联合细化] " + "；".join(tail)
 
 
+class _PairPrefetcher:
+    """成对帧源的**单生产者**预取器：主线程处理当前一对时，后台线程解码下一对。
+
+    ## 为什么需要（2026-12-14 实测，不是猜的）
+
+    离线链路的两个大头互相等待：`PairSource.read()` 每对约 33 ms（两路 1080p/MJPG
+    解码 + 时间戳配对偶尔 seek；60 对 1.98 s），左右 pipeline 串行处理约 24 ms/对
+    （1.46 s）。两者加起来 3.44 s，但它们的资源并不冲突（解码在 cv2 C++ 侧释放 GIL）。
+    把"读下一对"挪进独立线程后，总耗时从 `read + process` 变成 `max(read, process)`：
+    同一段录像 60 对 **3.44 s → 2.71 s（-21%）**，产物与帧序逐位不变。
+
+    ## 为什么不会改变结果
+
+    - **单生产者、严格一次一对**：生产者线程只调用 `src.read()`，主线程只通过
+      `read()` 取走它已解码好的那一对；交接用同一个 ``Condition`` 串行化，
+      因此交付顺序与直接调 `src.read()` **逐对完全相同**（没有重排、没有跳帧）。
+    - **不碰 Tk、不碰 pipeline**：线程里只有 cv2 解码；与 `apps/_bg.Background`
+      的"后台线程不碰 Tk"是同一条纪律。
+    - **异常原样回传**：生产者里的异常存进 ``_exc``，主线程在下一次 ``read()``
+      抛出**同一个异常对象** —— 与直接调用时抛出的位置一致，不会被吞。
+
+    `stop()` 必须在 `src.release()` **之前**调用：否则解码线程可能正卡在
+    `VideoCapture.read()` 里，而主线程已经把同一个 VideoCapture 释放掉。
+    ``stop()`` 会 join 生产者；它最多只等当前这一对读完（正常 <0.3 s），
+    与"直接调用 read 卡住"的时间上界相同，没有引入新的悬挂路径。
+    """
+
+    def __init__(self, src) -> None:
+        self._src = src
+        self._cv = threading.Condition()
+        self._item: tuple | None = None
+        self._exc: BaseException | None = None
+        self._stop = False
+        self._thread = threading.Thread(
+            target=self._run, name="stereo-pair-prefetch", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while self._item is not None and not self._stop:
+                    self._cv.wait()
+                if self._stop:
+                    return
+            try:
+                item = self._src.read()
+            except BaseException as exc:          # noqa: BLE001  原样交给主线程
+                with self._cv:
+                    self._exc = exc
+                    self._cv.notify_all()
+                return
+            with self._cv:
+                self._item = item
+                self._cv.notify_all()
+
+    def read(self) -> tuple[bool, np.ndarray | None, np.ndarray | None]:
+        """取下一对（阻塞到它解码完成）。异常在**这里**重抛，与直接读同位置。"""
+        with self._cv:
+            while self._item is None and self._exc is None and not self._stop:
+                self._cv.wait()
+            if self._exc is not None:
+                exc, self._exc = self._exc, None
+                raise exc
+            if self._stop or self._item is None:
+                # 已 stop()（或帧源到底）：统一按"没有下一对"返回。
+                return False, None, None
+            item = self._item
+            self._item = None
+            self._cv.notify_all()
+        return item
+
+    def stop(self) -> None:
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
+        self._thread.join()
+
+
 def _make_pipeline(cfg: AppConfig, rig: StereoRig, side: str) -> SpherePipeline:
     """装配一路 pipeline（薄包装，装配点收在 `stereo.pipeline_setup`）。
 
@@ -311,6 +408,28 @@ def _resolve_max_epipolar(text, rig, mode: str) -> tuple[float, str]:
             f"[警告] --max-epipolar 必须 > 0（收到 {text!r}，否则所有候选都会被拒）"
             f" → 用默认 {default:g}px")
     return val, ""
+
+
+def _parse_horizons(text: str) -> tuple[float, ...]:
+    """解析 ``--predict-horizons``：逗号分隔的**有限正数**秒。
+
+    为什么不能只查 ``> 0``（2026-12-14）：``float("nan")`` 与 ``inf`` 都是
+    "合法 float"，而 ``nan <= 0`` 为假 → 原实现放行 → 预测行、``predictions.csv``
+    与 ``traj3d.json`` 里写出 ``NaN``/``Infinity``。前者用 ``json.dumps`` 默认参数
+    会产出**非法 JSON**（JS 的 ``JSON.parse`` 直接失败），查看器打不开；CSV 里则是
+    一串 ``nan``。宁可在这里拒绝，也不要把坏数写进产物再让下游猜。
+    """
+    try:
+        horizons = tuple(float(v) for v in str(text).split(",") if v.strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"要写成正数秒（逗号分隔），现在是 {text!r}") from exc
+    if not horizons:
+        raise ValueError(f"至少要给一个时刻，现在是 {text!r}")
+    for h in horizons:
+        if not math.isfinite(h) or h <= 0.0:
+            raise ValueError(f"每个时刻都必须是有限正数，收到 {h!r}（来自 {text!r}）")
+    return horizons
 
 
 def _radius_anchor_from_session(args, seeds_path, rig):
@@ -424,6 +543,23 @@ def _auto_seed_pair(cfg: AppConfig, src: PairSource, max_try: int = 30):
           "确认球在画面里、且 yolo 权重能被加载（pip install ultralytics）。"
           + (f"\n  检测器最后报错：{err}" if err else ""))
     return None
+
+
+def _seed_context(seeds_path: Path) -> tuple[str, str]:
+    """读种子文件得到 ``(ball_kind, 可用路径)``。**纯函数**（只读）。
+
+    路径只在**文件存在且 ``load_seeds`` 成功**时返回；存在但损坏 / 读不出时
+    两样都返回空串 —— 下游（``StereoReconstructor``）据此决定文案里能不能
+    引用它。``--seed-json`` 可以指向自定义路径，所以这里回显的是**实际读到的
+    那个路径**，不做会话目录拼接。
+    """
+    if not seeds_path.exists():
+        return "", ""
+    try:
+        kind = str(load_seeds(seeds_path).get("ball_kind") or "")
+    except (OSError, ValueError, KeyError, TypeError):
+        return "", ""
+    return kind, str(seeds_path)
 
 
 def _pick_detector(method: str, method_given: bool, seeds_path: Path,
@@ -648,36 +784,186 @@ def _project_left(rig, xyz, mode: str = "parallel") -> tuple[int, int] | None:
         return None
 
 
+def _video_eye_size(src_w: int, src_h: int, video_height: int = 720) -> tuple[int, int]:
+    """标注视频**单路**输出尺寸（width, height），保证两条边都是偶数。
+
+    约定与 `apps/view_3d.py` 的左右并排 2:1 校验一致：单路保持源画面宽高比，
+    高度不超过 ``video_height`` 且不大于源高，再向下取偶。例如 1080p/1440p
+    源图在默认 ``video_height=720`` 下都是每路 ``1280x720``（并排宽 2560）。
+    """
+    sw = max(1, int(src_w))
+    sh = max(1, int(src_h))
+    vh = int(video_height)
+    if vh <= 0:
+        raise ValueError("video_height 必须是正整数")
+    eye_h = min(vh, sh)
+    eye_h = max(2, eye_h - (eye_h % 2))
+    eye_w = int(round(eye_h * float(sw) / float(sh)))
+    eye_w = max(2, eye_w - (eye_w % 2))
+    return eye_w, eye_h
+
+
+def _video_output_size(src_w: int, src_h: int,
+                       video_height: int = 720) -> tuple[int, int]:
+    """标注视频整幅输出尺寸 ``(左右并排宽, 高)``。"""
+    eye_w, eye_h = _video_eye_size(src_w, src_h, video_height)
+    return eye_w * 2, eye_h
+
+
+def _resize_video_eye(frame: np.ndarray, eye_w: int, eye_h: int) -> np.ndarray:
+    """把单路帧缩到目标输出尺寸；尺寸已相等时直接返回，避免无谓插值模糊。"""
+    h, w = frame.shape[:2]
+    if int(w) == int(eye_w) and int(h) == int(eye_h):
+        return frame
+    return cv2.resize(frame, (int(eye_w), int(eye_h)),
+                      interpolation=cv2.INTER_AREA)
+
+
+def _open_annotated_writer(path: str, fps: float,
+                           size: tuple[int, int]
+                           ) -> tuple[cv2.VideoWriter | None, float]:
+    """打开标注视频 writer；mp4v 打不开时按更粗的帧率**降级重试**。
+
+    为什么需要降级（2026-12-16 实测）：OpenCV 的 FFMPEG 后端给 mpeg4 传的
+    timebase 分母是 ``round(fps*1000)`` 与 1000 约分后的值，MPEG-4 标准只认
+    分母 ≤ 65535。会话实测 fps=179.513 → 分母 179513 → 直接
+    ``Failed to initialize VideoWriter``，于是整段**只有 CSV 没有标注视频**
+    （另一条 184348 的 0 字节 annotated.mp4 也是这条路径留下的）。
+    fps=179.51（分母 17951）就能开 —— 差别只在小数位，所以按
+    1 位小数 → 整数 → 30 逐级降级，每一级都实测过能开。
+
+    返回 ``(writer, 实际帧率)``：writer 打不开时是 ``(None, fps)``；
+    降级成功时第二项是**真正写进文件**的帧率，元数据要记它而不是原 fps。
+    """
+    v = float(fps)
+    for cand in (v, round(v, 1), float(round(v)), 30.0):
+        if not math.isfinite(cand) or cand <= 0:
+            continue
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"),
+                                 cand, size)
+        if writer.isOpened():
+            if cand != v:
+                print(f"[标注视频] fps={v:g} 的 timebase 不被 mp4v 接受，"
+                      f"改用 {cand:g}（播放速度差 "
+                      f"{abs(cand - v) / max(v, 1e-9) * 100:.3f}%）")
+            return writer, float(cand)
+        try:
+            writer.release()
+        except Exception:                       # noqa: BLE001
+            pass
+    return None, v
+
+
+def _annotated_video_meta(eye_w: int, eye_h: int, fps: float,
+                          lap_mean: float) -> dict:
+    """构造写进 `traj3d.json["annotated_video"]` 的可量化视频元数据。"""
+    return {
+        "width": int(eye_w) * 2,
+        "height": int(eye_h),
+        "per_eye": [int(eye_w), int(eye_h)],
+        "fps": round(float(fps), 2),
+        "sharpness_laplacian": round(float(lap_mean), 1),
+    }
+
+
+def _trajectory_median(rec, attr: str) -> float | None:
+    """取 `rec.trajectory` 上某个数值属性的精确中位数；没有样本返回 None。"""
+    pts = getattr(rec, "trajectory", None) or []
+    vals: list[float] = []
+    for p in pts:
+        try:
+            v = float(getattr(p, attr))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if math.isfinite(v):
+            vals.append(v)
+    if not vals:
+        return None
+    return float(statistics.median(vals))
+
+
+def _ui_scale(frame: np.ndarray) -> float:
+    """标注 UI（文字/线宽）相对 720p 的缩放系数，保证高清输出仍然清晰。"""
+    try:
+        h, w = frame.shape[:2]
+        return max(0.55, min(1.5, min(int(h), int(w)) / 720.0))
+    except Exception:                                       # noqa: BLE001
+        return 1.0
+
+
+def _blend_dark_rect(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int,
+                     alpha: float = 0.55) -> None:
+    """在帧上叠加一块半透明暗底条（文字底衬，不遮住整个画面）。"""
+    h, w = frame.shape[:2]
+    x1, y1 = max(0, int(x1)), max(0, int(y1))
+    x2, y2 = min(w, int(x2)), min(h, int(y2))
+    if x2 <= x1 or y2 <= y1:
+        return
+    roi = frame[y1:y2, x1:x2]
+    dark = np.zeros_like(roi)
+    frame[y1:y2, x1:x2] = cv2.addWeighted(
+        dark, float(alpha), roi, 1.0 - float(alpha), 0.0)
+
+
+def _draw_text(frame: np.ndarray, text: str, org: tuple[int, int],
+               color: tuple[int, int, int], scale: float, thickness: int, *,
+               banner: bool = False) -> None:
+    """抗锯齿文字：深色轮廓描边（可选半透明暗底条），保证明暗背景都可读。"""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    x, y = int(org[0]), int(org[1])
+    if banner:
+        (tw, th), base = cv2.getTextSize(text, font, float(scale),
+                                         int(thickness))
+        pad = max(4, int(round(6 * _ui_scale(frame))))
+        _blend_dark_rect(frame, x - pad, y - th - pad,
+                         x + tw + pad, y + base + pad, alpha=0.55)
+    cv2.putText(frame, text, (x, y), font, float(scale), (0, 0, 0),
+                int(thickness) + 2, cv2.LINE_AA)
+    cv2.putText(frame, text, (x, y), font, float(scale), color,
+                int(thickness), cv2.LINE_AA)
+
+
 def _draw_reference(frame: np.ndarray, rig, origin: tuple[float, float, float],
-                    axis_m: float = 0.10, mode: str = "parallel") -> None:
+                    axis_m: float = 0.10, mode: str = "parallel", *,
+                    scale_x: float = 1.0, scale_y: float = 1.0) -> None:
     """在左图标出坐标原点 + X/Y/Z 轴（原点默认 = 相机光心投影）。"""
     o = _project_left(rig, origin, mode)
     if o is None:
         return
     h, w = frame.shape[:2]
-    if not (0 <= o[0] < w and 0 <= o[1] < h):
+    ox, oy = int(round(o[0] * scale_x)), int(round(o[1] * scale_y))
+    if not (0 <= ox < w and 0 <= oy < h):
         return
+    ui = _ui_scale(frame)
     axes = [
         ((origin[0] + axis_m, origin[1], origin[2]), (0, 0, 255), "X"),
         ((origin[0], origin[1] + axis_m, origin[2]), (0, 255, 0), "Y"),
         ((origin[0], origin[1], origin[2] + axis_m), (255, 0, 0), "Z"),
     ]
-    cv2.circle(frame, o, 7, (0, 255, 255), -1)
-    cv2.putText(frame, "O left-cam", (o[0] + 8, o[1] - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+    cv2.circle(frame, (ox, oy), max(3, int(round(7 * ui))),
+               (0, 255, 255), -1, cv2.LINE_AA)
+    _draw_text(frame, "O left-cam", (ox + int(round(8 * ui)),
+                                     oy - int(round(10 * ui))),
+               (0, 255, 255), 0.85 * ui, max(1, int(round(2 * ui))),
+               banner=True)
     for xyz, color, name in axes:
         p = _project_left(rig, xyz, mode)
         if p is None:
             continue
+        px, py = int(round(p[0] * scale_x)), int(round(p[1] * scale_y))
         # 相机光心附近的坐标轴端点可能投到画面外/数值爆炸；跳过，别画到画布外
-        if not (0 <= p[0] < w and 0 <= p[1] < h):
+        if not (0 <= px < w and 0 <= py < h):
             continue
-        cv2.arrowedLine(frame, o, p, color, 3, tipLength=0.18)
-        cv2.putText(frame, name, (p[0] + 4, p[1] - 4),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
+        cv2.arrowedLine(frame, (ox, oy), (px, py), color,
+                        max(1, int(round(3 * ui))), cv2.LINE_AA,
+                        tipLength=0.18)
+        _draw_text(frame, name, (px + int(round(4 * ui)),
+                                 py - int(round(4 * ui))),
+                   color, 0.8 * ui, max(1, int(round(2 * ui))))
 
 
-def _draw_xyz(frame: np.ndarray, res, xyz, label: str) -> None:
+def _draw_xyz(frame: np.ndarray, res, xyz, label: str, *,
+              scale_x: float = 1.0, scale_y: float = 1.0) -> None:
     d = res.detection
     if d is None:
         return
@@ -687,31 +973,94 @@ def _draw_xyz(frame: np.ndarray, res, xyz, label: str) -> None:
     else:
         text = f"{label} X={xyz[0]:.3f} Y={xyz[1]:.3f} Z={xyz[2]:.3f} m"
         color = (0, 255, 255)
-    org = (int(round(d.x)) + 12, int(round(d.y)) - 12)
-    cv2.putText(frame, text, org, cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 5)
-    cv2.putText(frame, text, org, cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 2)
+    ui = _ui_scale(frame)
+    org = (int(round(d.x * scale_x)) + int(round(12 * ui)),
+           int(round(d.y * scale_y)) - int(round(12 * ui)))
+    _draw_text(frame, text, org, color, 0.72 * ui,
+               max(1, int(round(2 * ui))))
+
+
+def _draw_trail(out: np.ndarray, trail: list[tuple[float, float]] | None,
+                scale_x: float, scale_y: float) -> None:
+    """画随时间渐亮的轨迹拖尾：旧段青色 → 近帧亮金黄，线宽自适应。"""
+    if not trail or len(trail) < 2:
+        return
+    n = len(trail)
+    ui = _ui_scale(out)
+    old_col = (255, 255, 0)          # BGR 青
+    new_col = (0, 215, 255)          # BGR 亮金黄
+    for i in range(1, n):
+        frac = float(i) / float(max(1, n - 1))
+        col = tuple(int(round(old_col[k] + (new_col[k] - old_col[k]) * frac))
+                    for k in range(3))
+        th = max(1, int(round((1.0 + 1.8 * frac) * ui)))
+        p1 = (int(round(trail[i - 1][0] * scale_x)),
+              int(round(trail[i - 1][1] * scale_y)))
+        p2 = (int(round(trail[i][0] * scale_x)),
+              int(round(trail[i][1] * scale_y)))
+        cv2.polylines(out, [np.array([p1, p2], dtype=np.int32)], False,
+                      col, th, cv2.LINE_AA)
 
 
 def _draw(frame: np.ndarray, res, label: str, trail: list[tuple[float, float]] | None = None,
           *, xyz=None, rig=None, origin=None, draw_reference: bool = False,
-          mode: str = "parallel") -> np.ndarray:
+          mode: str = "parallel", scale_x: float = 1.0,
+          scale_y: float = 1.0) -> np.ndarray:
     out = frame.copy()
+    ui = _ui_scale(out)
     if draw_reference and rig is not None and origin is not None:
-        _draw_reference(out, rig, origin, mode=mode)
-    if trail and len(trail) >= 2:
-        pts = np.array([[int(round(x)), int(round(y))] for x, y in trail], np.int32)
-        cv2.polylines(out, [pts], False, (0, 255, 255), 2)
+        _draw_reference(out, rig, origin, mode=mode,
+                        scale_x=scale_x, scale_y=scale_y)
+    _draw_trail(out, trail, scale_x, scale_y)
     d = res.detection
     if d is not None:
-        cv2.circle(out, (int(round(d.x)), int(round(d.y))), int(round(d.radius)),
-                   (0, 0, 255), 2)
-        cv2.putText(out, f"{label} r={d.radius:.1f} {d.method}", (12, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
-        _draw_xyz(out, res, xyz, label)
+        s = 0.5 * (float(scale_x) + float(scale_y))
+        cx = int(round(d.x * scale_x))
+        cy = int(round(d.y * scale_y))
+        rad = max(1, int(round(d.radius * s)))
+        ring_w = max(2, int(round(2.0 * ui)))
+        border_w = max(2, int(round(2.0 * ui)))
+        # 深色外描边 + 亮色主圆环，亮/暗背景都能看清
+        cv2.circle(out, (cx, cy), rad, (0, 0, 0),
+                   ring_w + border_w, cv2.LINE_AA)
+        cv2.circle(out, (cx, cy), rad, (0, 255, 255),
+                   ring_w, cv2.LINE_AA)
+        # 中心小十字准星（不遮挡球体）
+        arm = max(3, int(round(min(max(rad * 0.32, 3.0), 12.0 * ui))))
+        cross_bg = max(1, int(round(2 * ui)))
+        for pts in (((cx - arm, cy), (cx + arm, cy)),
+                    ((cx, cy - arm), (cx, cy + arm))):
+            seg = np.array(pts, dtype=np.int32)
+            cv2.polylines(out, [seg], False, (0, 0, 0),
+                          cross_bg + 2, cv2.LINE_AA)
+            cv2.polylines(out, [seg], False, (0, 255, 255),
+                          cross_bg, cv2.LINE_AA)
+        _draw_text(out, f"{label} r={d.radius:.1f} {d.method}",
+                   (int(round(12 * ui)), int(round(30 * ui))),
+                   (0, 0, 255), 0.72 * ui, max(1, int(round(2 * ui))),
+                   banner=True)
+        _draw_xyz(out, res, xyz, label, scale_x=scale_x, scale_y=scale_y)
     else:
-        cv2.putText(out, f"{label} no detection", (12, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+        _draw_text(out, f"{label} no detection",
+                   (int(round(12 * ui)), int(round(30 * ui))),
+                   (0, 0, 255), 0.72 * ui, max(1, int(round(2 * ui))),
+                   banner=True)
     return out
+
+
+def _draw_hud(frame: np.ndarray, text: str,
+              color: tuple[int, int, int] = (0, 255, 255)) -> None:
+    """右下角帧计数/匹配率 HUD：半透明暗底条 + 抗锯齿描边文字。"""
+    h, w = frame.shape[:2]
+    ui = _ui_scale(frame)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    fs = 0.72 * ui
+    th = max(1, int(round(2 * ui)))
+    (tw, tht), _base = cv2.getTextSize(text, font, fs, th)
+    pad = int(round(14 * ui))
+    org = (max(pad, int(w) - int(tw) - pad),
+           max(pad + tht, int(h) - int(round(16 * ui))))
+    _draw_text(frame, text, org, color, fs, th, banner=True)
 
 
 def _plot_trajectory(arr: np.ndarray, path: Path, smoothed: np.ndarray | None = None) -> None:
@@ -752,8 +1101,102 @@ def row_unmatched(frame: int, t: float, det_l, det_r) -> list:
             "" if det_r is None else det_r.method]
 
 
+def _resolve_temporal_align(args, src, left_video, right_video, method: str,
+                            session, fps: float):
+    """决定是否启用异步帧率亚帧时间对齐，返回 ``(active, tl, tr, reason)``。
+
+    只读两路 ``*_times.csv`` sidecar；`off` / 非离线视频 / 缺文件 / 时间戳非法
+    一律不启用。`on` 强制启用（前提仍是离线且 sidecar 合法）；`auto` 额外要求
+    pairing 是 timestamp/canary、非 specular、未显式给 --seed-json，并满足
+    "左右 fps 差 ≥0.5" 或 "时间戳配对计划通过且时间残差显著"。
+    """
+    mode = str(getattr(args, "temporal_align", "auto"))
+    if mode == "off":
+        return False, None, None, "off"
+    if getattr(src, "is_live", False) or getattr(src, "kind", "") != "video":
+        return False, None, None, "输入不是离线视频"
+    lc = sidecar_for_video(left_video)
+    rc = sidecar_for_video(right_video)
+    if lc is None or rc is None:
+        return False, None, None, "缺少 left_times.csv / right_times.csv"
+    try:
+        tl = read_time_sidecar(lc)
+        tr = read_time_sidecar(rc)
+    except Exception as exc:                                # noqa: BLE001
+        return False, None, None, f"时间戳 sidecar 不可用：{exc}"
+    if tl.size == 0 or tr.size == 0:
+        return False, None, None, "时间戳为空"
+    if mode == "on":
+        return True, tl, tr, "强制 on"
+
+    def _sidecar_fps(times, fallback) -> float:
+        if times.size >= 2:
+            span = float(times[-1] - times[0])
+            if math.isfinite(span) and span > 0:
+                return float(times.size - 1) / span
+        return float(fallback or 0.0)
+
+    fps_l = _sidecar_fps(
+        tl, getattr(session.left, "fps_measured", None)
+        or getattr(session.left, "fps_requested", None) or fps)
+    fps_r = _sidecar_fps(
+        tr, getattr(session.right, "fps_measured", None)
+        or getattr(session.right, "fps_requested", None) or fps)
+    fps_gap = abs(fps_l - fps_r)
+    fps_gap_big = fps_gap >= 0.5
+
+    plan_pass = False
+    sig_residual = False
+    plan_note = ""
+    if args.pairing in ("timestamp", "canary"):
+        try:
+            plan = plan_timestamp_pairs(tl, tr, float(args.timestamp_tolerance))
+            if args.pairing == "canary":
+                plan_pass, _why = canary_safe(plan)
+                plan_note = _why
+            else:
+                plan_pass = bool(plan.pairs)
+                plan_note = plan.summary()
+            sig_residual = (plan.median_residual_ms >= 1.0
+                            or plan.max_residual_ms >= 5.0)
+        except Exception as exc:                            # noqa: BLE001
+            plan_note = f"计划失败：{exc}"
+
+    seed_json_given = getattr(args, "seed_json", None)
+    auto_ok = (
+        args.pairing in ("timestamp", "canary")
+        and method != "specular"
+        and not seed_json_given
+        and (fps_gap_big or (plan_pass and sig_residual))
+    )
+    if mode == "auto" and auto_ok:
+        if fps_gap_big:
+            reason = (f"auto：左右 fps 差 {fps_gap:.2f}（左 {fps_l:.2f} / "
+                      f"右 {fps_r:.2f}）≥ 0.5")
+        else:
+            reason = f"auto：时间戳配对计划通过且时间残差显著（{plan_note}）"
+        return True, tl, tr, reason
+    return False, None, None, (
+        f"auto 条件不满足（fps 差 {fps_gap:.2f}，pairing={args.pairing}，"
+        f"method={method}）")
+
+
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="离线双目三维轨迹（读会话）")
+    # stdout 被重定向/由 GUI 管道接走时是 GBK（cp936），而本脚本会打 ⚠ 等非 GBK
+    # 字符 → UnicodeEncodeError。与 gui_main/cameras 同一条处置（2026-12-14）。
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
+    ap = _CliParser(description="离线双目三维轨迹（读会话）")
     ap.add_argument("session", help="data/sessions/<id> 目录或 session.json")
     # `default=argparse.SUPPRESS`：不传时 **属性不存在**，这样才能区分
     # "用户显式 --method color" 与 "什么也没说，落到默认 color"。
@@ -826,6 +1269,14 @@ def main() -> int:
                          "index=旧常数偏移；timestamp=强制时间戳")
     ap.add_argument("--timestamp-tolerance", type=float, default=0.033,
                     help="时间戳配对容差（秒），默认 0.033（约一帧@30fps）")
+    ap.add_argument("--temporal-align", choices=("auto", "on", "off"),
+                    default="auto",
+                    help="异帧率异步时间对齐：off=关闭；on=强制启用（仅离线且存在 "
+                         "left_times.csv/right_times.csv 时可用）；auto=自动（左右 "
+                         "fps 差≥0.5 或时间戳配对计划通过且残差显著时启用）。"
+                         "启用后基于共享宿主 perf_counter_s 对右路检测做亚帧线性"
+                         "时间插值对齐到左路时刻，消除快门时间差造成的深度误差；"
+                         "插值帧不再做图像联合细化，零外推")
     ap.add_argument("--stereo-mode", choices=("auto", "parallel", "angled"),
                     default="auto",
                     help="auto=读 session/标定；angled=大角度（近似直角）")
@@ -845,9 +1296,16 @@ def main() -> int:
     ap.add_argument("--smooth", action="store_true",
                     help="开启三维平滑：另存 traj3d_smoothed.csv，并把平滑结果与抖动指标"
                          "写进 traj3d.json 的 smoothing 块（默认不开，保持旧行为）")
-    ap.add_argument("--smooth-method", choices=SMOOTH_METHODS, default="savgol",
-                    help="平滑方法（默认 savgol）。savgol 保留恒定加速度、无滞后；"
-                         "kalman=常速度 Kalman3D，对平抛/反弹段有系统滞后，仅作对照")
+    # `--smooth-method` **故意不用 argparse 的 choices**：choices 会在
+    # add_argument 当场格式化 metavar（Py 3.14 `_metavar_formatter`），
+    # 于是 import 整个 stereo.trajectory -> scipy.signal（本机实测 1.4~1.9 s）
+    # 会被无条件付掉 —— 而平滑默认是关的。合法值仍只有一份产地
+    # （stereo.trajectory.SMOOTH_METHODS），在下面真要用/真改了默认值时才 import
+    # 校验（见 `_smooth_method` 那段）。
+    ap.add_argument("--smooth-method", default="savgol", metavar="NAME",
+                    help="平滑方法名（默认 savgol）。savgol 保留恒定加速度、无滞后；"
+                         "kalman=常速度 Kalman3D，对平抛/反弹段有系统滞后，仅作对照。"
+                         "合法取值以 stereo.trajectory.SMOOTH_METHODS 为准")
     ap.add_argument("--world-frame", default=str(ROOT / "config" / "world_frame.json"),
                     help="世界系文件（默认 config/world_frame.json）；存在且合法时额外写 "
                          "derived/traj3d_world.csv，traj3d.csv 仍是左相机系")
@@ -858,7 +1316,67 @@ def main() -> int:
     ap.add_argument("--no-predict", action="store_true", help="不做三维弹道预测")
     ap.add_argument("--no-plot", action="store_true", help="不生成 traj3d.png")
     ap.add_argument("--no-video", action="store_true")
+    ap.add_argument("--video-height", type=int, default=720,
+                    help="标注视频单路输出高度（px，默认 720；输出左右并排 2:1 HD）")
+    ap.add_argument("--roi", action="store_true", default=False,
+                    help="开启左右两路自适应 ROI 跟踪（默认关：离线逐帧整幅检测，"
+                         "保持既有行为与精度；开了才在球附近检测，0 检出自动回退整帧）")
     args = ap.parse_args()
+
+    # ---- 数值参数门：坏数必须在读会话/开视频之前拒绝（中文 + 退出码 2）----
+    # nan/inf/负数若混进半径门、角度门、时间容差或种子坐标，会让整段录像静默
+    # 0 配对或写出 NaN；它们不是"质量差"，是参数错误。
+    if args.max_frames < 0:
+        print(f"[错误] --max-frames 不能是负数（0 = 全部），收到 {args.max_frames}")
+        return 2
+    if args.video_height <= 0:
+        print(f"[错误] --video-height 必须是正整数（px），收到 {args.video_height}")
+        return 2
+    if args.detect_width < 0:
+        print(f"[错误] --detect-width 不能是负数（0 = 原图），收到 {args.detect_width}")
+        return 2
+    for _name, _value in (
+            ("--min-radius", args.min_radius),
+            ("--max-radius", args.max_radius),
+            ("--hough-max-radius", args.hough_max_radius),
+            ("--min-angle-deg", args.min_angle_deg),
+            ("--max-reproj-px", args.max_reproj_px),
+            ("--timestamp-tolerance", args.timestamp_tolerance)):
+        if _value is not None and (
+                not math.isfinite(float(_value)) or float(_value) <= 0.0):
+            print(f"[错误] {_name} 必须是有限正数，收到 {_value!r}")
+            return 2
+    if (args.min_radius is not None and args.max_radius is not None
+            and float(args.min_radius) > float(args.max_radius)):
+        print(f"[错误] --min-radius ({args.min_radius}) 不能大于 "
+              f"--max-radius ({args.max_radius})")
+        return 2
+    if args.anchor_diameter_mm is not None and (
+            not math.isfinite(float(args.anchor_diameter_mm))
+            or float(args.anchor_diameter_mm) < 0.0):
+        print(f"[错误] --anchor-diameter-mm 必须是有限非负数（0 = 内置默认 21.6），"
+              f"收到 {args.anchor_diameter_mm!r}")
+        return 2
+    if args.geometry_guard < 0:
+        print(f"[错误] --geometry-guard 不能是负数（0 = 关），收到 {args.geometry_guard}")
+        return 2
+    if args.trail < 0:
+        print(f"[错误] --trail 不能是负数（0 = 不画），收到 {args.trail}")
+        return 2
+    if args.seed_frame < 0:
+        print(f"[错误] --seed-frame 不能是负数，收到 {args.seed_frame}")
+        return 2
+    # ---- `--smooth-method`：唯一产地校验（惰性 import，见 argparse 处注释）----
+    # 只有"真开了平滑"或"把默认值改掉了"才 import stereo.trajectory 校验：
+    # 默认路径（离线跑三维、不开平滑）因此不必付出 scipy.signal 的 1.4~1.9 s 启动税。
+    # 报错文本里的可选值由**库层清单**生成，不在本文件里手写第二个枚举。
+    if args.smooth or args.smooth_method != "savgol":
+        from stereo.trajectory import SMOOTH_METHODS
+        if args.smooth_method not in SMOOTH_METHODS:
+            print(f"[错误] --smooth-method 不认识：{args.smooth_method!r}；"
+                  f"可选：{' / '.join(SMOOTH_METHODS)}"
+                  "（清单来源 stereo.trajectory.SMOOTH_METHODS）")
+            return 2
 
     # ---- 跨视图联合细化（B-166）：只解析开关，模块按需导入 ----
     # 为什么要延迟 import：off 是默认路径，那条路上不该新增一次模块加载，而且模块
@@ -880,7 +1398,16 @@ def main() -> int:
         # 差异从哪来，只会以为是标定或检测器不稳定。
         print("[联合细化] 已开启：共享极线 v、各解 u 的联合细化（会改写左右圆心）")
 
-    session_dir, s = load_session(args.session)
+    try:
+        session_dir, s = load_session(args.session)
+    except (SessionError, OSError, ValueError, KeyError, TypeError) as exc:
+        # 会话路径来自界面/文件浏览器，目录被删、搬到回收站、session.json 写坏
+        # 都是现实情况。库层已给出人话原因，这里只负责**干净退出** ——
+        # 不能让用户对着一段 traceback 去猜是哪一步。
+        print(f"[错误] 读不了会话：{args.session}")
+        print(f"       原因：{exc}")
+        print("       先确认目录里有 session.json（数据管理里能看到全部已有会话）。")
+        return 2
     # ---- 检测方法：用户显式给了就照做，否则有种子就自动接管 ----
     method_given = hasattr(args, "method")
     method = getattr(args, "method", default_method("detector"))
@@ -890,20 +1417,21 @@ def main() -> int:
                                          args.detect_width, args.auto_seed)
     if method_note:
         print(method_note)
+    # 球种类只用于「检测器没检出」时的建议文案：镜面球才该指向 specular。
+    # 读不到就当未记录（空串），由库层给中性的未知球种类建议 —— 绝不凭文件名猜球种类。
+    # 可用种子路径也只在**真读得出来**时才传，否则库层会推荐一个读不了的文件。
+    ball_kind, seed_file = _seed_context(seeds_path)
     try:
         origin = tuple(float(v) for v in args.origin.split(","))
-        if len(origin) != 3:
+        if len(origin) != 3 or not all(math.isfinite(v) for v in origin):
             raise ValueError
     except ValueError:
-        print(f"[错误] --origin 要写成 x,y,z 三个数，现在是 {args.origin!r}")
+        print(f"[错误] --origin 要写成 x,y,z 三个有限数，现在是 {args.origin!r}")
         return 2
     try:
-        horizons = tuple(float(v) for v in args.predict_horizons.split(",") if v.strip())
-        if not horizons or any(h <= 0.0 for h in horizons):
-            raise ValueError
-    except ValueError:
-        print(f"[错误] --predict-horizons 要写成正数秒（逗号分隔），"
-              f"现在是 {args.predict_horizons!r}")
+        horizons = _parse_horizons(args.predict_horizons)
+    except ValueError as exc:
+        print(f"[错误] --predict-horizons 无效：{exc}")
         return 2
     # ---- 世界系：先读先校验，坏文件在这里就退（不要跑完视频才发现）----
     world_path = Path(args.world_frame)
@@ -933,8 +1461,15 @@ def main() -> int:
         print("[错误] session 缺 left/right/calibration")
         return 1
 
-    calib_path = session_calibration_file(session_dir)
-    rig = StereoRig.load(calib_path)
+    try:
+        calib_path = session_calibration_file(session_dir)
+        rig = StereoRig.load(calib_path)
+    except (SessionError, OSError, ValueError, KeyError, TypeError) as exc:
+        # validate_session 已经查过“标定文件存在/能读”，这里兜的是两者之间的
+        # 竞态（文件在检查后被清理）与畸形标定产物。库层报错很具体，原样转述。
+        print(f"[错误] 会话的标定文件不可用：{exc}")
+        print("       先跑 run.bat verify 或重新标定；不要在坏标定上继续解三维。")
+        return 2
     # A2（离线侧标记，不拦）：录制链用 is_forced_unusable() 拦下强制保存的坏标定，
     # 但离线链以前完全没读这个字段 —— 2026-11-11 就是坏标定录制被拦、离线照跑。
     # 这里只**标记**：写进 traj3d.json["quality"] + 打横幅，绝不 return/raise/改
@@ -1029,16 +1564,47 @@ def main() -> int:
     print(f"配对策略：{args.pairing}")
     print(f"视频：{left_video.name} + {right_video.name}")
 
-    src = PairSource(video=(left_video, right_video), sync_offset=offset,
-                     pairing=args.pairing,
-                     timestamp_tolerance_s=args.timestamp_tolerance)
+    try:
+        src = PairSource(video=(left_video, right_video), sync_offset=offset,
+                         pairing=args.pairing,
+                         timestamp_tolerance_s=args.timestamp_tolerance)
+    except (OSError, RuntimeError, ValueError) as exc:
+        # validate_session 已经抽查过两路视频，这里兜的是“检查后文件被移走/
+        # 编码器打不开”的竞态与解码失败；给人话而不是 traceback。
+        print(f"[错误] 打不开会话视频：{exc}")
+        print("       确认 left/right 视频还在、没被别的程序独占。")
+        return 1
     src.report_warnings()
+
+    def _bail(code: int) -> int:
+        """早退前释放 PairSource：本函数在进入主循环之前还有十几条参数校验。"""
+        try:
+            src.release()
+        except Exception:                           # noqa: BLE001
+            pass
+        return code
+
     if args.pairing != "index":
         print(f"实际配对：{src.describe()}")
     if tuple(src.image_size) != tuple(rig.image_size):
         print(f"[错误] 视频 {src.image_size} 与标定 {rig.image_size} 不一致")
         src.release()
         return 1
+
+    temporal_align_active, tl_sidecar, tr_sidecar, _ta_reason = (
+        _resolve_temporal_align(args, src, left_video, right_video,
+                                method, s, fps))
+    tl = tr = None
+    if temporal_align_active:
+        tl, tr = tl_sidecar, tr_sidecar
+        print(f"[时间对齐] 启用：{_ta_reason}；左 {len(tl)} 帧 / 右 {len(tr)} 帧，"
+              "基于左右 _times.csv 的共享宿主 perf_counter_s 做亚帧线性时间插值"
+              "对齐（零外推，插值帧跳过图像联合细化）")
+    elif str(getattr(args, "temporal_align", "auto")) == "on":
+        print(f"[时间对齐] 未启用：{_ta_reason or '条件不满足'}")
+    n_interp = 0
+    n_nearest = 0
+    n_spikes_removed = 0
 
     cfg = AppConfig()
     cfg.detector.method = method
@@ -1074,6 +1640,10 @@ def main() -> int:
         cfg.detector.color = ColorConfig.preset(args.preset)
     pipe_l = _make_pipeline(cfg, rig, "left")
     pipe_r = _make_pipeline(cfg, rig, "right")
+    if args.roi:
+        pipe_l.set_roi_tracking(True)
+        pipe_r.set_roi_tracking(True)
+        print("[ROI] 自适应 ROI 跟踪：开（左右两路；默认关，0 检出自动回退整帧）")
     seed_frame = 0        # 种子落在第几帧；后面要拿它给重建器设"预热期"
     seed_l = seed_r = None
     # 哪些方法**接受**种子：specular 用它做 CSRT 初始化；color 用它取色 + 定半径。
@@ -1087,15 +1657,18 @@ def main() -> int:
                 parts = [float(v) for v in text.split(",")]
             except ValueError:
                 parts = []
-            if len(parts) != 3 or parts[2] <= 0:
-                print(f"[错误] {what} 要写成 x,y,r 三个数，例如 1190,300,36；现在是 {text!r}")
+            if (len(parts) != 3
+                    or not all(math.isfinite(v) for v in parts)
+                    or parts[2] <= 0):
+                print(f"[错误] {what} 要写成 x,y,r 三个有限数且 r>0，"
+                      f"例如 1190,300,36；现在是 {text!r}")
                 return None
             return tuple(parts)
 
         if args.detect_width and (args.seed or args.seed_right):
             print("[错误] 种子坐标是原图坐标，--detect-width 会让它错位："
                   "给了 --seed/--seed-right 就不要再缩图。")
-            return 2
+            return _bail(2)
         # 会话里的 seeds.json 也是原图坐标：specular 没种子跑不了 → 直接停；
         # color 可以不用种子（按预设/auto 取色）→ 忽略文件并说明，别让用户
         # 以为"种子生效了"而实际坐标错位。
@@ -1104,7 +1677,7 @@ def main() -> int:
             if method == "specular":
                 print("[错误] specular 的种子坐标是原图坐标，不能与 --detect-width 同用；"
                       "去掉 --detect-width 再跑。")
-                return 2
+                return _bail(2)
             print("[提示] --detect-width 生效时 seeds.json 的坐标会错位："
                   "本次忽略种子，按 --preset / 自动取色检测")
             ignore_file_seed = True
@@ -1129,20 +1702,20 @@ def main() -> int:
                 if method == "specular":
                     print(f"[错误] 种子文件不可用：{seeds_path}（{exc}）")
                     print("  重开『② 点选球心』重新保存，或改用 --seed/--seed-right。")
-                    return 2
+                    return _bail(2)
                 print(f"[警告] 种子文件不可用：{seeds_path}（{exc}）；"
                       "color 会继续按预设/自动取色检测，但半径没有种子锚")
         elif args.seed_json and not seeds_path.exists():
             print(f"[错误] --seed-json 不存在：{seeds_path}")
-            return 2
+            return _bail(2)
         if args.seed or args.seed_right:
             if not args.seed or not args.seed_right:
                 print("[错误] --seed 和 --seed-right 必须同时给。")
-                return 2
+                return _bail(2)
             seed_l = _seed_arg(args.seed, "--seed")
             seed_r = _seed_arg(args.seed_right, "--seed-right")
             if seed_l is None or seed_r is None:
-                return 2
+                return _bail(2)
             seed_frame = int(args.seed_frame)
             try:
                 saved = write_seeds(session_dir, seed_l, seed_r, seed_frame=seed_frame,
@@ -1168,7 +1741,7 @@ def main() -> int:
         elif args.auto_seed and method == "specular":
             found = _auto_seed_pair(cfg, src)
             if found is None:
-                return 2
+                return _bail(2)
             seed_l, seed_r, hit_index = found
             # 搜索已经消费掉前 hit_index 对，"种子生效帧"要相对**剩下的**帧数：
             # specular 的 seed_frame 是它自己 detect() 的调用次数，第一帧 = 0。
@@ -1190,7 +1763,7 @@ def main() -> int:
             print("  或 CLI：--seed 左x,左y,左r --seed-right 右x,右y,右r")
             print("  也可用 --seed-json <seeds.json>；不点选就用 --auto-seed"
                   "（YOLO 自动定位，半径来自框、不可信）。")
-            return 2
+            return _bail(2)
 
         if seed_l is not None and seed_r is not None:
             for label, pipe, sd in (("左", pipe_l, seed_l), ("右", pipe_r, seed_r)):
@@ -1228,7 +1801,7 @@ def main() -> int:
             anchor, why = _radius_anchor_from_session(args, seeds_path, rig)
             if anchor is None:
                 print(f"[锚点][错误] {why}")
-                return 2
+                return _bail(2)
             print(f"[锚点] {describe_anchor(anchor)}")
             print("[锚点] 半径门已开：配对时按「左右半径比」拒掉假目标"
                   "（--anchor-gate off 可关）")
@@ -1273,7 +1846,13 @@ def main() -> int:
                         radius_ratio_expected=(anchor.radius_ratio if anchor else 0.0),
                         radius_ratio_band=(anchor.band if anchor else 0.25)),
             source_hint=session_dir.as_posix(),
-            allow_zero_match=True)
+            allow_zero_match=True,
+            # 「没检出」时的建议必须按**实际**检测器/球种类/种子是否存在给：
+            # color+纯色球的修法是查画面/颜色预设，不是切 specular；
+            # seed_path 只传真读得出来的那份文件（见 _seed_context）。
+            detector_method=method,
+            ball_kind=ball_kind,
+            seed_path=seed_file)
     # 种子落在第 N 帧时，前 N 帧**按设计**不会有检测。不告诉重建器的话，它的
     # 零配对门禁会在第 20 帧判"检测器坏了"并抛错 —— 2026-11-01 真实踩到：
     # 用户在 GUI 第 80 帧点选球心，跑离线三维直接报错，看起来像"点选没用"。
@@ -1302,7 +1881,15 @@ def main() -> int:
     # 派生。旧版标准 JSON 由 export_session_visualization(session_dir, ...) 写死在
     # session_dir/derived，--out 改不动它（见下方导出处的同一变量注释）。
     out_dir = Path(args.out) if args.out else (session_dir / "derived")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # `--out` 指向一个已存在的**文件**、或盘符/权限不对：这是输入错误，
+        # 给一句人话退出 2，不要等到写 CSV 时抛 NotADirectoryError traceback。
+        print(f"[错误] 输出目录不可用：{out_dir}（{exc}）")
+        print("       --out 要指向一个目录（不存在会自动建），不是文件路径。")
+        src.release()
+        return 2
     print(f"[输出] 全部产物（含标准 JSON）写到 {out_dir}"
           + ("（会话目录保持干净）" if args.out else "（会话目录内）"))
     # 部分帧试跑不要把正式的 traj3d.csv / annotated.mp4 覆盖成 0.17 s
@@ -1315,7 +1902,11 @@ def main() -> int:
               "不会覆盖正式文件。")
 
     writer = None
+    writer_failed = False
     video_tmp: Path | None = None
+    annotated_ok = False
+    eye_w = eye_h = 0
+    video_fps = fps                     # 实际写进标注视频的帧率（mp4v 可能降级）
     if not args.no_video:
         # 写临时文件，收尾成功再原子改名成正式名：mp4v 的 moov atom 只在 release()
         # 落盘，进程被强杀会留下"存在但打不开"的 annotated.mp4（moov atom not
@@ -1325,12 +1916,20 @@ def main() -> int:
         # writer.isOpened() 返回 False。
         video_tmp = video_path.with_name(
             video_path.stem + ".tmp" + video_path.suffix)
-        writer = cv2.VideoWriter(
-            str(video_tmp),
-            cv2.VideoWriter_fourcc(*"mp4v"), fps, (1920, 540))
-        if not writer.isOpened():
-            print("[警告] 打不开标注视频 writer，继续只写 CSV")
-            writer = None
+        eye_w, eye_h = _video_eye_size(
+            int(src.image_size[0]), int(src.image_size[1]),
+            int(args.video_height))
+        raw_writer, video_fps = _open_annotated_writer(
+            str(video_tmp), fps, (eye_w * 2, eye_h))
+        if raw_writer is None:
+            print("[警告] 打不开标注视频 writer（mp4v 试了 4 档 fps 都失败），"
+                  "继续只写 CSV")
+        else:
+            # 严格 FIFO 背压（drop=False）：逐帧按序写出、1:1 对齐 CSV 行，
+            # 后台编码与检测重叠；finally 里 close() 排空后再原子改名。
+            from apps.record_stereo import _AsyncVideoWriter
+            writer = _AsyncVideoWriter(
+                raw_writer, drop=False, name="run_stereo_video-record")
 
     rows: list[list] = []
     trail_l: list[tuple[float, float]] = []
@@ -1359,9 +1958,396 @@ def main() -> int:
     }
     jr_first_result = None
     t0 = time.perf_counter()
+    # Lightweight stdout progress (for Task Manager % display): total pair
+    # count comes from the session metadata; print at most ~20 milestones
+    # (~5% steps) and also at least every 2 s for very long/short sessions.
+    total_pairs = int(getattr(s.left, "frame_count", 0) or 0)
+    if total_pairs <= 0:
+        total_pairs = int(getattr(s.right, "frame_count", 0) or 0)
+    if args.max_frames:
+        total_pairs = min(total_pairs, int(args.max_frames)) if total_pairs > 0 else int(args.max_frames)
+    progress_step = max(1, total_pairs // 20) if total_pairs > 0 else 0
+    last_progress_n = 0
+    last_progress_t = t0
+    # 标注视频清晰度抽样：只在实际写出的帧上最多量 5 帧，抽样步长按总会话
+    # 对数取 max(1, total_pairs // 5)，避免给主循环增加明显开销。
+    lap_step = max(1, total_pairs // 5) if total_pairs > 0 else 1
+    lap_samples: list[float] = []
+    # ---- 读帧 / 左右处理 两处并行（2026-12-14 实测，产物逐位不变）-------------
+    # ① `_PairPrefetcher`：主线程处理当前一对时，后台线程解码下一对。离线链路的
+    #    read 与 process 本来互相等待，重叠后 60 对 3.44 s → 2.71 s（-21%）。
+    # ② 左右 pipeline 是两个**完全独立的有状态实例**（各自的检测器/跟踪器/运动
+    #    估计器），处理同一对帧时没有共享可变状态：`cfg` 只读（尺寸门在提交前写完）、
+    #    帧对象只读、`sphere_core.dll` 每次调用用调用方的输出缓冲。因此 2 worker
+    #    并发最多再把 2.71 s 压到 2.21 s（-19%）。
+    #    确定性实测（2026-12-14，三种会话、逐帧比对检测结果）：
+    #      color 1080p / specular+CSRT 1080p / specular 1440p 全部 **0 帧差异**。
+    #    仍保留串行语义的地方：`rec.update`、轨迹/CSV 行、绘制与写盘全部在主线程，
+    #    顺序与串行完全一致。唯一可观察的差别是左右检测器各自的一次性提示行
+    #    可能互换先后（每行本身仍是原子的 `print`）。
+    prefetch = None
+    side_pool = None
+    temporal_caps: list = []
+    completed = False
     try:
-        while True:
-            ok, left_frame, right_frame = src.read()
+        if temporal_align_active:
+            # ---- 异步帧率亚帧时间对齐路径（离线视频 + 双路 _times.csv）----
+            # 1) 尺寸门阶梯：先用左路顺序试读把半径窗跑定并写死；随后 reset
+            #    pipe_l 清掉预扫残留的 tracker/detector 状态，避免影响第 0 帧。
+            if ladder is not None:
+                cap_probe = cv2.VideoCapture(str(left_video))
+                if not cap_probe.isOpened():
+                    cap_probe.release()
+                    raise RuntimeError(f"无法打开视频：{left_video}")
+                try:
+                    probe_idx = 0
+                    while not ladder.done:
+                        ok_p, frm_p = cap_probe.read()
+                        if not ok_p or frm_p is None or probe_idx >= len(tl):
+                            break
+                        cfg.detector.min_radius, cfg.detector.max_radius = ladder.window
+                        res_p = pipe_l.process(
+                            frm_p, float(tl[probe_idx] - tr[0]))
+                        snap_p = getattr(pipe_l.detector, "debug_snapshot", dict)()
+                        raw_p = getattr(res_p, "detection", None)
+                        anchor_p = bool(
+                            (getattr(raw_p, "extra", None) or {})
+                            .get("seed_anchor"))
+                        real_p = raw_p is not None and not anchor_p
+                        st_p = ladder.observe(
+                            real_p, snap_p.get("r_blocked") or None)
+                        if st_p == "step":
+                            print(f"[半径门] {ladder.attempts[-2].line()} → 升档")
+                        elif st_p in ("hit", "no_candidate", "exhausted"):
+                            for _line in ladder.history_lines():
+                                print(f"[半径门] {_line}")
+                            print(f"[半径门] {ladder.describe()}")
+                        probe_idx += 1
+                finally:
+                    cap_probe.release()
+                cfg.detector.min_radius, cfg.detector.max_radius = ladder.window
+                pipe_l.reset()
+                if args.roi:
+                    pipe_l.set_roi_tracking(True)
+                if args.detect_width:
+                    pipe_l.set_detect_width(args.detect_width)
+
+            # 2) 右路单遍顺序预扫（零随机 seek）：保存每帧有效 Detection 到
+            #    right_dets[帧号]，同时收集右路 quality_sig / center_src。
+            right_dets: dict[int, Detection] = {}
+            right_anchor_idx: set[int] = set()
+            right_big_idx: set[int] = set()
+            target_end_t = float(tr[-1])
+            if args.max_frames and tl.size > 0:
+                # 左路开头早于共同时段的帧会被跳过、不占 --max-frames 额度；
+                # 右路预扫截止时刻按"实际会处理到的最后一帧左时间"算。
+                _start_skip = int(np.searchsorted(
+                    tl, float(tr[0]) - 0.012))
+                _last_l = min(int(tl.size) - 1,
+                              _start_skip + max(1, int(args.max_frames)) - 1)
+                target_end_t = float(tl[max(0, _last_l)])
+            cap_r_scan = cv2.VideoCapture(str(right_video))
+            if not cap_r_scan.isOpened():
+                cap_r_scan.release()
+                raise RuntimeError(f"无法打开视频：{right_video}")
+            r_scan = 0
+            try:
+                while r_scan < len(tr):
+                    ok_rs, r_fr_scan = cap_r_scan.read()
+                    if not ok_rs or r_fr_scan is None:
+                        break
+                    res_r_scan = pipe_r.process(
+                        r_fr_scan, float(tr[r_scan] - tr[0]))
+                    det_r_scan = _as_detection(res_r_scan)
+                    if det_r_scan is not None:
+                        right_dets[r_scan] = det_r_scan
+                    _snap = getattr(getattr(pipe_r, "detector", None),
+                                    "debug_snapshot", lambda: {})()
+                    if isinstance(_snap, dict):
+                        _g = _snap.get("gates") or {}
+                        if isinstance(_g, dict):
+                            for _k in quality_sig["gates"]:
+                                _v = _g.get(_k, 0)
+                                if isinstance(_v, (int, float)):
+                                    quality_sig["gates"][_k] += int(_v)
+                                    quality_sig["candidates"] += int(_v)
+                        _big = _snap.get("biggest") or {}
+                        if (isinstance(_big, dict)
+                                and _big.get("gate") in (
+                                    "circ", "fill", "radial", "score")):
+                            right_big_idx.add(r_scan)
+                    _det_rs_raw = getattr(res_r_scan, "detection", None)
+                    _extra_rs = getattr(_det_rs_raw, "extra", None) or {}
+                    if _extra_rs.get("seed_anchor"):
+                        right_anchor_idx.add(r_scan)
+                    elif _det_rs_raw is not None:
+                        quality_sig["candidates"] += 1
+                    if _det_rs_raw is not None:
+                        _src_rs = (_det_rs_raw.extra or {}).get("center_source")
+                        if _src_rs in center_src:
+                            center_src[_src_rs] += 1
+                    r_scan += 1
+                    if (args.max_frames and r_scan < len(tr)
+                            and float(tr[r_scan - 1]) > target_end_t + 0.10):
+                        break
+            finally:
+                cap_r_scan.release()
+
+            # 3) 左路顺序流式处理；cap_r_viz 只向前步进（O(N)）供右图展示。
+            cap_l = cv2.VideoCapture(str(left_video))
+            temporal_caps.append(cap_l)
+            cap_r_viz = cv2.VideoCapture(str(right_video))
+            temporal_caps.append(cap_r_viz)
+            if not cap_l.isOpened():
+                raise RuntimeError(f"无法打开视频：{left_video}")
+            if not cap_r_viz.isOpened():
+                raise RuntimeError(f"无法打开视频：{right_video}")
+            viz_idx = -1
+            viz_frame = None
+            viz_exhausted = False
+            l_idx = 0
+            while True:
+                ok_l, left_frame = cap_l.read()
+                if not ok_l or left_frame is None:
+                    break
+                if l_idx >= len(tl):
+                    break
+                _l_cur = l_idx
+                l_idx += 1
+                t_l = float(tl[_l_cur])
+                if t_l < float(tr[0]) - 0.012:
+                    continue
+                if t_l > float(tr[-1]) + 0.012:
+                    break
+                if args.max_frames and n_pairs >= int(args.max_frames):
+                    break
+                res_l = pipe_l.process(
+                    left_frame, float(t_l - float(tr[0])))
+                det_l = _as_detection(res_l)
+                det_r, nr_idx, align_mode = interpolate_async_detection(
+                    float(t_l), tr, right_dets)
+                if align_mode == "interp":
+                    n_interp += 1
+                elif align_mode == "nearest":
+                    n_nearest += 1
+                # 顺序前进右路展示帧到 nr_idx（不回跳、零随机 seek）
+                _target_ridx = max(0, int(nr_idx))
+                if _target_ridx > viz_idx and not viz_exhausted:
+                    while viz_idx < _target_ridx:
+                        ok_v, fr_v = cap_r_viz.read()
+                        if not ok_v or fr_v is None:
+                            viz_exhausted = True
+                            break
+                        viz_idx += 1
+                        viz_frame = fr_v
+                if viz_frame is None and not viz_exhausted:
+                    ok_v, fr_v = cap_r_viz.read()
+                    if ok_v and fr_v is not None:
+                        viz_idx = 0
+                        viz_frame = fr_v
+                    else:
+                        viz_exhausted = True
+                if viz_frame is None:
+                    right_frame = np.zeros(
+                        (int(src.image_size[1]), int(src.image_size[0]), 3),
+                        dtype=np.uint8)
+                else:
+                    right_frame = viz_frame
+                right_res = FrameResult(
+                    t=(float(tr[nr_idx] - tr[0])
+                       if 0 <= int(nr_idx) < len(tr)
+                       else float(t_l - float(tr[0]))),
+                    frame_index=int(nr_idx), detection=det_r)
+                t = float(t_l - float(tl[0]))
+                # 关键物理约束：det_r 已由亚帧时间插值对齐到 t_l 时，禁止再拿
+                # 未对齐时刻的原始 right_frame 跑联合细化（否则右圆心会被拉回
+                # 错位时刻 t_R）。仅 nearest/none 返回原始帧检测时才允许细化。
+                if (joint_refine_on and det_l is not None
+                        and det_r is not None and align_mode != "interp"):
+                    jr = refine_pair(_gray(left_frame), _gray(right_frame),
+                                     det_l, det_r, rig, search_px=None)
+                    if jr_first_result is None:
+                        jr_first_result = jr
+                    if jr.applied:
+                        jr_stats["applied"] += 1
+                    else:
+                        jr_stats["skipped"] += 1
+                        why = str(jr.reason)
+                        if "支撑" in why:
+                            jr_stats["support_short"] += 1
+                        elif "改善" in why:
+                            jr_stats["no_gain"] += 1
+                        else:
+                            jr_stats["other"] += 1
+                            key = _JUNK_NUMBER.sub("#", why.split("（")[0])[:24]
+                            jr_stats["other_reasons"][key] = (
+                                jr_stats["other_reasons"].get(key, 0) + 1)
+                    if math.isfinite(jr.dv_before):
+                        jr_stats["dv_before"].append(float(jr.dv_before))
+                    ret = _support_retention(jr)
+                    if ret is not None and jr.applied:
+                        jr_stats["retention"].append(ret)
+                    det_l = _joint_detection(det_l, jr.left, jr.applied)
+                    det_r = _joint_detection(det_r, jr.right, jr.applied)
+                pt = rec.update(
+                    t, det_l, [det_r] if det_r is not None else [])
+                n_pairs += 1
+                if total_pairs > 0:
+                    now_p = time.perf_counter()
+                    if (n_pairs == total_pairs
+                            or n_pairs - last_progress_n >= progress_step
+                            or (now_p - last_progress_t) >= 2.0):
+                        pct = min(100.0, 100.0 * n_pairs / float(total_pairs))
+                        print(f"[进度] {n_pairs}/{total_pairs} ({pct:.0f}%)",
+                              flush=True)
+                        last_progress_n = n_pairs
+                        last_progress_t = now_p
+
+                # 检出质量信号：右路已在预扫收集，这里只累加左路
+                quality_sig["frames"] += 1
+                _frame_anchor = False
+                _frame_big_gate = False
+                _snap = getattr(getattr(pipe_l, "detector", None),
+                                "debug_snapshot", lambda: {})()
+                if isinstance(_snap, dict):
+                    _g = _snap.get("gates") or {}
+                    if isinstance(_g, dict):
+                        for _k in quality_sig["gates"]:
+                            _v = _g.get(_k, 0)
+                            if isinstance(_v, (int, float)):
+                                quality_sig["gates"][_k] += int(_v)
+                                quality_sig["candidates"] += int(_v)
+                    _big = _snap.get("biggest") or {}
+                    if (isinstance(_big, dict)
+                            and _big.get("gate") in (
+                                "circ", "fill", "radial", "score")):
+                        _frame_big_gate = True
+                _det_l_raw = getattr(res_l, "detection", None)
+                _extra_l = getattr(_det_l_raw, "extra", None) or {}
+                if _extra_l.get("seed_anchor"):
+                    _frame_anchor = True
+                elif _det_l_raw is not None:
+                    quality_sig["candidates"] += 1
+                if int(nr_idx) in right_anchor_idx:
+                    _frame_anchor = True
+                if int(nr_idx) in right_big_idx:
+                    _frame_big_gate = True
+                if _frame_anchor:
+                    quality_sig["seed_anchor_frames"] += 1
+                if _frame_big_gate:
+                    quality_sig["biggest_gate_frames"] += 1
+                _d_l = getattr(res_l, "detection", None)
+                _src_l = ((_d_l.extra or {}).get("center_source")
+                          if _d_l is not None else None)
+                if _src_l in center_src:
+                    center_src[_src_l] += 1
+
+                if guard_armed and n_pairs >= guard_at:
+                    guard_armed, v = _guard_step(
+                        guard_armed, guard_at, n_pairs, rec.dy_samples,
+                        getattr(rig, "quality", None))
+                    if v is not None and v.suspect:
+                        _tot = center_src["contour"] + center_src["box"]
+                        _box = (center_src["box"] / _tot) if _tot else None
+                        _frames = max(quality_sig["frames"], 1)
+                        sig = {
+                            "gates": dict(quality_sig["gates"]),
+                            "candidates": quality_sig["candidates"],
+                            "biggest_gate_share":
+                                quality_sig["biggest_gate_frames"] / _frames,
+                            "center_box_share": _box,
+                            "both_detected_rate":
+                                len(rec.dy_samples) / max(n_pairs, 1),
+                            "seed_anchor_share":
+                                quality_sig["seed_anchor_frames"] / _frames,
+                        }
+                        verdict = classify_guard(v, sig)
+                        print()
+                        if verdict == "detection_quality":
+                            print(rec.geometry_failure_message(
+                                v, _box, cause="detection_quality", sig=sig))
+                            _note = "检出质量差，结果仅供参考"
+                        else:
+                            print(rec.geometry_failure_message(v, _box))
+                            _note = "录像几何与标定不一致，结果仅供参考"
+                        guard_quality = {
+                            "verdict": verdict,
+                            "grade": "degraded",
+                            "degraded": True,
+                            "degraded_reason": _note,
+                            "warnings": list(getattr(rec, "warnings", [])),
+                            "dy_med_px": v.med,
+                            "epipolar_rms_px": v.epipolar_rms,
+                            "ratio": v.ratio,
+                            "guard_match_rate": rec.match_rate,
+                            "match_rate": rec.match_rate,
+                            "both_detected_rate": sig["both_detected_rate"],
+                            "gate_rejects": dict(quality_sig["gates"]),
+                            "center_box_share": _box,
+                            "note": _note,
+                        }
+                        print(f"[质量] verdict={verdict} dy_med={v.med:.2f} "
+                              f"ratio={v.ratio:.1f} 结果仅供参考"
+                              "（详见 traj3d.json[\"quality\"]）")
+
+                if pt is None:
+                    rows.append(row_unmatched(n_pairs - 1, t, det_l, det_r))
+                else:
+                    trail_l.append(pt.u_left)
+                    trail_r.append(pt.u_right)
+                    if args.trail and len(trail_l) > args.trail:
+                        trail_l = trail_l[-args.trail:]
+                        trail_r = trail_r[-args.trail:]
+                    rows.append([
+                        n_pairs - 1, f"{t:.4f}", 1,
+                        f"{pt.xyz[0]:.6f}", f"{pt.xyz[1]:.6f}",
+                        f"{pt.xyz[2]:.6f}",
+                        f"{pt.u_left[0]:.2f}", f"{pt.u_left[1]:.2f}",
+                        f"{pt.u_right[0]:.2f}", f"{pt.u_right[1]:.2f}",
+                        f"{pt.epipolar_px:.3f}", f"{pt.residual_px:.3f}",
+                        (1 if mode == "parallel"
+                         else int(bool(getattr(pt, "confident",
+                                               pt.residual_px <= 2.0)))),
+                        "" if det_l is None else det_l.method,
+                        "" if det_r is None else det_r.method,
+                    ])
+
+                if writer is not None:
+                    sx = float(eye_w) / float(max(1, left_frame.shape[1]))
+                    sy = float(eye_h) / float(max(1, left_frame.shape[0]))
+                    left_eye = _resize_video_eye(left_frame, eye_w, eye_h)
+                    right_eye = _resize_video_eye(right_frame, eye_w, eye_h)
+                    vl = _draw(left_eye, res_l, "L", trail_l,
+                               xyz=None if pt is None else pt.xyz,
+                               rig=rig, origin=origin, draw_reference=True,
+                               mode=mode, scale_x=sx, scale_y=sy)
+                    vr = _draw(right_eye, right_res, "R", trail_r,
+                               xyz=None if pt is None else pt.xyz,
+                               scale_x=sx, scale_y=sy)
+                    _draw_hud(vr, f"f={n_pairs-1} matched={rec.n_matched}")
+                    both = np.hstack([vl, vr])
+                    try:
+                        writer.write(both)
+                    except Exception as exc:        # noqa: BLE001
+                        print(f"[错误] 标注视频写帧失败：{exc}", flush=True)
+                        writer_failed = True
+                        try:
+                            writer.close()
+                        except Exception:           # noqa: BLE001
+                            pass
+                        writer = None
+                    else:
+                        if (len(lap_samples) < 5
+                                and (n_pairs - 1) % lap_step == 0):
+                            gray_both = cv2.cvtColor(both, cv2.COLOR_BGR2GRAY)
+                            lap = cv2.Laplacian(gray_both, cv2.CV_64F)
+                            lap_samples.append(float(lap.var()))
+        else:
+            prefetch = _PairPrefetcher(src)
+            side_pool = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="stereo-side")
+        while not temporal_align_active:
+            ok, left_frame, right_frame = prefetch.read()
             if not ok or left_frame is None or right_frame is None:
                 break
             if args.max_frames and n_pairs >= args.max_frames:
@@ -1369,11 +2355,14 @@ def main() -> int:
             t = n_pairs / fps
             # 尺寸门阶梯（2026-11-08）：每帧前把当前档位的窗口写回 cfg（检测器读的是
             # `self.cfg.min_radius/max_radius`，两路共用同一个 cfg 对象，所以一次就够）。
+            # 必须在 submit **之前**写完：两个 worker 运行期间主线程不再改 cfg。
             if ladder is not None and not ladder.done:
                 _lo, _hi = ladder.window
                 cfg.detector.min_radius, cfg.detector.max_radius = _lo, _hi
-            res_l = pipe_l.process(left_frame, t)
-            res_r = pipe_r.process(right_frame, t)
+            fut_l = side_pool.submit(pipe_l.process, left_frame, t)
+            fut_r = side_pool.submit(pipe_r.process, right_frame, t)
+            res_l = fut_l.result()
+            res_r = fut_r.result()
             det_l = _as_detection(res_l)
             det_r = _as_detection(res_r)
             if ladder is not None and not ladder.done:
@@ -1437,6 +2426,15 @@ def main() -> int:
                 det_r = _joint_detection(det_r, jr.right, jr.applied)
             pt = rec.update(t, det_l, [det_r] if det_r is not None else [])
             n_pairs += 1
+            if total_pairs > 0:
+                now_p = time.perf_counter()
+                if (n_pairs == total_pairs
+                        or n_pairs - last_progress_n >= progress_step
+                        or (now_p - last_progress_t) >= 2.0):
+                    pct = min(100.0, 100.0 * n_pairs / float(total_pairs))
+                    print(f"[进度] {n_pairs}/{total_pairs} ({pct:.0f}%)", flush=True)
+                    last_progress_n = n_pairs
+                    last_progress_t = now_p
 
             # ---- 检出质量信号：逐帧累加（debug_snapshot 每帧覆盖，不能收尾取一次）----
             # color.py:712 的 debug_snapshot() 返回 dict(self._diag, ...)，_diag 每帧
@@ -1523,6 +2521,10 @@ def main() -> int:
                         "dy_med_px": v.med,
                         "epipolar_rms_px": v.epipolar_rms,
                         "ratio": v.ratio,
+                        # 守卫在录制**中途**判读时的快照比率。之后再 accumulate 的帧
+                        # 不反应在这里：导出末端会把 quality.match_rate 改成最终
+                        # rec.match_rate，快照只留在 guard_match_rate 供诊断。
+                        "guard_match_rate": rec.match_rate,
                         "match_rate": rec.match_rate,
                         "both_detected_rate": sig["both_detected_rate"],
                         "gate_rejects": dict(quality_sig["gates"]),
@@ -1561,19 +2563,86 @@ def main() -> int:
                 ])
 
             if writer is not None:
-                vl = cv2.resize(_draw(left_frame, res_l, "L", trail_l,
-                                      xyz=None if pt is None else pt.xyz,
-                                      rig=rig, origin=origin, draw_reference=True,
-                                      mode=mode), (960, 540))
-                vr = cv2.resize(_draw(right_frame, res_r, "R", trail_r,
-                                      xyz=None if pt is None else pt.xyz), (960, 540))
-                cv2.putText(vr, f"f={n_pairs-1} matched={rec.n_matched}", (12, 500),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
-                writer.write(np.hstack([vl, vr]))
+                sx = float(eye_w) / float(max(1, left_frame.shape[1]))
+                sy = float(eye_h) / float(max(1, left_frame.shape[0]))
+                left_eye = _resize_video_eye(left_frame, eye_w, eye_h)
+                right_eye = _resize_video_eye(right_frame, eye_w, eye_h)
+                vl = _draw(left_eye, res_l, "L", trail_l,
+                           xyz=None if pt is None else pt.xyz,
+                           rig=rig, origin=origin, draw_reference=True,
+                           mode=mode, scale_x=sx, scale_y=sy)
+                vr = _draw(right_eye, res_r, "R", trail_r,
+                           xyz=None if pt is None else pt.xyz,
+                           scale_x=sx, scale_y=sy)
+                _draw_hud(vr, f"f={n_pairs-1} matched={rec.n_matched}")
+                both = np.hstack([vl, vr])
+                try:
+                    writer.write(both)
+                except Exception as exc:            # noqa: BLE001
+                    print(f"[错误] 标注视频写帧失败：{exc}", flush=True)
+                    writer_failed = True
+                    try:
+                        writer.close()
+                    except Exception:               # noqa: BLE001
+                        pass
+                    writer = None
+                else:
+                    if (len(lap_samples) < 5
+                            and (n_pairs - 1) % lap_step == 0):
+                        gray_both = cv2.cvtColor(both, cv2.COLOR_BGR2GRAY)
+                        lap = cv2.Laplacian(gray_both, cv2.CV_64F)
+                        lap_samples.append(float(lap.var()))
+        completed = True
     finally:
-        src.release()
+        # 顺序有讲究：先停解码线程（否则它可能正卡在 read 里，而下面要 release
+        # 同一个 VideoCapture），再收 worker（它们只碰帧对象），最后才放源与写盘器。
+        # 每一步各自兜住异常：任何一步失败都不能让后面的句柄泄漏（尤其 Windows
+        # 上 VideoCapture/VideoWriter 不放，文件一直占着，下一次录制就覆盖不了）。
+        if prefetch is not None:
+            try:
+                prefetch.stop()
+            except Exception as exc:                # noqa: BLE001
+                print(f"[警告] 停止解码线程失败：{exc}", flush=True)
+        if side_pool is not None:
+            try:
+                side_pool.shutdown(wait=True)
+            except Exception as exc:                # noqa: BLE001
+                print(f"[警告] 收工作线程失败：{exc}", flush=True)
+        for _cap in temporal_caps:
+            try:
+                _cap.release()
+            except Exception as exc:                # noqa: BLE001
+                print(f"[警告] 释放时间对齐视频句柄失败：{exc}", flush=True)
+        try:
+            src.release()
+        except Exception as exc:                    # noqa: BLE001
+            print(f"[警告] 释放视频源失败：{exc}", flush=True)
         if writer is not None:
-            writer.release()
+            try:
+                writer.close()
+            except Exception as exc:                # noqa: BLE001
+                print(f"[警告] 关闭标注视频 writer 失败：{exc}", flush=True)
+                writer_failed = True
+            werr = getattr(writer, "error", None)
+            if werr is not None:
+                print(f"[错误] 标注视频写入失败：{werr}", flush=True)
+                writer_failed = True
+            dropped = int(getattr(writer, "dropped_frames", 0) or 0)
+            if dropped > 0:
+                print(f"[警告] 标注视频丢弃 {dropped} 帧（drop=False 不应发生）",
+                      flush=True)
+        # 进度收尾必须在释放之后也算得准：空流、会话记录比实际可读帧多、
+        # `--max-frames` 提前停这三种都不能显示成"中断"或停在 0%。
+        if total_pairs > 0 and n_pairs > last_progress_n:
+            pct = min(100.0, 100.0 * n_pairs / float(total_pairs))
+            print(f"[进度] {n_pairs}/{total_pairs} ({pct:.0f}%)", flush=True)
+        elif total_pairs > 0 and n_pairs == 0:
+            print(f"[进度] 0/{total_pairs} (0%)", flush=True)
+        if completed and total_pairs > 0 and n_pairs < total_pairs:
+            print(f"[进度] 视频只读到 {n_pairs}/{total_pairs} 对（比会话记录少）；"
+                  "剩余帧不可读，处理已结束", flush=True)
+        elif not completed and total_pairs > 0:
+            print("[进度] 处理中断/失败：上面的百分比不是最终结果", flush=True)
 
     # 守卫收尾：按最终分类分别说清「没样本 / 检出质量差 / 几何不一致」。
     # guard_armed 仍为 True = 武装过但没判成（样本不足）；guard_quality 非 None
@@ -1585,6 +2654,52 @@ def main() -> int:
     elif guard_quality is not None:
         print(f"[几何守卫] 已判读：{guard_quality['verdict']} —— "
               f"{guard_quality['note']}（结果已照常输出，未中止）")
+
+    if temporal_align_active:
+        print(f"[时间对齐] 完成：亚帧插值对齐 {n_interp} 帧，"
+              f"最近邻兜底 {n_nearest} 帧（零外推）")
+
+    # ---- 孤立单帧三维瞬移尖峰守卫（两条路径统一，写 CSV 前执行）----
+    # 轨迹点没有 .frame 字段：按 rows 的 matched 行顺序把帧号与轨迹下标
+    # 挂到点上，再交给纯函数 filter_isolated_3d_spikes 判一轮（内部点检查）。
+    if len(rec.trajectory) >= 5:
+        _matched_rows = [
+            (ri, int(row[0])) for ri, row in enumerate(rows)
+            if int(row[2]) == 1
+        ]
+        if len(_matched_rows) == len(rec.trajectory):
+            for _i, _pt in enumerate(rec.trajectory):
+                try:
+                    setattr(_pt, "frame", int(_matched_rows[_i][1]))
+                    setattr(_pt, "idx", int(_i))
+                except Exception:                       # noqa: BLE001
+                    pass
+            _removed_ids = filter_isolated_3d_spikes(rec.trajectory)
+            _removed_pos = sorted(
+                int(_i) for _i in _removed_ids
+                if 0 <= int(_i) < len(rec.trajectory))
+            if _removed_pos:
+                _rem_set = set(_removed_pos)
+                _removed_frames = [
+                    _matched_rows[_i][1] for _i in _removed_pos]
+                rec.trajectory[:] = [
+                    _p for _i, _p in enumerate(rec.trajectory)
+                    if _i not in _rem_set
+                ]
+                _n_rem = len(_removed_pos)
+                rec.n_matched -= _n_rem
+                rec.n_rejected += _n_rem
+                for _i in _removed_pos:
+                    _ri = _matched_rows[_i][0]
+                    _row = rows[_ri]
+                    rows[_ri] = row_unmatched(
+                        int(_row[0]), float(_row[1]),
+                        SimpleNamespace(method=_row[13]),
+                        SimpleNamespace(method=_row[14]))
+                n_spikes_removed += _n_rem
+                _fr_txt = ", ".join(str(f) for f in _removed_frames)
+                print(f"[离群守卫] 剔除 {_n_rem} 个单帧瞬移尖峰"
+                      f"（帧：{_fr_txt}）")
 
     header = CSV_HEADER
     # 每一行都必须与表头等长：列错位不会报错，只会让下游读到错值。
@@ -1602,7 +2717,15 @@ def main() -> int:
     # （读完整段 + 写完 CSV）才会发生，所以 annotated.mp4 要么完整、要么不存在，
     # 不再有"存在但 moov 缺失"的坏文件骗过 .exists()。
     if video_tmp is not None and video_tmp.exists():
-        os.replace(video_tmp, video_path)
+        if writer_failed:
+            try:
+                video_tmp.unlink()
+                print("[清理] 标注视频写入失败，临时视频已删", flush=True)
+            except OSError as exc:                  # noqa: BLE001
+                print(f"[警告] 临时视频没删掉（{exc}）：{video_tmp}", flush=True)
+        else:
+            os.replace(video_tmp, video_path)
+            annotated_ok = True
 
     elapsed = time.perf_counter() - t0
     print()
@@ -1652,8 +2775,16 @@ def main() -> int:
                 "dy_med_px": None,
                 "epipolar_rms_px": None,
                 "ratio": None,
+                "guard_match_rate": rec.match_rate,
                 "match_rate": rec.match_rate,
-                "both_detected_rate": len(rec.dy_samples) / max(n_pairs, 1),
+                # `dy_samples` 只有 StereoReconstructor（parallel）在攒；
+                # 大角度 AngledReconstructor 没有这个属性 —— 2026-12-16 实测
+                # 20261216-184202 在这一行 AttributeError，CSV/视频已写出但
+                # traj3d.json / visualization.json 没写、退出码 1（产物不一致）。
+                # 大角度没有"校正后 y 差"这个量，如实写 None，不编一个数。
+                "both_detected_rate": (
+                    len(rec.dy_samples) / max(n_pairs, 1)
+                    if getattr(rec, "dy_samples", None) is not None else None),
                 "gate_rejects": dict(quality_sig["gates"]),
                 "center_box_share": None,
                 "note": "整段 0 配对，结果仅供参考（无可用三维点）",
@@ -1690,6 +2821,10 @@ def main() -> int:
         res = np.array([p.residual_px for p in rec.trajectory])
         print(f"交会残差：中位 {np.median(res):.3f} px，最大 {res.max():.3f} px")
         if args.smooth:
+            # 惰性 import（见 `--smooth-method` 处）：不开平滑时 scipy.signal
+            # 不该被加载；上面已经因 `--smooth` 校验过一次，这里拿到的仍是同一份模块。
+            from stereo.trajectory import jitter_rms, smooth_trajectory
+
             if args.smooth_method == "kalman":
                 print("[平滑] 警告：kalman 是**常速度**模型，对平抛（恒定加速度）/反弹"
                       "（速度突变）段有系统性滞后 —— 只作对照，正常出数请用默认 savgol。")
@@ -1791,7 +2926,7 @@ def main() -> int:
     else:
         print(f"预测跳过：{pred_block.get('skipped', '原因未知')}")
     print(f"CSV：{csv_path}")
-    if writer is not None:
+    if writer is not None and not writer_failed:
         print(f"标注视频：{video_path}")
     if not partial:
         # --no-world 时把 export 的世界系入口指到一个不存在的路径（它按"无配置"处理）
@@ -1811,11 +2946,15 @@ def main() -> int:
             # 真实 export_session_visualization 已直写 out_dir（paths == traj_path），
             # 不会触碰 session_dir/derived/；这里仅兜底被桩函数替换且忽略 out_dir 的情况，
             # 只复制、绝不 unlink 原路径，避免误删原会话 derived 里的既有文件。
+            from apps._common import atomic_write_json, atomic_write_text
+
             if Path(paths["trajectory"]).resolve() != traj_path.resolve():
-                traj_path.write_text(Path(paths["trajectory"]).read_text(encoding="utf-8"),
-                                     encoding="utf-8")
-                vis_json_path.write_text(Path(paths["visualization"]).read_text(encoding="utf-8"),
-                                         encoding="utf-8")
+                atomic_write_text(
+                    traj_path,
+                    Path(paths["trajectory"]).read_text(encoding="utf-8"))
+                atomic_write_text(
+                    vis_json_path,
+                    Path(paths["visualization"]).read_text(encoding="utf-8"))
             print(f"[输出] 标准轨迹 JSON：{traj_path}")
             print(f"[输出] 可视化 JSON：{vis_json_path}")
             # 坐标系与预测块写进 traj3d.json：export 刚重建过它，必须在之后补
@@ -1844,7 +2983,8 @@ def main() -> int:
                     "verdict": "ok", "grade": "ok", "degraded": False,
                     "degraded_reason": None, "warnings": list(getattr(rec, "warnings", [])),
                     "dy_med_px": None, "epipolar_rms_px": None,
-                    "ratio": None, "match_rate": rec.match_rate,
+                    "ratio": None, "guard_match_rate": None,
+                    "match_rate": rec.match_rate,
                     "both_detected_rate": None, "gate_rejects": {},
                     "center_box_share": None,
                     "note": "几何守卫未判出可疑（或未启用）",
@@ -1861,6 +3001,25 @@ def main() -> int:
             # 不在这里重算任何统计量。**只补键、不删键**（尤其 guard_quality 的
             # verdict / degraded，以及另一路刚加的 round_trip 都在 payload 里）。
             _q = payload["quality"]
+            # 导出末端**所有路径**都把配对率改成**最终** rec.match_rate：守卫可能在
+            # 录制中途判读（那之后还在 accumulate 帧），沿用守卫字典里的旧值会写出
+            # 「24/487 却标 0.005263」这种自相矛盾的陈旧数（20261209-173514 实测）。
+            # 守卫当时的快照仍在 guard_match_rate 供诊断；分母按有效帧（扣预热期）
+            # 计算，**不拿 samples 长度当分母**（samples 会因平滑/滤波短于帧数）。
+            _warmup = int(getattr(rec, "warmup_frames", 0) or 0)
+            _q["match_rate"] = float(rec.match_rate)
+            _q["n_matched"] = int(getattr(rec, "n_matched", 0) or 0)
+            _q["warmup_frames"] = _warmup
+            # 预热期可能长于本次实际跑过的帧数（片段短 / 提前结束）：差值会为负，
+            # 而 rec.match_rate 的分母此时已回落到 0。这里必须夹到非负，否则产物里
+            # 会出现「effective_frames 为负、match_rate 却是 0」的自相矛盾记数。
+            _q["effective_frames"] = max(
+                0, int(getattr(rec, "n_frames", 0) or 0) - max(0, _warmup))
+            # A1 小步：独立的 coverage 复核标记。只用最终 n_matched / 非负
+            # effective_frames / match_rate，**不改** verdict/grade；旧消费者
+            # 见不到它也只是多一个可忽略的键。
+            _q["coverage"] = coverage_block(
+                _q["n_matched"], _q["effective_frames"], _q["match_rate"])
             _q["n_no_left"] = int(getattr(rec, "n_no_left", 0) or 0)
             _q["n_no_right"] = int(getattr(rec, "n_no_right", 0) or 0)
             _q["n_rejected"] = int(getattr(rec, "n_rejected", 0) or 0)
@@ -1869,13 +3028,28 @@ def main() -> int:
             _q["min_angle_deg"] = getattr(_q_cfg, "min_angle_deg", None)
             _q["max_reproj_px"] = getattr(_q_cfg, "max_reproj_px", None)
             _q["calibration_forced_unusable"] = forced_unusable
+            # 三维轨迹的精确中位数（px）：没有 trajectory 时写 None；只增补键，
+            # 不改已有 quality 字段。`visualization.json` 随后共享整个 quality。
+            _q["residual_median_px"] = _trajectory_median(rec, "residual_px")
+            _q["epipolar_median_px"] = _trajectory_median(rec, "epipolar_px")
+            if annotated_ok:
+                _lap_mean = (float(np.mean(lap_samples))
+                             if lap_samples else 0.0)
+                payload["annotated_video"] = _annotated_video_meta(
+                    eye_w, eye_h, video_fps, _lap_mean)
             # 平滑块：**总是**写键（没开就写 null），这样"旧文件没这个键"与
             # "这次没开平滑"能分开；points 与 samples 同坐标系，不做世界系变换。
             payload["smoothing"] = smoothing_block
             if smoothing_block is None and smoothing_skip:
                 payload["smoothing_skipped"] = smoothing_skip
-            traj_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                                 encoding="utf-8")
+            payload["temporal_align"] = {
+                "enabled": bool(temporal_align_active),
+                "mode": str(getattr(args, "temporal_align", "auto")),
+                "n_interp": int(n_interp),
+                "n_nearest": int(n_nearest),
+                "n_spikes_removed": int(n_spikes_removed),
+            }
+            atomic_write_json(traj_path, payload, newline=False)
             # 往返一致性（2026-11-15）：`build_trajectory_payload()` 已经把它算进
             # payload["round_trip"]（几何属性，每次导出重算，不靠 carried_over）。
             # 这里只打**一行**结论；没有来回的数据（no_pairs）不刷噪音。
@@ -1907,17 +3081,22 @@ def main() -> int:
             try:
                 vis_payload = json.loads(vis_json_path.read_text(encoding="utf-8"))
                 vis_payload["quality"] = payload["quality"]
-                vis_json_path.write_text(
-                    json.dumps(vis_payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8")
+                atomic_write_json(vis_json_path, vis_payload, newline=False)
             except Exception as vis_exc:                    # noqa: BLE001
                 print(f"[警告] visualization.json 补写 quality 跳过：{vis_exc}")
         except Exception as exc:                            # noqa: BLE001
-            print(f"[警告] 标准 JSON 导出失败：{exc}")
+            # 标准 JSON 是这条命令的**对外产物之一**（3D 查看器/工作台读它）。
+            # 以前这里只打一行警告并 return 0 → 界面显示“完成”，点开 3D 却是空
+            # 场景，而且没有任何地方说导出失败。质量差可以 return 0（CSV/JSON
+            # 都已落地，只是结论标 degraded），**导出本身失败必须非 0**。
+            print(f"[错误] 标准 JSON 导出失败：{exc}")
+            print("       traj3d.csv 已写出；两个 JSON 不完整，3D 查看器/工作台会缺数据。")
+            return 1
     # 新原则「只有错误才紧急」：0 配对时 CSV / 两个 JSON / 正式 mp4 已全部写完，
     # quality.verdict="zero_match" 标记齐全，返回 0 让 _gui_console / run_all 判完成；
     # 返回 2 会被显示成失败，与「照常出结果」冲突。
-    return 0
+    # 只有**标注视频真的写失败**才返回 1（其余产物照常落地，错误已打出来）。
+    return 1 if writer_failed else 0
 
 
 if __name__ == "__main__":

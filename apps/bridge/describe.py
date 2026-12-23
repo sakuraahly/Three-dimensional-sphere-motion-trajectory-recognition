@@ -291,7 +291,8 @@ def actions() -> dict[str, dict]:
 
 # --------------------------------------------------------------------------
 def spec() -> dict:
-    """完整自描述（机器可读）：一个 JSON 对象，含 schema / version / 三张表 / 错误码。"""
+    """完整自描述；Device90 会话 RPC 也由 daemon_v1.export_schema 动态导出。"""
+    from .daemon_v1 import export_schema
     return {
         "schema": SCHEMA,
         "version": VERSION,
@@ -308,6 +309,7 @@ def spec() -> dict:
                 "actions": actions(),
             },
         },
+        "daemon_v1": export_schema(),
     }
 
 

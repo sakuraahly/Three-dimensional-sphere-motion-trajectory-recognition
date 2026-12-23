@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +58,7 @@ for _p in (ROOT / "src",):
 
 import numpy as np
 
+from apps._common import ensure_utf8_stdio
 from stereo.motion import kinematics, split_segments
 
 COLUMNS = ("frame", "t", "x", "y", "z", "vx", "vy", "vz",
@@ -234,6 +236,9 @@ def _stats(kin: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 管道 / 文件里的 stdout 在中文 Windows 上是 GBK；下面的 "m/s²" 编不出来，
+    # 会在**已经写完 CSV 之后**抛 UnicodeEncodeError（2026-12-14 实测）。
+    ensure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="三维轨迹 → 运动量（位置/速度/加速度），缺值写空串",
     )
@@ -248,6 +253,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-smooth", action="store_true",
                     help="不做平滑，直接对原始位置差分（加速度会非常抖）")
     args = ap.parse_args(argv)
+
+    # NaN / 负数不是"边界情况"：window_s=nan 会让中间窗长变成 1（平滑悄悄失效，
+    # 退出码仍是 0），poly<0 会在 scipy 里抛 ValueError 把 traceback 打到用户脸上。
+    if not (math.isfinite(args.window_s) and args.window_s > 0):
+        return _fail(f"--window-s 必须是有限正数（秒），收到 {args.window_s!r}")
+    if args.poly < 0:
+        return _fail(f"--poly 必须是 >= 0 的整数，收到 {args.poly}")
+    if not (math.isfinite(args.max_gap_s) and args.max_gap_s > 0):
+        return _fail(f"--max-gap-s 必须是有限正数（秒），收到 {args.max_gap_s!r}")
 
     traj_path = Path(args.traj)
     out_path = Path(args.out)
@@ -276,17 +290,28 @@ def main(argv: list[str] | None = None) -> int:
     if not np.array_equal(order, np.arange(t.size)):
         frame, t, P = frame[order], t[order], P[order]
 
-    kin = kinematics(t, P, smooth=not args.no_smooth, window_s=args.window_s,
-                     poly=args.poly, max_gap_s=args.max_gap_s)
+    try:
+        kin = kinematics(t, P, smooth=not args.no_smooth, window_s=args.window_s,
+                         poly=args.poly, max_gap_s=args.max_gap_s)
+    except (ValueError, TypeError) as exc:
+        # 模块文档承诺"不打 traceback"：数值/参数错误也要走同一句人话出口。
+        return _fail(f"算不了运动量（参数或时间/位置数据不可用）：{exc}")
 
-    n = write_motion_csv(out_path, frame, kin)
+    try:
+        n = write_motion_csv(out_path, frame, kin)
+    except OSError as exc:
+        # --out 指到目录 / 只读盘：OSError 直接冒泡就是 traceback，用户只看到红字。
+        return _fail(f"写不进 {out_path}：{exc}")
     meta_path = out_path.with_name(out_path.stem + "_meta.json")
     meta = build_meta(traj_path, out_path, frame, kin, smooth=not args.no_smooth,
                       window_s=args.window_s, poly=args.poly,
                       max_gap_s=args.max_gap_s, coordinate=coordinate,
                       source_format=source_format)
-    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
-                         encoding="utf-8")
+    try:
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
+                             encoding="utf-8")
+    except OSError as exc:
+        return _fail(f"写不进 {meta_path}：{exc}")
 
     smooth_pct = 100.0 * meta["smoothing"]["n_smoothed"] / n
     print(f"输入：{traj_path}（{source_format}）")

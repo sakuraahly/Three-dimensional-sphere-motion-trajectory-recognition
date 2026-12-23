@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,6 +73,7 @@ for _p in (ROOT / "src",):
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
+from apps._common import ensure_utf8_stdio  # noqa: E402
 from calib.params import load_stereo_rig  # noqa: E402
 from sphere_tracker.config import AppConfig  # noqa: E402
 from sphere_tracker.detectors import build_detector  # noqa: E402
@@ -299,6 +301,7 @@ def _pad(s: str, w: int) -> str:
 # 主流程
 # --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()     # 输出里有 "−" / "⟹"；GBK 管道会 UnicodeEncodeError
     ap = argparse.ArgumentParser(
         description="单目（球径先验）vs 双目（视差）：同一条会话的逐帧深度对照")
     ap.add_argument("--session", required=True,
@@ -321,6 +324,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="按双目 Z 分几档（默认 3：近/中/远）")
     args = ap.parse_args(argv)
 
+    # NaN/0/负数不是"边角料"：--focal=nan 会被 `focal_override > 0` 判 False、
+    # 悄悄退回别的内参；--diameter=nan 则让整张表变成 nan。宁可当场拒绝。
+    if args.focal is not None and not (math.isfinite(args.focal) and args.focal > 0):
+        ap.error(f"--focal 必须是有限正数（像素），收到 {args.focal!r}")
+    if args.diameter is not None and not (
+            math.isfinite(args.diameter) and args.diameter > 0):
+        ap.error(f"--diameter 必须是有限正数（米），收到 {args.diameter!r}")
+    if args.bins < 1:
+        ap.error(f"--bins 必须 >= 1，收到 {args.bins}")
+
     session_dir = Path(args.session)
     if not session_dir.is_absolute():
         session_dir = (ROOT / session_dir).resolve()
@@ -328,7 +341,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[错误] 会话目录不存在：{session_dir}")
         return 1
 
-    session_dir, sess = load_session(session_dir)
+    try:
+        session_dir, sess = load_session(session_dir)
+    except SessionError as exc:
+        # 缺 session.json / 坏 JSON 都走这里：给一句"哪个文件、为什么"，不打 traceback。
+        print(f"[错误] {exc}")
+        return 1
     if sess.left is None:
         print("[错误] session.json 里没有左路相机信息")
         return 1
@@ -340,9 +358,18 @@ def main(argv: list[str] | None = None) -> int:
         if not seed_path.exists():
             print(f"[错误] specular 需要人工种子 {seed_path}（GUI 点选球心后才有）")
             return 1
-        seeds = load_seeds(seed_path)
+        try:
+            seeds = load_seeds(seed_path)
+        except (OSError, ValueError) as exc:
+            print(f"[错误] 种子文件读不出来：{seed_path}（{exc}）")
+            return 1
 
-    intr = _load_intrinsics(session_dir, Path(args.mono_calib), args.focal)
+    try:
+        intr = _load_intrinsics(session_dir, Path(args.mono_calib), args.focal)
+    except (OSError, ValueError) as exc:
+        # SystemExit（_load_intrinsics 自己那条"没有焦距来源"）有干净文案，原样放行。
+        print(f"[错误] 单目内参读不出来：{exc}")
+        return 1
     try:
         calib_file = session_calibration_file(session_dir)
     except SessionError as exc:
@@ -351,7 +378,11 @@ def main(argv: list[str] | None = None) -> int:
     if not calib_file.is_file():
         print(f"[错误] 会话标定文件不存在：{calib_file}")
         return 1
-    rig = load_stereo_rig(calib_file)
+    try:
+        rig = load_stereo_rig(calib_file)
+    except (OSError, ValueError) as exc:
+        print(f"[错误] 标定文件读不出来：{calib_file}（{type(exc).__name__}: {exc}）")
+        return 1
 
     print("=" * 78)
     print("单目 vs 双目  深度对照")
@@ -374,7 +405,11 @@ def main(argv: list[str] | None = None) -> int:
     print(line)
     print()
 
-    stereo_rows = _read_traj(session_dir / "derived" / "traj3d.csv")
+    try:
+        stereo_rows = _read_traj(session_dir / "derived" / "traj3d.csv")
+    except (OSError, ValueError) as exc:
+        print(f"[错误] 双目轨迹读不出来：{session_dir / 'derived' / 'traj3d.csv'}（{exc}）")
+        return 1
     if not stereo_rows:
         print(f"[错误] {session_dir / 'derived' / 'traj3d.csv'} 没有可用行")
         return 1

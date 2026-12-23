@@ -172,27 +172,67 @@ def rectify_point_right(rig: StereoRig, x: float, y: float) -> tuple[float, floa
     return float(px), float(py)
 
 
-def match_epipolar(
-    rig: StereoRig,
+def _rectify_right_candidates(rig: StereoRig,
+                              candidates_right: list[Detection]) -> np.ndarray:
+    """把**全部**右候选一次映射到校正后像素，返回 ``(N, 2)``。
+
+    为什么批量：`match_epipolar` / `epipolar_dy` 每帧都要对每个候选调一次
+    `cv2.undistortPoints`，而 OpenCV 的逐点调用有**固定**的 Python/参数打包开销
+    （实测 300 次 0.36 ms vs 一次批 0.012 ms）。候选一多，这些开销就白花了。
+    结果与逐点调用逐位相同（同一个函数、同一组参数），判据在
+    ``tests/selftest_pair_source.py``。
+    """
+    if not candidates_right:
+        return np.zeros((0, 2), dtype=np.float64)
+    pts = np.array([[cand.x, cand.y] for cand in candidates_right], np.float64)
+    return np.asarray(rig.undistort_points("right", pts), np.float64).reshape(-1, 2)
+
+
+def _finite_detection(det: Detection | None) -> bool:
+    """Fast guard: reject a detection whose ``(x, y, radius)`` is not finite.
+
+    A NaN/Inf coordinate must never reach ``cv2.undistortPoints`` /
+    ``cv2.triangulatePoints`` or the trajectory history: ONE bad detection
+    otherwise poisons every downstream statistic (NaN dy samples, NaN RMS,
+    a 3D point that never recovers).  ``radius`` is checked too because the
+    radius-ratio gates divide by it.
+    """
+    if det is None:
+        return False
+    try:
+        return (math.isfinite(float(det.x))
+                and math.isfinite(float(det.y))
+                and math.isfinite(float(det.radius)))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _finite_candidates(candidates_right) -> list[Detection]:
+    """Candidate list with every non-finite/invalid detection removed."""
+    return [cand for cand in (candidates_right or ())
+            if _finite_detection(cand)]
+
+
+def _pick_epipolar_match(
     det_left: Detection,
     candidates_right: list[Detection],
-    cfg: MatchConfig | None = None,
-) -> tuple[Detection | None, float]:
-    """在右图候选里挑出与左图检测点对应的那一个。
+    x1: float,
+    y1: float,
+    rect_right: np.ndarray,
+    cfg: MatchConfig,
+) -> tuple[Detection | None, float, int]:
+    """Pick the best candidate from **already rectified** right points.
 
-    返回 (最佳候选, 极线偏差)。找不到合适的返回 (None, inf)。
+    Split out of :func:`match_epipolar` so :meth:`StereoReconstructor._match_frame`
+    can rectify the left point and the candidate batch **once**, then reuse the
+    same numbers for both the geometry diagnostic and the match.  The threshold
+    order and arithmetic are byte-for-byte the historical loop.
     """
-    cfg = cfg or MatchConfig()
-    if not candidates_right:
-        return None, float("inf")
-
-    x1, y1 = rectify_point_left(rig, det_left.x, det_left.y)
-
-    best, best_cost, best_dy = None, float("inf"), float("inf")
-    for cand in candidates_right:
-        x2, y2 = rectify_point_right(rig, cand.x, cand.y)
+    best, best_cost, best_dy, best_idx = None, float("inf"), float("inf"), -1
+    for idx, (cand, rect) in enumerate(zip(candidates_right, rect_right)):
+        x2, y2 = float(rect[0]), float(rect[1])
         dy = abs(y1 - y2)
-        if dy > cfg.max_epipolar_px:
+        if not math.isfinite(dy) or dy > cfg.max_epipolar_px:
             continue
         # 视差用**绝对值**判范围，符号另判。
         #
@@ -222,8 +262,34 @@ def match_epipolar(
                 continue
         cost = dy
         if cost < best_cost:
-            best, best_cost, best_dy = cand, cost, dy
-    return best, (best_dy if best is not None else float("inf"))
+            best, best_cost, best_dy, best_idx = cand, cost, dy, idx
+    return best, (best_dy if best is not None else float("inf")), best_idx
+
+
+def match_epipolar(
+    rig: StereoRig,
+    det_left: Detection,
+    candidates_right: list[Detection],
+    cfg: MatchConfig | None = None,
+) -> tuple[Detection | None, float]:
+    """在右图候选里挑出与左图检测点对应的那一个。
+
+    返回 (最佳候选, 极线偏差)。找不到合适的返回 (None, inf)。
+    左点或全部右候选的 ``(x, y, radius)`` 非有限时直接返回 ``(None, inf)`` ——
+    绝不让 NaN/Inf 进入 ``cv2.undistortPoints``。
+    """
+    cfg = cfg or MatchConfig()
+    if not _finite_detection(det_left):
+        return None, float("inf")
+    cands = _finite_candidates(candidates_right)
+    if not cands:
+        return None, float("inf")
+
+    x1, y1 = rectify_point_left(rig, det_left.x, det_left.y)
+    rect_right = _rectify_right_candidates(rig, cands)
+    best, best_dy, _idx = _pick_epipolar_match(
+        det_left, cands, float(x1), float(y1), rect_right, cfg)
+    return best, best_dy
 
 
 def epipolar_dy(rig: StereoRig, det_left: Detection | None,
@@ -236,10 +302,65 @@ def epipolar_dy(rig: StereoRig, det_left: Detection | None,
     为什么单列一个函数：这一段以前在 :meth:`StereoReconstructor._match_frame`
     与录前几何守卫里各写一遍，改口径时最怕两边不同步；现在只留这一处。
     """
-    if det_left is None or not candidates_right:
+    if not _finite_detection(det_left):
+        return None
+    cands = _finite_candidates(candidates_right)
+    if not cands:
         return None
     y1 = rectify_point_left(rig, det_left.x, det_left.y)[1]
-    return min(abs(y1 - rectify_point_right(rig, c.x, c.y)[1]) for c in candidates_right)
+    if not math.isfinite(y1):
+        return None
+    ys = _rectify_right_candidates(rig, cands)[:, 1]
+    ys = ys[np.isfinite(ys)]
+    if ys.size == 0:
+        return None
+    return float(np.min(np.abs(y1 - ys)))
+
+
+def _triangulate_rectified(
+    rig: StereoRig,
+    det_left: Detection,
+    det_right: Detection,
+    t: float,
+    epipolar_px: float,
+    p1,
+    p2,
+) -> StereoPoint | None:
+    """Triangulate a pair already mapped by ``rig.undistort_points()``.
+
+    ``StereoReconstructor._match_frame`` has to rectify the left point and the
+    candidate batch anyway (for the epipolar diagnostic + matching).  Passing
+    those rectified points in here removes the second pair of
+    ``cv2.undistortPoints`` calls that ``rig.triangulate`` / the residual
+    computation used to perform on the same pair.  Arithmetic is identical
+    (same ``P1/P2``, same ``cv2.triangulatePoints``); returns ``None`` when the
+    result is non-finite instead of appending a poisoned point to history.
+    """
+    p1_arr = np.asarray(p1, np.float64).reshape(2)
+    p2_arr = np.asarray(p2, np.float64).reshape(2)
+    pts4d = cv2.triangulatePoints(
+        rig.P1, rig.P2, p1_arr.reshape(2, 1), p2_arr.reshape(2, 1))
+    w = np.where(np.abs(pts4d[3]) < 1e-12, 1e-12, pts4d[3])
+    xyz = np.asarray((pts4d[:3] / w).T[0], np.float64)
+    if not bool(np.all(np.isfinite(xyz))):
+        return None
+
+    # 交会残差：把三维点投回两路，看和用于三角测量的像素差多少。
+    #
+    # 注意这里必须用**校正后**的量：xyz 是在校正后左相机系下的，
+    # 对应的像素也是校正后的像素。用原始 K1/K2 和原始像素去比，
+    # 会得到一个几十像素的假残差（立体校正的旋转 R1 没算进去）。
+    e_l = float(np.linalg.norm(_project(rig.P1, xyz) - p1_arr))
+    e_r = float(np.linalg.norm(_project(rig.P2, xyz) - p2_arr))
+    residual = 0.5 * (e_l + e_r)
+    if not math.isfinite(residual):
+        return None
+    return StereoPoint(
+        t=float(t), xyz=xyz,
+        u_left=(det_left.x, det_left.y), u_right=(det_right.x, det_right.y),
+        epipolar_px=float(epipolar_px), residual_px=residual,
+        radius_left=float(det_left.radius),
+    )
 
 
 def triangulate_one(
@@ -249,28 +370,22 @@ def triangulate_one(
     t: float,
     epipolar_px: float = float("nan"),
 ) -> StereoPoint:
-    """单点三角测量 + 交会残差。"""
-    pts_l = np.array([[det_left.x, det_left.y]], np.float64)
-    pts_r = np.array([[det_right.x, det_right.y]], np.float64)
-    xyz = rig.triangulate(pts_l, pts_r)[0]
+    """单点三角测量 + 交会残差。
 
-    # 交会残差：把三维点投回两路，看和用于三角测量的像素差多少。
-    #
-    # 注意这里必须用**校正后**的量：xyz 是在校正后左相机系下的，
-    # 对应的像素也是校正后的像素。用原始 K1/K2 和原始像素去比，
-    # 会得到一个几十像素的假残差（立体校正的旋转 R1 没算进去）。
-    p1 = np.array(rectify_point_left(rig, det_left.x, det_left.y))
-    p2 = np.array(rectify_point_right(rig, det_right.x, det_right.y))
-    e_l = float(np.linalg.norm(_project(rig.P1, xyz) - p1))
-    e_r = float(np.linalg.norm(_project(rig.P2, xyz) - p2))
-    residual = 0.5 * (e_l + e_r)
-
-    return StereoPoint(
-        t=float(t), xyz=np.asarray(xyz, np.float64),
-        u_left=(det_left.x, det_left.y), u_right=(det_right.x, det_right.y),
-        epipolar_px=float(epipolar_px), residual_px=residual,
-        radius_left=float(det_left.radius),
-    )
+    入参 ``(x, y, radius)`` 必须有限；NaN/Inf 会被明确拒绝（ValueError），
+    绝不喂给 ``cv2.undistortPoints`` / ``cv2.triangulatePoints``。
+    去畸变/校正只做一次，三角化与残差复用同一对校正后坐标。
+    """
+    if not (_finite_detection(det_left) and _finite_detection(det_right)):
+        raise ValueError(
+            "triangulate_one 需要有限的检测坐标 (x, y, radius)；"
+            "NaN/Inf 已在重建器入口被跳过")
+    p1 = np.asarray(rectify_point_left(rig, det_left.x, det_left.y), np.float64)
+    p2 = np.asarray(rectify_point_right(rig, det_right.x, det_right.y), np.float64)
+    pt = _triangulate_rectified(rig, det_left, det_right, t, epipolar_px, p1, p2)
+    if pt is None:
+        raise ValueError("三角测量结果非有限（退化几何：相机后方/零视差等）")
+    return pt
 
 
 def _project(P: np.ndarray, xyz: np.ndarray) -> np.ndarray:
@@ -560,6 +675,21 @@ class StereoReconstructor:
     #: mono_vs_stereo / profile_stages 等其它调用方仍受「静默失效」防呆保护。
     allow_zero_match: bool = False
 
+    # ---- 「没检出」时的建议必须与实际检测器 / 球种类 / 种子文件一致 ----
+    # 三个字段都由入口（`run_stereo_video`）按**本次真实使用的**上下文填；
+    # 检测上下文留空 = 调用方没提供 → 中性建议（不认定球种类、不引用文件），
+    # 旧调用方仍能构造（字段都有默认值，API 兼容）。
+    #
+    # 为什么库层不自己去读种子文件：库层不 import apps、也不该知道会话在哪，
+    # 由入口把"实际用了哪个检测器、球是什么种类、种子文件到底在不在"传进来，
+    # 比让库去猜更可靠，也不产生 apps↔stereo 的反向依赖。
+    detector_method: str = ""      # color / specular / hough / ...
+    ball_kind: str = ""            # plastic / metal / 空=未记录
+    #: 本次**实际存在且能被 ``load_seeds`` 读出**的种子文件完整路径。
+    #: 空串 = 没有可用种子文件（不存在 / 读不出）。文案只在非空时引用它 ——
+    #: 绝不拼一个"默认路径"假装文件在那儿（``--seed-json`` 可以指向自定义路径）。
+    seed_path: str = ""
+
     def __post_init__(self) -> None:
         # ---- 使用点护栏：none_raw（链式/未校正）不能走 parallel 重建 ----
         # 为什么必须在这里拦、而不是只靠入口写对 meta：
@@ -607,17 +737,41 @@ class StereoReconstructor:
         if not right_dets:
             self.n_no_right += 1
             return None
+        # Fast finite guard: a NaN/Inf detection must not reach
+        # cv2.undistortPoints / cv2.triangulatePoints nor the trajectory.
+        if not _finite_detection(left):
+            self.n_rejected += 1
+            return None
+        cands = _finite_candidates(right_dets)
+        if not cands:
+            self.n_rejected += 1
+            return None
+
+        # Rectify **once** per frame: left point (single) + all candidates
+        # (one batch call).  The same numbers then feed the geometry
+        # diagnostic, the epipolar match and the triangulation/residual.
+        x1, y1 = rectify_point_left(self.rig, left.x, left.y)
+        rect_right = _rectify_right_candidates(self.rig, cands)
         # 几何诊断的样本：两路都有检出的帧才量，量的是**校正后**的 v 差
         # （原始像素的 y 差里混着畸变与校正旋转，不能拿去跟标定的 epipolar_rms 比）。
         # 取候选里最小的那个 —— 那才是"最像对应点"的偏差，最不容易冤枉几何。
-        dy = epipolar_dy(self.rig, left, right_dets)
-        if dy is not None:
-            self.dy_samples.append(dy)
-        matched, dy = match_epipolar(self.rig, left, right_dets, self.cfg)
+        ys = rect_right[:, 1]
+        finite_ys = ys[np.isfinite(ys)]
+        dy_sample = (float(np.min(np.abs(float(y1) - finite_ys)))
+                     if finite_ys.size else None)
+        if dy_sample is not None and math.isfinite(dy_sample):
+            self.dy_samples.append(dy_sample)
+        matched, dy, matched_idx = _pick_epipolar_match(
+            left, cands, float(x1), float(y1), rect_right, self.cfg)
         if matched is None:
             self.n_rejected += 1
             return None
-        pt = triangulate_one(self.rig, left, matched, t, dy)
+        pt = _triangulate_rectified(
+            self.rig, left, matched, t, dy,
+            (x1, y1), rect_right[matched_idx])
+        if pt is None:
+            self.n_rejected += 1
+            return None
         self.n_matched += 1
         self.trajectory.append(pt)
         return pt
@@ -710,6 +864,85 @@ class StereoReconstructor:
             return ""
         return f"装置标称光轴夹角 {angle:.1f}°（> 2°），也可试 --stereo-mode angled"
 
+    def _is_mirror_ball(self) -> bool | None:
+        """这次到底是不是镜面球：``True`` / ``False`` / ``None``（调用方没提供）。
+
+        判据只看入口传进来的两个字段（不看文件、不猜）：
+          - ``ball_kind == "metal"`` 或 ``detector_method == "specular"`` → 镜面球；
+          - 其它已知值（``plastic`` / ``color`` / ``hough`` …）→ 不是镜面球；
+          - 两者都为空 → ``None``：调用方没提供上下文，文案走**中性**建议
+            （列出两种球种类各自的补测方式，不认定球种类、不引用任何文件）。
+        """
+        kind = (self.ball_kind or "").strip().lower()
+        method = (self.detector_method or "").strip().lower()
+        if kind == "metal" or method == "specular":
+            return True
+        if kind or method:
+            return False
+        return None
+
+    def _seed_file(self) -> str:
+        """本次实际可用的 seeds.json 路径（空串 = 没有可用文件）。
+
+        只回显入口传进来的**真实路径**，不做任何"会话目录 + derived/seeds.json"
+        的拼接 —— ``--seed-json`` 可以指向自定义路径，拼出来的默认路径可能不存在。
+        """
+        return (self.seed_path or "").strip()
+
+    def _detect_advice(self) -> str:
+        """「检测器根本没给出圆心」这一段的下一步建议（用于 0 配对报错）。
+
+        必须是**按实际球种类**给的，不能一律指向 specular + seed-json：
+        纯色球（color）在 color 下检不到通常是"球不在画面 / 颜色预设不对"，
+        改 specular 只会把它从一个坑引到另一个坑；而镜面球才需要 specular。
+        只有 ``_seed_file()`` 非空（文件真的存在且读得出）时才引用那份 seeds.json。
+        调用方没给检测上下文（``_is_mirror_ball() is None``）时给**中性**建议：
+        列出两种球种类各自的补测方式，不认定球种类、不引用任何文件。
+        """
+        head = ("检测器根本没给出圆心 —— 这一条与极线、装置夹角、标定**都无关**，"
+                "先别改 --stereo-mode。")
+        mirror = self._is_mirror_ball()
+        seeds = self._seed_file()
+        if mirror is False:
+            return (head + "请确认左右两路画面里**确实有球**、当前颜色预设（--preset）"
+                    "或点选球心取的色与球一致，并看左右检出情况（"
+                    f"左路缺 {self.n_no_left} 帧 / 右路无候选 {self.n_no_right} 帧）。"
+                    "可在 GUI 第 3 步『点选球心』重新点选，或换 --preset / --method 后重跑。")
+        if mirror is True:
+            tail = "镜面/高光球在 color/hough 下常常恒为 0 检出，"
+            if seeds:
+                return (head + tail
+                        + f"下一步：--method specular --seed-json {seeds}"
+                        "（GUI 上是第 3 步『点选球心』）。")
+            return (head + tail
+                    + "下一步：改用镜面球检测 --method specular 并给球心种子 —— "
+                    "GUI 第 3 步『点选球心』（左右各点一次），"
+                    "或 CLI --seed 左x,左y,左r --seed-right 右x,右y,右r。")
+        # 上下文未知：中性、可执行；不认定球种类、不引用任何种子文件。
+        return (head + "请先确认球的种类，再按种类补检测：纯色球用 --method color"
+                "（--preset 取色或 GUI 第 3 步『点选球心』）；镜面/高光球用"
+                " --method specular 并给球心种子（GUI 第 3 步『点选球心』或 CLI"
+                " --seed 左x,左y,左r --seed-right 右x,右y,右r）。"
+                "同时看左右检出情况（"
+                f"左路缺 {self.n_no_left} 帧 / 右路无候选 {self.n_no_right} 帧）。")
+
+    def _detect_fix_clause(self) -> str:
+        """运行期低配对告警里的「先补检测」短句（不带括号、不带句号）。"""
+        mirror = self._is_mirror_ball()
+        seeds = self._seed_file()
+        if mirror is False:
+            return ("确认左右画面里确有球、当前颜色预设/点选球心取的色是否对"
+                    f"（左路缺 {self.n_no_left} / 右路无候选 {self.n_no_right}）")
+        if mirror is True:
+            if seeds:
+                return f"镜面球用 --method specular --seed-json {seeds}"
+            return ("镜面球改 --method specular 并给球心种子"
+                    "（GUI『点选球心』或 --seed 左x,左y,左r --seed-right 右x,右y,右r）")
+        # 上下文未知：中性、可执行；不认定球种类、不引用任何种子文件。
+        return ("先确认球种类再补检测：纯色球查画面/颜色预设（--method color），"
+                "镜面球改 --method specular 并给球心种子"
+                "（GUI『点选球心』或 --seed 左x,左y,左r --seed-right 右x,右y,右r）")
+
     def _low_rate_advice(self) -> str:
         """低配对率那一句建议。分支口径与 `_zero_match_message` **同源**（`dominant_cause`）。
 
@@ -726,15 +959,13 @@ class StereoReconstructor:
         # 收尾统一成括号形式，三支完全一致：读者一眼知道完整结论在下面。
         end = "（详见结束时的 [诊断]）。"
         kind = self.dominant_cause()
-        seeds = (f"{self.source_hint}/derived/seeds.json" if self.source_hint
-                 else "<会话目录>/derived/seeds.json")
         if kind == "detect":
             return (base + "主要问题是检测器没给出圆心（有帧缺左/缺右）；"
-                    f"镜面球可加 --method specular --seed-json {seeds}" + end)
+                    + self._detect_fix_clause() + end)
         if kind == "mixed":
             # 混合型不能写成"左右都检出了"（那样是假话）：有帧缺、也有帧被拒。
             return (base + "既有帧没检出、也有候选被门限拒掉：先补检测"
-                    f"（镜面球用 --method specular --seed-json {seeds}），"
+                    f"（{self._detect_fix_clause()}），"
                     "再看门限与标定" + end)
         advice = (base + "左右都检出了、是候选被门限拒掉：检查标定是否被碰动、"
                           "左右是否接反")
@@ -759,18 +990,11 @@ class StereoReconstructor:
         cfg = self.cfg
         n = self.n_frames
         det_miss = self.n_no_left + self.n_no_right
-        # 路径没给就写成占位符：宁可像一个模板，也不要凭空编一个会话路径。
-        seeds = (f"{self.source_hint}/derived/seeds.json" if self.source_hint
-                 else "<会话目录>/derived/seeds.json")
         head = (f"parallel 模式下 0 个配对（共 {n} 帧）。分项："
                 f"左路缺 {self.n_no_left} 帧 / 右路无候选 {self.n_no_right} 帧 / "
                 f"有候选但被极线或视差条件拒掉 {self.n_rejected} 帧。")
 
-        detect_advice = (
-            "检测器根本没给出圆心 —— 这一条与极线、装置夹角、标定**都无关**，"
-            "先别改 --stereo-mode。镜面/高光球在 color/hough 下常常恒为 0 检出，"
-            f"下一步：--method specular --seed-json {seeds}"
-            "（GUI 上是第 3 步『点选球心』）。")
+        detect_advice = self._detect_advice()
         match_advice = (
             f"两路都检出了，候选被 y 方向门限拒掉（max_epipolar="
             f"{cfg.max_epipolar_px:g}px，本模式只比较 y）。下一步：重新标定"
@@ -953,6 +1177,13 @@ class StereoReconstructor:
         res = np.array([p.residual_px for p in self.trajectory], np.float64)
         res = res[np.isfinite(res)]
         z = np.array([p.xyz[2] for p in self.trajectory], np.float64)
+        if res.size == 0:
+            # 有三维点、却一个有限残差都没有（K/R/T/P 含 NaN/Inf，或交会退化）：
+            # 这时 `res.max()` 会抛 "zero-size array ... maximum"，
+            # 把一次已经跑完的重建在**出报告的最后一步**弄崩。宁可明说坏在哪。
+            return (f"配对率 {self.match_rate * 100:.1f}%  ({self.n_matched}/{self.n_frames})  "
+                    f"三维点 {len(self.trajectory)} 个，但交会残差**全部非有限** —— "
+                    f"先查标定矩阵（K/R/T/P）是否含 NaN/Inf，或交会是否退化")
         return (f"配对率 {self.match_rate * 100:.1f}%  ({self.n_matched}/{self.n_frames})  "
                 f"交会残差 中位 {np.median(res):.3f} px / 最大 {res.max():.3f} px  "
                 f"深度 {z.min():.2f}–{z.max():.2f} m")

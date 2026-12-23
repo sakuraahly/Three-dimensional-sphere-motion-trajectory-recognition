@@ -44,6 +44,8 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from sphere_tracker.camera_registry import no_window_kwargs  # noqa: E402
+
 APPS = ROOT / "apps"
 TOOLS = APPS / "tools"
 HOST = TOOLS / "_task_host.py"
@@ -58,18 +60,12 @@ def _registry() -> Path:
     return Path(override) if override else ROOT / "logs" / "tasks" / "_registry.jsonl"
 
 
-def _no_console() -> int:
-    if os.name != "nt":
-        return 0
-    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
 def _run_tool(script: Path, args: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-B", str(script), *args],
         cwd=str(ROOT), capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=timeout,
-        creationflags=_no_console(),
+        **no_window_kwargs(),
     )
 
 
@@ -737,15 +733,15 @@ def _start(action: str, params: dict) -> dict:
         "mono_session": str(session) if session else "",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    flags = _no_console()
-    if os.name == "nt":
-        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        flags |= getattr(subprocess, "DETACHED_PROCESS", 0)
+    # DETACHED_PROCESS 与 CREATE_NO_WINDOW 在 Win32 上互斥，不能按位或 ——
+    # 独立进程组用 CREATE_NEW_PROCESS_GROUP，窗口隐藏交给 no_window_kwargs。
+    spawn_kw = no_window_kwargs(
+        extra_flags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     child = subprocess.Popen(
         [sys.executable, "-B", str(HOST), "--spec", str(spec_path)],
         cwd=str(ROOT), stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=flags,
+        **spawn_kw,
     )
     # 先在账本里落一行 start：界面紧接着就会轮询 tasklog，晚 0.5 秒都算
     # 「任务不存在 / 已结束」。宿主拿到 spec 的 announced=True 后不再重复写。
@@ -793,7 +789,7 @@ def _kill_tree(pid: int) -> str:
     try:
         proc = subprocess.run(command, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=15,
-                              creationflags=_no_console())
+                              **no_window_kwargs())
     except Exception as exc:                            # noqa: BLE001
         return f"{type(exc).__name__}: {exc}"
     if proc.returncode == 0:
@@ -867,6 +863,9 @@ COMMANDS = {
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 本桥由 Electron spawn；先装兜底 hook，再让任何工具/相机 import 跑子进程。
+    from sphere_tracker.camera_registry import install_no_window_subprocess_default
+    install_no_window_subprocess_default()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 

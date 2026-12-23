@@ -79,6 +79,106 @@ def _board_image() -> np.ndarray:
     return img
 
 
+def test_capture_argv_video(tmp: Path) -> list[tuple[str, bool]]:
+    """MonoWindow action argv through the real capture_board CLI and saved PNG."""
+    import subprocess
+    from apps import _actions
+    from apps.tools import capture_board as cb
+    video = tmp / "mono_capture.avi"
+    board = _board_image()
+    canvas = np.full((720, 960), 255, np.uint8)
+    h, w = board.shape
+    canvas[120:120+h, 130:130+w] = board
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 20, (960, 720))
+    for _ in range(180):
+        writer.write(cv2.cvtColor(canvas, cv2.COLOR_GRAY2BGR))
+    writer.release()
+    out = tmp / "mono_action_capture"
+    cmd = _actions.capture_board(out=out, cols=str(COLS), rows=str(ROWS),
+                                 square=str(SQ_MM), target="1",
+                                 extra=["--source", str(video), "--auto-hold", "1",
+                                        "--auto-gap", "0", "--stationary-px", "999",
+                                        "--min-sharpness", "0"])
+    parsed = cb._build_parser().parse_args(cmd[2:])
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=45, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if proc.returncode:
+        print("  capture_board CLI:", (proc.stdout + proc.stderr)[-1500:])
+    files = list(out.glob("shot_*.png"))
+    return [("单目动作 argv 可被采集 CLI 解析", parsed.out == str(out)),
+            ("单目动作真实视频采集退出码 0", proc.returncode == 0),
+            ("单目动作真实保存可读原图", bool(files and cv2.imread(str(files[0])) is not None))]
+
+
+def test_live_first_frame_pending(tmp: Path) -> list[tuple[str, bool]]:
+    """The show=True worker may have no result for the first frames."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from apps.tools import capture_board as cb
+
+    class Source:
+        info = SimpleNamespace(kind="camera", width=64, height=48, fps=30,
+                               backend="mock", path="mock", index=0)
+        def __init__(self):
+            self.count = 0
+        def read(self):
+            self.count += 1
+            if self.count > 2:
+                return False, None, 0.0
+            return True, np.zeros((48, 64, 3), np.uint8), float(self.count)
+        def release(self):
+            pass
+
+    class PendingWorker:
+        def __init__(self, *_):
+            pass
+        def submit(self, *_):
+            pass
+        def latest(self, *_):
+            return None, -1
+        def stop(self):
+            pass
+
+    class Window:
+        def fullscreen_hint(self):
+            return ""
+        def show(self, *_):
+            pass
+        def handle_key(self, *_):
+            return False
+        def close_all(self):
+            pass
+
+    args = cb._build_parser().parse_args(["--out", str(tmp / "live_pending"),
+                                           "--camera", "0", "--timeout", "2"])
+    (tmp / "live_pending").mkdir()
+    with patch.object(cb, "_open_source", return_value=Source()), \
+         patch.object(cb, "_AsyncGateWorker", PendingWorker), \
+         patch.object(cb, "WindowManager", Window), \
+         patch.object(cb, "_compose", return_value=np.zeros((48, 64, 3), np.uint8)), \
+         patch.object(cb.cv2, "waitKey", return_value=-1):
+        rc = cb._run_single(args, cb.BoardSpec(cols=8, rows=5, square_mm=25),
+                            tmp / "live_pending")
+    return [("空原因标签安全", cb._reason_tag("") == ""),
+            ("show=True 首帧异步检测未完成仍能退出", rc == 3
+             and (tmp / "live_pending" / "_capture.json").exists())]
+
+
+def test_physical_camera_smoke(tmp: Path) -> list[tuple[str, bool]]:
+    """Opt-in hardware check; a blank scene legitimately saves no calibration images."""
+    import subprocess
+    from apps.tools import capture_board as cb
+    out = tmp / "physical_camera"
+    proc = subprocess.run(
+        [sys.executable, str(Path(cb.__file__)), "--camera", "0", "--timeout", "2.0",
+         "--no-show", "--out", str(out)], capture_output=True, text=True,
+        timeout=45, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    output = proc.stdout + proc.stderr
+    return [("物理相机 #0 已打开并进入采集循环",
+             "输入 camera" in output and "Traceback" not in output
+             and (out / "_capture.json").exists())]
+
+
 def _outer_3d() -> np.ndarray:
     """棋盘图案四个外角的 3D 坐标，单位毫米。
 
@@ -283,7 +383,18 @@ def test_guard_is_live(tmp: Path) -> list[tuple[str, bool]]:
         return [("抬高覆盖门限必须失败", False)]
     except MonoCalibError as exc:
         print(f"  按预期失败：{str(exc)[:70]}")
-        return [("抬高覆盖门限必须失败", True)]
+        adopted = calibrate_mono(
+            paths, SPEC, min_regions=QUALITY["regions_total"] + 1,
+            allow_unusable=True)
+        data = adopted.to_dict()
+        quality = data["quality"]
+        return [
+            ("抬高覆盖门限必须失败", True),
+            ("用户采用的单目结果保留原始告警且可用",
+             data["usable"] is True and quality["user_adopted"] is True
+             and quality["forced_unusable"] is False
+             and bool(quality["original_verdict"]) and bool(quality["warnings"])),
+        ]
 
 
 def test_fx_gate(tmp: Path) -> list[tuple[str, bool]]:
@@ -806,6 +917,34 @@ def _part_pose(i: int) -> tuple[np.ndarray, float, float, float]:
     return rvec, PART_Z, u * PART_W, v * PART_H
 
 
+_EDGE_RAY_CACHE: dict[tuple, np.ndarray] = {}
+
+
+def _edge_ray_table(K: np.ndarray, D: np.ndarray, W: int, H: int,
+                    ss: int) -> np.ndarray:
+    """超采样像素 → 去畸变归一化射线 (N,2)，按 (K,D,W,H,ss) 缓存。
+
+    16 张 EDGE 图共用同一套 K/D/画幅/超采样数：逐张重算 mgrid + undistortPoints
+    约 1.3 s/张（实测 18.6M 点），而映射只依赖相机参数、与板姿态无关 ——
+    缓存后与原逐张重算**逐位相同**。
+    """
+    key = (np.asarray(K, np.float64).tobytes(),
+           np.asarray(D, np.float64).ravel().tobytes(),
+           int(W), int(H), int(ss))
+    hit = _EDGE_RAY_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ys, xs = np.mgrid[0:H * ss, 0:W * ss]
+    pix = np.empty((xs.size, 1, 2), np.float32)
+    pix[:, 0, 0] = ((xs + 0.5) / ss - 0.5).ravel()
+    pix[:, 0, 1] = ((ys + 0.5) / ss - 0.5).ravel()
+    und = cv2.undistortPoints(pix, K, D).reshape(-1, 2)
+    if len(_EDGE_RAY_CACHE) >= 2:
+        _EDGE_RAY_CACHE.pop(next(iter(_EDGE_RAY_CACHE)))
+    _EDGE_RAY_CACHE[key] = und
+    return und
+
+
 def _render_edge_pose(rvec: np.ndarray, z_mm: float,
                       u_target: float, v_target: float, *,
                       W: int = PART_W, H: int = PART_H,
@@ -820,11 +959,7 @@ def _render_edge_pose(rvec: np.ndarray, z_mm: float,
     R, _ = cv2.Rodrigues(rvec)
     t = np.array([(u_target - W / 2) * z_mm / K[0, 0],
                   (v_target - H / 2) * z_mm / K[1, 1], z_mm], np.float64)
-    ys, xs = np.mgrid[0:H * ss, 0:W * ss]
-    pix = np.empty((xs.size, 1, 2), np.float32)
-    pix[:, 0, 0] = ((xs + 0.5) / ss - 0.5).ravel()
-    pix[:, 0, 1] = ((ys + 0.5) / ss - 0.5).ravel()
-    und = cv2.undistortPoints(pix, K, D).reshape(-1, 2)
+    und = _edge_ray_table(K, D, W, H, ss)
     xd, yd = und[:, 0], und[:, 1]
     a11 = R[0, 0] - xd * R[2, 0]
     a12 = R[0, 1] - xd * R[2, 1]
@@ -846,16 +981,23 @@ def _write_edge_images(out_dir: Path, n: int, *, prefix: str = "edge",
                        K: np.ndarray = PART_K, D: np.ndarray = PART_D,
                        L: float = PART_L, ss: int = PART_SS,
                        z_mm: float = PART_Z) -> list[Path]:
-    paths: list[Path] = []
-    for i in range(n):
+    def _one(i: int) -> Path:
         rvec, _z, u, v = _part_pose(i)
         u, v = u * W / PART_W, v * H / PART_H   # 目标像素按当前画幅缩放
         img = _render_edge_pose(rvec, z_mm, u, v,
                                 W=W, H=H, K=K, D=D, L=L, ss=ss)
         p = out_dir / f"{prefix}_{i:02d}.png"
         cv2.imwrite(str(p), img)
-        paths.append(p)
-    return paths
+        return p
+
+    # 预先建好共享射线表（线程内只读），之后各图独立渲染（NumPy 释放 GIL）；
+    # pool.map 保序，生成的文件与串行循环逐位相同。
+    _edge_ray_table(K, D, W, H, ss)
+    if n <= 1:
+        return [_one(i) for i in range(n)]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, n)) as pool:
+        return list(pool.map(_one, range(n)))
 
 
 def _write_full_images(out_dir: Path, n: int, *,
@@ -954,6 +1096,33 @@ def test_partial_subgrid_degrade(tmp: Path) -> list[tuple[str, bool]]:
     checks.append(("k1 绝对误差 ≤ 0.01", err_k1 <= 0.01))
     checks.append(("RMS ≤ 0.5 px", c.rms_px <= 0.5))
     checks.append(("有效视角 ≥ 8", c.views >= QUALITY["min_views"]))
+
+    # ---- 可复现性（2026-12-15）--------------------------------------------
+    # ① 局部鞍点格网必须逐位可复现（BFS/原生峰值/KDTree 都不能有随机顺序）。
+    ij1, uv1 = detect_saddle_lattice(g)
+    ij2, uv2 = detect_saddle_lattice(g)
+    checks.append(("局部鞍点格网连续两次逐位相同",
+                   bool(np.array_equal(ij1, ij2) and np.array_equal(uv1, uv2))))
+    # ② 同一条 partial 路径再标定一次，结果必须与第一次**逐位相同**。
+    # 这里把 SB 显式钉成"未检出"（这些满屏无白边图本来就该拒检）——只重跑
+    # 局部格网 + 求解，避免再花 15 s 跑一遍全分辨率 SB。OpenCV 的标定内核
+    # 内部是 parallel_for 归约，不压成单线程时连续两次会差 1e-13（fx / rms
+    # 末位），本判据守的正是 `mono_calib._deterministic_opencv()`。
+    import calib.mono_calib as mc_mod
+    from calib.board import BoardObservation
+    real_detect = mc_mod.detect_board
+    mc_mod.detect_board = lambda *_a, **_k: BoardObservation()
+    try:
+        c2 = calibrate_mono(paths, EDGE_SPEC, min_regions=1)
+    finally:
+        mc_mod.detect_board = real_detect
+    checks.append(("重复标定逐位一致（fx/fy/rms/k1/per_view_rms）",
+                   repr(c.fx) == repr(c2.fx)
+                   and repr(c.fy) == repr(c2.fy)
+                   and repr(c.rms_px) == repr(c2.rms_px)
+                   and c.k1 == c2.k1
+                   and c.per_view_rms == c2.per_view_rms
+                   and c.detectors == c2.detectors))
     return checks
 
 
@@ -1101,6 +1270,217 @@ def test_daemon_rpc_contract() -> list[tuple[str, bool]]:
     return checks
 
 
+def test_board_parameters_and_opening(tmp: Path) -> list[tuple[str, bool]]:
+    """Board dimensions, metric scale, CLI guard and prompt placeholder."""
+    import json
+    from apps import calibrate_mono as cli
+    from apps.tools import capture_board as cb
+    from calib.board import detect_board
+
+    gray = _board_image()
+    good = BoardSpec(cols=8, rows=5, square_mm=25)
+    wrong = BoardSpec(cols=9, rows=6, square_mm=25)
+    checks = [
+        ("板尺寸控制检测", detect_board(gray, good).found and
+         not detect_board(gray, wrong).found),
+        ("方格边长线性控制物点", np.allclose(
+            BoardSpec(cols=8, rows=5, square_mm=50).object_points(),
+            good.object_points() * 2)),
+    ]
+    d = tmp / "board_guard"
+    d.mkdir()
+    (d / "_capture.json").write_text(json.dumps({"board": {
+        "cols": 8, "rows": 5, "square_mm": 25}}), encoding="utf-8")
+    checks.append(("单目采集边车拒绝错方格", cli.main([
+        "--dir", str(d), "--square", "50"]) == 2))
+    class FakeWindows:
+        def __init__(self):
+            self.images = []
+        def show(self, name, image):
+            self.images.append((name, image.copy()))
+    fake = FakeWindows()
+    old_wait = cb.cv2.waitKey
+    cb.cv2.waitKey = lambda _ms: -1
+    try:
+        cb._show_opening_window(fake, cb.VIEW_SINGLE)
+    finally:
+        cb.cv2.waitKey = old_wait
+    checks.append(("开相机前立即显示占位画面", len(fake.images) == 1 and
+                   fake.images[0][1].shape == (360, 640, 3)))
+    return checks
+
+
+def test_capture_gate_parameters() -> list[tuple[str, bool]]:
+    """Exercise real board detection and both capture thresholds."""
+    from apps.tools.capture_board import gate_frame
+    from apps import _actions
+    argv = _actions.calibrate_mono(frames_dir="frames", cols="8", rows="5",
+                                   square="25", wide_angle=True,
+                                   fix_principal_point=True)
+    sharp = _board_image()
+    blur = cv2.GaussianBlur(sharp, (21, 21), 0)
+    observed, _, _, _, corners = gate_frame(blur, SPEC, None, 10.0, 200.0)
+    assert observed.found and corners is not None
+    shifted = corners + np.array([5.0, 0.0], np.float32)
+    low = gate_frame(blur, SPEC, shifted, 1.0, 200.0)
+    high = gate_frame(blur, SPEC, shifted, 10.0, 200.0)
+    strict = gate_frame(blur, SPEC, shifted, 10.0, 2000.0)
+    crisp = gate_frame(sharp, SPEC, corners, 10.0, 2000.0)
+    print(f"  gate focus blur={observed.focus:.1f}, sharp={crisp[0].focus:.1f}; "
+          f"shift={high[1]:.1f}px")
+    return [("单目标定 argv 转发广角与固定主点", "--rational-model" in argv
+             and "--fix-principal-point" in argv),
+            ("stationary_px 1 拒 / 10 收真实位移 5 px",
+             not low[2] and high[2] and abs(high[1] - 5.0) < 0.1),
+            ("min_sharpness 200 收 / 2000 拒模糊板", high[2] and not strict[2]),
+            ("清晰板在 2000 门限通过", crisp[2])]
+
+
+def test_parallel_loo_and_input_guards(tmp: Path) -> list[tuple[str, bool]]:
+    """并行留一法对拍串行基线 + 坏输入（NaN/空图/退化）明确报错。
+
+    对应 Wave 8 对 `mono_calib.py` 的并行化与加固：
+      * `_leave_one_out_fx` 的各折现在在线程池里并行（cv2 释放 GIL），
+        必须与"换成串行执行器"逐项一致（同一批折、同一顺序）；
+      * 连续两次 `calibrate_mono` 结果一致（并行检测/并行折仍确定）；
+      * NaN/Inf 角点、NaN 图像、None/空图、非有限物理参数都必须抛点名错误的
+        ValueError / MonoCalibError，不能把 NaN 静默算进去或崩 cv2 断言。
+    """
+    print("\n----- 19. 并行留一法对拍 + NaN/空输入守卫 -----")
+    import numpy as np
+    import calib.mono_calib as mc
+    from calib.stereo_calib import calibrate_mono_points, CalibConfig
+    from calib.subgrid_axial import detect_saddle_lattice, solve_axial_pairs
+
+    checks: list[tuple[str, bool]] = []
+    d = tmp / "parity"
+    d.mkdir(exist_ok=True)
+    paths = _render(d, 12)
+    c1 = calibrate_mono(paths, SPEC)
+    c2 = calibrate_mono(paths, SPEC)
+    checks.append(("并行检测/并行留一法连续两次结果逐位相同"
+                   "（fx/fy/rms/spread/per_view）",
+                   repr(c1.fx) == repr(c2.fx)
+                   and repr(c1.fy) == repr(c2.fy)
+                   and repr(c1.rms_px) == repr(c2.rms_px)
+                   and repr(c1.fx_spread) == repr(c2.fx_spread)
+                   and c1.per_view_rms == c2.per_view_rms
+                   and c1.views == c2.views))
+
+    # 手工取出与 calibrate_mono 相同的检测结果，直接对拍 `_leave_one_out_fx`
+    objp = np.zeros((COLS * ROWS, 3), np.float32)
+    xs, ys = np.meshgrid(np.arange(COLS, dtype=np.float32),
+                         np.arange(ROWS, dtype=np.float32))
+    objp[:, 0] = xs.ravel() * SQ_MM
+    objp[:, 1] = ys.ravel() * SQ_MM
+    grays = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in paths]
+    det = [mc._detect_one_image((p, g, (W, H), SPEC)) for p, g in zip(paths, grays)]
+    imgpoints = [x[2] for x in det]
+    regions = [mc._region_index(float(pts[:, 0].mean()),
+                                float(pts[:, 1].mean()), W, H)
+               for pts in imgpoints]
+    names = [p.name for p in paths]
+    cfg = CalibConfig()
+
+    class _SerialPool:
+        """把 ThreadPoolExecutor 换成串行 map 的同形替身（只在本测试里用）。"""
+        def __init__(self, max_workers=None):
+            self.max_workers = max_workers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def map(self, fn, iterable):
+            return map(fn, iterable)
+
+    orig_pool = mc.ThreadPoolExecutor
+    try:
+        mc.ThreadPoolExecutor = _SerialPool
+        serial = mc._leave_one_out_fx(
+            [objp] * len(imgpoints), imgpoints, (W, H), cfg,
+            region_of_view=regions, names=names,
+            elapsed=1000.0, t_solve=0.05)
+    finally:
+        mc.ThreadPoolExecutor = orig_pool
+    parallel = mc._leave_one_out_fx(
+        [objp] * len(imgpoints), imgpoints, (W, H), cfg,
+        region_of_view=regions, names=names,
+        elapsed=1000.0, t_solve=0.05)
+    checks.append(("留一法并行与串行基线同值（模式/spread/上下界相对差 < 1e-9）",
+                   serial[1] == parallel[1] == "逐张"
+                   and abs(serial[0] - parallel[0]) < 1e-9
+                   and abs(serial[2] - parallel[2]) / serial[2] < 1e-9
+                   and abs(serial[3] - parallel[3]) / serial[3] < 1e-9))
+
+    # ---- 坏输入：明确报错，不允许静默算 NaN ----
+    try:
+        calibrate_mono([], SPEC)
+        checks.append(("空图片列表 → MonoCalibError", False))
+    except MonoCalibError as exc:
+        checks.append(("空图片列表 → MonoCalibError（『没有图片』）", "没有图片" in str(exc)))
+
+    bad_pts = [imgpoints[0].copy() for _ in range(8)]
+    bad_pts[1] = bad_pts[1].copy()
+    bad_pts[1][3, 0] = np.nan
+    ok_nan, msg_nan = _raises_value_error(
+        lambda: calibrate_mono_points([objp] * 8, bad_pts, (W, H), cfg))
+    checks.append(("角点含 NaN → ValueError 点名第 1 个视图/NaN",
+                   ok_nan and "第 1 个视图" in msg_nan and "NaN" in msg_nan))
+
+    ok_empty, msg_empty = _raises_value_error(lambda: detect_saddle_lattice(None))
+    ok_zero, msg_zero = _raises_value_error(
+        lambda: detect_saddle_lattice(np.zeros((0, 0), np.uint8)))
+    nan_img = np.full((64, 64), np.nan, dtype=np.float32)
+    ok_nanimg, msg_nanimg = _raises_value_error(
+        lambda: detect_saddle_lattice(nan_img))
+    checks.append(("detect_saddle_lattice: None/空图/NaN 都抛 ValueError 且说明原因",
+                   ok_empty and ok_zero and ok_nanimg
+                   and "None" in msg_empty and "空" in msg_zero
+                   and "NaN" in msg_nanimg))
+
+    near = _render_edge_to_edge(SUB_ZN_MM)
+    far = _render_edge_to_edge(SUB_ZF_MM)
+    nan_pair = np.full_like(near, np.nan, dtype=np.float32)
+    ok_axnan, msg_axnan = _raises_value_error(
+        lambda: solve_axial_pairs([(nan_pair, nan_pair)], square_mm=SUB_L_MM,
+                                  delta_z_mm=SUB_ZF_MM - SUB_ZN_MM))
+    ok_axsq, msg_axsq = _raises_value_error(
+        lambda: solve_axial_pairs([(near, far)], square_mm=float("nan"),
+                                  delta_z_mm=SUB_ZF_MM - SUB_ZN_MM))
+    ok_axdz, msg_axdz = _raises_value_error(
+        lambda: solve_axial_pairs([(near, far)], square_mm=SUB_L_MM,
+                                  delta_z_mm=float("inf")))
+    checks.append(("solve_axial_pairs: NaN 图像 / NaN square_mm / Inf delta_z 都被拦",
+                   ok_axnan and "NaN" in msg_axnan
+                   and ok_axsq and "square_mm" in msg_axsq
+                   and ok_axdz and "delta_z_mm" in msg_axdz))
+
+    # 渲染缓存的并行/串行产物必须逐字节一致（同一批输入）
+    d1, d2 = tmp / "edge_serial", tmp / "edge_parallel"
+    d1.mkdir(exist_ok=True)
+    d2.mkdir(exist_ok=True)
+    import concurrent.futures
+    orig_cls = concurrent.futures.ThreadPoolExecutor
+    concurrent.futures.ThreadPoolExecutor = _SerialPool
+    try:
+        p_ser = _write_edge_images(d1, 2, prefix="s", W=PART_W, H=PART_H,
+                                   K=PART_K, D=PART_D, L=PART_L, ss=PART_SS)
+    finally:
+        concurrent.futures.ThreadPoolExecutor = orig_cls
+    p_par = _write_edge_images(d2, 2, prefix="s", W=PART_W, H=PART_H,
+                               K=PART_K, D=PART_D, L=PART_L, ss=PART_SS)
+    same = all(cv2.imread(str(a), cv2.IMREAD_UNCHANGED).tobytes()
+               == cv2.imread(str(b), cv2.IMREAD_UNCHANGED).tobytes()
+               for a, b in zip(p_ser, p_par))
+    checks.append(("EDGE 渲染缓存+并行池：产物与串行逐字节一致", same))
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return checks
+
+
 def main() -> int:
     print("=" * 74)
     print("单目内参标定自测（合成棋盘，不需要相机）")
@@ -1122,6 +1502,13 @@ def main() -> int:
         results += test_partial_subgrid_degrade(tmp)
         results += test_mixed_board_and_loo(tmp)
         results += test_damaged_video_release(tmp)
+        results += test_capture_argv_video(tmp)
+        results += test_live_first_frame_pending(tmp)
+        results += test_board_parameters_and_opening(tmp)
+        results += test_capture_gate_parameters()
+        results += test_parallel_loo_and_input_guards(tmp)
+        if __import__("os").environ.get("SM_LIVE_CAMERA_TEST") == "1":
+            results += test_physical_camera_smoke(tmp)
 
     # 7 / 8 不落盘、不需要临时目录（合成图在内存里渲染）。
     results += test_crop_intrinsics_roi()

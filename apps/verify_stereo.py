@@ -89,6 +89,9 @@ def _check_normalized_input(left, right, *, assume_normalized: bool) -> int:
 
 
 def main() -> int:
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="复检双目标定（装置是否被碰动）")
     # 默认跟当前装置档案的标定（2026-11-10 裁决 B5：不许再写死顶层路径）
     ap.add_argument("--calib", default=str(current_calibration(need_existing=False)[0]),
@@ -167,7 +170,13 @@ def main() -> int:
           f"（口径：parallel 校正后 y 差 RMS，标定产物固定用该口径）")
     print()
 
-    spec = BoardSpec(cols=args.cols, rows=args.rows, square_mm=args.square)
+    try:
+        spec = BoardSpec(cols=args.cols, rows=args.rows, square_mm=args.square)
+    except ValueError as exc:
+        # --cols/--rows/--square 是命令行输入；越界时给参数错误，不甩 traceback
+        # （calibrate_stereo / capture_board 早就是这条口径，复检此前漏了）。
+        print(f"[参数错误] {exc}")
+        return 2
     if board_desc and f"{args.cols}x{args.rows}" not in board_desc:
         print(f"[提示] 标定时用的是「{board_desc}」，"
               f"现在按 {args.cols}x{args.rows} 检测，请确认参数一致")

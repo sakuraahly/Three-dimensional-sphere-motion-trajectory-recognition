@@ -103,8 +103,11 @@ def _merge_previous(path: Path, previous: dict | None) -> tuple[bool, list[str]]
     before = json.dumps(fresh, ensure_ascii=False, sort_keys=True)
     merged = carry_over_runtime_extras(fresh, previous, trajectory_changed=changed)
     if json.dumps(merged, ensure_ascii=False, sort_keys=True) != before:
-        path.write_text(json.dumps(merged, ensure_ascii=False, indent=2),
-                        encoding="utf-8")
+        from apps._common import atomic_write_json
+
+        # 覆盖的是**刚导出**的 JSON；中断时半截文件会让下次“读上一版”失败，
+        # 于是 carried_over 永远丢失。临时文件 + os.replace 保证完整性。
+        atomic_write_json(path, merged, newline=False)
     return changed, list((merged.get("carried_over") or {}).get("keys") or [])
 
 

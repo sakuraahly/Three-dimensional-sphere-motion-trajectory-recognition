@@ -47,6 +47,23 @@ import sys
 from pathlib import Path
 
 
+def _safe_stdout() -> None:
+    """让 stdout 遇到无法编码的字符时转义而不是抛 UnicodeEncodeError。
+
+    Windows GBK 终端下直接运行本检查器时，同步过来的文档行可能含 U+FFFD 之类
+    GBK 编不出的字符；``print`` 会抛 ``UnicodeEncodeError``，整份报告因此中断。
+    这里只改**错误处理**（``backslashreplace``），不动编码：中文照常显示，
+    编不出的字符以 ``\\uXXXX`` 形式呈现，检查逻辑与退出码不变。
+    """
+    stream = getattr(sys, "stdout", None)
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is not None:
+        try:
+            reconfigure(errors="backslashreplace")
+        except (ValueError, OSError):
+            pass
+
+
 def _no_console() -> dict:
     """不给子进程弹控制台窗口（Windows GUI 宿主里会闪黑框）。
 
@@ -54,9 +71,19 @@ def _no_console() -> dict:
     若不带 ``CREATE_NO_WINDOW``，Windows 会为每个子进程新建一个控制台窗口，
     命令一结束就关掉 —— 用户看到的就是"进入开发者模式一直闪黑框"。
     输出仍走 PIPE，命令行下跑 ``run.bat standards`` 的行为不变。
+
+    这个文件也要求能独立运行（``python apps/tools/check_standards.py``），
+    因此不 import ``camera_registry``；但 STARTUPINFO/SW_HIDE 这道保险必须
+    和共享 helper 保持一致，否则少数只看 STARTUPINFO 的 API 路径仍会闪框。
     """
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+        kw = {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if hasattr(subprocess, "STARTUPINFO"):
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0                       # SW_HIDE
+            kw["startupinfo"] = si
+        return kw
     return {}
 
 ROOT = next(p for p in Path(__file__).resolve().parents if (p / "src" / "sphere_tracker").is_dir())
@@ -136,8 +163,6 @@ KNOWN_MENTIONS: dict[str, str] = {
         "2026-12-03 已按用户要求删除开题 PPT 脚本，旧结构说明提及",
     "docs/文件结构.md:apps/tools/preview_pptx.py":
         "2026-12-03 已按用户要求删除开题 PPT 脚本，旧结构说明提及",
-    "docs/用户手册.md:tests\\selftest_preview_lib.py":
-        "2026-12-03 已按用户要求删除开题 PPT 专属测试，旧手册表格提及",
     # ---- 计划书：**按具体引用豁免，不整份放过** ----
     # 第一版把计划书整个放进 `SELF_DOCS`，结果它自己 10 处失效引用
     # （含指向"已被删掉的临时探针"的）**一声不响地过去了**。
@@ -985,6 +1010,7 @@ def check_root(verbose: bool) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _safe_stdout()
     ap = argparse.ArgumentParser(description="规范落差自查（只读）")
     ap.add_argument("--quiet", action="store_true", help="少打细节")
     args = ap.parse_args(argv)

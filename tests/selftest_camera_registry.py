@@ -37,6 +37,11 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+# 判据断言的是界面中文原文，但用户本机可能把语言存成了 en-US
+# （config/language.txt）。tests/runner.py 跑测试时同样注入 SM_LANG=zh-CN；
+# 这里再兜一层，保证单独执行本文件也不会因"用户偏好英文"而假红。
+os.environ.setdefault("SM_LANG", "zh-CN")
+
 from sphere_tracker import camera_registry as cr  # noqa: E402
 
 from sphere_tracker.camera_registry import (  # noqa: E402
@@ -53,6 +58,7 @@ from sphere_tracker.camera_registry import (  # noqa: E402
     load_registry,
     mark_ignored,
     parse_windows_instance,
+    prune_offline_roles,
     rank_candidates,
     resolve_camera_arg,
     resolve_role,
@@ -680,6 +686,129 @@ def test_config_roundtrip(tmp: Path) -> bool:
     bad = tmp / "broken.json"
     bad.write_text("{ 这不是合法 JSON ", encoding="utf-8")
     checks.append(("损坏文件 -> 空 Registry 不抛", len(load_registry(bad).roles) == 0))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
+# --------------------------------------------------------------------------- #
+# 9. select_cameras：排序 / 跳过内置与坏流 / 无可用返回空
+# --------------------------------------------------------------------------- #
+def test_save_registry_atomic(tmp: Path) -> bool:
+    """原子写 `config/cameras.json`：失败时**原文件逐字节不变**、不留临时文件。
+
+    ## 为什么这条必须存在（2026-12-14）
+
+    旧实现是 ``p.write_text(...)``：先把文件截成 0 字节再写。中途失败（磁盘满 /
+    进程被杀 / 断电 / 两个进程同时保存）会留下半截 JSON，而 `load_registry`
+    对坏文件返回**空 Registry** —— 用户下次启动看到的是"相机角色全丢了"。
+    这种失效是**静默**的，只有原子写能根除。
+
+    ## 判据
+
+    1. 写出的字节仍是旧格式（``indent=2`` / ``ensure_ascii=False`` / 无尾换行）；
+    2. 不许调用 ``Path.write_text``（原地写）—— 打桩成 AssertionError，保存仍成功；
+    3. ``os.replace`` 失败 → 异常抛出、原文件**逐字节相同**、目录里没有临时文件；
+    4. ``os.fsync`` 失败 → 同上（说明 fsync 真的在 replace 之前执行）；
+    5. 8 个线程同时保存到同一路径 → 最终文件是**某个完整 payload**（不是混合体），
+       且没有残留临时文件（唯一临时文件名）。
+    """
+    import threading
+    from unittest.mock import patch
+
+    print("----- 8b. save_registry 原子写（失败不截断原文件）-----")
+    path = tmp / "cameras_atomic.json"
+    reg = Registry(settings={"prefer_external": True})
+    set_role(reg, "left", entry=sample_devices()[1], index=1, verified=True)
+    set_role(reg, "right", entry=sample_devices()[2], index=2, verified=False)
+    reg.roles["left"].capture_index = 2
+
+    checks: list[tuple[str, bool]] = []
+    save_registry(reg, path)
+    original = path.read_bytes()
+
+    def payload_of(registry: Registry) -> dict:
+        from dataclasses import asdict as _asdict
+        return {
+            "v": registry.v,
+            "roles": {k: _asdict(v) for k, v in registry.roles.items()},
+            "ignored": [_asdict(s) for s in registry.ignored],
+            "settings": registry.settings,
+        }
+
+    expect = json.dumps(payload_of(reg), indent=2, ensure_ascii=False)
+    got_text = original.decode("utf-8").replace("\r\n", "\n")
+    checks.append(("写出的内容与旧格式逐字节相同（indent=2 / 中文不转义 / 无尾换行）",
+                   got_text == expect))
+    checks.append(("没有残留临时文件", list(tmp.glob(".cameras_atomic.json*.tmp")) == []))
+    checks.append(("文件能被 load_registry 原样读回",
+                   load_registry(path).roles["left"].capture_index == 2))
+
+    # ② 原地写必须**没有被调用**（打桩成 AssertionError，保存仍成功 = 没走 write_text）
+    real_write_text = Path.write_text
+
+    def _forbid_write_text(self, *a, **k):
+        raise AssertionError(f"save_registry 不许原地 write_text：{self}")
+
+    try:
+        Path.write_text = _forbid_write_text      # type: ignore[assignment]
+        save_registry(reg, path)
+        no_inplace = path.read_bytes() == original
+    finally:
+        Path.write_text = real_write_text         # type: ignore[assignment]
+    checks.append(("保存不调用 Path.write_text（原子写走临时文件）", no_inplace))
+
+    # ③ os.replace 失败：原文件逐字节不变、临时文件被清掉、异常照抛
+    boom = OSError("模拟磁盘满/替换失败")
+    raised = False
+    try:
+        with patch.object(cr_mod.os, "replace", side_effect=boom):
+            save_registry(reg, path)
+    except OSError:
+        raised = True
+    checks.append(("os.replace 失败 -> 异常照抛（不吞）", raised))
+    checks.append(("os.replace 失败 -> 原 cameras.json 逐字节不变",
+                   path.read_bytes() == original))
+    checks.append(("os.replace 失败 -> 临时文件已清理",
+                   list(tmp.glob(".cameras_atomic.json*.tmp")) == []))
+
+    # ④ os.fsync 失败：同上（证明写盘在替换之前）
+    raised = False
+    try:
+        with patch.object(cr_mod.os, "fsync", side_effect=OSError("模拟 fsync 失败")):
+            save_registry(reg, path)
+    except OSError:
+        raised = True
+    checks.append(("os.fsync 失败 -> 异常照抛且原文件不变",
+                   raised and path.read_bytes() == original
+                   and list(tmp.glob(".cameras_atomic.json*.tmp")) == []))
+
+    # ⑤ 并发保存同一路径：唯一临时文件名 -> 最终文件总是某个完整 payload
+    def _worker(i: int) -> None:
+        r = Registry(settings={"prefer_external": True, "writer": i})
+        set_role(r, "left", entry=sample_devices()[1], index=1, verified=True)
+        save_registry(r, path)
+
+    threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10)
+    final_text = path.read_text(encoding="utf-8")
+    try:
+        final = json.loads(final_text)
+        ok_final = isinstance(final, dict) and isinstance(final.get("roles"), dict)
+    except ValueError:
+        final, ok_final = None, False
+    checks.append(("8 线程并发保存 -> 最终文件仍是完整 JSON（不是混合体）", ok_final))
+    checks.append((f"并发保存的赢家是某一个完整 payload（writer="
+                   f"{(final or {}).get('settings', {}).get('writer')}）",
+                   ok_final and (final or {}).get("settings", {}).get("writer") in range(8)))
+    checks.append(("并发保存后没有残留临时文件",
+                   list(tmp.glob(".cameras_atomic.json*.tmp")) == []))
 
     ok = True
     for name, passed in checks:
@@ -3426,6 +3555,39 @@ def test_mf_camera_pure() -> bool:
     else:
         checks.append(("未知 subtype -> 明确报错", False))
 
+    # G_FRIENDLY 必须是真正的 MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME GUID
+    # （旧值最后一组写错 -> mf.list_devices() 永远 name=''）。
+    import uuid as _uuid
+    _u = _uuid.UUID("60d0e559-52f8-4fa2-bbce-acdb34a8ec01")
+    _g = mf.G_FRIENDLY
+    checks.append(("G_FRIENDLY 是真 MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME GUID",
+                   int(_g.Data1) == _u.fields[0]
+                   and int(_g.Data2) == _u.fields[1]
+                   and int(_g.Data3) == _u.fields[2]
+                   and bytes(_g.Data4) == _u.bytes[8:]))
+    try:
+        mf._check(-2147483638, "ReadSample")
+        hint_ok = False
+    except mf.MFError as exc:
+        hint_ok = ("DEVICE_INVALIDATED" in str(exc) and "拔插" in str(exc))
+    checks.append(("HRESULT -2147483638 附带会话失效人话提示", hint_ok))
+    try:
+        mf._check(0x80070005, "ActivateObject")
+        denied_ok = False
+    except mf.MFError as exc:
+        denied_ok = "E_ACCESSDENIED" in str(exc)
+    checks.append(("HRESULT 0x80070005 附带权限/占用提示", denied_ok))
+    orig_find = mf.find_device
+    try:
+        mf.find_device = lambda **kw: mf.MFDevice(  # type: ignore[assignment]
+            7, "fake", "link", r"USB\FAKE", "port")
+        ms = mf.MFCameraSource(identity=r"USB\FAKE",
+                               width=640, height=480, fps=30.0)
+        mf_idx_ok = ms.mf_index == 7
+    finally:
+        mf.find_device = orig_find                       # type: ignore[assignment]
+    checks.append(("MFCameraSource 暴露 mf_index（枚举序号）", mf_idx_ok))
+
     for name, ok in checks:
         print(f"  [{'通过' if ok else '不达标'}] {name}")
     return all(ok for _n, ok in checks)
@@ -4177,6 +4339,2135 @@ def test_stage9_unified_control_report() -> bool:
     return all(ok_check for _n, ok_check in checks)
 
 
+def test_track_b_no_window_and_action_wiring() -> bool:
+    """第 35 节：无窗口 helper + 相机/数据管理的行动任务接线（2026-12-07 Track B）。
+
+    用户报「打开相机管理先跳出黑色终端」+「很多任务执行了但任务管理器没有记录」。
+    两者的共同病根都是**没有单一入口**：窗口抑制散落在各个 subprocess 调用点，
+    进程内动作（枚举/预览/绑定/导出）干脆一个字都不写账本。本节钉住：
+    共享 helper 同时抑制控制台又保留 GUI 窗口；相机枚举两条调用复用它；
+    相机管理/数据管理/门厅的真实动作都接进 `_task_registry`，且能写读往返。
+    """
+    print("\n" + "=" * 62)
+    print("无窗口 helper 与行动任务接线（Track B）")
+    print("=" * 62)
+    import ast as _ast
+    import subprocess as _sp
+    from sphere_tracker.camera_registry import no_window_kwargs as _nwk
+
+    checks: list[tuple[str, bool]] = []
+
+    kw = _nwk()
+    if os.name == "nt":
+        si = kw.get("startupinfo")
+        checks.append((
+            "Windows 无窗口 kwargs：CREATE_NO_WINDOW + STARTUPINFO/SW_HIDE（Open3D/Tk 窗口照常）",
+            "creationflags" in kw
+            and bool(kw["creationflags"] & getattr(_sp, "CREATE_NO_WINDOW", 0x08000000))
+            and si is not None
+            and bool(si.dwFlags & getattr(_sp, "STARTF_USESHOWWINDOW", 1))
+            and si.wShowWindow == 0))
+    else:
+        checks.append(("非 Windows 不注入无窗口参数", kw == {}))
+
+    src_path = ROOT / "src" / "sphere_tracker" / "camera_registry.py"
+    src_text = src_path.read_text(encoding="utf-8")
+    tree = _ast.parse(src_text)
+
+    def _fn_body(text: str, name: str) -> str:
+        node = next((n for n in _ast.walk(_ast.parse(text))
+                     if isinstance(n, _ast.FunctionDef) and n.name == name), None)
+        return _ast.get_source_segment(text, node) if node is not None else ""
+
+    helper = _fn_body(src_text, "no_window_kwargs")
+    for tok in ("CREATE_NO_WINDOW", "startupinfo", "STARTF_USESHOWWINDOW", "SW_HIDE"):
+        checks.append((f"共享 helper 含 {tok}（缺一就仍可能闪终端）", tok in helper))
+    for name in ("_run_command", "_run_powershell"):
+        body = _fn_body(src_text, name)
+        checks.append((f"设备枚举的 {name} 复用 no_window_kwargs",
+                       "no_window_kwargs" in body))
+
+    # AST：真实动作接进账本（只看函数体，注释里提到 API 名不算）
+    def _body(rel: str, name: str) -> str:
+        text = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        node = next((n for n in _ast.walk(_ast.parse(text))
+                     if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                     and n.name == name), None)
+        return _ast.get_source_segment(text, node) if node is not None else ""
+
+    wiring = [
+        ("apps/cameras_dialog.py", "_refresh_devices", ("register_action_start",)),
+        ("apps/cameras_dialog.py", "_open_preview", ("register_action_start",)),
+        ("apps/cameras_dialog.py", "_preview_worker", ("register_action_end",)),
+        ("apps/cameras_dialog.py", "_set_role", ("track_action",)),
+        ("apps/cameras_dialog.py", "_mark_ignored", ("track_action",)),
+        ("apps/cameras_dialog.py", "_unmark_ignored", ("track_action",)),
+        ("apps/cameras_dialog.py", "_save_settings", ("track_action",)),
+        ("apps/cameras_dialog.py", "_run_autobind", ("register_start", "register_end")),
+        ("apps/data_manager.py", "refresh", ("track_action",)),
+        ("apps/data_manager.py", "_open_trash", ("track_action",)),
+        ("apps/data_manager.py", "_clean_selected", ("track_action",)),
+    ]
+    missing = [
+        f"{rel}:{name}({'+'.join(toks)})" for rel, name, toks in wiring
+        if not (b := _body(rel, name)) or not all(t in b for t in toks)
+    ]
+    checks.append(("相机管理 / 数据管理的真实动作都接进 _task_registry（AST）",
+                   not missing))
+    if missing:
+        print(f"    缺接线：{missing}")
+
+    # 最小闭环：相机预览 start -> running -> end -> history（写读往返）
+    import apps._task_registry as reg
+
+    td = tempfile.mkdtemp(prefix="cam_action_")
+    real_path = reg.REGISTRY_PATH
+    reg.REGISTRY_PATH = Path(td) / "_registry.jsonl"
+    try:
+        h = reg.register_action_start(
+            "预览 #0 相机", owner="cameras", source="cameras",
+            meta={"kind": "camera_preview", "device": "USB\\A"})
+        running = [r for r in reg.external_running() if r.get("key") == h["key"]]
+        checks.append(("预览 start 立刻出现在 running（kind=action）",
+                       bool(running) and running[0].get("kind") == "action"
+                       and running[0].get("host_pid") == os.getpid()))
+        reg.register_action_end(h, exit_code=0, status="出图")
+        hist = [r for r in reg.external_history(limit=500)
+                if r.get("key") == h["key"]]
+        checks.append(("预览结束进 history，带回图状态与退出码 0",
+                       bool(hist) and hist[0].get("exit_code") == 0
+                       and hist[0].get("status") == "出图"))
+    finally:
+        reg.REGISTRY_PATH = real_path
+        shutil.rmtree(td, ignore_errors=True)
+
+    for name, ok_check in checks:
+        print(f"  [{'通过' if ok_check else '不达标'}] {name}")
+    return all(ok_check for _n, ok_check in checks)
+
+
+def test_uvc_pipeline_status() -> bool:
+    """第 28 节：UVC 采集管线（Frame Server / 平台 DMFT）只读诊断（全注入，不开相机）。
+
+    2026-12-14 VMware guest 真机：带 Studio Effects / Windows Hello 的相机被强制走
+    Frame Server + 平台 DMFT，平台 DMFT 初始化失败（0x80070490 / 服务超时）->
+    **任何程序都打不开**，而 PnP 与隐私都正常。诊断必须认出这种相机并给出
+    「禁用平台 DMFT」的处置；同时**不能**把普通相机 / 读不到的情况误报成 DMFT 的锅
+    （反向自证）。
+    """
+    print("----- 28. UVC 采集管线诊断（Frame Server / 平台 DMFT） -----")
+    checks: list[tuple[str, bool]] = []
+    ident = r"USB\VID_30C9&PID_00EC&MI_00\8&3A5C8EC3&0&0000"
+
+    dmft_params = {"UVC-EnablePlatformDmft": 1, "EnableDshowRedirection": 1,
+                   "UVC-FSSensorGroupName": "SpitCameraGroup"}
+    st = cr.camera_uvc_pipeline_status(ident, reader=lambda _i: dict(dmft_params))
+    checks.append(("认出平台 DMFT + DSHOW 重定向 + 传感器组",
+                   st.readable and st.platform_dmft and st.dshow_redirection
+                   and st.sensor_group == "SpitCameraGroup"
+                   and st.routed_via_frameserver))
+    guidance = cr.describe_uvc_pipeline(st)
+    checks.append(("平台 DMFT -> 给出禁用处置",
+                   bool(guidance)
+                   and any("disable-platform-dmft" in ln for ln in guidance)))
+
+    # 反向自证①：普通相机（无 DMFT）不许触发处置，避免误报。
+    plain = {"UVC-EnablePlatformDmft": 0, "EnableDshowRedirection": 0}
+    st_plain = cr.camera_uvc_pipeline_status(ident, reader=lambda _i: dict(plain))
+    checks.append(("普通相机 -> 不触发 DMFT 处置",
+                   st_plain.readable and not st_plain.platform_dmft
+                   and cr.describe_uvc_pipeline(st_plain) == []))
+
+    # 反向自证②：读不到注册表 -> readable=False，绝不冒充「就是 DMFT 的锅」。
+    st_none = cr.camera_uvc_pipeline_status(ident, reader=lambda _i: None)
+    checks.append(("读不到 -> readable=False 且无处置",
+                   not st_none.readable and not st_none.routed_via_frameserver
+                   and cr.describe_uvc_pipeline(st_none) == []))
+
+    # 仅 DSHOW 重定向（无平台 DMFT）：认出走 Frame Server，但不给 DMFT 处置。
+    st_redir = cr.camera_uvc_pipeline_status(
+        ident, reader=lambda _i: {"EnableDshowRedirection": 1})
+    checks.append(("仅 DSHOW 重定向 -> 认出管线但不给 DMFT 处置",
+                   st_redir.routed_via_frameserver and not st_redir.platform_dmft
+                   and cr.describe_uvc_pipeline(st_redir) == []))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
+def test_utf8_stdio_no_gbk_crash() -> bool:
+    """第 29 节：中文 Windows GBK stdio 下 ✔/✘ 不许崩（相机预览红错的根因，2026-12-14）。
+
+    安装版 GUI 由 pythonw 启动、无控制台，stdout 落 GBK；``sources.py`` 进度行的
+    ✔(U+2714) 编不出 → ``UnicodeEncodeError``，预览整个失败。``ensure_utf8_stdio``
+    必须把非终端 stdio 变 UTF-8。反向自证：不修时 GBK 流打 ✔ 必崩（判据不空转）。
+    """
+    print("----- 29. UTF-8 stdio（GBK 码页下 ✔/✘ 不崩） -----")
+    import ast
+    import io
+
+    from apps._common import ensure_utf8_stdio
+
+    checks: list[tuple[str, bool]] = []
+    old_out, old_err = sys.stdout, sys.stderr
+    try:
+        gbk = io.TextIOWrapper(io.BytesIO(), encoding="gbk", errors="strict")
+        sys.stdout = gbk
+        sys.stderr = io.TextIOWrapper(io.BytesIO(), encoding="gbk", errors="strict")
+        try:
+            print("✔", flush=True)
+            raised = False
+        except UnicodeEncodeError:
+            raised = True
+        checks.append(("反向自证：GBK 流直接打 ✔ 会 UnicodeEncodeError", raised))
+        # 防御纵深：即使没调 ensure_utf8_stdio，sources._safe_print 也要在
+        # 同一个严格 GBK 流上把 ✔ 安全打出去（变成 ? 而已），绝不抛错。
+        from sphere_tracker import sources
+        try:
+            sources._safe_print("[相机 0] ✔ 打开完成（0.5s）", flush=True)
+            safe_ok = True
+        except UnicodeEncodeError:
+            safe_ok = False
+        checks.append(("sources._safe_print 在严格 GBK 流上不抛", safe_ok))
+        ensure_utf8_stdio()
+        try:
+            print("✔ ✘ 中文出图", flush=True)
+            ok = True
+        except UnicodeEncodeError:
+            ok = False
+        checks.append(("ensure_utf8_stdio 后 ✔/✘/中文 不再崩", ok))
+    finally:
+        sys.stdout, sys.stderr = old_out, old_err
+
+    saved_out, saved_err = sys.stdout, sys.stderr
+    try:
+        sys.stdout = None
+        sys.stderr = None
+        ensure_utf8_stdio()
+        none_ok = True
+    except Exception:                                        # noqa: BLE001
+        none_ok = False
+    finally:
+        sys.stdout, sys.stderr = saved_out, saved_err
+    checks.append(("stdout/stderr=None 时安全跳过", none_ok))
+
+    for rel in ("apps/gui_main.py", "apps/tools/cameras.py", "apps/cli_main.py"):
+        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+        wired = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "main":
+                for sub in ast.walk(node):
+                    if (isinstance(sub, ast.Call)
+                            and getattr(sub.func, "id", "") == "ensure_utf8_stdio"):
+                        wired = True
+        checks.append((f"{rel} main() 调 ensure_utf8_stdio", wired))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
+def test_dialog_bad_input_and_main_thread() -> bool:
+    """第 30 节：坏配置不许崩门厅；相机管理不许在主线程做长枚举（2026-12-14）。
+
+    三条都是"看着正常、真机上才炸"的路径：
+
+    ① ``config/cameras.json`` 的 ``roles.left`` 被手改成字符串时，
+       ``AppState.camera_roles()`` 以前原样返回，``mono_status()`` 里的
+       ``.get("identity")`` 直接 ``AttributeError`` —— 而它跑在门厅第一屏的
+       ``_refresh()`` 里，等于**坏一行配置就起不来**。现在只保留 dict 项。
+    ② ``_on_autobind_done`` 以前在 Tk 主线程同步调 ``_list_all_devices()``
+       （本机实测 1.6 s：PnP 子进程 + GenTL 导入），自动绑定一结束窗口就
+       "未响应"。现在只重画表，设备变化交给 1.5 s 的后台轮询。
+    ③ 停预览 / 重试一路时 ``_pane_stage_zh`` 不清理，切语言会把上一张卡片的
+       失败句画到新卡片上（``_i18n_refresh`` 按这个缓存重渲染）。
+    """
+    print("----- 30. 坏 roles 配置 / 主线程枚举 / 状态原文缓存 -----")
+    import threading as _threading
+
+    from apps import _gui_app as gui
+    from apps import cameras_dialog as cd
+
+    checks: list[tuple[str, bool]] = []
+
+    # ---- ① cameras.json 坏 roles：过滤 + mono_status 不崩 ----
+    tmp = Path(tempfile.mkdtemp(prefix="bad_roles_"))
+    old_root = gui.ROOT
+    try:
+        (tmp / "config").mkdir(parents=True)
+        (tmp / "config" / "cameras.json").write_text(json.dumps({
+            "roles": {"left": "oops", "right": {"identity": "USB\\R"}},
+        }), encoding="utf-8")
+        gui.ROOT = tmp
+        st = object.__new__(gui.AppState)
+        st.mono = {"fx": 800.0}
+        st.notes = []
+        st.infos = []
+        st.rig = None
+        st.profile = None
+        st.first_run = False
+        st.mono_calib_path = tmp / "missing_mono.json"
+
+        roles = st.camera_roles()
+        checks.append(("坏 roles 项（字符串）被过滤，好项保留",
+                       roles == {"right": {"identity": "USB\\R"}}))
+        try:
+            ready, _text = st.mono_status()
+            crashed = False
+        except Exception:                                    # noqa: BLE001
+            ready, crashed = False, True
+        checks.append(("mono_status 遇坏 roles 不崩（当未绑定处理）",
+                       (not crashed) and ready))
+
+        # 反向自证：绕过过滤把字符串塞回去，正是修复前会崩的那条表达式。
+        st.camera_roles = lambda: {"left": "oops"}
+        try:
+            st.mono_status()
+            old_ok = True
+        except AttributeError:
+            old_ok = False
+        checks.append(("反向：不过滤时 mono_status 会 AttributeError（判据不空转）",
+                       not old_ok))
+    finally:
+        gui.ROOT = old_root
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- ② 自动绑定结束：主线程只重画，不枚举 ----
+    calls = {"list": 0, "fill": 0, "say": []}
+    fake = SimpleNamespace(
+        _devices=[], _device_sig=("old",), _last_poll=999.0, on_changed=None,
+        _fill_tree=lambda: calls.__setitem__("fill", calls["fill"] + 1),
+        _list_all_devices=lambda: (calls.__setitem__("list", calls["list"] + 1)
+                                   or []),
+        _say=lambda text, error=False, display=None:
+            calls["say"].append((text, error)))
+    cd.CamerasDialog._on_autobind_done(
+        fake, 0, json.dumps({"ok": True,
+                             "left": {"capture_index": 2},
+                             "right": {"capture_index": 3}}), "")
+    checks.append(("自动绑定结束不在主线程枚举设备（只重画表）",
+                   calls["list"] == 0 and calls["fill"] == 1))
+    checks.append(("自动绑定结束把设备轮询提前一拍（后台补变化）",
+                   fake._last_poll == 0.0))
+    checks.append(("自动绑定完成仍说出 left/right 采集索引",
+                   bool(calls["say"]) and "采集#2" in calls["say"][-1][0]))
+
+    fail_calls = {"say": []}
+    fake_fail = SimpleNamespace(
+        _devices=[], _device_sig=("old",), _last_poll=999.0, on_changed=None,
+        _fill_tree=lambda: None, _list_all_devices=lambda: [],
+        _say=lambda text, error=False, display=None:
+            fail_calls["say"].append((text, error)))
+    cd.CamerasDialog._on_autobind_done(fake_fail, 1, "", "boom")
+    checks.append(("自动绑定失败仍明说（不静默、不崩）",
+                   bool(fail_calls["say"]) and fail_calls["say"][0][1] is True))
+
+    # ---- ③ 停预览 / 重试：状态原文缓存必须清 ----
+    class _Pane:
+        def __init__(self) -> None:
+            self.stop = _threading.Event()
+            self.thread = None
+            self.index = 5
+            self.frame = SimpleNamespace(destroy=lambda: None)
+
+    pane = _Pane()
+    fake_stop = SimpleNamespace(
+        _previews={5: pane}, _pane_stage_zh={5: "旧错误"}, _full_errors={5: "x"},
+        _relayout=lambda: None)
+    cd.CamerasDialog._stop_preview(fake_stop, 5)
+    checks.append(("停预览清掉状态原文（切语言不会重画旧失败句）",
+                   5 not in fake_stop._pane_stage_zh
+                   and 5 not in fake_stop._previews))
+
+    opened: list = []
+    fake_retry = SimpleNamespace(
+        _previews={}, _pane_stage_zh={6: "旧错误"}, _full_errors={},
+        _relayout=lambda: None, _open_preview=lambda e: opened.append(e),
+        _write_error_log=lambda *_a, **_k: "")
+    cd.CamerasDialog._retry_preview(fake_retry, SimpleNamespace(order=6))
+    checks.append(("重试这一路清掉状态原文并重开",
+                   6 not in fake_retry._pane_stage_zh
+                   and bool(opened) and opened[0].order == 6))
+
+    # ---- ④ 关窗必须结束「自动绑定」子进程（它会独占相机最长 120 秒）----
+    killed: list[bool] = []
+
+    class _Proc:
+        def poll(self):
+            return None                 # 还在跑
+
+        def kill(self) -> None:
+            killed.append(True)
+
+    fake_close = SimpleNamespace(_previews={}, _after_id=None,
+                                 _autobind_proc=_Proc(), destroy=lambda: None)
+    cd.CamerasDialog._close(fake_close)
+    checks.append(("关窗结束自动绑定子进程（不留占着相机的孤儿）",
+                   killed == [True] and fake_close._autobind_proc is None))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _n, ok in checks)
+
+
+def test_preview_assign_and_capture_mutex(tmp: Path) -> bool:
+    """第 31 节：预览卡片「画面是左/右」必须绑到**卡片那台物理相机**。
+
+    用户截图 + config/cameras.json 的精确复现（2026-12-15）：
+      · left 指向离线的 USB 口 6&212acdc8（cap=0）
+      · right 指向 6&31324e2c（PnP 位次漂成 1、cap=1，实际是 #0）
+      · 在线设备 #0=6&31324e2c、#1=6&4489382
+    在 #1 的预览卡片点「画面是右」后，旧实现只在角色**未绑定身份**时才建角色，
+    否则只把 pane_index=1 写进 right 旧身份的 capture_index，于是 #1 仍是
+    「未实测」、旧设备反而被改写；点「画面是左」则把 cap=0 写到离线设备上。
+    现在必须重绑到卡片那台，并清掉旧角色与撞号 capture_index。
+    另守 set_role() 的 left/right capture_index 互斥（对侧离线也要清）。
+    """
+    print("----- 31. 预览卡片绑角色（画面是左/右）与 capture_index 互斥 -----")
+    import contextlib
+
+    from apps import cameras_dialog as cd
+
+    checks: list[tuple[str, bool]] = []
+    old_cfg = cr._CFG
+    old_track = cd.track_action
+    real_cfg = ROOT / "config" / "cameras.json"
+    real_before = real_cfg.read_bytes() if real_cfg.exists() else None
+    tmp_cfg = tmp / "cameras_preview_assign.json"
+    try:
+        cr._CFG = tmp_cfg
+        cd.track_action = lambda *a, **k: contextlib.nullcontext()
+
+        id_off = "USB\\VID_1BCF&PID_2A25&MI_00\\6&212acdc8&0&0000"
+        id0 = "USB\\VID_1BCF&PID_2A25&MI_00\\6&31324e2c&0&0000"
+        id1 = "USB\\VID_1BCF&PID_2A25&MI_00\\6&4489382&0&0000"
+        dev0 = DeviceEntry(order=0, name="aoni webcam A25 left",
+                           identity=id0, port="6&31324e2c&0&0000")
+        dev1 = DeviceEntry(order=1, name="aoni webcam A25 right",
+                           identity=id1, port="6&4489382&0&0000")
+        devices = [dev0, dev1]
+
+        def make_fake(devs, panes):
+            calls = {"say": [], "fill": 0, "next": 0, "changed": 0}
+            fake = SimpleNamespace(
+                _devices=list(devs),
+                _previews=dict(panes),
+                on_changed=lambda: calls.__setitem__(
+                    "changed", calls["changed"] + 1),
+                _say=lambda text, error=False, display=None:
+                    calls["say"].append((text, error, display)),
+                _fill_tree=lambda: calls.__setitem__(
+                    "fill", calls["fill"] + 1),
+                _select_next_unbound=lambda: calls.__setitem__(
+                    "next", calls["next"] + 1),
+            )
+            fake._role_conflict = (
+                lambda: cd.CamerasDialog._role_conflict(fake))
+            return fake, calls
+
+        # ---- ① 复现用户截图 + config/cameras.json 的配置 ----
+        reg = Registry()
+        reg.roles["left"] = RoleSpec(
+            identity=id_off, port="6&212acdc8&0&0000",
+            name="aoni webcam A25", index=0, verified=True,
+            capture_index=0, backend="opencv")
+        reg.roles["right"] = RoleSpec(
+            identity=id0, port=dev0.port, name=dev0.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        cr.save_registry(reg)
+        panes = {
+            0: SimpleNamespace(got=True, identity=id0),
+            1: SimpleNamespace(got=True, identity=id1),
+        }
+        fake, calls = make_fake(devices, panes)
+        cd.CamerasDialog._assign_capture_from_preview(fake, 1, "right")
+        saved = cr.load_registry()
+        rspec = saved.roles.get("right")
+        checks.append((
+            "点 #1 卡片「画面是右」重绑到 #1（identity/port/name/index/cap=1）",
+            rspec is not None
+            and rspec.identity.upper() == id1.upper()
+            and rspec.port == dev1.port and rspec.name == dev1.name
+            and rspec.index == 1 and rspec.capture_index == 1
+            and rspec.verified is True))
+        checks.append((
+            "#0 不再挂 stale right 角色",
+            cr.roles_of_device(saved, dev0) == []))
+        checks.append((
+            "点「画面是右」后状态条是已实测确认（无冲突）且推进下一台",
+            bool(calls["say"])
+            and "已实测确认 right 采集索引 = #1" in calls["say"][-1][0]
+            and calls["say"][-1][1] is False
+            and calls["next"] == 1 and calls["fill"] == 1
+            and calls["changed"] == 1))
+
+        cd.CamerasDialog._assign_capture_from_preview(fake, 0, "left")
+        saved = cr.load_registry()
+        lspec = saved.roles.get("left")
+        rspec = saved.roles.get("right")
+        checks.append((
+            "点 #0 卡片「画面是左」重绑到 #0（不再写离线 6&212acdc8）",
+            lspec is not None
+            and lspec.identity.upper() == id0.upper()
+            and lspec.port == dev0.port and lspec.name == dev0.name
+            and lspec.index == 0 and lspec.capture_index == 0
+            and lspec.verified is True))
+        checks.append((
+            "两个角色都健康 ok、无撞号 capture_index、无离线端口残留",
+            cr.role_health("left", reg=saved, devices=devices).status == "ok"
+            and cr.role_health("right", reg=saved,
+                               devices=devices).status == "ok"
+            and lspec is not None and rspec is not None
+            and lspec.capture_index != rspec.capture_index
+            and all(id_off.upper() not in s.identity.upper()
+                    and "6&212acdc8" not in s.port
+                    for s in saved.roles.values())))
+        checks.append((
+            "第二次确认后状态条仍是已实测确认 left 且再次推进",
+            bool(calls["say"])
+            and "已实测确认 left 采集索引 = #0" in calls["say"][-1][0]
+            and calls["say"][-1][1] is False and calls["next"] == 2))
+
+        # ---- ② 同一张卡片先点「画面是左」再点「画面是右」：旧角色干净摘掉 ----
+        reg2 = Registry(settings={"virtual_names": ["obs"]})
+        cr.save_registry(reg2)
+        panes2 = {0: SimpleNamespace(got=True, identity=id0)}
+        fake2, calls2 = make_fake(devices, panes2)
+        cd.CamerasDialog._assign_capture_from_preview(fake2, 0, "left")
+        cd.CamerasDialog._assign_capture_from_preview(fake2, 0, "right")
+        saved2 = cr.load_registry()
+        checks.append((
+            "同一张 #0 卡片 left→right 重绑：left 被摘掉，只剩 right=#0",
+            set(saved2.roles) == {"right"}
+            and saved2.roles["right"].identity.upper() == id0.upper()
+            and saved2.roles["right"].index == 0
+            and saved2.roles["right"].capture_index == 0
+            and cr.roles_of_device(saved2, dev0) == ["right"]))
+
+        # ---- ③ 虚拟摄像头 / 幽灵编号 / 空枚举行仍被硬拒绝（不写配置） ----
+        virt = DeviceEntry(order=0, name="OBS Virtual Camera",
+                           identity="USB\\VIRT", port="VIRT")
+        cr.save_registry(reg2)
+        fake3, calls3 = make_fake(
+            [virt], {0: SimpleNamespace(got=True, identity="USB\\VIRT")})
+        cd.CamerasDialog._assign_capture_from_preview(fake3, 0, "left")
+        checks.append((
+            "虚拟摄像头卡片点「画面是左」被拒（不产生角色、状态条报错）",
+            cr.load_registry().roles == {}
+            and calls3["fill"] == 0 and bool(calls3["say"])
+            and calls3["say"][-1][1] is True
+            and "虚拟摄像头" in calls3["say"][-1][0]))
+        cr.save_registry(reg2)
+        fake4, calls4 = make_fake(
+            [dev0], {1: SimpleNamespace(got=True, identity="USB\\GHOST")})
+        cd.CamerasDialog._assign_capture_from_preview(fake4, 1, "right")
+        checks.append((
+            "卡片编号不在枚举且无既有绑定 -> phantom 警告，不写角色",
+            cr.load_registry().roles == {}
+            and calls4["fill"] == 0 and bool(calls4["say"])
+            and calls4["say"][-1][1] is True
+            and "不是枚举到的物理相机" in calls4["say"][-1][0]))
+        cr.save_registry(reg2)
+        fake5, calls5 = make_fake(
+            [dev0, DeviceEntry(order=1, name="", identity="", port="")],
+            {1: SimpleNamespace(got=True, identity="")})
+        cd.CamerasDialog._assign_capture_from_preview(fake5, 1, "right")
+        checks.append((
+            "空身份+空名的枚举行也按 phantom 警告拒绝",
+            cr.load_registry().roles == {}
+            and calls5["fill"] == 0 and bool(calls5["say"])
+            and calls5["say"][-1][1] is True
+            and "不是枚举到的物理相机" in calls5["say"][-1][0]))
+
+        # ---- ④ set_role() 的 left/right capture_index 互斥（对侧离线也清） ----
+        reg3 = Registry(settings={"virtual_names": []})
+        reg3.roles["right"] = RoleSpec(
+            identity="USB\\OFFLINE_RIGHT", port="P_OFF",
+            name="offline right", index=1, verified=True,
+            capture_index=2, backend="opencv")
+        set_role(reg3, "left", entry=dev0, index=0, verified=True,
+                 capture_index=2)
+        checks.append((
+            "set_role left cap=2 清掉离线 right 的同号 capture_index=2",
+            reg3.roles["left"].capture_index == 2
+            and reg3.roles["right"].capture_index is None
+            and reg3.roles["right"].identity == "USB\\OFFLINE_RIGHT"))
+        reg3.roles["left"] = RoleSpec(
+            identity="USB\\OFFLINE_LEFT", port="P_OFFL",
+            name="offline left", index=0, verified=True,
+            capture_index=3, backend="opencv")
+        set_role(reg3, "right", entry=dev1, index=1, verified=True,
+                 capture_index=3)
+        checks.append((
+            "反向：set_role right cap=3 清掉离线 left 的同号 capture_index=3",
+            reg3.roles["right"].capture_index == 3
+            and reg3.roles["left"].capture_index is None))
+        reg3.roles["left"].capture_index = 4
+        set_role(reg3, "right", entry=dev1, index=1, verified=True,
+                 capture_index=5)
+        checks.append((
+            "不同号 capture_index 不被误清（left=4 保持）",
+            reg3.roles["left"].capture_index == 4
+            and reg3.roles["right"].capture_index == 5))
+    finally:
+        cr._CFG = old_cfg
+        cd.track_action = old_track
+        try:
+            tmp_cfg.unlink()
+        except OSError:
+            pass
+    real_after = real_cfg.read_bytes() if real_cfg.exists() else None
+    checks.append(("整个测试不碰用户真实 config/cameras.json",
+                   real_before == real_after))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _, ok in checks)
+
+
+def test_set_role_dialog_rebind_and_stale_preview(tmp: Path) -> bool:
+    """第 32 节：对话框「设为左/右」的重绑、漂移清理与旧预览身份防串台。
+
+    复核用户截图那台机器的另一条操作路径（按行点「设为左 / 设为右」）：
+      · #0 的配置 index 漂成 1（应清成 entry.order=0）、cap 是旧值 5；
+      · 预览卡片若还挂着**另一台设备**的身份，绝不许把它的编号当成本台实测值；
+      · 绑完一个角色后高亮必须自动跳到下一台还没绑的外接相机。
+    """
+    print("----- 32. 对话框「设为左/右」重绑 / 漂移清理 / 旧预览防串台 -----")
+    import contextlib
+
+    from apps import cameras_dialog as cd
+
+    checks: list[tuple[str, bool]] = []
+    old_cfg = cr._CFG
+    old_track = cd.track_action
+    tmp_cfg = tmp / "cameras_set_role_dialog.json"
+    try:
+        cr._CFG = tmp_cfg
+        cd.track_action = lambda *a, **k: contextlib.nullcontext()
+
+        dev0 = DeviceEntry(
+            order=0, name="aoni webcam A25 left",
+            identity="USB\\VID_A\\6&31324e2c&0&0000",
+            port="6&31324e2c&0&0000")
+        dev1 = DeviceEntry(
+            order=1, name="aoni webcam A25 right",
+            identity="USB\\VID_A\\6&4489382&0&0000",
+            port="6&4489382&0&0000")
+        devices = [dev0, dev1]
+
+        class _Tree:
+            def __init__(self) -> None:
+                self.history: list[str] = []
+
+            def exists(self, iid) -> bool:
+                return any(str(d.order) == str(iid) for d in devices)
+
+            def selection_set(self, iid) -> None:
+                self.history.append(str(iid))
+
+            def focus(self, iid) -> None:
+                pass
+
+            def see(self, iid) -> None:
+                pass
+
+        def make_fake(selected_ref, panes):
+            calls = {"say": []}
+            tree = _Tree()
+            fake = SimpleNamespace(
+                _devices=list(devices),
+                _previews=dict(panes),
+                tree=tree,
+                on_changed=lambda: None,
+                _say=lambda text, error=False, display=None:
+                    calls["say"].append((text, error, display)),
+                _fill_tree=lambda: None,
+                _selected=lambda: selected_ref["entry"],
+                _default_entry=lambda: dev0,
+            )
+            fake._role_conflict = (
+                lambda: cd.CamerasDialog._role_conflict(fake))
+            fake._select_next_unbound = (
+                lambda: cd.CamerasDialog._select_next_unbound(fake))
+            fake._save = lambda mutate, note="": cd.CamerasDialog._save(
+                fake, mutate, note)
+            return fake, calls, tree
+
+        # ---- ① 旧预览身份不匹配：绑上设备，但 capture_index 必须是 None ----
+        cr.save_registry(Registry(settings={"virtual_names": []}))
+        sel = {"entry": dev0}
+        fake, calls, tree = make_fake(
+            sel, {0: SimpleNamespace(got=True, identity="USB\\STALE_OLD_CAM")})
+        cd.CamerasDialog._set_role(fake, "left")
+        saved = cr.load_registry()
+        lspec = saved.roles.get("left")
+        checks.append((
+            "预览身份与本台不符 -> 仍绑 #0 但 capture_index 不吃旧预览（None）",
+            lspec is not None
+            and lspec.identity.upper() == dev0.identity.upper()
+            and lspec.index == 0 and lspec.capture_index is None
+            and lspec.verified is True))
+        checks.append((
+            "「设为左」后高亮自动跳到下一台未绑外接相机 #1",
+            tree.history == ["1"]))
+        checks.append((
+            "状态条说出采集索引未实测（不假装已复用）",
+            bool(calls["say"])
+            and "采集索引未实测" in calls["say"][-1][0]
+            and calls["say"][-1][1] is False))
+
+        # ---- ② 旧配置位次漂移 + 旧 cap：点「设为左」写回 index=0 / cap=0 ----
+        reg2 = Registry(settings={"virtual_names": []})
+        reg2.roles["left"] = RoleSpec(
+            identity=dev0.identity, port=dev0.port, name=dev0.name,
+            index=1, verified=True, capture_index=5, backend="opencv")
+        cr.save_registry(reg2)
+        sel["entry"] = dev0
+        fake2, calls2, tree2 = make_fake(
+            sel, {0: SimpleNamespace(got=True, identity=dev0.identity)})
+        cd.CamerasDialog._set_role(fake2, "left")
+        saved2 = cr.load_registry()
+        l2 = saved2.roles["left"]
+        dr = cr.role_health("left", reg=saved2, devices=devices)
+        checks.append((
+            "漂移的旧配置（index=1/cap=5）经「设为左」清成 index=0/cap=0",
+            l2.index == 0 and l2.capture_index == 0
+            and l2.identity.upper() == dev0.identity.upper()
+            and dr.status == "ok"))
+        checks.append((
+            "漂移标记已清（health=ok，无名字/端口/位次漂移）",
+            dr.status == "ok" and dr.detail == "一致"
+            and not dr.drift.get("index_old")
+            and not dr.drift.get("old_name")
+            and not dr.drift.get("port_changed")))
+        checks.append((
+            "「设为左」复用本台出图的预览并提示已复用实测采集索引 #0",
+            bool(calls2["say"])
+            and "已复用实测采集索引 #0" in calls2["say"][-1][0]
+            and tree2.history == ["1"]))
+
+        # ---- ③ 接着在 #1 点「设为右」：绑成两台健康双目且高亮不倒退 ----
+        sel["entry"] = dev1
+        fake2._previews[1] = SimpleNamespace(got=True, identity=dev1.identity)
+        cd.CamerasDialog._set_role(fake2, "right")
+        saved3 = cr.load_registry()
+        l3 = saved3.roles.get("left")
+        r3 = saved3.roles.get("right")
+        checks.append((
+            "在 #1 点「设为右」：right=#1(index=1,cap=1)，left=#0 保持不变",
+            l3 is not None and r3 is not None
+            and l3.identity.upper() == dev0.identity.upper()
+            and l3.capture_index == 0
+            and r3.identity.upper() == dev1.identity.upper()
+            and r3.index == 1 and r3.capture_index == 1))
+        checks.append((
+            "左右角色均健康 ok、无撞号，高亮不误切回已绑的 #0",
+            cr.role_health("left", reg=saved3,
+                           devices=devices).status == "ok"
+            and cr.role_health("right", reg=saved3,
+                               devices=devices).status == "ok"
+            and l3.capture_index != r3.capture_index
+            and calls2["say"][-1][1] is False
+            and tree2.history == ["1"]))
+    finally:
+        cr._CFG = old_cfg
+        cd.track_action = old_track
+        try:
+            tmp_cfg.unlink()
+        except OSError:
+            pass
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _, ok in checks)
+
+
+def test_prune_offline_roles_and_dialog(tmp: Path) -> bool:
+    """第 33 节：选项 1 —— 在线同口保持绑定、离线/换口自动清理、漂移采集索引作废。
+
+    数据层 ``prune_offline_roles()``：
+      · 在线同口设备保持绑定（不误删、不清 capture_index）；
+      · 离线 / 换 USB 口的 OpenCV 角色自动摘掉，其它在线角色不受影响；
+      · 在线设备的 PnP 位次漂移（spec.index != d.order）时清空 capture_index，
+        保留角色绑定与旧 spec.index（状态栏可解释「位次 X → Y」）；
+      · 空设备列表是彻底 no-op；
+      · GenTL role（backend=gentl）不被 OpenCV/PnP 列表误删；
+      · 没有 identity/port 的旧索引记录不被当作离线角色误删；
+      · invalidate_drifted_capture=False 可单独关掉漂移作废。
+
+    界面接线 ``CamerasDialog._on_devices()``（隔离临时 cr._CFG）：
+      · 拔掉 left -> 自动摘掉 left、落盘、刷新表格、给清楚的中文状态句；
+      · 两台同口在线 -> 都保持绑定且配置逐字节不变（不写动作账本）；
+      · PnP 位次漂移 -> 清空 capture_index 并提示，角色仍绑在原设备上。
+
+    只读契约：``role_health()`` / ``resolve_role()`` 绝不自动清理、绝不写文件。
+    全程不碰真实 ``config/cameras.json``。
+    """
+    print("----- 33. 选项 1：自动清理离线/换口角色 + 作废漂移采集索引 -----")
+    from apps import cameras_dialog as cd
+    from apps import i18n
+
+    checks: list[tuple[str, bool]] = []
+    old_cfg = cr._CFG
+    real_cfg = ROOT / "config" / "cameras.json"
+    real_before = real_cfg.read_bytes() if real_cfg.exists() else None
+    tmp_cfg = tmp / "cameras_prune_option1.json"
+    try:
+        cr._CFG = tmp_cfg
+
+        id_off = "USB\\VID_1BCF&PID_2A25&MI_00\\6&212acdc8&0&0000"
+        port_off = "6&212acdc8&0&0000"
+        id0 = "USB\\VID_1BCF&PID_2A25&MI_00\\6&31324e2c&0&0000"
+        port0 = "6&31324e2c&0&0000"
+        id1 = "USB\\VID_1BCF&PID_2A25&MI_00\\6&4489382&0&0000"
+        port1 = "6&4489382&0&0000"
+        dev0 = DeviceEntry(order=0, name="aoni webcam A25 left",
+                           identity=id0, port=port0)
+        dev1 = DeviceEntry(order=1, name="aoni webcam A25 right",
+                           identity=id1, port=port1)
+        devices = [dev0, dev1]
+
+        # ---- ① 数据层：在线同口保持绑定 ----
+        reg_keep = Registry()
+        reg_keep.roles["left"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=0, verified=True, capture_index=0, backend="opencv")
+        reg_keep.roles["right"] = RoleSpec(
+            identity=id1, port=port1, name=dev1.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        pruned, invalidated = prune_offline_roles(reg_keep, devices)
+        checks.append((
+            "prune: 两个角色都在线且同口/同位次 -> pruned=[] invalidated=[] 原样保留",
+            pruned == [] and invalidated == []
+            and set(reg_keep.roles) == {"left", "right"}
+            and reg_keep.roles["left"].capture_index == 0
+            and reg_keep.roles["right"].capture_index == 1))
+
+        # ---- ② 数据层：离线/换口角色自动摘掉，不动在线角色 ----
+        reg_prune = Registry()
+        reg_prune.roles["left"] = RoleSpec(
+            identity=id_off, port=port_off, name="aoni webcam A25",
+            index=0, verified=True, capture_index=0, backend="opencv")
+        reg_prune.roles["right"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=0, verified=True, capture_index=0, backend="opencv")
+        pruned, invalidated = prune_offline_roles(reg_prune, [dev0])
+        checks.append((
+            "prune: 离线 left（6&212acdc8）被摘掉，在线 right（6&31324e2c）原样保留",
+            pruned == ["left"] and invalidated == []
+            and set(reg_prune.roles) == {"right"}
+            and reg_prune.roles["right"].identity.upper() == id0.upper()
+            and reg_prune.roles["right"].capture_index == 0
+            and reg_prune.roles["right"].index == 0))
+
+        # ---- ③ 数据层：在线位次漂移作废采集索引（保留绑定与旧 index） ----
+        reg_drift = Registry()
+        reg_drift.roles["right"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        pruned, invalidated = prune_offline_roles(reg_drift, [dev0])
+        r_drift = reg_drift.roles.get("right")
+        checks.append((
+            "prune: 在线 right 的 PnP 位次 1->0 漂移 -> capture_index 清空、角色与旧 index 保留",
+            pruned == [] and invalidated == ["right"]
+            and r_drift is not None
+            and r_drift.capture_index is None
+            and r_drift.index == 1
+            and r_drift.identity.upper() == id0.upper()
+            and r_drift.port == port0 and r_drift.verified is True))
+        reg_drift_keep = Registry()
+        reg_drift_keep.roles["right"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        pruned, invalidated = prune_offline_roles(
+            reg_drift_keep, [dev0], invalidate_drifted_capture=False)
+        checks.append((
+            "prune: invalidate_drifted_capture=False 时漂移不清 capture_index",
+            pruned == [] and invalidated == []
+            and reg_drift_keep.roles["right"].capture_index == 1))
+
+        # ---- ④ 数据层：空设备列表 = 彻底 no-op ----
+        reg_empty = Registry()
+        reg_empty.roles["left"] = RoleSpec(
+            identity=id_off, port=port_off, name="aoni webcam A25",
+            index=0, verified=True, capture_index=0, backend="opencv")
+        pruned, invalidated = prune_offline_roles(reg_empty, [])
+        checks.append((
+            "prune: devices=[] 完全不清理（返回 ([], [])，角色/字段原样）",
+            pruned == [] and invalidated == []
+            and set(reg_empty.roles) == {"left"}
+            and reg_empty.roles["left"].capture_index == 0
+            and reg_empty.roles["left"].identity.upper() == id_off.upper()))
+
+        # ---- ⑤ 数据层：GenTL 角色不被 OpenCV 枚举误删 ----
+        reg_gentl = Registry()
+        reg_gentl.roles["left"] = RoleSpec(
+            identity="", port="", name="Hikrobot", index=None, verified=True,
+            capture_index=None, serial="DB0448677", backend="gentl")
+        pruned, invalidated = prune_offline_roles(reg_gentl, devices)
+        g_spec = reg_gentl.roles.get("left")
+        checks.append((
+            "prune: backend=gentl 角色不被 OpenCV/PnP 设备列表摘掉",
+            pruned == [] and invalidated == []
+            and g_spec is not None and g_spec.backend == "gentl"
+            and g_spec.serial == "DB0448677"))
+
+        # ---- ⑥ 数据层：无 identity/port 的旧索引记录不误删 ----
+        reg_legacy = Registry()
+        reg_legacy.roles["left"] = RoleSpec(
+            identity="", port="", name="old legacy", index=2, verified=False,
+            capture_index=None, backend="opencv")
+        pruned, invalidated = prune_offline_roles(reg_legacy, devices)
+        checks.append((
+            "prune: 缺 identity+port 的旧索引记录不被当作离线角色误删",
+            pruned == [] and invalidated == []
+            and set(reg_legacy.roles) == {"left"}))
+
+        # ---- ⑦ 界面接线：CamerasDialog._on_devices 自动清理并给出状态句 ----
+        class _Tree:
+            def __init__(self) -> None:
+                self.history: list[str] = []
+
+            def selection_set(self, iid) -> None:
+                self.history.append(str(iid))
+
+            def focus(self, iid) -> None:
+                pass
+
+            def see(self, iid) -> None:
+                pass
+
+        def make_fake():
+            calls = {"say": [], "fill": 0, "changed": 0, "log": []}
+            fake = SimpleNamespace(
+                _devices=[],
+                _device_sig=None,
+                _previews={},
+                _full_errors={},
+                tree=_Tree(),
+                on_changed=lambda: calls.__setitem__(
+                    "changed", calls["changed"] + 1),
+                _selected=lambda: None,
+                _say=lambda text, error=False, display=None:
+                    calls["say"].append((text, error, display)),
+                _fill_tree=lambda: calls.__setitem__(
+                    "fill", calls["fill"] + 1),
+                _log_line=lambda text: calls["log"].append(str(text)),
+            )
+            for name in ("_on_devices", "_prune_offline_and_drifted",
+                         "_detect_renamed", "_stop_stale_previews",
+                         "_role_conflict", "_auto_check_text", "_drift_text"):
+                fn = getattr(cd.CamerasDialog, name)
+                setattr(fake, name,
+                        lambda *a, _fn=fn, **k: _fn(fake, *a, **k))
+            return fake, calls
+
+        reg_both = Registry(settings={"virtual_names": ["obs"]})
+        reg_both.roles["left"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=0, verified=True, capture_index=0, backend="opencv")
+        reg_both.roles["right"] = RoleSpec(
+            identity=id1, port=port1, name=dev1.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        save_registry(reg_both)
+        cfg_before = tmp_cfg.read_bytes()
+        fake, calls = make_fake()
+        fake._on_devices(list(devices), cr.device_signature(devices))
+        saved = load_registry()
+        checks.append((
+            "对话框：两台同口在线 -> left/right 都保持绑定，配置不被改写",
+            set(saved.roles) == {"left", "right"}
+            and saved.roles["left"].identity.upper() == id0.upper()
+            and saved.roles["right"].identity.upper() == id1.upper()
+            and saved.roles["left"].capture_index == 0
+            and saved.roles["right"].capture_index == 1
+            and tmp_cfg.read_bytes() == cfg_before
+            and calls["changed"] == 0 and calls["fill"] == 1
+            and bool(calls["say"])
+            and "自动刷新" in calls["say"][-1][0]))
+
+        # 模拟拔掉 left：right 仍在线同口（只给 dev1，order=1 与 spec.index 一致）
+        fake._on_devices([dev1], cr.device_signature([dev1]))
+        saved = load_registry()
+        checks.append((
+            "对话框：拔掉 left -> 自动清理 left 并落盘，right 保持绑定",
+            set(saved.roles) == {"right"}
+            and saved.roles["right"].capture_index == 1
+            and calls["fill"] == 2 and calls["changed"] == 1))
+        say_text, say_err, say_display = calls["say"][-1]
+        checks.append((
+            "对话框：自动清理状态句说清 left 是离线/换口角色（非错误，中英文都有）",
+            say_err is False
+            and "自动清理" in say_text and "left" in say_text
+            and ("离线" in say_text or "换口" in say_text)
+            and "自动清理" in str(say_display or "")
+            and "left" in str(say_display or "")))
+        en_templates = (
+            "已自动清理离线/换口角色：{roles}｜{check}",
+            "已清空位次漂移角色的采集索引（需重新 identify）：{caps}｜{check}",
+            "已自动清理离线/换口角色：{roles}；已清空位次漂移角色的采集索引：{caps}｜{check}",
+        )
+        en_table = i18n.table("en-US")
+
+        def _en_ok(key: str) -> bool:
+            val = str(en_table.get(key) or "")
+            return (bool(val)
+                    and not any("\u4e00" <= ch <= "\u9fff" for ch in val)
+                    and ("Auto-cleaned" in val or "Cleared capture index" in val))
+
+        checks.append((
+            "对话框：三条新状态模板都有完整英文译文（无中文残留）",
+            all(_en_ok(k) for k in en_templates)))
+
+        # 模拟重插回同口（重新绑定 left 到原 identity/port 后再次轮询）：不误删
+        save_registry(reg_both)
+        fake._on_devices(list(devices), cr.device_signature(devices))
+        saved = load_registry()
+        checks.append((
+            "对话框：重插回同口（left/right 与在线设备匹配）-> 两个角色仍保持绑定",
+            set(saved.roles) == {"left", "right"}
+            and cr.role_health("left", reg=saved,
+                               devices=devices).status == "ok"
+            and cr.role_health("right", reg=saved,
+                               devices=devices).status == "ok"
+            and saved.roles["left"].capture_index == 0
+            and saved.roles["right"].capture_index == 1
+            and calls["changed"] == 1))
+
+        # 模拟在线设备 PnP 位次漂移：right.index=1 而 dev0.order=0
+        reg_d = Registry(settings={"virtual_names": ["obs"]})
+        reg_d.roles["right"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        save_registry(reg_d)
+        fake_d, calls_d = make_fake()
+        fake_d._on_devices([dev0], cr.device_signature([dev0]))
+        saved_d = load_registry()
+        rd = saved_d.roles.get("right")
+        checks.append((
+            "对话框：right 位次漂移 -> 仍绑原设备但 capture_index 清空、旧 index 保留",
+            rd is not None and rd.capture_index is None and rd.index == 1
+            and rd.identity.upper() == id0.upper()
+            and cr.role_health("right", reg=saved_d,
+                               devices=[dev0]).status == "unverified"))
+        d_text, d_err, _d_display = calls_d["say"][-1]
+        checks.append((
+            "对话框：漂移提示明说已清空采集索引且点名 right",
+            d_err is False and "采集索引" in d_text and "right" in d_text
+            and calls_d["changed"] == 1 and calls_d["fill"] == 1))
+
+        # 同时有离线角色 + 漂移角色：一条合并提示说清两件事
+        reg_combo = Registry(settings={"virtual_names": ["obs"]})
+        reg_combo.roles["left"] = RoleSpec(
+            identity=id_off, port=port_off, name="aoni webcam A25",
+            index=0, verified=True, capture_index=0, backend="opencv")
+        reg_combo.roles["right"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        save_registry(reg_combo)
+        fake_c, calls_c = make_fake()
+        fake_c._on_devices([dev0], cr.device_signature([dev0]))
+        saved_c = load_registry()
+        c_text = calls_c["say"][-1][0] if calls_c["say"] else ""
+        checks.append((
+            "对话框：离线 left + 漂移 right 同时发生 -> 合并提示点名两者",
+            set(saved_c.roles) == {"right"}
+            and saved_c.roles["right"].capture_index is None
+            and saved_c.roles["right"].index == 1
+            and "自动清理" in c_text and "left" in c_text
+            and "采集索引" in c_text and "right" in c_text))
+
+        # ---- ⑧ 只读契约：role_health / resolve_role 不自动清理、不写文件 ----
+        reg_ro = Registry(settings={"virtual_names": ["obs"]})
+        reg_ro.roles["left"] = RoleSpec(
+            identity=id_off, port=port_off, name="aoni webcam A25",
+            index=0, verified=True, capture_index=0, backend="opencv")
+        reg_ro.roles["right"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        save_registry(reg_ro)
+        ro_bytes = tmp_cfg.read_bytes()
+        h_left = cr.role_health("left", reg=reg_ro, devices=[dev0])
+        h_right = cr.role_health("right", reg=reg_ro, devices=[dev0])
+        raised = _raises(
+            lambda: cr.resolve_role("left", reg=reg_ro, devices=[dev0],
+                                    interactive=False),
+            RuntimeError)
+        resolved = cr.resolve_role("right", reg=reg_ro, devices=[dev0],
+                                   interactive=False)
+        # 无显式 reg 的默认路径（会 load_registry 但不 save）
+        h_default = cr.role_health("left", devices=[dev0])
+        checks.append((
+            "只读契约：role_health/resolve_role 不摘离线角色、不清漂移索引",
+            h_left.status == "missing" and h_right.status in ("ok", "drift")
+            and h_default.status == "missing" and raised
+            and resolved.index == 1
+            and set(reg_ro.roles) == {"left", "right"}
+            and reg_ro.roles["left"].capture_index == 0
+            and reg_ro.roles["right"].capture_index == 1
+            and tmp_cfg.read_bytes() == ro_bytes))
+    finally:
+        cr._CFG = old_cfg
+        try:
+            tmp_cfg.unlink()
+        except OSError:
+            pass
+    real_after = real_cfg.read_bytes() if real_cfg.exists() else None
+    checks.append(("第 33 节全程不碰用户真实 config/cameras.json",
+                   real_before == real_after))
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _, ok in checks)
+
+
+def test_real_cameras_dialog_widget_tree(tmp: Path) -> bool:
+    """第 34 节：**真实 Tk CamerasDialog 控件树**端到端（真按钮 .invoke()）。
+
+    第 31/32 节只用了 ``SimpleNamespace`` 假壳；这一节用 ``tests/_tksafe.py``
+    的隐身根构造真的 ``CamerasDialog``，递归定位真的 ``ttk.Button`` 控件并
+    调用它们的 ``.invoke()``（不走内部方法作为替身）：
+      1. 播种用户截图那套脏配置（right 漂在 #0 且 cap=1，left 离线且 cap=0）；
+      2. ``_on_devices(devs)`` 后真实 Treeview 行为 ``right ⚠`` / ``—``，
+         状态条里未配置的 left 写成 ``left=未配置``（不再写"不在线/身份变了"）；
+      3. 预览卡片「画面是右 / 画面是左」按钮：重绑到卡片那台物理相机；
+         再故意点错（#1 点「画面是左」）后重绑恢复；
+      4. 底部「设为左 / 设为右」按钮：绑完自动把选中行推进到下一台未绑相机；
+      5. 热拔 left 后自动清理树与磁盘上的 left，right 保持 #1 right ✓；
+      6. 全程隔离临时 ``cr._CFG``，真实 ``config/cameras.json`` SHA256 逐字节不变。
+    """
+    print("----- 34. 真实 Tk CamerasDialog 控件树端到端（真按钮 .invoke()） -----")
+    import contextlib
+    import hashlib
+    import threading
+    import tkinter as tk
+    from tkinter import ttk
+    from unittest.mock import patch
+
+    from _tksafe import install
+
+    from apps import cameras_dialog as cd
+    from apps import i18n
+
+    checks: list[tuple[str, bool]] = []
+
+    def ck(name: str, ok: bool) -> None:
+        checks.append((name, ok))
+
+    def sha256_of(path: Path):
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def iter_widgets(widget):
+        yield widget
+        try:
+            children = widget.winfo_children()
+        except tk.TclError:
+            return
+        for child in children:
+            yield from iter_widgets(child)
+
+    def find_button(parent, text: str):
+        hits = []
+        for w in iter_widgets(parent):
+            if not isinstance(w, ttk.Button):
+                continue
+            try:
+                if str(w.cget("text")) == text:
+                    hits.append(w)
+            except tk.TclError:
+                continue
+        return hits[0] if len(hits) == 1 else None
+
+    def row_of(widget, iid: str) -> tuple[str, ...]:
+        if not widget.tree.exists(iid):
+            return ()
+        return tuple(str(v) for v in widget.tree.item(iid, "values"))
+
+    old_cfg = cr._CFG
+    old_lang = i18n._current
+    real_cfg = ROOT / "config" / "cameras.json"
+    real_sha_before = sha256_of(real_cfg)
+    tmp_cfg = tmp / "cameras_dialog_widget_tree.json"
+    root = None
+    dlg = None
+    try:
+        # 本节的按钮文案断言是中文原文；直接跑本文件时也不受用户语言偏好影响。
+        i18n._current = "zh-CN"
+        cr._CFG = tmp_cfg
+
+        id_off = "USB\\VID_1BCF&PID_2A25&MI_00\\6&212acdc8&0&0000"
+        port_off = "6&212acdc8&0&0000"
+        id0 = "USB\\VID_1BCF&PID_2A25&MI_00\\6&31324e2c&0&0000"
+        port0 = "6&31324e2c&0&0000"
+        id1 = "USB\\VID_1BCF&PID_2A25&MI_00\\6&4489382&0&0000"
+        port1 = "6&4489382&0&0000"
+        dev0 = DeviceEntry(order=0, name="aoni webcam A25 left",
+                           identity=id0, port=port0)
+        dev1 = DeviceEntry(order=1, name="aoni webcam A25 right",
+                           identity=id1, port=port1)
+        devs = [dev0, dev1]
+
+        # 1. 脏初始配置（用户截图）：left 离线（6&212acdc8, cap=0），
+        #    right 漂在 #0（index=1, cap=1）。
+        dirty = Registry(settings={"virtual_names": ["obs"]})
+        dirty.roles["left"] = RoleSpec(
+            identity=id_off, port=port_off, name="aoni webcam A25",
+            index=0, verified=True, capture_index=0, backend="opencv")
+        dirty.roles["right"] = RoleSpec(
+            identity=id0, port=port0, name=dev0.name,
+            index=1, verified=True, capture_index=1, backend="opencv")
+        cr.save_registry(dirty)
+
+        with patch.object(cd.CamerasDialog, "_refresh_devices",
+                          lambda self: None), \
+                patch.object(cd.CamerasDialog, "_maybe_poll_devices",
+                             lambda self: None), \
+                patch.object(cr, "list_devices",
+                             lambda *a, **k: list(devs)), \
+                patch.object(threading.Thread, "start", lambda self: None), \
+                patch.object(cd, "track_action",
+                             lambda *a, **k: contextlib.nullcontext()), \
+                patch.object(cd, "register_action_start",
+                             lambda *a, **k: {"key": "selftest-34"}), \
+                patch.object(cd, "register_action_end",
+                             lambda *a, **k: None):
+            root = tk.Tk()
+            install(root)
+            dlg = cd.CamerasDialog(root)
+            root.update_idletasks()
+
+            # 2. _on_devices 自动清理 + 真实 Treeview 行 + 状态条文案
+            dlg._on_devices(list(devs))
+            row0 = row_of(dlg, "0")
+            row1 = row_of(dlg, "1")
+            ck("真实 Treeview #0 行是 (未实测, right ⚠)，#1 行是 (未实测, —)",
+               len(row0) == 5 and row0[3:] == ("未实测", "right ⚠")
+               and len(row1) == 5 and row1[3:] == ("未实测", "—"))
+            status_txt = str(dlg.status.cget("text"))
+            ck("未配置角色显示 left=未配置（不再写「不在线/身份变了」）",
+               "left=未配置" in status_txt
+               and "left=未配置 不在线/身份变了" not in status_txt)
+            saved = cr.load_registry()
+            ck("脏配置已自动清理：left 被摘掉，right 保留在 #0 且 cap 清空",
+               set(saved.roles) == {"right"}
+               and saved.roles["right"].identity.upper() == id0.upper()
+               and saved.roles["right"].capture_index is None)
+
+            # 3. 真的开两张预览卡片（不启动采集线程），标 got=True 后点真按钮
+            dlg._open_preview(devs[1])
+            dlg._open_preview(devs[0])
+            for idx in (0, 1):
+                if idx in dlg._previews:
+                    dlg._previews[idx].got = True
+            root.update_idletasks()
+            ck("预览卡片 #0/#1 都真的建出来了",
+               0 in dlg._previews and 1 in dlg._previews)
+
+            btn_right_1 = find_button(dlg._previews[1].frame, "画面是右") \
+                if 1 in dlg._previews else None
+            btn_left_0 = find_button(dlg._previews[0].frame, "画面是左") \
+                if 0 in dlg._previews else None
+            btn_left_1 = find_button(dlg._previews[1].frame, "画面是左") \
+                if 1 in dlg._previews else None
+            ck("递归找到卡片里的真实 ttk.Button（#1 画面是右 / #0 画面是左 / #1 画面是左）",
+               btn_right_1 is not None and btn_left_0 is not None
+               and btn_left_1 is not None)
+
+            if btn_right_1 is not None:
+                btn_right_1.invoke()
+                root.update_idletasks()
+            row0 = row_of(dlg, "0")
+            row1 = row_of(dlg, "1")
+            ck("#1 点真「画面是右」：Treeview #0=(未实测, —)、#1=(#1, right ✓)",
+               len(row0) == 5 and row0[3:] == ("未实测", "—")
+               and len(row1) == 5 and row1[3:] == ("#1", "right ✓"))
+            status_txt = str(dlg.status.cget("text"))
+            ck("#1 点真「画面是右」：状态条说已实测确认 right 采集索引 = #1",
+               "已实测确认 right 采集索引 = #1" in status_txt)
+            saved = cr.load_registry()
+            rspec = saved.roles.get("right")
+            ck("#1 点真「画面是右」：临时 cameras.json 把 right 绑到 #1",
+               set(saved.roles) == {"right"} and rspec is not None
+               and rspec.identity.upper() == id1.upper()
+               and rspec.port == dev1.port and rspec.name == dev1.name
+               and rspec.index == 1 and rspec.capture_index == 1
+               and rspec.verified is True)
+
+            if btn_left_0 is not None:
+                btn_left_0.invoke()
+                root.update_idletasks()
+            row0 = row_of(dlg, "0")
+            row1 = row_of(dlg, "1")
+            ck("#0 点真「画面是左」：#0=(#0, left ✓)、#1=(#1, right ✓)",
+               len(row0) == 5 and row0[3:] == ("#0", "left ✓")
+               and len(row1) == 5 and row1[3:] == ("#1", "right ✓"))
+            saved = cr.load_registry()
+            lspec = saved.roles.get("left")
+            rspec = saved.roles.get("right")
+            ck("#0 点真「画面是左」：临时 cameras.json 两个角色都绑对且无撞号",
+               set(saved.roles) == {"left", "right"} and lspec is not None
+               and rspec is not None
+               and lspec.identity.upper() == id0.upper()
+               and lspec.index == 0 and lspec.capture_index == 0
+               and rspec.identity.upper() == id1.upper()
+               and rspec.index == 1 and rspec.capture_index == 1
+               and cr.role_health("left", reg=saved,
+                                  devices=devs).status == "ok"
+               and cr.role_health("right", reg=saved,
+                                  devices=devs).status == "ok")
+
+            # 故意点错 / 交换：#1 点「画面是左」-> left=#1 (right 被同设备互斥摘掉)；
+            # 再点 #1「画面是右」恢复 right=#1，最后 #0「画面是左」恢复 left=#0。
+            if btn_left_1 is not None:
+                btn_left_1.invoke()
+                root.update_idletasks()
+            saved = cr.load_registry()
+            l_err = saved.roles.get("left")
+            ck("故意错绑：#1 点真「画面是左」-> left=#1，right 被同设备互斥摘掉",
+               set(saved.roles) == {"left"} and l_err is not None
+               and l_err.identity.upper() == id1.upper()
+               and l_err.index == 1 and l_err.capture_index == 1
+               and cr.roles_of_device(saved, dev1) == ["left"])
+            if btn_right_1 is not None:
+                btn_right_1.invoke()
+                root.update_idletasks()
+            saved = cr.load_registry()
+            r_err = saved.roles.get("right")
+            ck("重绑 #1 点真「画面是右」-> right=#1，left 被摘掉",
+               set(saved.roles) == {"right"} and r_err is not None
+               and r_err.identity.upper() == id1.upper()
+               and r_err.index == 1 and r_err.capture_index == 1)
+            if btn_left_0 is not None:
+                btn_left_0.invoke()
+                root.update_idletasks()
+            saved = cr.load_registry()
+            row0 = row_of(dlg, "0")
+            row1 = row_of(dlg, "1")
+            ck("重绑 #0 点真「画面是左」-> 恢复 left=#0 / right=#1 且两行全健康",
+               set(saved.roles) == {"left", "right"}
+               and saved.roles["left"].identity.upper() == id0.upper()
+               and saved.roles["left"].capture_index == 0
+               and saved.roles["right"].identity.upper() == id1.upper()
+               and saved.roles["right"].capture_index == 1
+               and row0[3:] == ("#0", "left ✓")
+               and row1[3:] == ("#1", "right ✓"))
+
+            # 4. 底部栏真「设为左 / 设为右」按钮：从空角色开始，绑左后自动跳到 #1
+            cr.save_registry(Registry(settings={"virtual_names": ["obs"]}))
+            dlg._on_devices(list(devs))
+            root.update_idletasks()
+            dlg.tree.selection_set("0")
+            dlg.tree.focus("0")
+            btn_set_left = find_button(dlg, "设为左")
+            btn_set_right = find_button(dlg, "设为右")
+            ck("找到底部栏真实 ttk.Button「设为左」「设为右」",
+               btn_set_left is not None and btn_set_right is not None)
+            if btn_set_left is not None:
+                btn_set_left.invoke()
+                root.update_idletasks()
+            saved = cr.load_registry()
+            sel = tuple(str(x) for x in dlg.tree.selection())
+            lspec = saved.roles.get("left")
+            ck("选中 #0 点真「设为左」：left=#0（复用实测 cap=0）且高亮自动推进到 #1",
+               set(saved.roles) == {"left"} and lspec is not None
+               and lspec.identity.upper() == id0.upper()
+               and lspec.index == 0 and lspec.capture_index == 0
+               and sel == ("1",))
+            if btn_set_right is not None:
+                btn_set_right.invoke()
+                root.update_idletasks()
+            saved = cr.load_registry()
+            lspec = saved.roles.get("left")
+            rspec = saved.roles.get("right")
+            row0 = row_of(dlg, "0")
+            row1 = row_of(dlg, "1")
+            ck("接着点真「设为右」：left=#0 / right=#1 绑定健康且 Treeview 两行都 ✓",
+               set(saved.roles) == {"left", "right"} and lspec is not None
+               and rspec is not None
+               and lspec.identity.upper() == id0.upper()
+               and lspec.capture_index == 0
+               and rspec.identity.upper() == id1.upper()
+               and rspec.index == 1 and rspec.capture_index == 1
+               and cr.role_health("left", reg=saved,
+                                  devices=devs).status == "ok"
+               and cr.role_health("right", reg=saved,
+                                  devices=devs).status == "ok"
+               and row0[3:] == ("#0", "left ✓")
+               and row1[3:] == ("#1", "right ✓"))
+
+            # 5. 模拟热插拔：拔掉 left（只枚举到 dev1）-> left 自动清理，right 保留
+            dlg._on_devices([devs[1]])
+            root.update_idletasks()
+            saved = cr.load_registry()
+            row1 = row_of(dlg, "1")
+            ck("热拔 left：真实 Treeview 移除 #0、#1 仍为 (#1, right ✓)",
+               not dlg.tree.exists("0") and dlg.tree.exists("1")
+               and len(row1) == 5 and row1[3:] == ("#1", "right ✓"))
+            ck("热拔 left：临时 cameras.json 摘掉 left，right=#1 原样保留",
+               set(saved.roles) == {"right"} and "left" not in saved.roles
+               and saved.roles["right"].identity.upper() == id1.upper()
+               and saved.roles["right"].index == 1
+               and saved.roles["right"].capture_index == 1)
+            status_txt = str(dlg.status.cget("text"))
+            ck("热拔 left：状态条说明自动清理 left 且未配置写法干净",
+               "自动清理" in status_txt and "left" in status_txt
+               and "left=未配置" in status_txt
+               and "left=未配置 不在线/身份变了" not in status_txt)
+            ck("热拔 left：被拔掉那一路的预览卡片也停了",
+               0 not in dlg._previews and 1 in dlg._previews)
+
+            # 6. 干净关闭
+            dlg._close()
+            dlg = None
+            root.destroy()
+            root = None
+
+        real_sha_after = sha256_of(real_cfg)
+        ck("第 34 节全程不碰真实 config/cameras.json（SHA256 逐字节一致）",
+           real_sha_before == real_sha_after)
+    finally:
+        if dlg is not None:
+            try:
+                dlg._close()
+            except Exception:                                # noqa: BLE001
+                pass
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:                                # noqa: BLE001
+                pass
+        i18n._current = old_lang
+        cr._CFG = old_cfg
+        try:
+            tmp_cfg.unlink()
+        except OSError:
+            pass
+
+    for name, ok in checks:
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(ok for _, ok in checks)
+
+
+def test_preview_bounded_timeout_and_diagnose_skip() -> bool:
+    """第 35b 节：预览首帧有界超时 -> perror（不永久卡在「已连接，等第一帧」）；
+    会话失效/超时诊断不重开 VideoCapture；重开同设备有界等旧 worker。"""
+    print("----- 35b. 预览卡死护栏：有界首帧超时 + 诊断跳过重开 -----")
+    import queue as _q
+    import threading as _th
+    import time as _t
+
+    import cv2 as _cv2
+
+    from apps import cameras_dialog as cd
+    import sphere_tracker.sources as st_sources
+
+    checks: list[tuple[str, bool]] = []
+
+    def ck(name: str, ok: bool) -> None:
+        checks.append((name, bool(ok)))
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+
+    # ① _stream 的首帧超时必须有界返回 False
+    pane_s = SimpleNamespace(
+        index=8, frames=_q.Queue(maxsize=2), stage="...", got=False,
+        failed=False, warned=False, started=_t.monotonic(), shown_secs=-1)
+    events_s = _q.Queue()
+    sink_s = SimpleNamespace(_events=events_s,
+                             _log_line=lambda *_a, **_k: None)
+    stop_s = _th.Event()
+    t0 = _t.monotonic()
+    shown_s = cd.CamerasDialog._stream(
+        sink_s, lambda: (False, None), pane_s, stop_s, 0.12)
+    dt_s = _t.monotonic() - t0
+    ck("_stream 等首帧超时后有界返回 False（不再无限挂住）",
+       shown_s is False and dt_s < 1.5)
+    stop_s.set()
+
+    # ② _preview_worker：连上了但首帧超时 -> 必须发 perror（含 last_error / hogs）
+    events = _q.Queue()
+    sink = SimpleNamespace(
+        _events=events,
+        _log_line=lambda *_a, **_k: None,
+        _write_error_log=lambda *_a, **_k: "",
+        _wait_open_slot=lambda stop, index: False)
+
+    def _bound_stream(read, pane, stop, timeout, tag=""):
+        return cd.CamerasDialog._stream(sink, read, pane, stop, timeout, tag)
+
+    sink._stream = _bound_stream
+    made_stub: list[object] = []
+
+    class _StubSrc:
+        last_error = "simulated timeout from fake camera"
+
+        def __init__(self, **kw) -> None:
+            self.kw = kw
+            self.released = False
+            made_stub.append(self)
+
+        def read(self):
+            return False, None
+
+        def release(self) -> None:
+            self.released = True
+
+    pane = SimpleNamespace(
+        index=3, identity="", label_text="#3 fake",
+        frames=_q.Queue(maxsize=2), stage="...", got=False, failed=False,
+        warned=False, started=_t.monotonic(), shown_secs=-1, action=None)
+    stop = _th.Event()
+    orig_src = st_sources.CameraSource
+    orig_hogs = cd._camera_hogs_text
+    orig_timeout = cd.OPEN_FIRST_FRAME_S
+    try:
+        st_sources.CameraSource = _StubSrc                # type: ignore[assignment]
+        cd._camera_hogs_text = lambda: "QQ"
+        cd.OPEN_FIRST_FRAME_S = 0.12
+        t0 = _t.monotonic()
+        cd.CamerasDialog._preview_worker(sink, pane, stop)
+        dt = _t.monotonic() - t0
+    finally:
+        st_sources.CameraSource = orig_src                # type: ignore[assignment]
+        cd._camera_hogs_text = orig_hogs
+        cd.OPEN_FIRST_FRAME_S = orig_timeout
+    items = []
+    while True:
+        try:
+            items.append(events.get_nowait())
+        except _q.Empty:
+            break
+    perrors = [it for it in items if it and it[0] == "perror"]
+    ck("已连接但首帧超时 -> 发 perror（卡片不再永远停在等第一帧）",
+       dt < 2.0 and bool(perrors) and perrors[0][1] == 3
+       and perrors[0][2] == cd.REASON_NO_FRAME
+       and "no valid frame" in str(perrors[0][3])
+       and "simulated timeout from fake camera" in str(perrors[0][3])
+       and str(perrors[0][4]) == "QQ")
+    ck("超时路径也会 release 相机源并注销 worker 登记",
+       bool(made_stub) and made_stub[0].released
+       and not any(k.startswith("idx:3")
+                   for k in list(cd._ACTIVE_DEVICE_WORKERS)))
+
+    # ③ 会话失效 / 超时：诊断不再重开 cv2.VideoCapture
+    orig_vc = _cv2.VideoCapture
+    opened: list[tuple] = []
+
+    def _forbidden_vc(*a, **k):
+        opened.append(a)
+        raise AssertionError("diagnose must not reopen VideoCapture")
+
+    _cv2.VideoCapture = _forbidden_vc                   # type: ignore[assignment]
+    try:
+        fake_diag = SimpleNamespace(_devices=[])
+        out_inv = cd.CamerasDialog._diagnose_open_failure(
+            fake_diag, 0,
+            "ReadSample 失败：HRESULT 0x8000000A -2147483638")
+        out_to = cd.CamerasDialog._diagnose_open_failure(
+            fake_diag, 0, "打开超时 timeout")
+    finally:
+        _cv2.VideoCapture = orig_vc                     # type: ignore[assignment]
+    ck("诊断在会话失效/超时时不重开 VideoCapture（避免再触发 MSMF 失效）",
+       opened == [] and "skip reopen" in out_inv.lower()
+       and "skip reopen" in out_to.lower())
+
+    # ④ 同一设备的旧 worker 还在退出时，新 worker 有界等待（不永久卡死）
+    key = "USB\\__WORKER_WAIT_PROBE__"
+    entered = _th.Event()
+    release_old = _th.Event()
+
+    def _old() -> None:
+        cd._wait_and_register_worker(key)
+        try:
+            entered.set()
+            release_old.wait(2.0)
+        finally:
+            cd._unregister_worker(key)
+
+    old_th = _th.Thread(target=_old, daemon=True)
+    old_th.start()
+    entered.wait(1.0)
+    waited: dict[str, float] = {}
+
+    def _new() -> None:
+        t = _t.monotonic()
+        cd._wait_and_register_worker(key, timeout=0.2)
+        waited["dt"] = _t.monotonic() - t
+        cd._unregister_worker(key)
+
+    new_th = _th.Thread(target=_new, daemon=True)
+    new_th.start()
+    new_th.join(1.5)
+    release_old.set()
+    old_th.join(1.5)
+    ck("重开同设备时有界等待旧 worker（约 0.2 s，不永久卡死）",
+       0.08 <= waited.get("dt", 0.0) < 1.5)
+
+    return all(ok for _n, ok in checks)
+
+
+def test_native_mf_preview_and_driver_reset(tmp: Path) -> bool:
+    """第 36 节：原生 MFCameraSource 直连预览 + 一键重置 USB 驱动（2026-12-16）。
+
+    守两个真机根因：
+      1. OpenCV 5.0 MSMF 不支持 timeout 属性，失效/慢相机会阻塞 10 秒；
+         原生 MF 按 identity 直连、有 read_timeout_s 看门狗，capture_index
+         取 mf_index（可能与 PnP 位次不同）；设备/会话失败绝不回落 OpenCV。
+      2. 需要管理员时卡片上「重置驱动」跑 pnputil /restart-device，
+         后台线程执行、完成后自动重开预览，不阻塞 Tk 主线程。
+    """
+    print("----- 36. 原生 MFCameraSource 直连预览 + 一键重置驱动 -----")
+    import contextlib
+    import queue as _q
+    import threading as _th
+    import time as _t
+
+    import numpy as _np
+
+    import sphere_tracker.mf_camera as mf_mod
+    import sphere_tracker.sources as st_sources
+    from apps import cameras_dialog as cd
+    from apps import i18n
+
+    checks: list[tuple[str, bool]] = []
+
+    def ck(name: str, ok: bool) -> None:
+        checks.append((name, bool(ok)))
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+
+    # ---- ① 原生 MF 直连：成功首帧 -> 进 _stream，capture_index = mf_index ----
+    frame = _np.full((48, 64, 3), 160, _np.uint8)
+    made: list = []
+
+    class _FakeMF:
+        def __init__(self, **kw):
+            self.kw = kw
+            self.mf_index = 1
+            self.released = False
+            self.calls = 0
+            made.append(self)
+
+        def read(self):
+            self.calls += 1
+            return True, frame, 0.0
+
+        def release(self):
+            self.released = True
+
+    captured: dict = {}
+
+    def _capture_stream(read, pane, stop, first_timeout, tag=""):
+        captured["tag"] = tag
+        captured["first_timeout"] = first_timeout
+        captured["first"] = read()
+        return True
+
+    events = _q.Queue()
+    sink = SimpleNamespace(
+        _events=events,
+        _log_line=lambda *_a, **_k: None,
+        _stream=_capture_stream,
+    )
+    pane = SimpleNamespace(
+        index=0, identity="USB\\VID_1BCF&PID_2A25&MI_00\\6&31324e2c&0&0000",
+        label_text="#0 fake", got=False, failed=False, action=None,
+    )
+    stop = _th.Event()
+    real_mf = mf_mod.MFCameraSource
+    try:
+        mf_mod.MFCameraSource = _FakeMF
+        cd.CamerasDialog._preview_worker(sink, pane, stop)
+    finally:
+        mf_mod.MFCameraSource = real_mf
+    ck("USB 设备预览直接构造原生 MFCameraSource(identity=..., "
+       "1920x1080@30, read_timeout_s=MF_PREVIEW_TIMEOUT_S/8.0)",
+       len(made) == 1
+       and made[0].kw.get("identity") == pane.identity
+       and made[0].kw.get("width") == 1920 and made[0].kw.get("height") == 1080
+       and made[0].kw.get("fps") == 30.0
+       and made[0].kw.get("read_timeout_s") == cd.MF_PREVIEW_TIMEOUT_S
+       and cd.MF_PREVIEW_TIMEOUT_S == 8.0)
+    ck("pane.capture_index 记录 mf_src.mf_index（1 而非 PnP 位次 0）",
+       getattr(pane, "capture_index", None) == 1)
+    ck("首帧先在有界 read 里拿到，再以 tag=原生 MF 直连 送入 _stream",
+       captured.get("tag") == "原生 MF 直连"
+       and captured.get("first_timeout") == cd.OPEN_FIRST_FRAME_S
+       and isinstance(captured.get("first"), tuple)
+       and captured["first"][0] is True
+       and captured["first"][1] is frame)
+    ck("worker 退出时释放原生 MF 源", bool(made) and made[0].released is True)
+
+    # ---- _MF_FIRST_FRAME_LOCK 只包首帧握手，不阻塞并发连续流 ----
+    ev_lock: dict = {
+        "a_stream": _th.Event(), "b_in_read": _th.Event(),
+        "b_first_done": _th.Event(), "release_b": _th.Event(),
+        "a_read_done": _th.Event(),
+    }
+    lock_state: dict = {
+        "b_held": None, "a_stream_lock_free": None, "a_read_dt": None,
+        "b_still_blocked": None, "b_after_stream": False,
+    }
+
+    class _LockProbeMF:
+        def __init__(self, **kw):
+            self.kw = kw
+            self.identity = str(kw.get("identity") or "")
+            self.mf_index = 1 if self.identity.endswith("A") else 2
+            self.calls = 0
+            self.released = False
+
+        def read(self):
+            self.calls += 1
+            if self.identity.endswith("B") and self.calls == 1:
+                lock_state["b_held"] = cd._MF_FIRST_FRAME_LOCK.locked()
+                ev_lock["b_in_read"].set()
+                ev_lock["release_b"].wait(3.0)
+                ev_lock["b_first_done"].set()
+            return True, frame, 0.0
+
+        def release(self):
+            self.released = True
+
+    def _lock_stream(read, pane_l, stop_l, timeout_l, tag=""):
+        if str(pane_l.identity).endswith("A"):
+            got_lock = cd._MF_FIRST_FRAME_LOCK.acquire(blocking=False)
+            lock_state["a_stream_lock_free"] = got_lock
+            if got_lock:
+                cd._MF_FIRST_FRAME_LOCK.release()
+            first = read()
+            ev_lock["a_stream"].set()
+            ev_lock["b_in_read"].wait(2.0)
+            t0 = _t.monotonic()
+            second = read()
+            lock_state["a_read_dt"] = _t.monotonic() - t0
+            lock_state["b_still_blocked"] = not ev_lock["b_first_done"].is_set()
+            ev_lock["a_read_done"].set()
+            return bool(first and second)
+        lock_state["b_after_stream"] = True
+        read()
+        return True
+
+    sink_lock = SimpleNamespace(
+        _events=_q.Queue(), _log_line=lambda *_a, **_k: None,
+        _stream=_lock_stream)
+    pane_a = SimpleNamespace(
+        index=0, identity="USB\\VID_FAKE\\LOCK_A", label_text="#0 A",
+        got=False, failed=False, action=None)
+    pane_b = SimpleNamespace(
+        index=1, identity="USB\\VID_FAKE\\LOCK_B", label_text="#1 B",
+        got=False, failed=False, action=None)
+    stop_a, stop_b = _th.Event(), _th.Event()
+    real_mf_lock = mf_mod.MFCameraSource
+    th_a = _th.Thread(
+        target=cd.CamerasDialog._preview_worker,
+        args=(sink_lock, pane_a, stop_a), daemon=True)
+    th_b = _th.Thread(
+        target=cd.CamerasDialog._preview_worker,
+        args=(sink_lock, pane_b, stop_b), daemon=True)
+    try:
+        mf_mod.MFCameraSource = _LockProbeMF
+        th_a.start()
+        entered_a = ev_lock["a_stream"].wait(2.0)
+        th_b.start()
+        b_entered = ev_lock["b_in_read"].wait(2.0)
+        a_done = ev_lock["a_read_done"].wait(2.0)
+        ev_lock["release_b"].set()
+        th_a.join(2.0)
+        th_b.join(2.0)
+    finally:
+        mf_mod.MFCameraSource = real_mf_lock
+        ev_lock["release_b"].set()
+        stop_a.set()
+        stop_b.set()
+        th_a.join(1.0)
+        th_b.join(1.0)
+    lock_ok = (entered_a and b_entered and a_done
+               and lock_state["b_held"] is True
+               and lock_state["a_stream_lock_free"] is True
+               and lock_state["a_read_dt"] is not None
+               and lock_state["a_read_dt"] < 0.5
+               and lock_state["b_still_blocked"] is True
+               and lock_state["b_after_stream"] is True
+               and not th_a.is_alive() and not th_b.is_alive())
+    if not lock_ok:
+        print(f"    锁握手诊断: entered_a={entered_a} b_entered={b_entered} "
+              f"a_done={a_done} state={lock_state} "
+              f"alive=({th_a.is_alive()}, {th_b.is_alive()})")
+    ck("_MF_FIRST_FRAME_LOCK 只包首帧握手：B 持锁首帧期间 A 连续流读帧不被阻塞",
+       lock_ok)
+
+    class _StubNamed:
+        pass
+    _StubNamed.__name__ = "CameraSource"
+    _StubNamed.__module__ = "tests.selftest_camera_registry"
+    ck("_is_real_camera_source 认得真实类并拒绝单测替身",
+       cd._is_real_camera_source(st_sources.CameraSource) is True
+       and cd._is_real_camera_source(_StubNamed) is False)
+
+    # ---- ② 预览卡片「画面是左」保存实测 capture_index=1（entry.order=0） ----
+    old_cfg = cr._CFG
+    old_track = cd.track_action
+    tmp_cfg = tmp / "cameras_native_mf_capture.json"
+    try:
+        cr._CFG = tmp_cfg
+        cd.track_action = lambda *a, **k: contextlib.nullcontext()
+        ident0 = "USB\\VID_1BCF&PID_2A25&MI_00\\6&31324e2c&0&0000"
+        dev0 = DeviceEntry(order=0, name="aoni webcam A25 left",
+                           identity=ident0, port="6&31324e2c&0&0000")
+        said: list = []
+        fake = SimpleNamespace(
+            _devices=[dev0],
+            _previews={0: SimpleNamespace(got=True, identity=ident0,
+                                          capture_index=1)},
+            on_changed=lambda: None,
+            _say=lambda text, error=False, display=None:
+                said.append((text, error, display)),
+            _fill_tree=lambda: None,
+            _select_next_unbound=lambda: None,
+        )
+        fake._role_conflict = lambda: cd.CamerasDialog._role_conflict(fake)
+        cd.CamerasDialog._assign_capture_from_preview(fake, 0, "left")
+        saved = cr.load_registry()
+        lspec = saved.roles.get("left")
+        ck("点「画面是左」把 measured_idx=1 写进 capture_index（PnP index 仍 0）",
+           lspec is not None and lspec.index == 0
+           and lspec.capture_index == 1
+           and lspec.identity.upper() == ident0.upper())
+        ck("状态条按实测采集索引说 #1",
+           bool(said) and "已实测确认 left 采集索引 = #1" in said[-1][0])
+
+        cr.save_registry(Registry(settings={"virtual_names": []}))
+        said2: list = []
+
+        class _Tree:
+            def exists(self, iid):
+                return str(iid) == "0"
+
+            def selection_set(self, iid):
+                pass
+
+            def focus(self, iid):
+                pass
+
+            def see(self, iid):
+                pass
+
+        fake2 = SimpleNamespace(
+            _devices=[dev0],
+            _previews={0: SimpleNamespace(got=True, identity=ident0,
+                                          capture_index=1)},
+            tree=_Tree(),
+            on_changed=lambda: None,
+            _say=lambda text, error=False, display=None:
+                said2.append((text, error, display)),
+            _fill_tree=lambda: None,
+            _selected=lambda: dev0,
+            _default_entry=lambda: dev0,
+        )
+        fake2._role_conflict = lambda: cd.CamerasDialog._role_conflict(fake2)
+        fake2._select_next_unbound = lambda: None
+        fake2._save = lambda mutate, note="": cd.CamerasDialog._save(
+            fake2, mutate, note)
+        cd.CamerasDialog._set_role(fake2, "left")
+        saved2 = cr.load_registry()
+        l2 = saved2.roles.get("left")
+        ck("「设为左」复用预览卡片的 capture_index=1（不是 entry.order=0）",
+           l2 is not None and l2.index == 0 and l2.capture_index == 1
+           and bool(said2) and "已复用实测采集索引 #1" in said2[-1][0])
+    finally:
+        cr._CFG = old_cfg
+        cd.track_action = old_track
+        try:
+            tmp_cfg.unlink()
+        except OSError:
+            pass
+
+    # ---- ③ 会话失效 / 超时：原生 MF 失败绝不回落 OpenCV CameraSource ----
+    timeout_err = (
+        "读帧超时：ReadSample 超过 8.0 s 未返回；HRESULT 0x8000000A"
+        "（MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED / -2147483638），"
+        "请拔插相机 USB 或关闭占用它的程序")
+    hogs_backup = cd._camera_hogs_text
+    try:
+        cd._camera_hogs_text = lambda: "QQ"
+        for label, raise_exc in (("read 返回 False+last_error", False),
+                                 ("read 抛 MFError", True)):
+            fail_insts: list = []
+
+            class _FailMF:
+                def __init__(self, **kw):
+                    self.mf_index = 1
+                    self.last_error = timeout_err
+                    self.released = False
+                    fail_insts.append(self)
+
+                def read(self):
+                    if raise_exc:
+                        raise mf_mod.MFError(timeout_err)
+                    return False, None, 0.0
+
+                def release(self):
+                    self.released = True
+
+            events_f = _q.Queue()
+            stream_called = {"n": 0}
+
+            def _forbidden_stream(*a, **k):
+                stream_called["n"] += 1
+                return False
+
+            def _forbidden_slot(*a, **k):
+                raise AssertionError("must not fall back to CameraSource")
+
+            sink_f = SimpleNamespace(
+                _events=events_f,
+                _log_line=lambda *_a, **_k: None,
+                _stream=_forbidden_stream,
+                _wait_open_slot=_forbidden_slot,
+            )
+            pane_f = SimpleNamespace(
+                index=0,
+                identity="USB\\VID_1BCF&PID_2A25&MI_00\\6&4489382&0&0000",
+                label_text="#0 fake", got=False, failed=False, action=None,
+            )
+            stop_f = _th.Event()
+            real_mf = mf_mod.MFCameraSource
+            try:
+                mf_mod.MFCameraSource = _FailMF
+                t0 = _t.monotonic()
+                cd.CamerasDialog._preview_worker(sink_f, pane_f, stop_f)
+                dt = _t.monotonic() - t0
+            finally:
+                mf_mod.MFCameraSource = real_mf
+            items = []
+            while True:
+                try:
+                    items.append(events_f.get_nowait())
+                except _q.Empty:
+                    break
+            perrors = [it for it in items if it and it[0] == "perror"]
+            ck(f"{label}：不回落 CameraSource，<=3.8s 直接发 perror",
+               dt < 3.8 and stream_called["n"] == 0
+               and bool(perrors)
+               and perrors[0][1] == 0
+               and perrors[0][2] == cd._short_reason(timeout_err)
+               and "must not fall back" not in str(perrors[0][3])
+               and str(perrors[0][4]) == "QQ")
+            ck(f"{label}：释放 MF 源且 pane.capture_index 记录 mf_index=1",
+               bool(fail_insts) and fail_insts[0].released
+               and getattr(pane_f, "capture_index", None) == 1)
+    finally:
+        cd._camera_hogs_text = hogs_backup
+
+    # ---- ④ restart_usb_camera_device 校验 / rc=0 / rc=5 / 其它异常 ----
+    want_bad = i18n.t("仅 USB 物理设备支持驱动重置")
+    bad_cases = ("", "gentl:DB0448677", "USB\\VID_X\n/restart", "USB\\")
+    bad_results = [cd.restart_usb_camera_device(x) for x in bad_cases]
+    ck("restart_usb_camera_device 拒绝空/GenTL/含换行/不完整身份",
+       all(ok is False and msg == want_bad for ok, msg in bad_results))
+
+    calls: list = []
+    real_run = cd.subprocess.run
+    ident = "USB\\VID_1BCF&PID_2A25&MI_00\\6&31324e2c&0&0000"
+    try:
+        def _run_ok(args, **kw):
+            calls.append((list(args), dict(kw)))
+            return SimpleNamespace(returncode=0, stdout="已成功重启设备",
+                                   stderr="")
+
+        cd.subprocess.run = _run_ok
+        ok0, msg0 = cd.restart_usb_camera_device(ident)
+        ck("rc=0 -> (True, 已软重启…) 且调用 pnputil /restart-device + 隐藏窗口",
+           ok0 is True and "软重启" in msg0 and len(calls) == 1
+           and calls[0][0] == ["pnputil", "/restart-device", ident]
+           and calls[0][1].get("capture_output") is True
+           and calls[0][1].get("text") is True
+           and calls[0][1].get("timeout") == 15
+           and calls[0][1].get("shell") is False
+           and ("creationflags" in calls[0][1]
+                or "startupinfo" in calls[0][1]
+                or os.name != "nt"))
+
+        def _run_denied(args, **kw):
+            calls.append((list(args), dict(kw)))
+            return SimpleNamespace(returncode=5, stdout="拒绝访问。", stderr="")
+
+        cd.subprocess.run = _run_denied
+        ok5, msg5 = cd.restart_usb_camera_device(ident)
+        ck("rc=5 / 拒绝访问 -> 说明需要管理员权限（launcher.exe/管理员重启/拔插）",
+           ok5 is False and "管理员" in msg5 and "launcher.exe" in msg5
+           and "拔插" in msg5)
+
+        def _run_other(args, **kw):
+            return SimpleNamespace(returncode=87, stdout="参数错误", stderr="")
+
+        cd.subprocess.run = _run_other
+        ok_other, msg_other = cd.restart_usb_camera_device(ident)
+        ck("其它返回码 -> (False, 简洁原因含返回码)",
+           ok_other is False and "87" in msg_other)
+
+        def _run_missing(args, **kw):
+            raise FileNotFoundError("pnputil")
+
+        cd.subprocess.run = _run_missing
+        ok_missing, msg_missing = cd.restart_usb_camera_device(ident)
+        ck("找不到 pnputil -> 简洁失败信息",
+           ok_missing is False and bool(msg_missing))
+
+        def _run_timeout(args, **kw):
+            raise cd.subprocess.TimeoutExpired(cmd="pnputil", timeout=15)
+
+        cd.subprocess.run = _run_timeout
+        ok_to, msg_to = cd.restart_usb_camera_device(ident)
+        ck("pnputil 超时 -> 简洁失败信息", ok_to is False and bool(msg_to))
+    finally:
+        cd.subprocess.run = real_run
+
+    # ---- ⑤ _reset_driver：主线程不阻塞、后台线程执行、发 reset_done ----
+    reset_calls: list = []
+    real_restart = cd.restart_usb_camera_device
+    try:
+        def _slow_restart(identity):
+            reset_calls.append((identity, _th.current_thread()))
+            _t.sleep(0.1)
+            return True, "已软重启该相机 USB 驱动，正在重连…"
+
+        cd.restart_usb_camera_device = _slow_restart
+        events_r = _q.Queue()
+        pane_status_texts: list[str] = []
+
+        class _PaneStatus:
+            def configure(self, **kw):
+                if "text" in kw:
+                    pane_status_texts.append(str(kw["text"]))
+
+        stop_evt = _th.Event()
+        old_thread_done: list = []
+
+        def _old_worker():
+            stop_evt.wait(2.0)
+            _t.sleep(0.02)
+            old_thread_done.append(True)
+
+        old_thread = _th.Thread(target=_old_worker, daemon=True)
+        old_thread.start()
+        destroyed: list = []
+        pane_r = SimpleNamespace(
+            stop=stop_evt, thread=old_thread,
+            status=_PaneStatus(),
+            frame=SimpleNamespace(destroy=lambda: destroyed.append(True)),
+        )
+        said_r: list = []
+        resetting_set: set[int] = set()
+        fake_r = SimpleNamespace(
+            _previews={0: pane_r},
+            _pane_stage_zh={0: "旧"},
+            _full_errors={0: "旧"},
+            _resetting_orders=resetting_set,
+            _events=events_r,
+            _say=lambda text, error=False, display=None:
+                said_r.append((text, error, display)),
+            _relayout=lambda: None,
+            _last_poll=0.0,
+        )
+        entry_r = DeviceEntry(
+            order=0, name="aoni webcam A25 left",
+            identity="USB\\VID_1BCF&PID_2A25&MI_00\\6&31324e2c&0&0000",
+            port="6&31324e2c&0&0000")
+        t0 = _t.monotonic()
+        cd.CamerasDialog._reset_driver(fake_r, entry_r)
+        elapsed_call = _t.monotonic() - t0
+        ck("_reset_driver 立刻返回（后台线程执行，不阻塞 Tk 主线程）",
+           elapsed_call < 0.5 and bool(said_r)
+           and said_r[0][0] == i18n.t("正在重置相机驱动，请稍候…"))
+        ck("_reset_driver 停掉并移除旧预览卡片，卡片状态写明正在重置",
+           stop_evt.is_set() and 0 not in fake_r._previews
+           and bool(destroyed)
+           and any("正在重置相机驱动" in s for s in pane_status_texts)
+           and resetting_set == {0})
+        got = None
+        deadline = _t.monotonic() + 1.5
+        while _t.monotonic() < deadline:
+            try:
+                got = events_r.get(timeout=0.05)
+                break
+            except _q.Empty:
+                continue
+        ck("后台线程完成 stop-wait 并调用 restart_usb_camera_device，发 reset_done",
+           got is not None and got[0] == "reset_done" and got[1].order == 0
+           and got[2] is True and "已软重启" in str(got[3])
+           and bool(reset_calls)
+           and reset_calls[0][1] is not _th.main_thread()
+           and reset_calls[0][0] == entry_r.identity
+           and bool(old_thread_done))
+    finally:
+        cd.restart_usb_camera_device = real_restart
+
+    # ---- ⑥ reset_done 事件：成功后 after(800) 自动重开；失败报错不重开 ----
+    opened: list = []
+    after_calls: list = []
+    said_done: list = []
+    fake_ok = SimpleNamespace(
+        _previews={}, _full_errors={}, _resetting_orders={0},
+        _events=_q.Queue(),
+        _say=lambda text, error=False, display=None:
+            said_done.append((text, error, display)),
+        _open_preview=lambda e: opened.append(e),
+        after=lambda delay, cb: after_calls.append((delay, cb)),
+        _last_poll=999.0,
+    )
+    cd.CamerasDialog._handle_event(
+        fake_ok, ("reset_done", entry_r, True,
+                  "已软重启该相机 USB 驱动，正在重连…"))
+    ck("reset_done 成功 -> 显示结果并排 after(800) 自动重开预览",
+       bool(said_done) and said_done[-1][1] is False
+       and len(after_calls) == 1 and after_calls[0][0] == 800
+       and opened == [] and fake_ok._resetting_orders == set())
+    if after_calls:
+        after_calls[0][1]()
+    ck("after(800) 回调真的调用 _open_preview(entry)",
+       opened == [entry_r])
+
+    fail_msg = i18n.t(
+        "需要管理员权限才能重置驱动：请用桌面启动器（launcher.exe）或"
+        "「管理员重启」后再点，或直接拔插一次该相机 USB")
+    said_fail: list = []
+    after_fail: list = []
+    opened_fail: list = []
+    pane_fail_text: list[str] = []
+
+    class _StatusF:
+        def configure(self, **kw):
+            if "text" in kw:
+                pane_fail_text.append(str(kw["text"]))
+
+    card_pane = SimpleNamespace(status=_StatusF())
+    fake_fail = SimpleNamespace(
+        _previews={0: card_pane}, _full_errors={},
+        _resetting_orders={0}, _events=_q.Queue(),
+        _say=lambda text, error=False, display=None:
+            said_fail.append((text, error, display)),
+        _open_preview=lambda e: opened_fail.append(e),
+        after=lambda delay, cb: after_fail.append((delay, cb)),
+        _last_poll=0.0,
+    )
+    cd.CamerasDialog._handle_event(
+        fake_fail, ("reset_done", entry_r, False, fail_msg))
+    ck("reset_done 失败 -> 报错写入状态条/full_errors/卡片，不自动重开",
+       bool(said_fail) and said_fail[-1][0] == fail_msg
+       and said_fail[-1][1] is True
+       and fake_fail._full_errors.get(0) == fail_msg
+       and getattr(card_pane, "failed", False) is True
+       and bool(pane_fail_text)
+       and after_fail == [] and opened_fail == [])
+
+    return all(ok for _n, ok in checks)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="摄像头设备管理自测")
     ap.add_argument("--probe", action="store_true",
@@ -4200,6 +6491,7 @@ def main() -> int:
             test_never_silently_wrong(),
             test_resolve_camera_arg(),
             test_config_roundtrip(tmp),
+            test_save_registry_atomic(tmp),
             test_select_cameras(),
             test_select_cameras_adaptive_phantom(),
             test_from_args_compat(),
@@ -4226,6 +6518,16 @@ def main() -> int:
             test_autobind_pure(tmp),
             test_role_binding_covers_gentl(),
             test_stage9_unified_control_report(),
+            test_track_b_no_window_and_action_wiring(),
+            test_uvc_pipeline_status(),
+            test_utf8_stdio_no_gbk_crash(),
+            test_dialog_bad_input_and_main_thread(),
+            test_preview_assign_and_capture_mutex(tmp),
+            test_set_role_dialog_rebind_and_stale_preview(tmp),
+            test_prune_offline_roles_and_dialog(tmp),
+            test_real_cameras_dialog_widget_tree(tmp),
+            test_preview_bounded_timeout_and_diagnose_skip(),
+            test_native_mf_preview_and_driver_reset(tmp),
         ]
         print()
         privacy, privacy_text = cr.camera_privacy_status()

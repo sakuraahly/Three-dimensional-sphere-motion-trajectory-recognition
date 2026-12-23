@@ -128,8 +128,13 @@ class ProfileDialog(tk.Toplevel):
         # 数值只走 profiles.calibration_specs()，GUI 不重写任何一条。
         self._calib_tips: dict[str, str] = {}
         self._tip_win = None
+        self._tip_lab = None
         self.tree.bind("<Motion>", self._on_calib_motion)
         self.tree.bind("<Leave>", self._hide_calib_tip)
+        try:
+            self.bind("<Destroy>", self._on_destroy, add="+")
+        except (tk.TclError, AttributeError):
+            pass
 
         self.status = ttk.Label(body, text="", foreground=MUTED, wraplength=430)
         self.status.pack(anchor="w", pady=(0, 8))
@@ -146,14 +151,47 @@ class ProfileDialog(tk.Toplevel):
 
         self._load()
 
+    def _alive(self) -> bool:
+        try:
+            return bool(self.winfo_exists())
+        except tk.TclError:
+            return False
+
     def _load(self) -> None:
+        if not self._alive():
+            return
         # 首次打开时预置默认档案（平行/90度各一条），否则空列表看起来"没用"。
-        if ensure_default_profiles():
+        try:
+            created = ensure_default_profiles()
+        except Exception as exc:                            # noqa: BLE001
+            created = 0
+            try:
+                self.status.configure(
+                    text=i18n.tf("写档案失败：{err}", err=exc),
+                    foreground="#b45309")
+            except tk.TclError:
+                return
+        if created:
             self.status.configure(text="已预置默认档案：平行装置、90度装置")
-        self.tree.delete(*self.tree.get_children())
+        try:
+            self.tree.delete(*self.tree.get_children())
+        except tk.TclError:
+            return
         self._calib_tips.clear()
-        active = profiles.active_name()
-        items = profiles.list_profiles()
+        try:
+            active = profiles.active_name()
+        except (profiles.ProfileError, OSError, ValueError) as exc:
+            active = None
+            self.status.configure(
+                text=i18n.tf("写档案失败：{err}", err=exc),
+                foreground="#b45309")
+        try:
+            items = profiles.list_profiles()
+        except (profiles.ProfileError, OSError, ValueError) as exc:
+            items = []
+            self.status.configure(
+                text=i18n.tf("写档案失败：{err}", err=exc),
+                foreground="#b45309")
         for p in items:
             mode = "大角度" if p.stereo_mode == "angled" else "平行"
             # B2：标定列从「只有路径」改成「状态 + 路径」。四态判定与三文件
@@ -177,9 +215,12 @@ class ProfileDialog(tk.Toplevel):
                                      profiles.format_specs_inline(specs)),
                              tags=("active",) if p.name == active else ())
         self.tree.tag_configure("active", background="#dbeafe")
-        if active:
+        if active and self.tree.exists(active):
             self.tree.selection_set(active)
             self.status.configure(text=i18n.tf("当前装置：{name}", name=active))
+        elif active:
+            self.status.configure(
+                text=i18n.tf("当前装置档案缺失：{name}", name=active))
         else:
             self.status.configure(
                 text=i18n.t("还没有装置档案 —— 点「新建装置…」建一条"
@@ -219,30 +260,64 @@ class ProfileDialog(tk.Toplevel):
             parts.append(status.reason)
         return "\n".join(parts)
 
+    def _on_destroy(self, event=None) -> None:
+        # 子控件销毁也会冒泡到 Toplevel；只有本窗口真的销毁才清引用。
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._tip_win = None
+        self._tip_lab = None
+
     def _on_calib_motion(self, event) -> None:
         """悬停列表行时弹详情（标定状态、实测指标、相机绑定与内参）。"""
-        iid = self.tree.identify_row(event.y)
-        col = self.tree.identify_column(event.x)
+        try:
+            iid = self.tree.identify_row(event.y)
+            col = self.tree.identify_column(event.x)
+        except tk.TclError:
+            return
         text = self._calib_tips.get(iid) if (iid and col) else None
         if not text:
             self._hide_calib_tip()
             return
-        if self._tip_win is None or not self._tip_win.winfo_exists():
-            self._tip_win = tk.Toplevel(self)
-            self._tip_win.wm_overrideredirect(True)
-            self._tip_lab = tk.Label(
-                self._tip_win, text=text, justify="left",
-                background="#ffffe0", relief="solid", borderwidth=1,
-                wraplength=380)
-            self._tip_lab.pack()
+        if not self._tip_alive():
+            try:
+                self._tip_win = tk.Toplevel(self)
+                self._tip_win.wm_overrideredirect(True)
+                self._tip_lab = tk.Label(
+                    self._tip_win, text=text, justify="left",
+                    background="#ffffe0", relief="solid", borderwidth=1,
+                    wraplength=380)
+                self._tip_lab.pack()
+            except tk.TclError:
+                self._tip_win = None
+                self._tip_lab = None
+                return
         else:
-            self._tip_lab.configure(text=text)
-        self._tip_win.wm_geometry(f"+{event.x_root + 14}+{event.y_root + 14}")
+            try:
+                self._tip_lab.configure(text=text)
+            except tk.TclError:
+                return
+        try:
+            self._tip_win.wm_geometry(f"+{event.x_root + 14}+{event.y_root + 14}")
+        except tk.TclError:
+            pass
+
+    def _tip_alive(self) -> bool:
+        try:
+            return self._tip_win is not None and bool(self._tip_win.winfo_exists())
+        except tk.TclError:
+            return False
 
     def _hide_calib_tip(self, _event=None) -> None:
-        if self._tip_win is not None and self._tip_win.winfo_exists():
-            self._tip_win.destroy()
+        win = self._tip_win
         self._tip_win = None
+        self._tip_lab = None
+        if win is None:
+            return
+        try:
+            if bool(win.winfo_exists()):
+                win.destroy()
+        except tk.TclError:
+            pass
 
     def _selected(self) -> str | None:
         sel = self.tree.selection()
@@ -255,7 +330,7 @@ class ProfileDialog(tk.Toplevel):
             return
         try:
             profiles.set_active(name)
-        except profiles.ProfileError as exc:
+        except (profiles.ProfileError, OSError, ValueError) as exc:
             self.status.configure(text=str(exc), foreground="#b45309")
             return
         self.status.configure(text=f"已切到装置：{name}", foreground=MUTED)
@@ -264,7 +339,12 @@ class ProfileDialog(tk.Toplevel):
             self.on_changed()
 
     def _clear(self) -> None:
-        profiles.set_active(None)
+        try:
+            profiles.set_active(None)
+        except (profiles.ProfileError, OSError, ValueError) as exc:
+            self.status.configure(
+                text=i18n.tf("写档案失败：{err}", err=exc), foreground="#b45309")
+            return
         self.status.configure(text="已清除当前装置（回落默认标定路径）", foreground=MUTED)
         self._load()
         if self.on_changed:
@@ -300,8 +380,13 @@ class ProfileDialog(tk.Toplevel):
             parent=self,
         ):
             return
-        was_active = (profiles.active_name() == name)
-        profiles.delete(name)
+        try:
+            was_active = (profiles.active_name() == name)
+            profiles.delete(name)
+        except (profiles.ProfileError, OSError, ValueError) as exc:
+            self.status.configure(
+                text=i18n.tf("写档案失败：{err}", err=exc), foreground="#b45309")
+            return
         self._load()
         self.status.configure(
             text=i18n.tf("已删除装置：{name}", name=name), foreground=MUTED)
@@ -318,7 +403,12 @@ class ProfileDialog(tk.Toplevel):
         旧写法会让未标定的新装置照 `capture_board.py` 的 2560 默认档去拍图。
         """
         editing = name is not None
-        cur = profiles.get_profile(name) if editing else None
+        try:
+            cur = profiles.get_profile(name) if editing else None
+        except (profiles.ProfileError, OSError, ValueError) as exc:
+            self.status.configure(
+                text=i18n.tf("写档案失败：{err}", err=exc), foreground="#b45309")
+            return
         if editing and cur is None:
             self.status.configure(text=f"档案「{name}」读不出来", foreground="#b45309")
             return
@@ -521,13 +611,19 @@ class ProfileDialog(tk.Toplevel):
                     right_intrinsics_path=right_intr,
                     **kwargs)
                 profiles.upsert(prof, replace_existing=editing)
-            except profiles.ProfileError as exc:
+            except (profiles.ProfileError, OSError, ValueError, TypeError) as exc:
                 err.configure(text=str(exc))
                 return
 
             dlg.destroy()
+            if not self._alive():
+                return
             self._load()
-            self.tree.selection_set(nm)
+            try:
+                if self.tree.exists(nm):
+                    self.tree.selection_set(nm)
+            except tk.TclError:
+                return
             self.status.configure(text=f"已{'更新' if editing else '新建'}装置：{nm}",
                                   foreground=MUTED)
             # 改的若是**当前正在用**的档案，主界面的就绪判定/各窗标题必须重读，

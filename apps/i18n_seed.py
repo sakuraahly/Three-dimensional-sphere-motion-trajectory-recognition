@@ -20,6 +20,21 @@
 from __future__ import annotations
 
 SEED: dict[str, str] = {
+    "中轴采集：拍摄": "Device90 capture: take photo",
+    "中轴采集：确认后移": "Device90 capture: confirm move",
+    "中轴采集：重拍": "Device90 capture: retake photo",
+    "中轴采集：结束本段": "Device90 capture: end stage",
+    "中轴采集：开始 B 段": "Device90 capture: start stage B",
+    "中轴采集：新建序列": "Device90 capture: new sequence",
+    "中轴采集预览：{camera}": "Device90 preview: {camera}",
+    "相机帧为空或格式非法，无法保存": "Camera frame is empty or invalid; cannot save",
+    "同一段站位图像分辨率不一致：已拍 {old_w}x{old_h}，当前 {new_w}x{new_h}；请重开采集序列":
+        "Resolution mismatch within the same stage: captured {old_w}x{old_h}, current {new_w}x{new_h}; start a new capture sequence",
+    "A/B 两段图像分辨率不一致：另一段 {other_w}x{other_h}，当前 {new_w}x{new_h}；请使用与另一段相同的采集分辨率":
+        "Stage A/B resolution mismatch: the other stage is {other_w}x{other_h}, current is {new_w}x{new_h}; use the same capture resolution for both stages",
+    "会话记录不是 JSON 对象": "Session record is not a JSON object",
+    "检查中轴 90° 标定图（左 A 板 / 右 B 板检出质量与站位配对）…":
+        "Checking edge-90 calibration images (left board A / right board B detection and station pairing)...",
     # ---- 通用动作 / 按钮 ----
     "确定": "OK", "取消": "Cancel", "确认": "Confirm", "保存": "Save",
     "删除": "Delete", "刷新": "Refresh", "关闭": "Close", "退出": "Exit",
@@ -46,6 +61,33 @@ SEED: dict[str, str] = {
     "未知名": "Unknown", "参数不对": "Invalid parameters",
     "先选一个任务": "Select a task first",
     "先选一个装置档案": "Select a rig profile first",
+    # ---- 实时三维任务结束回写（卡 4） ----
+    "实时三维已被中断，没有正常结束；需要时重新打开相机再试":
+        "Realtime 3D was interrupted before finishing; reopen the cameras and "
+        "try again if needed",
+    "实时三维已结束（相机已释放）":
+        "Realtime 3D ended (cameras released)",
+    "实时三维没能打开相机（退出码 {code}）：先关闭占用相机的其它程序，"
+    "再点「相机管理」确认两台都能出画面；详情看任务日志":
+        "Realtime 3D could not open the camera (exit code {code}): close other "
+        "programs using the camera, then open Camera management to confirm both "
+        "cameras produce frames; see the task log for details",
+    "实时三维异常结束：相机掉线或被其它程序占用（退出码 {code}）："
+    "先关闭占用相机的程序，再点「相机管理」确认两台能出画面；详情看任务日志":
+        "Realtime 3D ended abnormally: camera disconnected or held by another "
+        "program (exit code {code}): close programs using the camera, then open "
+        "Camera management to confirm both cameras produce frames; see the task "
+        "log for details",
+    "实时三维没能启动：标定与当前相机分辨率不匹配（退出码 {code}）："
+    "按标定档重开相机或重新标定；详情看任务日志":
+        "Realtime 3D could not start: calibration does not match the current "
+        "camera resolution (exit code {code}): reopen the cameras at the "
+        "calibration resolution or recalibrate; see the task log for details",
+    "实时三维未正常完成（退出码 {code}）：查看任务日志了解原因；"
+    "若怀疑相机问题，打开相机管理确认设备能出画面":
+        "Realtime 3D did not finish normally (exit code {code}): check the task "
+        "log for the reason; if you suspect a camera problem, open Camera "
+        "management to confirm the devices produce frames",
     "[失败] ": "[Failed] ", "[错误] ": "[Error] ",
     "[警告] ": "[Warning] ", "[跳过] ": "[Skipped] ",
     "[任务 ": "[Task ", "任务 ": "Task ", " 个任务": " tasks",
@@ -157,7 +199,8 @@ SEED: dict[str, str] = {
     "跑离线三维": "Run offline 3D", "录制双目": "Record stereo",
     "录制": "Record", "实时摄像头检测": "Live camera detection",
     "离线视频分析": "Offline video analysis", "实时检测": "Live detection",
-    "开始识别": "Start detection", "双目工作台": "Stereo workbench",
+    "开始识别": "Start detection", "开始实时识别": "Start live detection",
+    "双目工作台": "Stereo workbench",
     "回归测试": "Regression tests", "规范自查": "Standards check",
     "一键启动": "One-click launch",
 
@@ -398,11 +441,20 @@ SEED: dict[str, str] = {
     "没保存：{exc}": "Not saved: {exc}",
     "门限没保存：{exc}": "Thresholds not saved: {exc}",
     "自动刷新：{n} 台｜{check}": "Auto-refresh: {n} cameras | {check}",
+    "已自动清理离线/换口角色：{roles}｜{check}":
+        "Auto-cleaned offline/moved roles: {roles} | {check}",
+    "已清空位次漂移角色的采集索引（需重新 identify）：{caps}｜{check}":
+        "Cleared capture index for position-drifted roles (re-run identify): "
+        "{caps} | {check}",
+    "已自动清理离线/换口角色：{roles}；已清空位次漂移角色的采集索引：{caps}｜{check}":
+        "Auto-cleaned offline/moved roles: {roles}; cleared capture index for "
+        "position-drifted roles: {caps} | {check}",
     "{role}={label} 一致{drift}": "{role}={label} matches{drift}",
     "{role}={label} 采集索引未实测{drift}":
         "{role}={label} capture index not measured{drift}",
     "{role}={label} 不在线/身份变了{drift}":
         "{role}={label} offline / identity changed{drift}",
+    "{role}={label} 位次或端口漂移{drift}": "{role}={label} drifted{drift}",
     "其中 {bits}": " ({bits})",
     "名字 {old} → {new}": "name {old} -> {new}",
     "位次 {old} → {new}": "position {old} -> {new}",
@@ -535,6 +587,11 @@ SEED: dict[str, str] = {
     "④ 看三维": "4. View 3D",
     "⑤ 导出标准 JSON": "5. Export standard JSON",
     "○ 已录制": "○ Recorded",
+    "◎ 无匹配": "◎ No match",
+    "解算被中断，没有结论（可以再点一次）": "The solve was interrupted, so there is no result (you can click again)",
+    "解算失败（返回码 {code}）：完整输出在运行日志里，看日志末尾的报错再改参数重跑": "Solve failed (exit code {code}): the full output is in the run log; read the error at the end of the log, fix the parameters and run again",
+    "解算结束，但没有读到 traj3d.json：可能只有部分产物，看运行日志确认哪一步没写出": "The solve finished, but traj3d.json could not be read: there may be only partial products; check the run log to see which step did not write its output",
+    "状态（→ 表示管线推进顺序）：\n○ 已录制（未点球心） → ◐ 已点选（未跑三维） → ◎ 无匹配（跑过三维但没有匹配点） → ◑ 三维点过少 → ✓ 有三维\n✦ 实时自动（实时双目自动落盘：三维由实时链路自动算出，无需手动点选球心）\n◒ 匹配覆盖偏低（三维有了但覆盖不足，需复查；介于 ◑ 与 ✓ 之间）\n✗ 数据损坏（缺 session.json / 有产物却读不到帧数 / 左右差太多）\n— 没录成（左右都是 0 帧且没有任何产物；不是数据坏了，重录即可）": "Status (→ indicates pipeline advancement sequence):\n○ Recorded (no point on the centre of the sphere) → ◐ Centres picked (3D not run yet) → ◎ No match (3D run but no matched points) → ◑ Too few 3D points → ✓ There is 3D\n✦ Auto realtime (realtime stereo auto-saved: 3D is computed by the realtime pipeline; no manual sphere-centre picking needed)\n◒ Low match coverage (3D exists but coverage is insufficient, review needed; between ◑ and ✓)\n✗ Data corruption (missing session.json/there is a product but the frame count cannot be read/the left and right are too different)\n— Not recorded (both left and right frames are 0 and there are no products; it’s not that the data is corrupted, just re-record)",
     "◐ 已点选": "◐ Centres picked",
     "◑ 三维点过少": "◑ Too few 3D points",
     "✓ 有3D": "✓ 3D available",
@@ -756,6 +813,15 @@ SEED: dict[str, str] = {
     "session.json 读不了：{exc}": "Cannot read session.json: {exc}",
     "traj3d.json 读不了：{exc}": "Cannot read traj3d.json: {exc}",
     "traj3d.csv 读不了：{exc}": "Cannot read traj3d.csv: {exc}",
+    "traj3d.json 已损坏，改用 traj3d.csv 统计：{total} 帧，匹配 {matched}（原文件未改动）":
+        "traj3d.json is damaged; falling back to traj3d.csv: {total} frames, "
+        "{matched} matched (original files left untouched)",
+    "traj3d.csv 也不能作为轨迹证据（缺表头或没有数据行）":
+        "traj3d.csv cannot serve as trajectory evidence either "
+        "(missing header or no data rows)",
+    "traj3d.json 已损坏，按 traj3d.csv 内存回退（原文件未改动）":
+        "traj3d.json is damaged; using traj3d.csv in memory "
+        "(original files left untouched)",
     "质检结论 {verdict}：录像几何与标定不一致，结果仅供参考":
         "Quality verdict {verdict}: recording geometry does not match the "
         "calibration; results are for reference only",
@@ -1174,6 +1240,17 @@ SEED: dict[str, str] = {
         "derived/ and View 3D enables when done. Live opens the camera directly, "
         "saves nothing, and has no 3D result (monocular 3D needs a saved track "
         "and the ball-diameter prior).",
+    "实时模式：点「开始实时识别」直接开相机检测与预测（不走离线录制）；画面窗口内按 v 可录标注视频、按 c 切检测器、按 q 退出。":
+        "Live mode: click Start live detection to open the camera and run "
+        "detection and prediction directly (no offline recording first). In the "
+        "video window press v to record an annotated clip, c to switch detector, "
+        "and q to quit.",
+    "实时：选「实时（相机）」后直接点「开始实时识别」（不先走离线录制）；离线：选「离线（当前会话）」先「录制视频」存进会话目录，再点「开始识别」写进 derived/。没有内参时焦距按 60° 视场估算，那种结果只能看趋势。":
+        "Live: choose Live (camera) and click Start live detection directly (no "
+        "offline recording first); Offline: choose Offline (current session), "
+        "click Record video to save a session directory, then click Start "
+        "detection to write into derived/. Without intrinsics, focal length is "
+        "estimated from a 60° field of view and those results only show trends.",
     # 2026-11-24 自动绑定功能（基线代码已有、词典漏登记的 9 条）：
     # 英文模式下按钮/状态条全是中文，渲染级判据实测抓到，补整句译文。
     "自动绑定左右": "Auto-bind left / right",
@@ -1218,6 +1295,8 @@ SEED: dict[str, str] = {
         "After extended use, capture a few frames of the same checkerboard to verify epipolar drift; "
         "for zero-overlap ~90° rigs that cannot share a board view, guidance is shown to reshoot reference pairs.",
     "固定主点（少姿态防漂）": "Fix principal point (prevent drift with fewer poses)",
+    "广角镜头（8 参数畸变）": "Wide-angle lens (8-param distortion)",
+    "固定主点（图像中心）": "Fix principal point (image center)",
     "复检标定": "Verify calibration",
     "大角度/链式标定不做固有视场裁剪（两路保留完整原始画面）":
         "Angled / chained calibration does not apply FOV cropping (keeps full raw frames on both views)",
@@ -1439,6 +1518,56 @@ SEED: dict[str, str] = {
     "先看状态条": "check the status bar first",
     "开始录制（{short}）": "Start recording ({short})",
     "实时 3D（{short}）": "Live 3D ({short})",
+    # 实时保存会话（2026-12-13 审计卡 1）：按钮默认行为、一次性开关与状态条策略。
+    "实时 3D（默认存会话）": "Live 3D (saves a session by default)",
+    "本次不保存会话": "Do not save a session this run",
+    "☐ 本次不保存会话": "☐ Do not save a session this run",
+    "☑ 本次不保存会话": "☑ Do not save a session this run",
+    "本次不保存会话（只看不存，数据管理里不会出现）":
+        "This run will not save a session (view only; nothing appears in Data Management)",
+    "本次会保存会话（退出时写入 data/stereo；三维点不足 30 不落盘）":
+        "This run will save a session (written under data/stereo on exit; "
+        "skipped when fewer than 30 3D points)",
+    "已启动双目实时三维检测（{policy}）；按键与指标说明在画面顶栏和「操作说明」":
+        "Started live stereo 3D detection ({policy}); key and metric help is in the "
+        "window's top bar and Help",
+    "实时会保存会话吗": "Does live mode save a session?",
+    "在「平行双目」或「大角度双目」窗口的**第③步**点「实时 3D（默认存会话）」。\n它属于这套装置，所以不放在门厅：实时和离线是同一套装置的两种处理方式。\n\n它**默认会把这次运行存成一个会话**（退出时写入 data/stereo/<模式>/<时间戳>/，三维点不足 30 个不落盘）；只想看、不想在数据管理里留条目，就勾旁边的「本次不保存会话」，启动后状态条会写明这次的保存策略。\n\n用的是**当前激活装置档案的标定**：档案切到哪套，就跑哪套几何。\n平行装置走校正后的视差；大角度装置走原始像素 + 基础矩阵，两者都按标定自动选，没有模式开关 —— 有开关就能和标定写反，用错几何还自以为选对了。\n\n窗口里左边是左相机、中间是右相机，**最右一列是三维小窗**（不再叠在画面上）。":
+        'Click "Live 3D (saves a session by default)" in **Step ③** of the '
+        '"Parallel Binocular" or "Wide-angle Binocular" window.\n'
+        "It belongs to this rig, so it is not in the foyer: live and offline are two "
+        "ways of processing the same rig.\n\n"
+        "It **saves this run as a session by default** (on exit under "
+        "data/stereo/<mode>/<timestamp>/; skipped when fewer than 30 3D points). "
+        "To look without leaving an entry in Data Management, tick "
+        '"Do not save a session this run"; the status bar then states the save policy.\n\n'
+        "It uses the calibration of the **currently active rig profile**: whichever "
+        "rig is active, that geometry runs.\n"
+        "The parallel rig uses corrected disparity; the wide-angle rig uses raw pixels "
+        "plus the fundamental matrix. Both are chosen automatically from the "
+        "calibration; there is no mode switch - a switch could disagree with the "
+        "calibration and make you think you chose the right geometry while using the wrong one.\n\n"
+        "In the window, left is the left camera, middle is the right camera, and the "
+        "**rightmost column is the 3D inset** (no longer overlaid on the image).",
+    "会——**默认就保存**。退出时写 data/stereo/<模式>/<时间戳>/（session.json、derived/ 里的轨迹与可视化；三维点不足 30 个时不落盘），之后能在数据管理里找到、能离线复算。\n只想看一眼、不留条目，就在第③步勾**「本次不保存会话」**：勾上后不写会话，启动时状态条也会写明「本次不保存会话」。\n窗口里按 v 录的是**标注后的并排画面**（mp4，属于 outputs/videos，不是会话）；按 b 同时写检测画面与原始左右两路：\n  · 保存会话时，原始两路写进本次会话目录，退出后能离线重跑；\n  · 勾了「本次不保存会话」时，原始两路仍写到 outputs/videos，**不丢**，但不关联会话、不能离线重跑。\n  原始两路是 1920x1080，每帧多两次编码，录制期间帧率会明显下降——只在需要留证时用。":
+        "Yes - **it saves by default**. On exit it writes "
+        "data/stereo/<mode>/<timestamp>/ (session.json plus the trajectory and "
+        "visualization under derived/; skipped when fewer than 30 3D points), so you "
+        "can find it in Data Management and rerun it offline.\n"
+        "To just look without leaving an entry, tick **\"Do not save a session this "
+        "run\"** in Step ③: nothing is written as a session, and the status bar states "
+        "\"this run will not save a session\".\n"
+        "Pressing v records the **annotated side-by-side frames** (mp4, under "
+        "outputs/videos, not a session); pressing b also writes the original left and "
+        "right frames:\n"
+        "  - With session saving on, the raw pair goes into this session's directory "
+        "and can be rerun offline.\n"
+        "  - With \"do not save a session this run\" ticked, the raw pair still goes to "
+        "outputs/videos and is **not discarded**, but it is not linked to a session and "
+        "cannot be rerun offline.\n"
+        "  The raw pair is 1920x1080; two extra encodes per frame noticeably lower the "
+        "frame rate - use it only when you need the evidence.",
+
     # ② SessionPicker 的统计/过滤提示与选中说明（运行时拼的段数/装置/位置）。
     "还没有「{area}」的会话。本窗口只列这套装置的会话 —— 另一种装置录的、或没记录装置模式的会话都不在这里":
         "No '{area}' sessions yet. This window lists only that rig's sessions — "
@@ -1631,6 +1760,343 @@ SEED: dict[str, str] = {
         "(fall back to the safe profile when no capability table is available; avoid excessive bandwidth for two feeds)",
     "硬件能力查询不可用（可加 --probe 逐档真开实测）":
         "Hardware capability query unavailable (add --probe to measure each profile with a real stream)",
+    "选择相机": "Choose camera",
+    "重连相机": "Reconnect camera",
+    "出图": "Frame ready",
+    "失败": "Failed",
+    "已停止": "Stopped",
+    "强制采用标定结果…": "Adopt calibration result…",
+    "中轴必须是 x/y/z/-x/-y/-z": "Axis must be x/y/z/-x/-y/-z",
+    "强制采用标定结果？": "Adopt this calibration result?",
+    "卷尺量两镜头中心距 mm": "Measured lens-center distance mm",
+    "自动优先设备支持的格式；也可选择 mp4 / mkv / avi。":
+        "Auto prefers a device-supported format; you can choose mp4, mkv, or avi.",
+    "格式（自动优先设备；mp4/mkv/avi）": "Format (auto prefers device; mp4/mkv/avi)",
+    "用户强制采用（原始告警已保留）": "User adopted (original warnings retained)",
+    "就绪；当前标定由用户强制采用，原始质量告警已保留":
+        "Ready; this calibration was adopted by the user, with original quality warnings retained",
+    "（用户强制采用；原始质量告警已保留）":
+        "(user adopted; original quality warnings retained)",
+    "用户强制采用（已保留原始告警）": "User adopted (original warnings retained)",
+    "质量未达自动门限时默认旁路保存；确认强制采用后写入正式标定路径，可直接用于录制与三维分析（保留原始告警供溯源）。":
+        "Below the automatic quality threshold, results are saved aside by default. Confirm adoption to save to the formal path for recording and 3D analysis; original warnings remain.",
+    "质量未达自动门限，可能使三维位置和轨迹偏离真实值。采用后标定可用于正式录制与三维分析，原始质量告警会保留。":
+        "Quality is below the automatic threshold and may bias 3D positions and trajectories. Adoption enables production recording and analysis; original warnings remain.",
+    "是否确认由你决定采用这份标定结果？": "Do you confirm adopting this calibration result?",
+    # ---- 2026-12-14：控制台 / 工作台 / 帮助文档补全 ----
+    "返回码 {code}": "Exit code {code}",
+    "（未停干净）": " (not stopped cleanly)",
+    "（{reason}）": " ({reason})",
+    "用户停止": "Stopped by user",
+    "◒ 匹配覆盖偏低": "◒ Low match coverage",
+    "三维跑出来了，只是匹配帧覆盖偏低。④ 可以打开查看器看轨迹，但要复查：确认 ② 的球心选对、标定是否匹配，必要时重跑 ③。":
+        "3D finished, though matched-frame coverage is low. Step 4 can open the viewer to inspect the track, "
+        "but double-check the ball centres in step 2 and whether the calibration matches, and rerun step 3 if needed.",
+    "左右采样帧率不同，按真实时间戳配对（左 {dur_left}s @ {fps_left} fps，右 {dur_right}s @ {fps_right} fps）":
+        "Left and right sample rates differ; paired by real timestamps (left {dur_left}s @ {fps_left} fps, right {dur_right}s @ {fps_right} fps)",
+    "匹配覆盖可能偏低（旧格式样本占比估算）：{n_matched}/{n_samples}（{pct:.1f}%，低于 {thresh:g}%），需复查":
+        "Match coverage may be low (legacy sample-share estimate): {n_matched}/{n_samples} ({pct:.1f}%, below {thresh:g}%), needs review",
+    "「方格边长」不能留空：请填写棋盘每格的实际边长（mm）后再开始":
+        "\"Square size\" cannot be empty: enter the actual chessboard square size (mm) before starting",
+    "「方格边长」必须是大于 0 的有限数（mm）：请填正确的实际边长后再开始":
+        "\"Square size\" must be a finite number greater than 0 (mm): enter the actual square size before starting",
+    "「方格边长」必须是数字：请填成棋盘每格的实际毫米数（例如 15 或 25）后再开始":
+        "\"Square size\" must be a number: enter the actual square size in millimetres (e.g. 15 or 25) before starting",
+    # 控制台 / 账本常见任务标题
+    "枚举相机设备": "Enumerate camera devices",
+    "后台枚举相机（单目）": "Enumerate cameras in background (mono)",
+    "切换会话（双目）": "Switch session (stereo)",
+    "加载单目内参文件": "Load mono intrinsics file",
+    "加载单目内参文件（双目窗）": "Load mono intrinsics file (stereo window)",
+    "打开会话选择器（双目）": "Open session picker (stereo)",
+    "打开帧文件夹（单目）": "Open frames folder (mono)",
+    "打开导出文件夹": "Open export folder",
+    "打开原始逐张采集窗（Device90）": "Open Device90 manual capture window",
+    "扫描会话列表": "Scan session list",
+    "相机管理": "Camera Manager",
+    "相机管理（单目）": "Camera management (mono)",
+    "相机管理（双目）": "Camera management (stereo)",
+    "重新读取标定/装置档案": "Reload calibration / rig profile",
+    "Electron 工作台": "Electron workbench",
+    "确认采集索引": "Confirm capture index",
+    "链式输入自检": "Chain input self-check",
+    "相机实际模式探测": "Probe camera live modes",
+    "切换 Python 解释器": "Switch Python interpreter",
+    "预览 {target}": "Preview {target}",
+    "设置 {role} 相机角色": "Set {role} camera role",
+    "校验数据 {session}": "Verify data {session}",
+    "导出 zip：{name}": "Export zip: {name}",
+    "离线单目：{session}（{method}）": "Offline mono: {session} ({method})",
+    "中轴采集：新建序列": "Device90 capture: new sequence",
+    "中轴采集：拍摄": "Device90 capture: shoot frame",
+    "中轴采集：开始 B 段": "Device90 capture: start stage B",
+    "中轴采集：确认后移": "Device90 capture: confirm step move",
+    "3D 查看器": "3D viewer",
+    "3D 查看器（数据管理打开）": "3D viewer (opened from Data Manager)",
+    "3D 查看器 {session}": "3D viewer {session}",
+    "双目实时三维检测": "Stereo live 3D detection",
+    "双目录制": "Stereo recording",
+    "双目标定": "Stereo calibration",
+    "双目装置检查": "Stereo rig check",
+    "拍单目标定图": "Capture mono calibration frames",
+    "数据管理": "Data manager",
+    "离线三维重建": "Offline 3D reconstruction",
+    # help_content.py 补全（section titles + body paragraphs）
+    "1920×1080 采图 vs 工业相机高速档的一致性": "1920x1080 Capture vs Industrial High-Speed Consistency",
+    "3D 查看器：CSV 导出与快捷键": "3D Viewer: CSV Export and Shortcuts",
+    "62 项 Daemon 媒体与偏好契约": "62-Method Daemon Media and Preferences Contract",
+    "Electron 桌面工作台": "Electron Desktop Workbench",
+    "Electron 桌面端入口": "Electron Desktop Entry",
+    "FOV 视场角与标定同步": "FOV Alignment and Calibration Sync",
+    "一致性字段与结果核对": "Consistency Fields and Result Verification",
+    "两路共视 joint（平行双目）": "Joint Calibration (Parallel Stereo)",
+    "中断、日志与排障": "Abort, Logs, and Troubleshooting",
+    "中轴 90° device90：独立逐张采集": "Mid-Axis 90° (device90): Standalone Step Capture",
+    "任务台审计追踪与账本 CSV 导出": "Task Ledger Audit Trail and CSV Export",
+    "任务管理器与日志": "Task Manager and Logs",
+    "分化线 relax_after 与覆盖范围": "Relax Threshold (relax_after) and Coverage",
+    "单板链式 chain / 双板链式 chain_dual": "Single-Board (chain) / Dual-Board (chain_dual)",
+    "单目内参采图与标定的完整步骤": "Mono Intrinsics Capture and Calibration Steps",
+    "单目常见问题": "Mono Troubleshooting",
+    "单目采图与高速档": "Mono Capture and High-Speed Mode",
+    "双目三种标定方式": "Three Stereo Calibration Methods",
+    "双目与中轴 90° 逐张采集向导": "Stereo and Device90 Step-by-Step Wizard",
+    "启动方式与 Low-IL 兼容性": "Launch Modes and Low-IL Compatibility",
+    "四种方式的唯一判据": "Criteria for Choosing Calibration Method",
+    "安装包与桌面端": "Installer and Desktop App",
+    "实时控制台全量追踪两类任务": "Live Console Tracking for Both Task Types",
+    "容器怎么选：auto / mp4 / mkv / avi": "Choosing a Container: auto / mp4 / mkv / avi",
+    "广角8参数畸变与固定主点": "8-Parameter Rational Distortion and Fixed Principal Point",
+    "录制格式与容器": "Recording Format and Container",
+    "总览四步导航、快捷键与外壳偏好持久化": "Overview 4-Step Nav, Shortcuts, and Shell Prefs",
+    "数据管理：改名、导出、回收站与恢复": "Data Manager: Rename, Export, Trash, and Restore",
+    "标定参数与质量门禁": "Calibration Parameters and Quality Gates",
+    "标定失败与强制采用": "Calibration Failure and Forced Adoption",
+    "标定板参数口径：内角点不是方格数": "Board Parameters: Inner Corners vs Squares",
+    "标定质量诊断卡：0.6 m 深度不确定度": "Calibration Diagnostics Card: 0.6 m Depth Uncertainty",
+    "格式协商：设备支持优先、用户选择其次": "Format Negotiation: Device Support First",
+    "自包含安装包 SphereMotion-0.3.5-setup.exe": "Self-Contained Installer SphereMotion-0.3.5-setup.exe",
+    "质量未达标：旁路保存与正式采用": "Below Quality Threshold: Side-Save vs Formal Adoption",
+    "跨界面共享偏好记忆": "Shared Preferences Across Interfaces",
+    "采集门限：停稳上限 / 清晰度下限 / 放宽模式": "Capture Gates: Stability / Sharpness / Relaxed Mode",
+    "高速预设 720x300 @ 500+ FPS": "High-Speed Preset 720x300 @ 500+ FPS",
+    "  **auto**（默认）：让设备格式决定，未压缩设备落 `.mkv` + HuffYUV 无损。\n  **mkv**：无损首选，长录制也用它 —— AVI 有经典单文件 2 GiB 上限，MKV 没有。\n  **avi**：与 mkv 同类可用，但长录制有 2 GiB 风险，程序会明确提示改 mkv。\n  **mp4**：体积最小、随处可播，但只能落 `mp4v`（有损）；本机 avc1 / H264 缺 OpenH264 DLL。要兼容性选 mp4。\n\n**`.mp3` 是纯音频，不是视频容器**，`--container mp3` 会被 argparse 直接拒绝；要视频请用 `mp4`。\n\n容器 / 编码器只是外壳，`--fps` 是给相机的请求值；容器标称帧率取相机协商值，真实节奏看 `left_times.csv` / `right_times.csv`。":
+        "  **auto** (default): follows the device native format; uncompressed devices write lossless `.mkv` + HuffYUV.\n  **mkv**: preferred lossless format, also safe for long recordings (no 2 GiB AVI cap).\n  **avi**: usable like mkv, but long recordings hit the 2 GiB limit (the app warns to switch to mkv).\n  **mp4**: smallest size and universal playback, using lossy `mp4v` (OpenH264 DLL is absent for avc1/H264).\n\n**`.mp3` is audio-only, not a video container**; `--container mp3` is rejected by argparse—use `mp4` for video.\n\nContainer/codec is only the wrapper and `--fps` is requested; actual frame pacing is recorded in `left_times.csv` / `right_times.csv`.",
+    "  **中断选中 / 中断全部**：先试优雅退出，3 秒不退再强制结束整棵进程树。不要直接关窗口 —— 那不会杀子进程，相机可能仍被占着。\n  **打开日志文件**：子进程任务日志在 `logs/tasks/<日期>/task*_<标题>.log`；GUI 回调异常写 `outputs/logs/gui_errors.log`，启动链写 `outputs/logs/launch.log`。\n  **瞬时操作**（角色绑定 / 枚举 / 保存）跑得太快，没有取消点，中断请求可能接不住 —— 状态条会说明。\n\n卡住时先看「正在运行」表里有没有你的任务、PID 是多少，再去日志里搜同一时间点。":
+        "  **Stop selected / Stop all**: attempts graceful termination first, then force-kills the process tree after 3 s. Do not simply close the window—that leaves child processes holding the camera.\n  **Open log file**: subprocess logs are in `logs/tasks/<date>/task*_<title>.log`; GUI callback tracebacks go to `outputs/logs/gui_errors.log`, and launcher logs to `outputs/logs/launch.log`.\n  **Instant actions** (role binding / enumeration / saving) finish too fast to have a cancel point, as noted in the status bar.\n\nIf stuck, check the Running table for the task and PID, then search the logs around that timestamp.",
+    "  **实测光轴夹角** `angle_deg`：从 R 算，是装置真实角度的唯一证据。\n  **基线 mm**：`||T||×1000`，和卷尺量到的比；差 >5% 先怀疑中轴 / 旋转方向或内参。\n  **err_left / err_right / RMS / epipolar RMS**：重投影与极线误差。好看不等于几何正确；parallel 的极线 RMS 是校正后 y 差，angled 的是 F 矩阵点线距，两种数字**不可比**。\n  **`intrinsics_suspect`**：左右 fx 差 >30% 或畸变异常，先复核内参。\n  **`consistency.rot_max_deg` / `trans_max_mm`**：多姿态解的一致性，强制采用前必看。\n  **`same_board_ref.warn`**：参考图之间板动了 / 对焦变了，外参不可信，重拍参考段。":
+        "  **Measured angle** `angle_deg`: computed from R; the sole evidence of true rig angle.\n  **Baseline mm**: `||T||*1000`, compared against tape measurement; >5% difference indicates axis/sign or intrinsics issues.\n  **err_left / err_right / RMS / epipolar RMS**: reprojection and epipolar error (rectified y-diff in parallel vs F-matrix point-line distance in angled—not directly comparable).\n  **`intrinsics_suspect`**: left/right fx differs by >30% or abnormal distortion; recheck intrinsics.\n  **`consistency.rot_max_deg` / `trans_max_mm`**: multi-pose consistency; inspect before forced adoption.\n  **`same_board_ref.warn`**: board moved or focus shifted between reference shots; recapture reference frames.",
+    "  **平行窗（joint）** 的「目标对数 张」就是收够多少对就停，没有「五个角都要拍到」这条约束 —— 面板上写得很清楚。\n  **大角度窗（chain / chain_dual）** 的「分化线 张」才是 `--relax-after`：在此之前覆盖要求 5/5（四角+中央全绿），拍够分化线张数后放宽到 4/5。这是为「零共视时凑齐五个角确实很难」准备的，不自动放宽，必须你填了张数并真的拍够。\n\n分化线不是质量上限，够 4/5 仍要继续收够目标张数；只想验证通路时用 `--target 8`，正式标定默认 40 对、最少 20 对才肯标。":
+        "  **Parallel window (joint)**: Target pairs stops as soon as enough pairs are collected, with no 5-zone coverage requirement.\n  **Wide-angle window (chain / chain_dual)**: Relax threshold sets `--relax-after`: before reaching this count, 5/5 coverage (four corners + centre) is required; afterward it relaxes to 4/5. It never relaxes automatically unless you specify and reach this count.\n\nIt is not a quality cap—keep collecting up to the target count. Use `--target 8` for quick checks; formal calibration defaults to 40 pairs (minimum 20).",
+    "  **广角8参数畸变**（`--rational-model`）：畸变从 5 参数换成 8 参数有理模型（径向 k1..k6 + 切向 p1/p2）。只在视场很广、画面边缘直线明显弯成弧时开；开了要多收姿态且必须铺到画面边角，姿态不够会过拟合 —— 重投影变小，外参与深度反而更差。默认关，和历史结果同口径。\n  **固定主点（少姿态防漂）**（`--fix-principal-point`）：把 (cx,cy) 固定在图像中心不参与优化。只在姿态少于约 10 个、或板始终在画面中央时开 —— 那种情况下主点会和焦距 / 畸变互相抵消而漂掉。代价是主点若真有装配偏差，会被强制带进所有结果且不报警。默认关。\n\n另一个常驻开关「把 FOV 应用到当前装置的左右相机」是装置级事实（档案的 `fov_apply`），标定和录制都服从它；大角度装置即使开也不裁剪。":
+        "  **8-parameter rational distortion** (`--rational-model`): switches from 5 to 8 parameters (k1..k6, p1, p2). Enable only for wide-angle lenses with strong edge curvature, and cover all corners with plenty of poses to avoid overfitting. Off by default.\n  **Fix principal point** (`--fix-principal-point`): pins (cx, cy) to the image centre. Use only when <10 poses are available or the board stays centred; off by default so true optical offsets are not baked into results.\n\nThe persistent 'Apply FOV to active rig cameras' switch (`fov_apply`) governs both calibration and recording (ignored in wide-angle rigs).",
+    "  · 检不到球：先看启动那行 `[颜色] … 生效阈值 H… S… V…`。不选颜色预设就是白 / 浅色球默认档（V>175、S<80），红球 / 橙球饱和度远高于 80，必然 0 检出。\n  · 镜面金属球：实时不支持（要 specular 种子，实时没有）；先录一段 → 点选球心 → 第④步离线。\n  · 深度不对：球径填错多少深度就错多少，单位是米，用卡尺量。\n  · 画面太暗：V 低于 70 检不到；固定曝光 / 白平衡 / 焦距再拍。":
+        "  - Ball not detected: check the startup line `[Color] ... active thresholds H... S... V...`. Without a preset, the default is white/light ball (V>175, S<80), which gives 0 detections on red/orange balls.\n  - Mirror metal ball: not supported in live mode (needs specular seed); record first, pick centre, then run step 4 offline.\n  - Wrong depth: depth scales directly with ball diameter (in metres; measure with calipers).\n  - Too dark: V<70 cannot be detected; lock exposure/white-balance/focus.",
+    "**仓库入口**：根目录跑 `run.bat electron` 直接启动，不用手敲 npm；提权被取消或只想看界面时用 `run.bat electron-skip-uac`。门厅工具条也有「Electron 工作台」按钮，只有仓库带 `electron/` 时才出现。\n  **Low-IL 兼容**：顶栏标出当前完整性级别 —— 普通权限 / 管理员 / 低完整性。程序文件带低完整性标签时明确告警，管理员重启仍受限时在弹 UAC 前先提示，不静默失败。\n  安装包 / 纯净包不带 electron，正式业务仍以 Tk 界面为准。":
+        "**Repo entry**: run `run.bat electron` from the root (or `run.bat electron-skip-uac` without elevation); the Hub toolbar also shows the Electron Workbench button when `electron/` is present.\n  **Low-IL compatibility**: the top bar shows the current integrity level (Medium / High / Low) and warns before UAC if executables carry a Low integrity label.\n  Release installers/clean bundles omit Electron; formal workflows rely on the Tk GUI.",
+    "**列数 / 行数**是**内角点**数量，不是方格数。8×5 的棋盘指每行 8 个内角点、共 5 行，对应 9×6 个方格 —— 数方格会多一个。\n**方格边长**按尺子量出来的实际印刷尺寸填（常见 25 mm），打印选「实际大小 / 100%」。它是本项目唯一与相机无关的长度真值：角点物点按 `square_mm/1000` 生成米制坐标，基线 `||T||×1000` 和全部三维尺寸都跟着它缩放 —— 填错多少，基线和深度就按比例错多少，而 RMS 照样好看。\n**目标距离**是相机到板的大致距离，用于估算视野覆盖，不是精确值。":
+        "**Cols / Rows** count inner corners, not squares (an 8x5 board has 9x6 squares).\n**Square size** must be the ruler-measured printed size in mm (commonly 25 mm, printed at Actual Size / 100%). It is the sole camera-independent length truth: baseline and all 3D coordinates scale linearly with it.\n**Target distance** is an approximate distance for FOV coverage estimation.",
+    "**双目工作台**：标定方式下拉给四种 —— 联合 joint（平行）、单板链式 chain、双板链式 chain_dual（零共视）、中轴 90° device90；切换方式时表单字段跟着变，参数在发请求前先校验，不合格直接拦下。\n  **中轴 90° 逐张采集**：固定步距 schema 2 向导，按「采集 → 重拍 / 推进 → 结束分段 → 切 B 面」逐站走，每站帧和 step_mm 都存在 session.json；不发 Z_A/Z_B，中途可 retake 重拍。\n  标定质量不达标时默认旁路保存，勾「强制采用」才覆盖正式标定，动作前有安全确认。":
+        "**Stereo workbench**: supports joint, chain, chain_dual, and device90 calibration modes; form fields adapt dynamically and validate before launch.\n  **Mid-axis 90° step capture**: schema 2 fixed-step wizard guiding through Capture -> Retake/Advance -> End stage -> Switch to Side B, saving frames and step_mm to session.json.\n  Low-quality calibrations save aside by default unless Forced Adoption is explicitly confirmed.",
+    "**启动**：根目录跑 `run.bat electron`，或点门厅工具条的「Electron 工作台」按钮（只有仓库带 `electron/` 时才出现），不用手敲 npm；不想提权就用 `run.bat electron-skip-uac`。\n  Electron 已接通 **59 个 daemon RPC 与 9 个视图**，逐功能操作说明见「Electron 桌面工作台」分区。\n  它仍是实验原型（package.json 写明 not a replacement of the Python GUI），不进安装包 / 纯净包，正式业务结论以 Tk 界面为准。":
+        "**Launch**: run `run.bat electron` (or `run.bat electron-skip-uac`), or click Electron Workbench in the Hub when `electron/` exists.\n  Electron connects **59 daemon RPCs and 9 views**.\n  It remains an experimental prototype and is excluded from release installers; formal workflows use the Tk GUI.",
+    "**四步快速导航条**：总览页顶部是 `.qs-strip` 四张卡片 —— ① 相机绑定、② 标定质量、③ 录制与数据、④ 三维与帮助，卡片直接显示就绪 / 待办状态，点一下跳到对应视图。\n  **快捷键**：`Ctrl+1..9` 按侧栏顺序跳到第 N 个视图，`Ctrl+/` 打开操作指南并聚焦搜索框；正在输入框打字时不抢键。\n  **外壳偏好持久化**：主题、样式预设、侧栏折叠与启用模块经 shell:readPrefs / shell:writePrefs 存在 outputs/electron_userdata/shell_prefs.json，不写工作区 config/；只认四个白名单键，临时文件加改名原子落盘，白名单外的键直接拒绝。":
+        "**Four-step quick strip**: Overview top cards (1. Cameras, 2. Calibration, 3. Record & Data, 4. 3D & Help) show readiness and jump directly to each view.\n  **Shortcuts**: `Ctrl+1..9` switches views; `Ctrl+/` opens Help and focuses search (ignored while typing in inputs).\n  **Shell preferences**: theme, preset, sidebarCollapsed, and enabledModules persist atomically via shell:readPrefs/writePrefs to `outputs/electron_userdata/shell_prefs.json` without touching workspace `config/`.",
+    "**棋盘内角点 列×行** = 每行 / 每列的内角点个数，不是黑白方格数。8×5 指每行 8 个内角点、共 5 行，对应 9×6 个方格；数方格会多算一个，角点检测永远失败。\n\n**方格 mm** 按尺子量出来的实际印刷尺寸填（常见 25 mm），打印时选「实际大小 / 100%」。`BoardSpec.object_points()` 把角点坐标乘 `square_mm/1000` 生成米制物点；基线 `||T||×1000` 和所有三维坐标都按这个尺度解出来 —— 填错多少，基线和深度就按比例错多少，而重投影 RMS 照样可以很好看。\n\n打印用 `make_calibration_board.py --cols 8 --rows 5 --square 25 --page a4-landscape`，同一组合同时出 png 和 pdf。":
+        "**Board inner corners (Cols x Rows)** count internal intersections, not squares (8x5 = 9x6 squares; counting squares makes corner detection fail).\n\n**Square mm**: enter the ruler-measured printed square size (commonly 25 mm, printed at Actual Size / 100%). `BoardSpec.object_points()` scales everything by `square_mm/1000`.\n\nGenerate printable boards with `make_calibration_board.py --cols 8 --rows 5 --square 25 --page a4-landscape` (outputs PNG and PDF).",
+    "**预设视角**：3D 透视 / 俯视 XY / 正视 XZ / 侧视 YZ 一键切换，另有重置视角；画布 60fps，可缩放、平移。\n  **快捷键**：Space 在视图激活时切换播放 / 暂停（焦点在输入框上时不触发）；倍速滑块控制回放快慢。\n  **CSV 导出**：点「导出 CSV」把逐帧轨迹点落盘，没有轨迹点时给出可行动提示，不会导出空文件。\n  数据由 viewer.trajectory 读取，daemon 不可用时回落旧 trajectory 桥。":
+        "**Preset views**: one-click 3D perspective, Top XY, Front XZ, Side YZ, and Reset; 60fps zoom/pan canvas.\n  **Shortcuts**: Space toggles Play/Pause when active (ignored in text inputs); speed slider adjusts playback.\n  **CSV export**: writes per-frame 3D points via 'Export CSV' with actionable feedback if empty.\n  Reads via `viewer.trajectory`, falling back to the legacy bridge when needed.",
+    "Electron 与 Tk 共用同一份偏好文件 config/gui_state.json：在任一界面改的棋盘行列数、方格边长、门限、容器默认值，另一界面打开就认账。\n  底层对应 prefs.get / prefs.set，只接受 mono. / stereo. / board. 三个前缀的输入；派生量和路径类键一律不收，防止它变成任意配置写入口。\n  注意它只存 UI 输入，标定结果、相机绑定仍走各自的正式路径。":
+        "Electron and Tk share `config/gui_state.json`: changes to board dimensions, gates, or container defaults carry across both UIs.\n  Backed by `prefs.get` / `prefs.set`, accepting only `mono.`, `stereo.`, and `board.` prefixes (derived values and file paths are rejected).\n  Stores UI inputs only; calibrations and camera bindings use their own formal files.",
+    "FOV（视场角）管理在装置档案页，记录两路镜头的视场差：尺度 left→right、裁剪框 (x,y,w,h)、共同输出尺寸与裁剪余量。\n  **标定同步**：勾选「应用到当前装置」后，标定与录制都服从同一份裁剪参数；数据源唯一是装置档案，FOV 管理器、双目窗、录制链路看到的字段始终一致。\n  大角度（angled）装置不做 FOV 裁剪：两路近乎不共视，单应裁剪没有物理意义，程序会明确忽略。\n  底层对应 fov.get / fov.set / fov.reset 三个 RPC。":
+        "FOV management lives in Rig Profiles and records left->right scale, crop box `(x,y,w,h)`, common output size, and margin.\n  **Sync**: enabling 'Apply to active rig' keeps calibration and recording aligned to the same profile crop.\n  Wide-angle (`angled`) rigs ignore FOV cropping because the views barely overlap.\n  Backed by `fov.get`, `fov.set`, and `fov.reset` RPCs.",
+    "`--container` 默认 `auto`。协商顺序：\n  1. 看设备原生格式（H264 / MJPG / mp4v / raw），定编码器候选和容器候选优先级（raw 先试无损 HFYU / FFV1）；\n  2. 用户显式选的容器**先试**设备兼容编码器；\n  3. 本机 writer 打不开就回落到设备支持的容器。\n\n不靠 `isOpened()` 判可用 —— 实测 mp4 + HFYU / FFV1 会被 FFmpeg 静默换成 h264 且假成功，探针写两帧读回校验 FourCC 才认。协商的五个字段（设备格式 / 用户选择 / 实际容器 / 编码器 / 判定理由）写进日志和 `session.json.environment`。":
+        "`--container` defaults to `auto`. Negotiation order:\n  1. Inspect native device format (H264 / MJPG / mp4v / raw) to rank codecs and containers (raw tries lossless HFYU / FFV1 first);\n  2. Explicit user container tries device-compatible codecs first;\n  3. Fall back to a supported container if the local writer fails.\n\nAvailability is verified by writing two probe frames and reading back FourCC (not `isOpened()` alone), recording all 5 negotiation fields in `session.json.environment`.",
+    "`--high-speed` = 曝光 **100 µs** + **720×300** 居中 ROI + 请求 **526 fps**。本机 GenTL 工业相机双路实测各约 522 fps；720×540 时Type-A 链路只有约 325 fps，所以高速必须裁 ROI。\n\n**ROI 会改变 `image_size`，旧标定立刻作废**：720×540 的标定不能拿来录 720×300，程序会在录制 / 实时入口核对并拒绝。拍标定图、标定、录制、实时四处必须同一档：`capture_board.py --high-speed` 会一起把曝光压到 100 µs，避免「录的是高速档、拍板图还用 5000 µs」。只想换曝光不改 ROI 时用 `--exposure-us 100` 并显式给 `--width/--height`。\n\n高速开关目前只在命令行（`record_stereo.py` / `run_realtime_stereo.py` / `calibrate_stereo.py`），GUI 默认仍是 24 fps 档；装置档案`工业相机大角度高速720x300` 已按 720×300@526 配好。":
+        "`--high-speed` sets **100 us** exposure + **720x300** centred ROI + **526 fps** request (~522 fps measured dual-GenTL vs ~325 fps at 720x540).\n\n**ROI changes `image_size` and invalidates prior calibrations**: capture, calibration, recording, and live detection must all use the same profile (`capture_board.py --high-speed` also sets 100 us). Use `--exposure-us 100` with explicit `--width/--height` to change exposure without ROI.\n\nCurrently CLI-only (`record_stereo.py` / `run_realtime_stereo.py` / `calibrate_stereo.py`); GUI defaults to 24 fps.",
+    "daemon_v1 契约唯一来源是 apps/bridge/daemon_v1.py 的 RPC_METHODS，当前登记 **62 个**方法、分 12 组；S7 媒体组新增 media.preview.status（预览槽与仲裁历史）、media.preview.stop_all（一次性释放预览）、media.snapshot（单帧 base64 JPEG，取不到就回结构化不可用错误），配套只读端点 `GET /media/status`。\n  采图 / 录制 / 体检前 daemon 自动调用预览仲裁释放占用机位；偏好仍走 prefs.get / prefs.set，与 Tk 共用 config/gui_state.json，只收白名单前缀。契约可经 `GET /schema` 自描述发现。":
+        "The single source of truth for daemon_v1 is `RPC_METHODS` in `apps/bridge/daemon_v1.py` (**62 methods** across 12 groups), including S7 media controls (`media.preview.status`, `media.preview.stop_all`, `media.snapshot`, and `GET /media/status`).\n  Before capture/recording/doctor, the daemon arbitrates and releases busy preview slots; prefs share `config/gui_state.json` via `prefs.get`/`prefs.set`, discoverable at `GET /schema`.",
+    "「高级」折叠区里两个手填门限：\n  **停稳上限 px** —— 连续两帧角点位姿变化的上限（默认 3 px）。手持时每个姿势停稳约 1 秒，程序自动挑停稳的那几帧；板在动就收不进去。\n  **清晰度下限** —— 传入 `--min-sharpness`。真正生效的是相对门限：低于本组中位数 40% 的帧被拒；focus = Laplacian 方差 × 每格像素数，与格子大小无关，整组都软只提示不拒收。\n\n**放宽模式（手持拍摄）** 只放松面积 / 边距 / 亮度三项，不会覆盖你手填的停稳上限和清晰度下限 —— 面板上那行提示是字面意思。":
+        "Two manual gates in the Advanced collapsible section:\n  **Max motion (px)**: max corner displacement between consecutive frames (default 3 px) to pick steady poses.\n  **Min sharpness**: passed as `--min-sharpness`; frames below 40% of the batch median focus are rejected (with size-normalized Laplacian variance).\n\n**Relaxed mode (handheld)** only relaxes area, margin, and brightness gates—it never overrides your stability or sharpness limits.",
+    "两路 90°、板一次只能正对一台时用。它有自己独立的采集窗「中轴90°独立逐张采集」：手动逐张、状态机推进，**预览会自适应缩放**以便看清整块板；主步骤表单做了简化，**不显示分化线和「④同框相机」**（这两项是链式窗的东西，90° 装置用不上）。\n\n流程：先把装置复位到机械起点 k=0、板绕中心中轴转 90°，分别拍 A / B 两段正对停稳图；它**必须先有一份双目内参**（.npz 里的 K/D，不要 `mono_calibration.json`），外参由程序自己重新解。卷尺量两镜头中心距强烈建议填 —— 装反或中轴方向错时，它是少数能自动报警的证据（偏差 >5% 判不可用）。\n\n没有内参文件时用「采集双路内参图」按钮补一组，落在 `outputs/d90_intrinsics/`，再回填到「内参文件 / 目录」。":
+        "Use when cameras are ~90 deg apart and the board faces one camera at a time. Its dedicated 'Mid-Axis 90° Step Capture' window scales previews automatically and hides chain-only fields.\n\nWorkflow: reset to k=0, rotate 90 deg around the mid-axis, and capture steady A/B stages. Requires stereo intrinsics (K/D in `.npz`, not `mono_calibration.json`); entering tape-measured lens spacing catches reversed or misoriented axes (>5% discrepancy).\n\nIf missing intrinsics, use 'Capture Dual Intrinsics Frames' (`outputs/d90_intrinsics/`).",
+    "两路看不到同一区域时用，判据只有一条：录制时两路画面里有没有重叠。\n  **单板链式 chain**：只剩一处能同时看到整块板。要拍 left / right 内参图 + 一组板不动的 ref_left / ref_right。\n  **双板链式 chain_dual**：两路完全看不到同一区域。两块板固定在同一支架，另需一对参考图和一张同时拍到 A/B 两板的图。没有可用内参时先在**同一分辨率**下跑一次 chain_dual，它会把 K1/D1/K2/D2 和 R/T 一起写进新的 `.npz`。\n\n四段图落在 `outputs/chain_frames/<时间戳>/`，GUI 提供「采集标定板图…」「重拍某一步…」「检查链式输入」三个入口。参考段要求板完全不动，动了这一组就废。":
+        "Use when the two cameras have little or no overlapping FOV during recording.\n  **chain (single board)**: capture left/right intrinsics plus stationary ref_left/ref_right.\n  **chain_dual (dual boards)**: two boards fixed on one rig, plus reference shots and a joint A/B shot; writes K1/D1/K2/D2 and R/T into a new `.npz`.\n\nFrames save under `outputs/chain_frames/<timestamp>/` via 'Capture board frames…', 'Retake step…', and 'Check chain inputs'. Keep the board completely still during reference shots.",
+    "两路能同时看到同一块板时用。一次拍完、两路外参直接解出来，最省事也最准；深度靠校正后的视差，0.6 m 处半径项误差约 ±0.35 mm。\n\n采集档必须能双开（本机 1920×1080@30）。标定启动时还会自动估一次 FOV 对齐：较窄一路做参考、较广一路裁到共同视场，两路统一到不放大任何一路的共同尺寸；估不出来直接退出 1，不会按原生分辨率硬标。\n\njoint 不存标定图（只在内存里取帧），所以「找不到上次的照片」通常是没存，不是丢了。":
+        "Use when both cameras see the same board together. Captures in one pass with direct extrinsics and stereo rectification (~+/-0.35 mm at 0.6 m).\n\nBoth cameras must open in the same profile (1920x1080@30 locally); FOV alignment auto-crops the wider view to the shared region without upscaling (exits 1 if alignment cannot be estimated).\n\njoint keeps frames in memory only without saving board images to disk.",
+    "任一窗口都能开任务管理器（`ConsoleWindow`），它是唯一能中断任务的窗口。\n  **正在运行**（上方）与**全部任务**（下方）两张表，列是 # / 任务 / PID / 已运行 / 状态；状态含「运行中 / 完成 / 返回码 N」，质量差会并到「完成」那行，没停干净会标「未停干净」。\n  **独立子进程任务**由 TaskRunner 管，带 PID 和日志；\n  **进程内动作任务**（相机枚举 / 预览 / 角色绑定 / 导出…）不经过TaskRunner，控制台用轮询任务账本（mtime / size）的办法让它们也出现在表里 —— 以前它们执行完就消失，用户以为「管理器里没记录」。":
+        "Task Manager (`ConsoleWindow`) can be opened from any window and is the only place to abort running tasks.\n  Shows both **Running** (top) and **All Tasks** (bottom) tables with #, Task, PID, Elapsed, and Status.\n  **Subprocess tasks** are managed by TaskRunner with PID and logs; **in-process actions** (enumeration, preview, role binding, export) appear via ledger polling (`mtime`/`size`) so they are also tracked.",
+    "单目走另一条链：先采标定板图，再标内参，深度靠已知球径先验 `Z = f·D/(2r)`。\n  1. 单目窗「① 采图」用 `capture_board` 采一组多姿态图，落在 `outputs/mono_calib_frames/<时间戳>/`（`_current.json` 是采过一次才写，别当固定结构）；\n  2. 「② 标定」跑 `calibrate_mono.py`，得到 `config/mono_calibration.json`（一台相机的 K/D，不是双目 .npz）；\n  3. 颜色阈值另跑 `calibrate_color.py --camera 0`，拖到掩膜里只有球是白的再按 `s`；焦距用 `calibrate_focal.py --camera 0 --distance 1.0 --ball-diameter 0.04` 把球放在量好的距离上，绿圈稳定后按 `s`；\n  4. 运行时把配置带上，球径单位是**米**（`--ball-diameter 0.04`）。\n\n分辨率 / 镜头设置变了就必须重标；单目误差比双目大一个量级，它解决的是「只有一台相机也能测」，不是替代双目。":
+        "Mono uses a single-camera chain: capture board frames -> calibrate intrinsics, estimating depth from known ball diameter (`Z = f*D/(2r)`).\n  1. Step 1 Capture saves multi-pose frames to `outputs/mono_calib_frames/<timestamp>/`.\n  2. Step 2 Calibrate runs `calibrate_mono.py` to write `config/mono_calibration.json`.\n  3. Tune colour with `calibrate_color.py` or single-point focal length with `calibrate_focal.py --ball-diameter 0.04 --distance 1.0`.\n  4. Ball diameter passed to runtime is in **metres**; re-calibrate whenever resolution or lens focus changes.",
+    "单目页 `#mono-diag-card`、双目页 `#stereo-diag-card` 是只读的标定质量诊断卡，实时展示质量事实，不在卡片里改任何标定。\n  单目卡给出焦距 / 直径 / 系统半径偏差分量；双目卡列出**0.6 m 深度 σ（mm）**等不确定度指标，复检会触发 stereo.verify_calib 并刷新卡片。\n  你勾「强制采用」收下未过门槛的标定时，卡片显示「用户强制采用（已保留原始告警）」，原始判定和告警清单原样保留可溯源；强制保存的不可用标定另有「标记不可用」徽标，不会把差结果伪装成合格。":
+        "Read-only diagnostic cards (`#mono-diag-card`, `#stereo-diag-card`) display live calibration quality metrics without mutating calibration.\n  Mono shows focal/diameter/radius components; stereo shows 0.6 m depth uncertainty sigma (mm) and refreshes on `stereo.verify_calib`.\n  Forced adoption preserves all original warnings and displays an 'User adopted (original warnings retained)' / unusable badge.",
+    "原则只有一条：**拍标定图、标定、录制、实时必须同一采集档**，否则深度按比例错且看不出来。\n\n  **UVC / MSMF 双路**：本机唯一稳定双开的是 1920×1080@30。装置档案填这一档；`capture_board` 默认的 2560×1440 会让其中一路会话失效 —— 标定记成 2560、录制只能 1080，永远对不上。\n  **GenTL 工业相机**：不吃 1920×1080 安全档。按 serial 身份寻址，档位由 `gentl_modes` 决定（高速预设 > 显式宽高 > 标定档 > 档案档 > 相机最高）。此时界面不填宽高，让相机走原生最高档；强行填 1920×1080 会把原生最高档顶掉。\n\n`_gentl_report.py` 记录设备节点写入的 applied / rejected，「设了 720×300 却拿到全幅」不再静默。":
+        "One rule: **board capture, calibration, recording, and live tracking must share the exact same capture profile**, or depth scales silently wrong.\n\n  **UVC / MSMF dual**: use the verified dual-open profile (1920x1080@30 locally) in the rig profile.\n  **GenTL industrial**: addressed by serial; leave UI width/height blank unless overridden (`gentl_modes` precedence), and check `_gentl_report.py` applied/rejected fields.",
+    "左侧会话列表、右侧详情，点一行看帧数、标定与产物检查结果。\n  **改名 / 标签**：直接改会话名与分组标签；**导出**：按会话导出脱敏压缩包，默认不含视频。\n  **回收站**：「移入回收站」是软删除，数据进回收站不永久删；在「回收站」标签页可一键恢复，也可切换校准档案。\n  所有写操作走 daemon 的 data.* RPC，daemon 不可用时回落旧动作桥，不弹窗。":
+        "Session list on the left, details on the right showing frame counts, calibration, and product checks.\n  **Rename / Tag**: edit session labels and group tags; **Export**: build sanitized archives (video excluded by default).\n  **Trash**: soft-delete moves data to `_trash` for one-click restore or calibration profile switching.\n  Writes go via daemon `data.*` RPCs with fallback to the legacy action bridge.",
+    "帧率由相机决定：UVC 双路本机 1920×1080@30 稳定；GenTL 工业相机走高速档（`--high-speed` = 100 µs 曝光 + 720×300 ROI + 请求 526 fps，实测两路各约 522 fps）。时长看球的运动：至少要覆盖完整的一圈或一段轨迹，太短的话三维点太少、看不出形状。\n\n录制时不要动相机和支架 —— 标定是相对位置，动了就得重标。容器与编码器按「设备支持优先、用户选择其次」协商，详见「录制格式与容器」分区。":
+        "Frame rate depends on the camera (1920x1080@30 on UVC; ~522 fps on GenTL with `--high-speed` 720x300 ROI @ 100 us). Record long enough to cover a full arc or trajectory.\n\nDo not move cameras or mounts after calibration. Container and codec follow device-first negotiation.",
+    "按「两路还能不能同时看到同一块板」单选：\n  · 还能充分共视 → 回「平行双目」窗用 joint；\n  · 只剩一处能同时看到整块板 → chain；\n  · 完全看不到同一区域 → chain_dual；\n  · 两路 90°、板一次只能正对一台 → device90。\n\n选错不会崩，几何前提不成立时残差仍可能好看；不要拿 RMS 当判据。装置真实夹角由标定 R 算出来（`angle_deg`），不写死 90°。":
+        "Choose by whether both cameras see the same board simultaneously:\n  - Substantial shared view -> `joint` in Parallel Stereo;\n  - Board visible to both at one shared pose -> `chain`;\n  - Zero shared FOV -> `chain_dual`;\n  - ~90 deg layout facing one camera at a time -> `device90`.\n\nTrue rig angle is solved from R (`angle_deg`), never hardcoded to 90 deg.",
+    "进程内动作（kind=action，如相机枚举 / 预览 / 角色绑定 / 导出）不产生独立日志文件；task.log 检测到这类任务时，从共享账本合成任务键、来源、宿主 PID、状态 / 退出码、起止时间、耗时与 Meta，响应带 `synthetic: true`，日志面板不再显示空状态。\n  任务台点「导出任务账本 CSV」，按当前状态 tab + 关键词筛选一键导出 tasks_ledger.csv，列含 key / title / kind / source / status / exit_code / pid / started_at / duration_s；UTF-8 BOM + CRLF，Excel 直接打开不乱码，本地下载不另开通道。":
+        "In-process actions (`kind=action`, e.g. camera scan, preview, role binding, export) have no separate log file; `task.log` synthesizes key, source, host PID, status/exit code, timestamps, duration, and meta from the shared ledger (`synthetic: true`).\n  Click 'Export Task Ledger CSV' to export filtered rows (`tasks_ledger.csv`, UTF-8 BOM + CRLF for Excel).",
+    "默认拦：标定结果 `not ok` 时 `StereoRig.from_result()` 直接抛错，绝不静默生成参数。GUI 里「强制采用标定结果…」是**二次确认**的链路测试档：\n  1. 不加 `--force-save` 时，质量差的产物只另存为旁路文件，激活装置档案绝不改动；\n  2. 点「强制采用…」确认后，子进程带 `--force-save` 把结果写进**正式标定路径**，可直接用于录制与三维分析；\n  3. 写入前先把旧标定备份到同目录 `_before_force_<时间戳>`（.npz / .json 两份）；\n  4. 落盘 JSON 的 `quality` 里写死 `forced_unusable=True` / `usable=False`，原始质量告警保留供溯源。\n\n弹窗会把 `rot_max_deg` / `trans_max_mm` 和正式路径摆出来给你判断；取消则按默认旁路处理。":
+        "Blocked by default: `StereoRig.from_result()` raises when `not ok` instead of silently emitting bad parameters. 'Adopt calibration result…' requires explicit confirmation:\n  1. Without `--force-save`, poor results save aside and leave the active rig profile untouched;\n  2. Confirmed runs pass `--force-save` to write the formal calibration path;\n  3. Existing `.npz`/`.json` are backed up as `_before_force_<timestamp>` first;\n  4. Saved JSON records `forced_unusable=True` / `usable=False` with original warnings preserved.",
+    # ---- 2026-12-14 Wave 3 Tk 修复新增文案 ----
+    "当前装置档案缺失：{name}": "Active rig profile not found: {name}",
+    "量 FOV 已中断，档案未改": "FOV measurement cancelled; profile left unchanged",
+    "录制时长「{secs}」无效：请填大于或等于 0 的数字（秒）":
+        "Invalid recording duration \"{secs}\": enter a number >= 0 (seconds)",
+    "color 一帧都没检出，已用 hough 重试一遍（你的偏好 auto 不变，下次打开仍按 auto）…":
+        "Color detected 0 frames; retrying once with hough (your auto preference stays unchanged)…",
+    "一帧都没检出（结果为空，已写降级标记）：检测器不适合这颗球。把「检测器」换成 hough 或 fusion 再跑一次，或先「点选球心」":
+        "0 frames detected (empty trajectory, marked degraded): detector does not fit this ball. Switch Detector to hough or fusion and rerun, or Pick ball centre first",
+    "离线检测未跑成功（退出码 2）：视频打不开、为空帧或参数有误":
+        "Offline detection failed (exit code 2): cannot open video, empty frames, or invalid arguments",
+    "[外部任务 PID {pid}] 已确认停掉": "[External task PID {pid}] confirmed stopped",
+    "[外部任务 PID {pid}] 未能确认停掉，可能已结束或无权限":
+        "[External task PID {pid}] could not confirm stop (may have exited or lack permission)",
+    "「棋盘内角点」列数和行数必须是整数（至少为 2）":
+        "\"Board inner corners\" cols and rows must be integers (>= 2)",
+    "「棋盘内角点」列数和行数必须 ≥ 2": "\"Board inner corners\" cols and rows must be >= 2",
+    "棋盘规格无效：{error}": "Invalid chessboard specification: {error}",
+    "seed 帧不能为负数。": "Seed frame cannot be negative.",
+    "读不到第 {frame} 帧（可能超出视频总帧数）；保留当前画面与点选。":
+        "Cannot read frame {frame} (may exceed total frames); keeping current frame and clicks.",
+    # ---- 2026-12-14 Wave 4 opencode 修复新增文案 ----
+    "正在扫描可清理项…": "Scanning cleanable items…",
+    # ---- 2026-12-15 Wave 7 worker3 后台化与失败提示 ----
+    "正在扫描会话…": "Scanning sessions…",
+    "正在导出轨迹数据…": "Exporting trajectory data…",
+    "正在统计待清理文件…": "Measuring cleanup targets…",
+    "还没跑过三维（没有 traj3d.csv）": "3D has not been run yet (no traj3d.csv)",
+    # ---- 2026-12-15 Wave 8 worker3 参数链路修复新增文案 ----
+    "曝光必须是数字": "Exposure must be a number",
+    "曝光必须是有限的非负数（微秒）":
+        "Exposure must be a finite non-negative number (microseconds)",
+    "实时三维只支持 color / motion 两种检测器（{method} 在实时里跑不到帧率）；"
+    "请改回纯色球 color 或选 motion 后重试（离线三维仍可用其它检测器）":
+        "Realtime 3D only supports the color / motion detectors ({method} cannot "
+        "keep up in real time); switch back to a solid-color ball (color) or "
+        "choose motion and retry (offline 3D can still use other detectors)",
+    "中轴 90° 逐张采集只支持中轴 x 或 y（负向请用旋转角 -90）；当前填的是「{axis}」":
+        "Device90 per-shot capture only supports rotation axis x or y (use "
+        "rotation angle -90 for the negative direction); current value: \"{axis}\"",
+    "当前会话记录的旋转轴/角度是 {axis} / {angle:g}°，与界面填写的 "
+    "{ui_axis} / {ui_angle:g}° 不一致；schema 2 会话以采集时记录为准，"
+    "请改回一致或新建采集序列":
+        "The session records rotation axis/angle {axis} / {angle:g}°, which "
+        "differs from the UI {ui_axis} / {ui_angle:g}°; schema 2 sessions use "
+        "the recorded geometry — match it or create a new capture sequence",
+    # ---- 2026-12-15 Wave 9 任务管理器与阶段标签 ----
+    "重试选中": "Retry selected",
+    "清理已完成": "Clear finished",
+    "仅看选中任务": "Only selected task",
+    "清空日志": "Clear log",
+    "校准": "Calibration",
+    "重建": "Reconstruction",
+    "硬件能力直读": "Hardware capabilities read",
+    "成对自适应": "Adaptive pairing",
+    # ---- 2026-12-16 Wave 17 Worker 2：门厅装置状态 / 控制台任务标题 / 强制采用弹窗 ----
+    "默认装置档案创建失败：{exc}": "Failed to create default rig profile: {exc}",
+    "装置档案读不了：{exc}": "Cannot read rig profile: {exc}",
+    "双目标定读不了：{exc}": "Cannot read stereo calibration: {exc}",
+    "单目标定读不了：{exc}": "Cannot read mono calibration: {exc}",
+    "装置档案「{prof}」指定的标定文件不存在：{name}。"
+    "门厅按「未标定」显示；录制/重建链路的 "
+    "`resolve_calibration_base()` 会直接报错拦下，"
+    "不再拿别套装置的几何顶替 —— 先给这套装置标定":
+        "Rig profile \"{prof}\" points to a missing calibration file: {name}. "
+        "The hub shows \"uncalibrated\"; recording/reconstruction paths call "
+        "`resolve_calibration_base()` and stop with an error instead of "
+        "borrowing another rig's geometry — calibrate this rig first",
+    "标定未登记来源装置（老文件），不校验档案身份":
+        "Calibration has no source rig recorded (legacy file); rig identity is not checked",
+    "这份标定登记属于装置档案「{bound}」，但当前未设置装置档案":
+        "This calibration is registered to rig profile \"{bound}\", but no rig profile is currently active",
+    "这份标定属于装置档案「{bound}」，当前是「{cur}」—— 请确认用对了标定，或给当前装置重新标定":
+        "This calibration belongs to rig profile \"{bound}\" while the active profile is \"{cur}\" — confirm the right calibration is used, or recalibrate for the active rig",
+    "未知": "Unknown",
+    "打开会话工作台": "Open session workbench",
+    "复检双目标定": "Verify stereo calibration",
+    "结束旧实例": "End old instance",
+    "启动自检": "Startup checks",
+    "点选单目种子球心": "Pick mono ball center seed",
+    "点选球心（双目）": "Pick ball center (stereo)",
+    "切换链式标定会话": "Switch chain calibration session",
+    "打开链式会话文件夹": "Open chain session folder",
+    "恢复链式标定回收批次": "Restore chain calibration junk batch",
+    # ---- 2026-12-16 Wave 19 Worker 1：原生 MF 直连预览 + 一键重置驱动 ----
+    "重置驱动": "Reset driver",
+    "正在重置相机驱动，请稍候…": "Resetting camera driver, please wait…",
+    "仅 USB 物理设备支持驱动重置":
+        "Only physical USB devices support driver reset",
+    "已软重启该相机 USB 驱动，正在重连…":
+        "Camera USB driver restarted; reconnecting…",
+    "需要管理员权限才能重置驱动：请用桌面启动器（launcher.exe）或"
+    "「管理员重启」后再点，或直接拔插一次该相机 USB":
+        "Administrator rights are required to reset the driver: use the "
+        "desktop launcher (launcher.exe) or Restart as Admin and try again, "
+        "or unplug and replug this camera's USB once",
+    "找不到 pnputil：无法重置驱动，请直接拔插一次该相机 USB":
+        "pnputil not found: cannot reset the driver; unplug and replug this "
+        "camera's USB once",
+    "重置驱动超时（15 秒）：请直接拔插一次该相机 USB":
+        "Driver reset timed out (15 s); unplug and replug this camera's USB once",
+    "重置驱动失败：{exc}": "Driver reset failed: {exc}",
+    "重置驱动失败（返回码 {rc}）：{detail}":
+        "Driver reset failed (exit code {rc}): {detail}",
+    "重置驱动失败（返回码 {rc}）": "Driver reset failed (exit code {rc})",
+    "MF 原生预览没有返回画面": "Native MF preview returned no frame",
+    # ---- 2026-12-16 Wave 20 Worker B：数据管理「识别与清晰度摘要」 ----
+    "识别与清晰度摘要": "Recognition & clarity summary",
+    "在左侧选中一条会话，可查看识别帧数、精度与清晰度。":
+        "Select a session on the left to see matched frames, precision, and clarity.",
+    "识别帧数：{matched}/{total} ({pct:.1f}%)":
+        "Matched frames: {matched}/{total} ({pct:.1f}%)",
+    "识别帧数：尚未分析": "Matched frames: not analyzed yet",
+    "定位精度：残差 {res:.2f} px · 极线 {epi:.2f} px":
+        "Positioning precision: residual {res:.2f} px · epipolar {epi:.2f} px",
+    "定位精度：残差 {res:.2f} px":
+        "Positioning precision: residual {res:.2f} px",
+    "定位精度：极线 {epi:.2f} px":
+        "Positioning precision: epipolar {epi:.2f} px",
+    "定位精度：—": "Positioning precision: —",
+    "标注清晰度：{res}（HD 抗锯齿）":
+        "Annotation clarity: {res} (HD anti-aliased)",
+    "标注清晰度：已生成（旧版）": "Annotation clarity: generated (legacy)",
+    "标注清晰度：暂无标注视频": "Annotation clarity: no annotated video",
+    "轨迹可用：可打开 3D 查看器或导出":
+        "Trajectory available: open the 3D viewer or export",
+    # ---- 2026-12-16 中轴 90° 真实机械结构：底线原点偏移 + 垂直导轨 ----
+    "底线偏移 mm": "Bottom-line shift mm",
+    "底线原点偏移 (mm)": "Bottom-line origin shift (mm)",
+    "A原点沿底线→B原点（右+/左-）":
+        "A origin along bottom line → B origin (right + / left -)",
+    "底线原点偏移必须是有限数字（可正/负/0）":
+        "Origin shift along the bottom line must be a finite number "
+        "(positive, negative, or 0)",
+    "当前会话记录的底线原点偏移 origin_shift_mm={shift:g} mm，与界面填写的 "
+    "{ui_shift:g} mm 不一致；schema 2 会话以采集时记录为准，"
+    "请改回一致或新建采集序列":
+        "The session records bottom-line origin shift origin_shift_mm={shift:g} mm, "
+        "which does not match the UI value {ui_shift:g} mm; schema 2 sessions use "
+        "the value recorded at capture time — make them match or create a new "
+        "capture sequence",
+    "A 原点 k=0": "A origin k=0",
+    "沿底线偏移": "Offset along bottom line",
+    "B 原点 k=0": "B origin k=0",
+    "绕中轴旋转 90°": "Rotate 90° about the mid-axis",
+    "A 后移 +Δd": "A moves back +Δd",
+    "B 后移 +Δd": "B moves back +Δd",
+    "A/B 各沿各自相机方向后移 +Δd":
+        "A/B each move back +Δd along their own camera direction",
+    "已从 A 段机械原点沿棋盘底线移动 {shift:g} mm 到达 B 段机械原点 k=0，"
+    "并绕中轴旋转 90°？后续 B 段沿右相机方向逐站后移。":
+        "Moved {shift:g} mm along the board bottom line from the A-stage mechanical "
+        "origin to the B-stage mechanical origin k=0, and rotated 90° about the "
+        "mid-axis? Subsequent B stations move back along the right camera direction.",
+    "确认复位并旋转": "Confirm reset and rotation",
 }
 
 #: 纯标点的显示替换。它们没有中文，不能放进 `SEED`（种子词典的契约是

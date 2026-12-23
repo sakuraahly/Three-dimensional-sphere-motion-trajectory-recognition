@@ -1,4 +1,8 @@
-"""双路无损录制：两台相机各写一个无损 MKV（默认 HFYU），并落 `session.json`。
+"""双路录制：两台相机各写一个视频 + `session.json`（容器/编码器按设备协商）。
+
+`--container` 默认 `auto`：设备原生格式优先（H264 先 H264 系、MJPG 先 MJPG
+直通、未压缩先无损 HFYU/FFV1），用户显式选的容器其次，本机 writer 打不开时
+回落设备支持的容器。协商的五个字段写在日志和 `session.json.environment`。
 
 为什么不是直接用 `PairSource` 录
 --------------------------------
@@ -59,10 +63,12 @@ import argparse
 import csv
 import logging
 import math
+import queue
 import shutil
 import tempfile
 import threading
 import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import cv2
@@ -138,16 +144,233 @@ LOG = logging.getLogger("record")
 CODECS = {"hfyuv": ("HFYU", ".mkv", "HuffYUV（无损，默认）"),
           "ffv1": ("FFV1", ".mkv", "FFV1（无损，但本机 2×1080p 只有约 8 fps/路）")}
 
+# --------------------------------------------------------------------------- #
+# 格式协商：设备支持优先 / 用户选择其次 / 全部经本机 writer 验证
+# --------------------------------------------------------------------------- #
+#: ``--container`` 的全部合法值。``auto`` = 由设备原生格式决定容器与编码器。
+#: 本机 OpenCV 5.0.0 实测（160x120，写 10 帧读回）：
+#:   mp4: mp4v=可用；avc1/H264=OpenH264 DLL 缺失（假成功/被换 tag）；
+#:        HFYU/FFV1=被 FFmpeg 静默换成 h264（有损，isOpened() 仍假成功）。
+#:   mkv: mp4v/MJPG/HFYU/FFV1 可用；avc1/H264 打不开。avi 同 mkv。
+#: 所以 mp4 的实际落点只有 mp4v，探针按"读回 FourCC 是否属于请求编码"验真。
+SUPPORTED_CONTAINERS = ("auto", "mp4", "mkv", "avi")
+#: 真正逐位无损的编码器（与 :data:`CODECS` 的无损承诺一致）。
+LOSSLESS_CODECS = frozenset(("HFYU", "FFV1"))
+
+# 设备原生像素格式族 -> (编码器候选顺序, 容器候选顺序)。
+# 编码器候选遵循"设备支持优先"：H264 原生先试 H264 系，MJPG 先试 MJPG 直通，
+# 未压缩/Bayer/Mono 先试无损 HFYU/FFV1，保住科学数据的精度。
+_DEVICE_CODEC_ORDER = {
+    "h264": ("avc1", "H264", "mp4v"),
+    "mjpg": ("MJPG", "mp4v"),
+    "mp4v": ("mp4v",),
+    "raw": ("HFYU", "FFV1", "mp4v"),
+}
+_DEVICE_CONTAINER_ORDER = {
+    "h264": ("mp4", "mkv", "avi"),
+    "mjpg": ("mkv", "avi", "mp4"),
+    "mp4v": ("mp4", "mkv", "avi"),
+    # auto 下优先无损容器；mp4 只在无损编码器都打不开时才轮到（此时用 mp4v）。
+    "raw": ("mkv", "avi", "mp4"),
+}
+_RAW_FORMATS = frozenset((
+    "NV12", "YUY2", "YUYV", "RGB32", "RGB24", "BGR", "BGR8", "RGB8",
+    "MONO8", "MONO16", "BAYERRG8", "BAYERGB8", "BAYERGR8", "BAYERBG8",
+))
+
+
+def _device_family(device_format: str) -> str:
+    """设备像素格式 / FourCC -> 四族之一（纯函数）。读不到按未压缩处理。"""
+    fmt = str(device_format or "").strip().upper()
+    if not fmt:
+        return "raw"          # 宁可保精度，不擅自上有损压缩
+    if "H264" in fmt or "AVC1" in fmt or "H265" in fmt or "HEVC" in fmt:
+        return "h264"
+    if "MJPG" in fmt or "JPEG" in fmt:
+        return "mjpg"
+    if "MP4V" in fmt or "MPEG4" in fmt or fmt.startswith("FMP4"):
+        return "mp4v"
+    if (fmt in _RAW_FORMATS or "BAYER" in fmt or "MONO" in fmt
+            or "YUV" in fmt or "YUY" in fmt):
+        return "raw"
+    return "raw"
+
+
+def device_format_of(src) -> str:
+    """读采集源**实际输出**的像素格式 / FourCC（读不到返回空串）。
+
+    OpenCV 源把读回的 FourCC 放在 ``_actual_fourcc`` / ``applied['FOURCC']``，
+    GenTL 源放在 ``applied['PixelFormat']``（BayerRG8 / Mono8 ...）。
+    只读不写；取不到就交 :func:`_device_family` 按未压缩处理。
+    """
+    candidates: list[str] = []
+    info = getattr(src, "info", None)
+    for attr in ("pixel_format", "fourcc"):
+        v = getattr(info, attr, "")
+        if v:
+            candidates.append(str(v))
+    applied = getattr(src, "applied", None)
+    if isinstance(applied, dict):
+        for key in ("PixelFormat", "FOURCC", "Codec"):
+            v = applied.get(key)
+            if v:
+                candidates.append(str(v))
+    for attr in ("_actual_fourcc", "_fourcc"):
+        v = getattr(src, attr, "")
+        if v:
+            candidates.append(str(v))
+    for v in candidates:
+        if v.strip():
+            return v.strip()
+    return ""
+
+
+def _decode_fourcc(value) -> str:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return ""
+    return "".join(chr((v >> (8 * i)) & 0xFF) for i in range(4))
+
+
+#: 请求 FourCC -> 读回时可接受的 FourCC。OpenCV/FFmpeg 会换 tag，
+#: 只信 ``isOpened()`` 就会把 mp4 + HFYU 的假成功当成可用。
+_ACCEPT_READBACK = {
+    "HFYU": ("HFYU",),
+    "FFV1": ("FFV1",),
+    "MJPG": ("MJPG",),
+    "MP4V": ("MP4V", "FMP4"),
+    "AVC1": ("H264", "AVC1"),
+    "H264": ("H264", "AVC1"),
+}
+
+
+def probe_container_codec(container: str, codec: str) -> bool:
+    """本机实测 ``container/codec``：写两帧 -> 读回 -> 验帧数与真实编码。
+
+    ``isOpened()`` **不可信**：本机 OpenCV 5.0.0 里 mp4 + HFYU/FFV1 假成功、
+    实际被 FFmpeg 静默换成 h264（有损）。所以除 isOpened 外还要求读回帧数 >= 2、
+    尺寸一致、且读回 FourCC 落在请求编码的兼容集里。
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="fmt_probe_") as td:
+            path = Path(td) / f"probe.{container}"
+            vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec),
+                                 10.0, (64, 48))
+            if not vw.isOpened():
+                return False
+            vw.write(np.zeros((48, 64, 3), np.uint8))
+            vw.write(np.full((48, 64, 3), 255, np.uint8))
+            vw.release()
+            if not path.exists() or path.stat().st_size == 0:
+                return False
+            cap = cv2.VideoCapture(str(path))
+            try:
+                readback = _decode_fourcc(cap.get(cv2.CAP_PROP_FOURCC)).upper()
+                count, shape_ok = 0, True
+                while True:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
+                    shape_ok = shape_ok and tuple(frame.shape[:2]) == (48, 64)
+                    count += 1
+            finally:
+                cap.release()
+            accept = _ACCEPT_READBACK.get(codec.upper(), (codec.upper(),))
+            return count >= 2 and shape_ok and readback in accept
+    except Exception:                                       # noqa: BLE001
+        return False
+
+
+@dataclass(frozen=True)
+class FormatNegotiation:
+    """一次格式协商的全部可追溯字段（日志 + session.json / sidecar）。"""
+    requested_container: str
+    actual_container: str
+    device_format: str
+    codec: str
+    negotiation_reason: str
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def format_negotiation_line(neg: FormatNegotiation) -> str:
+    """统一措辞：两个录制入口各打一行，避免文案漂移。"""
+    return (f"[格式协商] 设备支持={neg.device_format or '未知'}, "
+            f"用户选择={neg.requested_container}, "
+            f"实际采用={neg.actual_container}/{neg.codec} "
+            f"({neg.negotiation_reason})")
+
+
+def negotiate_recording_format(
+    device_format: str,
+    requested_container: str = "auto",
+    probe_fn=probe_container_codec,
+    *,
+    preferred_codec: str | None = None,
+) -> FormatNegotiation:
+    """设备支持优先、用户选择其次；探针可注入，因此是纯函数（可单测）。
+
+    1. 设备原生格式决定编码器候选（H264 -> H264 系；MJPG -> MJPG 直通；
+       未压缩/Bayer -> 无损 HFYU/FFV1），并决定 ``auto`` 下的容器优先序；
+    2. 用户显式给的容器**先试**，但只用设备兼容的编码器；
+    3. 该容器一个编码器都打不开时，回落设备原生容器/编码器 ——
+       不抛错、不产出 0 字节文件，并把回落原因写进记录。
+    """
+    family = _device_family(device_format)
+    req = str(requested_container or "auto").strip().lower()
+    if req not in SUPPORTED_CONTAINERS:
+        req = "auto"
+    dev_text = str(device_format or "").strip()
+
+    codecs = list(_DEVICE_CODEC_ORDER[family])
+    if preferred_codec:
+        want = str(preferred_codec).strip().upper()
+        codecs = [want] + [c for c in codecs if c.upper() != want]
+    native = list(_DEVICE_CONTAINER_ORDER[family])
+    # auto = 设备优先；显式容器 = 用户选择优先，设备原生容器兜底。
+    containers = ([req] + [c for c in native if c != req]) if req != "auto" else native
+
+    tried: list[str] = []
+    for container in containers:
+        for codec in codecs:
+            tried.append(f"{container}/{codec}")
+            if probe_fn(container, codec):
+                if req == "auto":
+                    reason = (f"设备原生 {family} 优先，{container}/{codec} 经本机 "
+                              "VideoWriter 验证可用")
+                elif container == req:
+                    reason = f"用户选择 {req} 可用，采用设备兼容编码器 {codec}"
+                else:
+                    reason = (f"用户选择 {req} 无可用编码器，回落设备支持容器 "
+                              f"{container}（已验证 {codec}）")
+                return FormatNegotiation(req, container, dev_text, codec, reason)
+
+    # 所有候选都不可用：保留设备原生组合并**明确说清**没有 writer 能开，
+    # 交由调用方的写/读自检报错，绝不假装成功写出 0 字节文件。
+    return FormatNegotiation(
+        req, native[0], dev_text, codecs[0],
+        "所有候选容器/编码器均未通过本机 writer 验证；保持设备原生组合，"
+        "录制前自检会报错（已试：" + ", ".join(tried) + "）")
+
+
+def _explicit_codec_set(argv: list[str] | None = None) -> bool:
+    """用户是否显式传了 ``--codec``（没传时让设备格式决定，不被默认值绑住）。"""
+    args = list(sys.argv[1:] if argv is None else argv)
+    return any(a == "--codec" or a.startswith("--codec=") for a in args)
+
 
 def _container_of(args) -> str:
     """实际容器名（不含点）：显式 ``--container`` 优先，否则跟随 codec 默认扩展名。
 
-    返回值只可能是 ``mkv`` / ``avi``（``--container`` 的 choices 里没有 mp4，
-    理由见 :data:`CODECS` 注释）。所有写盘路径、``session.container``、
-    ``CameraInfo.video`` 都必须用它动态拼，不许写死 ``mkv``。
+    ``auto`` 在这里只是占位（开相机前还没有设备信息），先按编码器默认扩展名
+    给一个可用值；真正的容器由 :func:`negotiate_recording_format` 在拿到设备
+    原生格式后定。所有写盘路径、``session.container``、``CameraInfo.video``
+    都必须用最终的容器动态拼，不许写死 ``mkv``。
     """
-    want = getattr(args, "container", None)
-    if want:
+    want = str(getattr(args, "container", "") or "").strip().lower()
+    if want and want != "auto":
         return want
     return CODECS[args.codec][1].lstrip(".")
 
@@ -283,6 +506,14 @@ def _open_pair(args) -> tuple[dict, int]:
         print("[错误] 相机没打开：")
         for e in errors:
             print(f"  - {e}")
+        # 一路打开、另一路失败时，已打开那台的相机句柄必须释放，否则设备被
+        # 本进程占着（MSMF 下尤其难恢复，用户再开就报"被占用"）。
+        for item in out.values():
+            if isinstance(item, tuple):
+                try:
+                    item[1].release()
+                except Exception:                           # noqa: BLE001
+                    pass
         return {}, 1
 
     cams = {}
@@ -352,16 +583,19 @@ def _calibration_size() -> tuple[int, int] | None:
     return None
 
 
-def _lossless_selfcheck(width: int, height: int, fps: float, tag: str,
-                        container: str = "mkv") -> tuple[bool, str]:
-    """写两帧 -> 读回 -> 逐位比较；编码器不可用就提前失败，别录完才发现。
+def _writer_selfcheck(width: int, height: int, fps: float, tag: str,
+                      container: str = "mkv") -> tuple[bool, str]:
+    """写两帧 -> 读回 -> 校验；编码器不可用就提前失败，别录完才发现。
 
-    ``container`` 决定自检文件的扩展名（mkv/avi）—— 真正录制用什么容器，
-    自检就得用什么容器验，不能拿 mkv 的自检结果给 avi 录制背书。
+    ``container`` 决定自检文件的扩展名（mkv/avi/mp4）—— 真正录制用什么容器，
+    自检就得用什么容器验，不能拿 mkv 的自检结果给 mp4/avi 录制背书。
+    无损编码器（HFYU/FFV1）要求逐位一致；有损编码器（MJPG/mp4v/H264）只要求
+    帧数与尺寸正确 —— 拿无损标准卡有损会把 mp4 全部误判成失败。
     """
+    exact = tag.upper() in LOSSLESS_CODECS
     try:
         fourcc = cv2.VideoWriter_fourcc(*tag)
-        with tempfile.TemporaryDirectory(prefix="lossless_check_") as td:
+        with tempfile.TemporaryDirectory(prefix="writer_check_") as td:
             path = Path(td) / f"check.{container}"
             vw = cv2.VideoWriter(str(path), fourcc, float(fps), (width, height))
             if not vw.isOpened():
@@ -376,35 +610,43 @@ def _lossless_selfcheck(width: int, height: int, fps: float, tag: str,
             vw.release()
             cap = cv2.VideoCapture(str(path))
             try:
-                ok, got = cap.read()
-                if not ok or got is None:
-                    return False, f"写出的 {tag} 读不回第一帧"
-                if got.shape != frames[0].shape:
-                    return False, f"读回尺寸 {got.shape} != {frames[0].shape}"
-                if not np.array_equal(got, frames[0]):
-                    return False, f"{tag} 第一帧不是逐位一致"
-                ok, got = cap.read()
-                if not ok or got is None or not np.array_equal(got, frames[1]):
-                    return False, f"{tag} 第二帧不是逐位一致"
+                got: list[np.ndarray] = []
+                while True:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
+                    got.append(frame)
             finally:
                 cap.release()
-            return True, f"{tag} 写/读逐位一致"
+            if len(got) < 2:
+                return False, f"{tag}/{container.upper()} 只读回 {len(got)} 帧（期望 2）"
+            if any(f.shape != frames[0].shape for f in got[:2]):
+                return False, f"{tag} 读回尺寸 {got[0].shape} != {frames[0].shape}"
+            if exact and not (np.array_equal(got[0], frames[0])
+                              and np.array_equal(got[1], frames[1])):
+                return False, f"{tag} 写/读不是逐位一致"
+            verdict = "逐位一致" if exact else "帧数/尺寸正确（有损编码）"
+            return True, f"{tag}/{container.upper()} 写/读{verdict}"
     except Exception as exc:                                # noqa: BLE001
         return False, f"{tag} 自检异常：{exc}"
 
 
 class _SideRecorder(threading.Thread):
     def __init__(self, side: str, src: CameraSource, writer, start_evt: threading.Event,
-                 stop_evt: threading.Event, preview: dict, lock: threading.Lock,
-                 fov: FovAlignment | None = None):
+                 stop_evt: threading.Event, preview: dict | None, lock: threading.Lock,
+                 fov: FovAlignment | None = None,
+                 expected_size: tuple[int, int] | None = None):
         super().__init__(daemon=True, name=f"record-{side}")
         self.side = side
         self.src = src
         self.writer = writer
+        self.expected_size = expected_size
         self.start_evt = start_evt
         self.stop_evt = stop_evt
+        #: 预览槽（`None` = 不显示预览 / 没人要这份帧；此时连锁都不碰）。
         self.preview = preview
         self.lock = lock
+        self._last_preview_t = 0.0
         self.fov = fov
         self.times: list[tuple[int, float, float]] = []
         self.brightness: list[float] = []
@@ -414,12 +656,20 @@ class _SideRecorder(threading.Thread):
 
     def run(self) -> None:
         self.start_evt.wait()
+        try:
+            self._record_loop()
+        except Exception as exc:                            # noqa: BLE001
+            self.error = f"采集线程异常（{self.side}）：{exc}"
+            self.stop_evt.set()
+
+    def _record_loop(self) -> None:
         while not self.stop_evt.is_set():
             ok, frame, t = self.src.read()
             if not ok or frame is None:
                 self.errors += 1
                 if self.errors >= 30:
-                    self.error = f"连续 {self.errors} 帧读不到"
+                    self.error = f"连续 {self.errors} 帧读不到（{self.side}）"
+                    self.stop_evt.set()
                     return
                 time.sleep(0.005)
                 continue
@@ -431,17 +681,43 @@ class _SideRecorder(threading.Thread):
                     frame = self.fov.apply_side(frame, self.side)
                 except ValueError as exc:
                     self.error = f"FOV 归一化失败（{self.side}）：{exc}"
+                    self.stop_evt.set()
+                    return
+            # VideoWriter 对尺寸不符的帧只丢弃 + 警告：不拦的话会录出**空视频**，
+            # 而 session/日志一切正常。FOV/ROI/驱动改档都可能让实际帧偏离写盘档。
+            if self.expected_size is not None:
+                fh, fw = frame.shape[:2]
+                if (int(fw), int(fh)) != tuple(self.expected_size):
+                    self.error = (
+                        f"实际帧 {fw}x{fh} 与写盘尺寸 {self.expected_size[0]}x"
+                        f"{self.expected_size[1]} 不一致（{self.side}）—— "
+                        "VideoWriter 会静默丢帧，已停止录制")
+                    self.stop_evt.set()
                     return
             try:
                 self.writer.write(frame)
             except Exception as exc:                        # noqa: BLE001
-                self.error = f"writer.write 失败：{exc}"
+                self.error = f"writer.write 失败（{self.side}）：{exc}"
+                self.stop_evt.set()
                 return
             self.times.append((self.frame_count, t, time.time()))
-            self.brightness.append(float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean()))
+            # 亮度用于闪光同步（只认整画面亮度跳变）：2x2 抽样后转灰度算均值，
+            # 与全图均值几乎一致，但 500 fps 下每帧省掉全分辨率 cvtColor。
+            try:
+                small = frame[::2, ::2]
+                self.brightness.append(
+                    float(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).mean()))
+            except cv2.error:
+                self.brightness.append(
+                    float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean()))
             self.frame_count += 1
-            with self.lock:
-                self.preview[self.side] = frame
+            if self.preview is not None:
+                # 预览只给人看（~30 Hz 就够）：采集线程每帧抢锁改引用是白付的。
+                now_p = time.monotonic()
+                if now_p - self._last_preview_t >= PREVIEW_EVERY_S:
+                    self._last_preview_t = now_p
+                    with self.lock:
+                        self.preview[self.side] = frame
 
 
 def _container_fps(info_fps: float, requested: float) -> float:
@@ -460,6 +736,19 @@ def _container_fps(info_fps: float, requested: float) -> float:
     if not math.isfinite(v) or v < 1.0:
         v = float(requested)
     return round(v, 3)
+
+
+def resolve_container_fps(left_info_fps, right_info_fps,
+                          requested) -> tuple[float, float]:
+    """左右容器头帧率**各侧独立**解析：优先该侧相机协商值，取不到才退回该侧请求值。
+
+    两路可以合法地协商到**不同**实际帧率（真实 20261209 三段录制 L≈30 / R≈25、
+    真实采集时长均约 20 秒）。以前两路共用一个 ``min()`` 值：左路 600 帧被写成
+    25 fps 容器头 -> 播放器显示 24 秒（实际 20 秒），是系统性虚标。某侧取不到
+    有效值时**只回退该侧**的请求值，绝不把另一侧的值套过去（否则另一侧也被带偏）。
+    """
+    return (_container_fps(left_info_fps, requested),
+            _container_fps(right_info_fps, requested))
 
 
 #: 单条 USB3 链路的**有效**带宽上限（GB/s）：5 Gbps 扣掉协议/编码开销后的现实值。
@@ -483,20 +772,194 @@ def _make_writer(path: Path, width: int, height: int, fps: float, tag: str):
     vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*tag),
                          float(fps), (width, height))
     if not vw.isOpened():
+        vw.release()
         raise RuntimeError(f"打不开 {tag} writer：{path}")
     return vw
 
 
+class _AsyncVideoWriter:
+    """Bounded-queue background writer: one daemon thread drains ``Queue(maxsize=64)``.
+
+    Two flow-control contracts (explicit, never silent):
+
+    * ``drop=False`` (default; recording): ``write(frame)`` blocks when the
+      queue is full (backpressure).  Every accepted frame is written exactly
+      once, in FIFO order -- required when frames are paired 1:1 with
+      ``*_times.csv`` timestamps or trajectory ``frame`` indices.
+    * ``drop=True`` (live preview canvas): ``write(frame)`` never blocks on a
+      full queue; the newest frame is dropped and ``dropped_frames`` is
+      incremented.  Used for the live annotated preview where stalling the
+      tracking loop is worse than missing a preview frame.
+
+    Errors from the inner ``writer.write`` are captured in :attr:`error`
+    (never raised inside the consumer thread, never swallowed): subsequent
+    ``write`` calls re-raise the stored error and ``close`` keeps it for
+    callers to inspect.  ``close`` enqueues the ``None`` sentinel behind any
+    pending frames, drains the queue, joins the thread and releases the inner
+    writer even when writes failed or the queue was full.
+    """
+
+    def __init__(self, writer, maxsize: int = 64, *, drop: bool = False,
+                 name: str = "async-video-writer") -> None:
+        if writer is None:
+            raise ValueError("_AsyncVideoWriter 需要一个已打开的 writer")
+        self._writer = writer
+        self.maxsize = max(1, int(maxsize))
+        self._drop = bool(drop)
+        self._queue: queue.Queue = queue.Queue(maxsize=self.maxsize)
+        self._error: BaseException | None = None
+        self._closed = False
+        self._close_done = False
+        self._close_lock = threading.Lock()
+        self._drop_lock = threading.Lock()
+        self._frames_written = 0
+        self.dropped_frames = 0
+        self._thread = threading.Thread(
+            target=self._consume, name=name, daemon=True)
+        self._thread.start()
+
+    # -- properties -----------------------------------------------------
+    @property
+    def error(self) -> BaseException | None:
+        """First exception raised by the inner ``writer.write`` / ``release``."""
+        return self._error
+
+    @property
+    def failed(self) -> bool:
+        return self._error is not None
+
+    @property
+    def dropped(self) -> int:
+        """Alias of :attr:`dropped_frames` (drop mode only)."""
+        return int(self.dropped_frames)
+
+    @property
+    def frames_written(self) -> int:
+        return int(self._frames_written)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._closed)
+
+    def isOpened(self) -> bool:
+        """OpenCV-compatible query (delegates when the inner writer has it)."""
+        fn = getattr(self._writer, "isOpened", None)
+        try:
+            return bool(fn()) if callable(fn) else not self._closed
+        except Exception:                                   # noqa: BLE001
+            return False
+
+    # -- consumer thread ------------------------------------------------
+    def _consume(self) -> None:
+        while True:
+            frame = self._queue.get()
+            try:
+                if frame is None:
+                    return
+                if self._error is not None:
+                    # A previous write failed: keep draining (discarding) so a
+                    # producer blocked on a full queue can never deadlock.
+                    continue
+                try:
+                    self._writer.write(frame)
+                    self._frames_written += 1
+                except BaseException as exc:                # noqa: BLE001
+                    self._error = exc
+            finally:
+                self._queue.task_done()
+
+    # -- producer side --------------------------------------------------
+    def write(self, frame) -> bool:
+        """Enqueue one frame; returns True when accepted.
+
+        In strict mode this may block (backpressure) until the consumer frees
+        a slot.  In drop mode a full queue drops the *incoming* frame and
+        bumps :attr:`dropped_frames`.
+        """
+        if frame is None:
+            raise ValueError("_AsyncVideoWriter.write 不接受 None（那是关闭哨兵）")
+        if self._closed:
+            return False
+        if self._error is not None:
+            raise self._error
+        if self._drop:
+            try:
+                self._queue.put_nowait(frame)
+                return True
+            except queue.Full:
+                if self._error is not None:
+                    raise self._error
+                with self._drop_lock:
+                    self.dropped_frames += 1
+                return False
+        while True:
+            if self._closed:
+                return False
+            if self._error is not None:
+                raise self._error
+            try:
+                self._queue.put(frame, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+
+    # -- shutdown -------------------------------------------------------
+    def close(self) -> None:
+        """Send sentinel ``None``, drain pending frames, join thread, release."""
+        with self._close_lock:
+            if self._close_done:
+                return
+            self._closed = True
+            if self._thread.is_alive():
+                # Sentinel goes to the tail: previously accepted frames drain
+                # first (FIFO), even when the queue was full.
+                while self._thread.is_alive():
+                    try:
+                        self._queue.put(None, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+                self._thread.join()
+            release = getattr(self._writer, "release", None)
+            if not callable(release):
+                release = getattr(self._writer, "close", None)
+            if callable(release):
+                try:
+                    release()
+                except BaseException as exc:                # noqa: BLE001
+                    if self._error is None:
+                        self._error = exc
+            self._close_done = True
+
+    release = close
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
 def _write_times(path: Path, times: list[tuple[int, float, float]]) -> None:
-    """每帧时间戳 sidecar：容器 fps 只是标称值，真实节奏看这里。"""
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["frame", "perf_counter_s", "unix_time_s"])
-        for idx, perf, unix in times:
-            w.writerow([idx, f"{perf:.6f}", f"{unix:.6f}"])
+    """每帧时间戳 sidecar：容器 fps 只是标称值，真实节奏看这里。
+
+    写入实现在 ``stereo.timestamp_pair.write_time_sidecar``（唯一产地）；
+    这里只保留旧名，供既有调用点与判据继续引用。
+    """
+    from stereo.timestamp_pair import write_time_sidecar
+
+    write_time_sidecar(path, times)
 
 
 _PREVIEW_WIN = "record left | right"
+#: 预览节流到 30 Hz。真正的采集/写盘在 _SideRecorder 子线程里**全速**跑，
+#: 主线程只负责拼图 + imshow + waitKey(1) —— 这些是同步 GDI 开销，每帧都做会
+#: 空转吃满一个核，在高帧率下反而拖慢整个录制进程。相机帧一帧不丢（在子线程）。
+PREVIEW_EVERY_S = 1.0 / 30.0
 
 
 def _grab_preview_canvas(left_src, right_src, fov) -> np.ndarray | None:
@@ -667,8 +1130,18 @@ def _camera_info(side: str, idx: int, src: CameraSource, args,
     )
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="双路无损录制（HFYU/FFV1 MKV + session.json）")
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """录制参数解析器（单独抽出，便于用真实 argv 做集成测试）。"""
+    ap = _CliParser(description="双路录制（设备优先协商容器/编码器 + session.json）")
     ap.add_argument("--left", default="left", help="左路：角色名 / 编号 / name:...")
     ap.add_argument("--right", default="right", help="右路：角色名 / 编号 / name:...")
     ap.add_argument("--backend", choices=("auto", "msmf", "dshow"), default="auto")
@@ -698,13 +1171,13 @@ def main() -> int:
                     help="高速双目预设：曝光 100us，未显式给宽高时用 720x300 居中 ROI。"
                          "720x300 实测双路约 522fps；**改变尺寸后必须用同一档重新标定**")
     ap.add_argument("--codec", choices=tuple(CODECS), default="hfyuv",
-                    help="无损编码器：hfyuv（默认，FOV 对齐后 1718x972@30 稳定）/ "
-                         "ffv1（更通用但很慢）")
-    ap.add_argument("--container", choices=("mkv", "avi"), default=None,
-                    help="录制容器：mkv（默认，跟随编码器）/ avi。默认 None = 跟随 "
-                         "--codec 的默认扩展名（两种编码器默认都是 mkv）。"
-                         "**不支持 mp4**：HFYU/FFV1 在 mp4 里会被 FFmpeg 静默换成 "
-                         "h264（有损），isOpened() 还会假成功，等于偷偷破坏无损承诺。"
+                    help="显式编码器：hfyuv / ffv1（都无损）。不传则按设备原生格式"
+                         "协商：H264 设备优先 H264 系、MJPG 设备优先 MJPG、未压缩"
+                         "设备优先无损 HFYU/FFV1")
+    ap.add_argument("--container", choices=SUPPORTED_CONTAINERS, default="auto",
+                    help="录制容器：auto（默认，优先设备支持的格式）/ mp4 / mkv / avi。"
+                         "用户选的容器先试设备兼容编码器；本机打不开时回落设备支持的"
+                         "容器（如 mp4+HFYU 被 FFmpeg 换成 h264 的假成功不会被当成可用）。"
                          "AVI 有经典单文件 2 GiB 上限，长录制建议用 mkv")
     ap.add_argument("--duration", type=float, default=10.0, help="录制秒数")
     ap.add_argument("--countdown", type=float, default=3.0)
@@ -732,8 +1205,17 @@ def main() -> int:
                          "相机可能还没出画面、窗口也可能还没抢到焦点 —— "
                          "先让人看清两路都有图、球在视野里，再按键开始")
     ap.add_argument("--self-check-only", action="store_true",
-                    help="只做编码器写/读逐位自检，不开相机（无相机也能验）")
-    args = ap.parse_args()
+                    help="只做编码器写/读自检，不开相机（无相机也能验）")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    requested_container = args.container
     if args.high_speed:
         if not args.exposure_us:
             args.exposure_us = HIGH_SPEED_EXPOSURE_US
@@ -745,6 +1227,32 @@ def main() -> int:
         print(f"[高速预设] 曝光 {args.exposure_us:g} us，"
               f"{args.width}x{args.height} 居中 ROI，请求 {args.fps:g} fps；"
               "改变尺寸后必须用同一档重新标定")
+    # 负 duration 会让主循环一帧都不录，却仍建目录/写 session（校验才发现）。
+    # NaN/0 fps 会让容器头与 sidecar 都不可用。都是参数错，开相机之前就拒。
+    if not math.isfinite(args.duration) or args.duration < 0:
+        print(f"[参数错误] --duration 必须是有限非负数（秒），收到 {args.duration!r}")
+        return 2
+    if not math.isfinite(args.fps) or args.fps <= 0:
+        print(f"[参数错误] --fps 必须是有限正数，收到 {args.fps!r}")
+        return 2
+    if not math.isfinite(args.countdown) or args.countdown < 0:
+        # inf 会让 range(int(max(0, inf))) 直接 OverflowError；nan 让倒计时
+        # 静默消失。都是参数错，不该在开相机之后才炸。
+        print(f"[参数错误] --countdown 必须是有限非负数，收到 {args.countdown!r}")
+        return 2
+    if not math.isfinite(args.exposure_us) or args.exposure_us < 0:
+        print(f"[参数错误] --exposure-us 必须是有限非负数（0=不改），收到 {args.exposure_us!r}")
+        return 2
+    if args.baseline_mm is not None and (
+            not math.isfinite(args.baseline_mm) or args.baseline_mm <= 0):
+        print(f"[参数错误] --baseline-mm 必须是有限正数（毫米），收到 {args.baseline_mm!r}")
+        return 2
+    if args.width is not None and args.width <= 0:
+        print(f"[参数错误] --width 必须是正整数，收到 {args.width}")
+        return 2
+    if args.height is not None and args.height <= 0:
+        print(f"[参数错误] --height 必须是正整数，收到 {args.height}")
+        return 2
     # 标定路径：显式 --calib 优先，否则跟随激活装置档案，再回落顶层。
     # 2026-11-04 前这里硬编码顶层，档案"切换装置"是假动作。
     # **必须在这里（最早处）解析**：下面的"采集档"分支用 args.calib 读
@@ -811,6 +1319,10 @@ def main() -> int:
                       f"{RECORD_DEFAULT.label}。")
                 print("         双路同时开 2560x1440 会让其中一路失效；请在装置档案里"
                       "填采集档，或显式给 --width/--height。")
+    if args.width is None or args.height is None \
+            or int(args.width) <= 0 or int(args.height) <= 0:
+        print(f"[参数错误] 采集档宽高必须是正整数，收到 {args.width}x{args.height}")
+        return 2
 
     log_path = setup_logging("record")
     print(f"本次日志：{log_path}")
@@ -820,15 +1332,13 @@ def main() -> int:
              args.fps, args.duration)
 
     if args.self_check_only:
+        # 没有相机就没有设备格式可协商：按显式 --codec（默认 hfyuv）自检。
         tag, _ext, label = CODECS[args.codec]
-        ok, msg = _lossless_selfcheck(args.width, args.height, args.fps, tag, container)
+        ok, msg = _writer_selfcheck(args.width, args.height, args.fps, tag, container)
         print(f"[自检] {label}：{msg}")
         LOG.info("%s/%s 自检（仅自检）：%s（%s）", tag, container,
                  "PASS" if ok else "FAIL", msg)
         return 0 if ok else 1
-
-    tag, _ext, label = CODECS[args.codec]
-    print(f"[编码] {label} → {container.upper()}")
 
     # ---- 带宽可行性：**只提示，不拦截** ----------------------------------
     # 高分辨率 × 高帧率下单路 BGR24 裸流就可能超过一条 USB3 链路的有效带宽。
@@ -890,16 +1400,51 @@ def main() -> int:
     left_idx, left_src = cams["left"]
     right_idx, right_src = cams["right"]
 
+    # ---- 格式协商（拿到设备之后才能做）----
+    # 设备原生格式说了第一句话：H264/MJPG/未压缩各有自己的首选编码器；
+    # 用户 --container 说了第二句话：先在其容器里试设备兼容编码器，打不开再回落。
+    # 显式 --codec 也算用户选择，排在设备候选最前（不传则完全让设备决定）。
     try:
-        ok, msg = _lossless_selfcheck(args.width, args.height, args.fps, tag, container)
+        dev_fmt = device_format_of(left_src) or device_format_of(right_src)
+        neg = negotiate_recording_format(
+            dev_fmt, requested_container,
+            preferred_codec=(CODECS[args.codec][0] if _explicit_codec_set(argv) else None))
+        line = format_negotiation_line(neg)
+        print(line)
+        LOG.info(line)
+        if neg.actual_container != requested_container:
+            print(f"[格式协商] 用户选择 {requested_container} 在本机不可用，已自动回落；"
+                  "文件扩展名按实际容器写。")
+        args.container = neg.actual_container       # 让 _camera_info 的视频名跟着实际容器
+        container = neg.actual_container
+        tag = neg.codec
+        label = next((desc for _tag, _ext, desc in CODECS.values()
+                      if _tag.upper() == tag.upper()), f"{tag}（按设备协商）")
+        print(f"[编码] {label} → {container.upper()}")
+    except BaseException:                                   # noqa: BLE001
+        for _src in (left_src, right_src):
+            try:
+                _src.release()
+            except Exception:                               # noqa: BLE001
+                pass
+        raise
+
+    left_writer = None
+    right_writer = None
+    try:
+        ok, msg = _writer_selfcheck(args.width, args.height, args.fps, tag, container)
         print(f"[自检] {msg}")
         LOG.info("%s/%s 自检：%s（%s）", tag, container,
                  "PASS" if ok else "FAIL", msg)
         if not ok:
             return 1
 
-        session_dir, session = create_session(
-            args.out, label=args.label, notes=args.notes)
+        try:
+            session_dir, session = create_session(
+                args.out, label=args.label, notes=args.notes)
+        except (OSError, ValueError) as exc:
+            print(f"[错误] 创建录制会话失败（--out {args.out}）：{exc}")
+            return 2
         if not (_looks_like_role(args.left) and _looks_like_role(args.right)):
             suffix = (f"backend={args.backend} left_index={left_idx} "
                       f"right_index={right_idx}（显式编号；编号映射已由使用者确认）")
@@ -1109,36 +1654,69 @@ def main() -> int:
             LOG.warning("会话 stereo_mode=%s，标定 meta=%s", mode, rig.stereo_mode)
         session.codec = tag
         session.container = container
-        session.lossless = True
+        session.lossless = tag.upper() in LOSSLESS_CODECS
+        # 五个协商字段全部写进 session.json（environment 是已存在的自由字典，
+        # 不动 sessions.py 的 schema）：事后能复现"为什么录成了这个容器/编码器"。
+        session.environment["format_negotiation"] = neg.as_dict()
 
         left_path = session_dir / f"left.{container}"
         right_path = session_dir / f"right.{container}"
-        # 容器标称帧率取相机协商值（`--fps` 只是请求提示）。两路容器头必须一致，
-        # 所以取两路协商值里较小的那个；都不合法才退回请求值。
-        negotiated = [float(left_src.info.fps), float(right_src.info.fps)]
-        usable = [v for v in negotiated if math.isfinite(v) and v >= 1.0]
-        container_fps = _container_fps(min(usable) if usable else float("nan"), args.fps)
-        fps_src = (f"相机协商 L/R={negotiated[0]:.1f}/{negotiated[1]:.1f}"
-                   if usable else "相机未报出有效帧率")
-        print(f"[容器] 标称帧率 {container_fps:g} fps（{fps_src}；请求 --fps "
-              f"{args.fps:g}）")
-        LOG.info("容器标称帧率 %.3f fps（%s；请求 %g fps）",
-                 container_fps, fps_src, args.fps)
+        # 容器标称帧率**各侧独立取该侧相机协商值**（`--fps` 只是请求提示）。
+        # 两路可以合法地协商到不同实际帧率（真实 20261209 录制 L≈30 / R≈25）；
+        # 以前两路共用一个 min() 值，左路 600 帧被写成 25 fps 容器头 -> 播放器
+        # 显示 24 秒（实际 20 秒），是系统性虚标。某侧取不到有效值只回退该侧
+        # 请求值，不把另一侧带偏。*_times.csv 的真实时间戳与同步逻辑不受影响。
+        left_container_fps, right_container_fps = resolve_container_fps(
+            left_src.info.fps, right_src.info.fps, args.fps)
+        fps_src = (f"相机协商 L/R={float(left_src.info.fps):.1f}/"
+                   f"{float(right_src.info.fps):.1f}")
+        print(f"[容器] 标称帧率 左 {left_container_fps:g} fps / "
+              f"右 {right_container_fps:g} fps（{fps_src}；请求 --fps {args.fps:g}）")
+        LOG.info("容器标称帧率 左 %.3f fps / 右 %.3f fps（%s；请求 %g fps）",
+                 left_container_fps, right_container_fps, fps_src, args.fps)
+        # session.json 留下两路**实际容器头**值：事后能复现播放时间口径，
+        # 也对上 *_times.csv 的真实时长。
+        session.environment["container_fps"] = {
+            "left": left_container_fps, "right": right_container_fps}
+        left_writer = None
+        right_writer = None
+        left_raw = right_raw = None
         try:
-            left_writer = _make_writer(left_path, out_w, out_h, container_fps, tag)
-            right_writer = _make_writer(right_path, out_w, out_h, container_fps, tag)
+            left_raw = _make_writer(left_path, out_w, out_h, left_container_fps, tag)
+            right_raw = _make_writer(right_path, out_w, out_h, right_container_fps, tag)
+            # 录制严格 1:1：队列满时 write() 阻塞（背压）而不丢帧 ——
+            # 每个写进 `*_times.csv` 的帧都必须按同一顺序落进视频。
+            left_writer = _AsyncVideoWriter(
+                left_raw, maxsize=64, drop=False, name="record-left-writer")
+            right_writer = _AsyncVideoWriter(
+                right_raw, maxsize=64, drop=False, name="record-right-writer")
         except Exception as exc:                            # noqa: BLE001
+            for _w in (left_writer, right_writer):
+                if _w is not None:
+                    try:
+                        _w.release()
+                    except Exception:                       # noqa: BLE001
+                        pass
+            for _rec_w, _raw in ((left_writer, left_raw), (right_writer, right_raw)):
+                if _rec_w is None and _raw is not None:
+                    try:
+                        _raw.release()
+                    except Exception:                       # noqa: BLE001
+                        pass
             print(f"[错误] {exc}")
             return 1
 
         start_evt = threading.Event()
         stop_evt = threading.Event()
         preview: dict = {}
+        preview_slots: dict | None = preview if args.preview else None
         lock = threading.Lock()
         left_rec = _SideRecorder("left", left_src, left_writer, start_evt, stop_evt,
-                                 preview, lock, fov=fov)
+                                 preview_slots, lock, fov=fov,
+                                 expected_size=(out_w, out_h))
         right_rec = _SideRecorder("right", right_src, right_writer, start_evt, stop_evt,
-                                  preview, lock, fov=fov)
+                                  preview_slots, lock, fov=fov,
+                                  expected_size=(out_w, out_h))
 
         print()
         print("准备好后看倒计时。录制开始后 **1 秒内闪一次光**（或拍一次手），")
@@ -1161,8 +1739,6 @@ def main() -> int:
                 except ValueError as exc:
                     print(f"[错误] 预览 FOV 归一化失败：{exc}")
                     LOG.error("预览 FOV 归一化失败：%s", exc)
-                    left_writer.release()
-                    right_writer.release()
                     return 2
                 if canvas is None:
                     canvas = np.zeros((360, 1280, 3), np.uint8)
@@ -1178,41 +1754,40 @@ def main() -> int:
                     break
                 if key in (27, ord("q")):
                     print("[取消] 没有开始录制。")
-                    left_writer.release()
-                    right_writer.release()
-                    cv2.destroyWindow(_PREVIEW_WIN)
                     return 0
                 # 点了窗口右上角的叉：不处理的话会在这儿空转，且没有任何提示
                 try:
                     if cv2.getWindowProperty(_PREVIEW_WIN, cv2.WND_PROP_VISIBLE) < 1:
                         print("[取消] 预览窗口被关掉，没有开始录制。")
-                        left_writer.release()
-                        right_writer.release()
                         return 0
                 except cv2.error:
                     pass
 
+        last_preview = 0.0
         for i in range(int(max(0, args.countdown)), 0, -1):
             print(f"  {i}…", end="", flush=True)
             t_end = time.perf_counter() + 1.0
             while time.perf_counter() < t_end:
                 if args.preview:
-                    try:
-                        canvas = _grab_preview_canvas(left_src, right_src, fov)
-                    except ValueError as exc:
-                        print(f"[错误] 倒计时预览 FOV 归一化失败：{exc}")
-                        LOG.error("倒计时预览 FOV 归一化失败：%s", exc)
-                        left_writer.release()
-                        right_writer.release()
-                        return 2
-                    if canvas is None:
-                        canvas = np.zeros((360, 1280, 3), np.uint8)
-                    canvas = _hud(canvas, [
-                        (f"READY  {max(0.0, t_end - time.perf_counter()):.1f}s", (0, 255, 255)),
-                        ("FLASH NOW after the beep; flash again before the end", (200, 200, 200)),
-                    ])
-                    cv2.imshow(_PREVIEW_WIN, canvas)
-                    cv2.waitKey(1)
+                    now = time.perf_counter()
+                    if now - last_preview >= PREVIEW_EVERY_S:
+                        last_preview = now
+                        try:
+                            canvas = _grab_preview_canvas(left_src, right_src, fov)
+                        except ValueError as exc:
+                            print(f"[错误] 倒计时预览 FOV 归一化失败：{exc}")
+                            LOG.error("倒计时预览 FOV 归一化失败：%s", exc)
+                            return 2
+                        if canvas is None:
+                            canvas = np.zeros((360, 1280, 3), np.uint8)
+                        canvas = _hud(canvas, [
+                            (f"READY  {max(0.0, t_end - now):.1f}s", (0, 255, 255)),
+                            ("FLASH NOW after the beep; flash again before the end", (200, 200, 200)),
+                        ])
+                        cv2.imshow(_PREVIEW_WIN, canvas)
+                        cv2.waitKey(1)
+                    else:
+                        time.sleep(0.001)
                 else:
                     time.sleep(0.02)
             print()
@@ -1223,62 +1798,97 @@ def main() -> int:
         except Exception:                                   # noqa: BLE001
             pass
 
-        left_rec.start()
-        right_rec.start()
-        start_evt.set()
         t0 = time.perf_counter()
         flash_seen = False
+        last_preview = 0.0
         try:
+            left_rec.start()
+            right_rec.start()
+            start_evt.set()
             while time.perf_counter() - t0 < args.duration:
+                # 采集线程失败（尺寸不符/FOV 失败）时它已 set(stop_evt)：
+                # 主线程不该再空等到 duration 结束，否则用户只能看着假倒计时。
+                if stop_evt.is_set():
+                    break
                 if args.preview:
-                    with lock:
-                        lf = preview.get("left")
-                        rf = preview.get("right")
-                    if lf is not None and rf is not None:
-                        thumb_l = cv2.resize(lf, (640, 360), interpolation=cv2.INTER_AREA)
-                        thumb_r = cv2.resize(rf, (640, 360), interpolation=cv2.INTER_AREA)
-                        elapsed = time.perf_counter() - t0
-                        remain = max(0.0, args.duration - elapsed)
-                        # 实时提示：前 2 秒提示闪，最后 2 秒提示再闪
-                        if len(left_rec.brightness) >= 2:
-                            jump = abs(left_rec.brightness[-1] - left_rec.brightness[-2])
-                            if jump >= 2.0:
-                                flash_seen = True
-                        lines = [
-                            (f"REC {elapsed:.1f}/{args.duration:.1f}s   "
-                             f"L {left_rec.frame_count}  R {right_rec.frame_count}",
-                             (0, 255, 0)),
-                        ]
-                        if elapsed < 2.0:
-                            lines.append(("FLASH NOW!", (0, 0, 255)))
-                        elif remain < 2.0:
-                            lines.append(("FLASH AGAIN BEFORE END", (0, 215, 255)))
-                        if flash_seen:
-                            lines.append(("FLASH DETECTED", (0, 255, 0)))
-                        cv2.imshow("record left | right",
-                                   _hud(np.hstack([thumb_l, thumb_r]), lines))
-                    key = cv2.waitKey(1) & 0xFF
-                    if key in (27, ord("q")):
-                        break
+                    now = time.perf_counter()
+                    if now - last_preview >= PREVIEW_EVERY_S:
+                        last_preview = now
+                        with lock:
+                            lf = preview.get("left")
+                            rf = preview.get("right")
+                        if lf is not None and rf is not None:
+                            thumb_l = cv2.resize(lf, (640, 360), interpolation=cv2.INTER_AREA)
+                            thumb_r = cv2.resize(rf, (640, 360), interpolation=cv2.INTER_AREA)
+                            elapsed = now - t0
+                            remain = max(0.0, args.duration - elapsed)
+                            # 实时提示：前 2 秒提示闪，最后 2 秒提示再闪
+                            if len(left_rec.brightness) >= 2:
+                                jump = abs(left_rec.brightness[-1] - left_rec.brightness[-2])
+                                if jump >= 2.0:
+                                    flash_seen = True
+                            lines = [
+                                (f"REC {elapsed:.1f}/{args.duration:.1f}s   "
+                                 f"L {left_rec.frame_count}  R {right_rec.frame_count}",
+                                 (0, 255, 0)),
+                            ]
+                            if elapsed < 2.0:
+                                lines.append(("FLASH NOW!", (0, 0, 255)))
+                            elif remain < 2.0:
+                                lines.append(("FLASH AGAIN BEFORE END", (0, 215, 255)))
+                            if flash_seen:
+                                lines.append(("FLASH DETECTED", (0, 255, 0)))
+                            cv2.imshow(_PREVIEW_WIN,
+                                       _hud(np.hstack([thumb_l, thumb_r]), lines))
+                        key = cv2.waitKey(1) & 0xFF
+                        if key in (27, ord("q")):
+                            break
+                    else:
+                        # 节流间隙别空转吃满一个核：采集/写盘都在子线程全速跑
+                        time.sleep(0.001)
                 else:
                     time.sleep(0.02)
         finally:
             stop_evt.set()
-            left_rec.join(timeout=5.0)
-            right_rec.join(timeout=5.0)
+            start_evt.set()
+            if left_rec.ident is not None:
+                left_rec.join(timeout=5.0)
+            if right_rec.ident is not None:
+                right_rec.join(timeout=5.0)
             if left_rec.is_alive() or right_rec.is_alive():
                 print("[警告] 采集线程 5 秒内没退出，强制 release 相机")
-                left_src.release()
-                right_src.release()
-                left_rec.join(timeout=2.0)
-                right_rec.join(timeout=2.0)
-            left_writer.release()
-            right_writer.release()
+                for _src in (left_src, right_src):
+                    try:
+                        _src.release()
+                    except Exception:                       # noqa: BLE001
+                        pass
+                if left_rec.ident is not None:
+                    left_rec.join(timeout=2.0)
+                if right_rec.ident is not None:
+                    right_rec.join(timeout=2.0)
+            for _rec_x, _w in ((left_rec, left_writer), (right_rec, right_writer)):
+                if _w is not None:
+                    try:
+                        _w.release()
+                    except Exception as exc:                # noqa: BLE001
+                        if not _rec_x.error:
+                            _rec_x.error = f"writer.release 失败（{_rec_x.side}）：{exc}"
+                    # 后台写线程捕获的异常（写帧失败/释放失败）在这里收口，
+                    # 绝不让它被静默吞掉：至少一条记录进 rec.error -> 退出码 1。
+                    _err = getattr(_w, "error", None)
+                    if _err is not None and not _rec_x.error:
+                        _rec_x.error = f"writer.write 失败（{_rec_x.side}）：{_err}"
+            left_writer = None
+            right_writer = None
             if args.preview:
-                cv2.destroyAllWindows()
+                try:
+                    cv2.destroyAllWindows()
+                except Exception:                           # noqa: BLE001
+                    pass
             elapsed = max(1e-6, time.perf_counter() - t0)
 
-        if left_rec.error or right_rec.error:
+        rec_errors = bool(left_rec.error or right_rec.error)
+        if rec_errors:
             print(f"[错误] 采集线程失败：left={left_rec.error or 'ok'} "
                   f"right={right_rec.error or 'ok'}")
             # 不直接 return：文件仍然保留，session 也要写出来，便于查
@@ -1400,10 +2010,26 @@ def main() -> int:
         if not errors and not warnings:
             print("[校验] 通过（无错误 / 无警告）")
         LOG.info("会话完成：%s；errors=%s warnings=%s", session_dir, errors, warnings)
-        return 1 if errors else 0
+        return 1 if (errors or rec_errors) else 0
     finally:
-        left_src.release()
-        right_src.release()
+        # 任何路径（提前 return / 倒计时取消 / 异常 / Ctrl-C）都释放 writer 与
+        # 两路相机、关掉预览窗；正常录制结束已释放过（置 None），这里幂等。
+        for _w in (left_writer, right_writer):
+            if _w is not None:
+                try:
+                    _w.release()
+                except Exception:                           # noqa: BLE001
+                    pass
+        for _src in (left_src, right_src):
+            try:
+                _src.release()
+            except Exception:                               # noqa: BLE001
+                pass
+        if args.preview:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:                               # noqa: BLE001
+                pass
         LOG.info("=== 双路录制结束 ===")
 
 

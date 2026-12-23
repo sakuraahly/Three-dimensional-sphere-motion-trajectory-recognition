@@ -30,7 +30,6 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-import numpy as np
 
 MODES = ("parallel", "angled")
 
@@ -216,6 +215,8 @@ def optical_axes_angle_deg(R: Any) -> float:
     无效输入（形状不对、非数值、含 NaN/inf、零向量）返回 ``0.0``，
     不抛异常。合法输入范围 ``[0, 180]``。
     """
+    import numpy as np
+
     try:
         matrix = np.asarray(R, dtype=np.float64)
     except (TypeError, ValueError, OverflowError):
@@ -306,6 +307,11 @@ def _require(condition: bool, message: str) -> None:
 
 
 def _run_selftest() -> None:
+    # 本模块生产路径**刻意不 import numpy**（GUI/档案会用到它，保持轻依赖）；
+    # 手工自检需要矩阵，在自检入口局部导入。此前 `np` 未定义，按文档串跑
+    # `python stereo/stereo_mode.py` 会在第 3 节 NameError。
+    import numpy as np
+
     # 1) canonical 名称、别名、旧数据默认值。
     _require(MODES == ("parallel", "angled"), "MODES 定义不对")
     _require(normalize_mode("parallel") == "parallel", "parallel 归一化失败")

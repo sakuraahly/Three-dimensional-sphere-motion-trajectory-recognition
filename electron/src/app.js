@@ -315,6 +315,7 @@ const NAV_KEYS = {
   capture: 'navCapture', calibration: 'navCalibration', mono: 'navMono',
   profiles: 'navProfiles', viewer3d: 'navViewer3d', data: 'navData',
   console: 'navConsole', settings: 'navSettings',
+  stereo: 'navCalibration', help: 'navSettings',
 };
 const MODULES = [
   'overview', 'cameras', 'realtime', 'capture', 'calibration', 'mono',
@@ -363,6 +364,22 @@ const state = {
   // 预览：active=这个 slot 是否在跑，frames=最近一帧 dataURL，info=分辨率。
   preview: { active: {}, frames: {}, info: {}, errors: {}, status: {} },
 };
+
+// S10-A：外壳偏好写盘闸门。init() 读完 shell_prefs.json 才放行，
+// 避免启动过程把默认值回写成"用户偏好"。
+let shellPrefsReady = false;
+let restoredShellPrefs = null;
+function persistShellPrefs() {
+  if (!shellPrefsReady || !window.shell || !window.shell.writeShellPrefs) return;
+  // 失败不阻断本次会话：配置写不进去也要让用户能继续操作。
+  void window.shell.writeShellPrefs({
+    theme: $('#app').dataset.theme,
+    preset: state.profile.preset,
+    sidebarCollapsed: $('#app').classList.contains('sidebar-collapsed'),
+    enabledModules: state.profile.modules.slice(),
+  }).catch(() => { /* 写不进去不阻断本次会话 */ });
+}
+
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 const t = (key) => (DICT[state.lang] && DICT[state.lang][key]) || DICT['en-US'][key] || key;
@@ -387,6 +404,10 @@ function toast(message) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
 }
 
+// navigate('help') 会异步重载帮助词条并重建 #help-search；记下这次 load，
+// 让 Ctrl+/ 能在重绘完成后再聚焦，而不是抓住马上被替换掉的旧输入框。
+let helpLoadPromise = null;
+
 function navigate(page) {
   if (!NAV_KEYS[page] || !$(`.page[data-page="${page}"]`)) return;
   const prev = state.nav;
@@ -403,14 +424,47 @@ function navigate(page) {
   if (prev === 'viewer3d' && page !== 'viewer3d' && window.Views && window.Views.viewer3d) {
     window.Views.viewer3d.deactivate();
   }
+  if (prev === 'data' && page !== 'data' && window.Views && window.Views.data) {
+    window.Views.data.deactivate();
+  }
+  // 其余有在途 RPC / 预览资源的视图同样按可见生命周期收尾。
+  if (prev === 'mono' && page !== 'mono' && window.Views?.mono) {
+    window.Views.mono.deactivate();
+  }
+  if (prev === 'help' && page !== 'help' && window.Views?.help) {
+    window.Views.help.deactivate();
+  }
+  if (prev === 'profiles' && page !== 'profiles' && window.Views?.profiles) {
+    window.Views.profiles.deactivate();
+  }
+  if (prev === 'calibration' && page !== 'calibration' && window.Views?.calibrationD90) {
+    window.Views.calibrationD90.deactivate();
+  }
+  if (page === 'calibration' && window.Views?.calibrationD90) {
+    window.Views.calibrationD90.activate();
+  }
   if (page === 'profiles' && state.booted && window.Views && window.Views.profiles) {
     void window.Views.profiles.load(true);
   }
   if (page === 'console' && state.booted && window.Views && window.Views.console) {
     window.Views.console.activate();
   }
+  if (page === 'data' && window.Views && window.Views.data) {
+    window.Views.data.activate();
+  }
   if (page === 'mono' && window.Views && window.Views.mono) {
     window.Views.mono.activate();
+  }
+  // S4-A：相机 view 与 console/data/viewer3d 一样有可见生命周期，离开即释放
+  // 它占用的预览进程，进入时补一次数据快照。
+  if (prev === 'cameras' && page !== 'cameras' && window.Views && window.Views.cameras) {
+    window.Views.cameras.deactivate();
+  }
+  if (page === 'cameras' && window.Views && window.Views.cameras) {
+    window.Views.cameras.activate();
+  }
+  if (page === 'help' && window.Views?.help) {
+    helpLoadPromise = window.Views.help.load();
   }
   if (page === 'viewer3d') {
     if (window.Views && window.Views.viewer3d) window.Views.viewer3d.activate();
@@ -557,7 +611,7 @@ function applyProfile(profile, { persist = false } = {}) {
   paintStatusStyle();
   if (!state.profile.modules.includes(state.nav)) navigate('overview');
   if (state.booted) renderAll();
-  if (persist) void saveProfile();
+  if (persist) { void saveProfile(); persistShellPrefs(); }
 }
 
 async function saveProfile() {
@@ -622,6 +676,7 @@ async function enterWorkspace() {
   await saveProfile();
   $('#launcher').hidden = true;
   applyProfile(state.profile);
+  persistShellPrefs();
   if (!state.booted) {
     state.booted = true;
     state.launcherMandatory = false;
@@ -768,6 +823,8 @@ async function loadDiagnostics() {
 }
 
 let refreshGeneration = 0;
+// 相机列表是另一条慢查询：新请求让旧响应作废，避免迟到结果改掉当前快照。
+let cameraLoadGeneration = 0;
 let cancelRefreshWait = null;
 // 三维页按需取点数：每次发起递增代次，慢的旧响应按代次丢弃；`trajPointsLoaded`
 // 标记当前一轮轻量列表是否已经合并过点数（`loadAll` 刷新成功会复位它）。
@@ -925,10 +982,13 @@ async function loadAll(quiet = false, withDiagnostics = true) {
   if (!quiet) toast(successes > 0 ? t('toastRefreshed') : t('toastBridgeFail'));
 }
 async function loadCameras(quiet = true) {
+  const generation = ++cameraLoadGeneration;
   const result = await call('cameras');
+  if (generation !== cameraLoadGeneration) return;
   state.cameras = result.ok ? result.data : null;
   if (!quiet && !result.ok) toast(result.error);
   renderCameras();
+  syncCamerasModule();
 }
 
 // ---------------- 相机预览（真画面） ----------------
@@ -1235,7 +1295,59 @@ function sparkline(items) {
   </svg><div class="spark-caption">${esc(t('sessionTrend'))} · max ${max} ${esc(t('frames'))}</div>`;
 }
 
+// S10-A：总览 4 步快速上手就绪条。卡片可点直达对应工作台；
+// 就绪状态只用 CSS 类（.badge-ok / .badge-warn）表达，绝不写内联样式。
+function renderQuickStartStrip() {
+  const page = $('.page[data-page="overview"]');
+  if (!page) return;
+  let strip = $('#overview-qs-strip');
+  if (!strip) {
+    strip = document.createElement('div');
+    strip.id = 'overview-qs-strip';
+    strip.className = 'qs-strip';
+    const head = page.querySelector('.page-head');
+    if (head) head.insertAdjacentElement('afterend', strip);
+    else page.appendChild(strip);
+  }
+  const status = state.data.status;
+  const roles = Array.isArray(status?.camera_roles) ? status.camera_roles : [];
+  const bound = roles.filter((name) => ['left', 'right', 'main'].includes(name));
+  const cal = status && status.calibration ? status.calibration : {};
+  const stereoReady = !!(cal.stereo && cal.stereo.present);
+  const monoReady = !!(cal.mono && cal.mono.present);
+  const sessions = state.data.sessions;
+  const count = sessions && typeof sessions.total === 'number' ? sessions.total : 0;
+  const steps = [
+    {
+      num: '①', key: 'camera', label: '相机绑定', ready: bound.length > 0,
+      meta: bound.length ? bound.join(' · ') : '未绑定角色', nav: 'cameras',
+    },
+    {
+      num: '②', key: 'calib', label: '标定质量', ready: stereoReady || monoReady,
+      meta: stereoReady ? '双目标定已就绪' : (monoReady ? '单目标定已就绪' : '尚无标定文件'),
+      nav: stereoReady ? 'stereo' : (monoReady ? 'mono' : 'stereo'),
+    },
+    {
+      num: '③', key: 'data', label: '录制与数据', ready: count > 0,
+      meta: count > 0 ? `${count} 个会话` : '尚无会话', nav: 'data',
+    },
+    {
+      num: '④', key: 'help', label: '三维与帮助', ready: true,
+      meta: '3D 轨迹 · 操作指南', nav: 'viewer3d',
+    },
+  ];
+  strip.innerHTML = steps.map((step) =>
+    `<button type="button" class="qs-step ${step.ready ? 'is-ready' : ''}" ` +
+      `data-qs-nav="${step.key}" data-qs-view="${step.nav}">` +
+      `<span class="qs-step-num">${esc(step.num)}</span>` +
+      `<span class="qs-step-label">${esc(step.label)}</span>` +
+      `<span class="qs-step-meta ${step.ready ? 'badge-ok' : 'badge-warn'}">${esc(step.meta)}</span>` +
+      `<span class="qs-kbd">${step.key === 'help' ? 'Ctrl+/' : '→'}</span>` +
+    `</button>`).join('');
+}
+
 function renderOverview() {
+  renderQuickStartStrip();
   const sessions = state.data.sessions;
   const status = state.data.status;
   const tasks = state.data.tasks;
@@ -1382,108 +1494,13 @@ function findCameraForPreview() {
   };
 }
 
+// S4-A：可见相机页由 window.Views.cameras 独占渲染。这里只把权威数据快照
+// （python:call cameras 的 state.cameras）推给它，预览错误条 / 空状态 / 绑定
+// 按钮等选择器全部由模块按同一份 DOM 契约生成，不再有第二份 innerHTML。
 function renderCameras() {
-  const stage = $('.stage[data-stage="cameras"]');
-  if (!stage) return;
-  const data = state.cameras;
-  const devices = data && Array.isArray(data.devices) ? data.devices : [];
-  // 工业相机（Hikrobot / USB3 Vision / GenTL）**不在** devices 里 ——
-  // 那一份是 Windows PnP 枚举，GenTL 设备不属于 Camera 设备类，也没有 OpenCV
-  // 编号。后端已经把它们放在并列的 `gentl` 段（apps/tools/cameras.py）。
-  // 2026-11-29：这里以前只读 devices，于是**插着工业相机也看不到它**，
-  // 用户只能回 Tk 相机管理里找。
-  const gentl = (data && data.gentl) || {};
-  const gentlDevices = Array.isArray(gentl.devices) ? gentl.devices : [];
-  const gentlNote = gentlDevices.length || (gentl.available === false)
-    ? `<div class="empty-line">${esc(gentl.available === false
-        ? (gentl.error || 'GenTL 后端不可用')
-        : t('gentlHint'))}</div>`
-    : '';
-  const bound = data && data.bound ? data.bound : {};
-  const boundRows = Object.entries(bound).map(([role, info]) =>
-    `<div class="kv-row"><span>${esc(role)}</span><b class="mono">${esc(info.serial || info.name || info.identity)}</b></div>`).join('')
-    || `<div class="empty-line">${esc(t('unbound'))}</div>`;
-  // GenTL 行：第一列显示 "GenTL"（不是一个编号），身份是 gentl:<serial>。
-  const gentlRows = gentlDevices.map((device) => {
-    const identity = `gentl:${device.serial}`;
-    // ⚠ 绑定时必须传 `serial:<S>` —— `cameras.py pin` 只认这个前缀
-    // （`cameras.py:_PIN_VALUE_HINT`）。2026-11-29 之前这里传的是
-    // `gentl:<serial>`，于是三个「绑定」按钮**永远失败**
-    //（"没有匹配 gentl:DB0448677 的相机"），而界面上看不出是参数格式错。
-    // 预览用的 identity 仍是 `gentl:<serial>`（preview_host 认这个），
-    // 两者刻意不同：一个是"谁"，一个是"按什么绑"。
-    const bindValue = `serial:${device.serial}`;
-    const role = Object.entries(bound).find(([, info]) => info.serial === device.serial);
-    return `<div class="device-row gentl-row">
-      <span class="mono">GenTL</span>
-      <div><strong>${esc(device.model || device.display_name || '—')}</strong><small class="mono">${esc(device.serial || '')}</small></div>
-      <span class="role-pill ${role ? 'on' : ''}">${role ? esc(role[0]) : '—'}</span>
-      <div class="device-actions">
-        <button class="btn small" data-preview-device="${esc(identity)}">${esc(t('prevStart'))}</button>
-        <button class="btn small" data-bind-role="left" data-bind-value="${esc(bindValue)}">${esc(t('camBindLeft'))}</button>
-        <button class="btn small" data-bind-role="right" data-bind-value="${esc(bindValue)}">${esc(t('camBindRight'))}</button>
-        <button class="btn small" data-bind-role="main" data-bind-value="${esc(bindValue)}">${esc(t('camBindMain'))}</button>
-      </div>
-    </div>`;
-  }).join('');
-  const rows = devices.length ? devices.map((device) => {
-    const role = Object.entries(bound).find(([, info]) => info.identity === device.identity);
-    return `<div class="device-row">
-      <span class="mono">${device.order}</span>
-      <div><strong>${esc(device.name || '—')}</strong><small class="mono">${esc(device.identity || '')}</small></div>
-      <span class="role-pill ${role ? 'on' : ''}">${role ? esc(role[0]) : '—'}</span>
-      <div class="device-actions">
-        <button class="btn small" data-preview-device="${esc(device.identity)}" data-preview-index="${device.order}">${esc(t('prevStart'))}</button>
-        <button class="btn small" data-bind-role="left" data-bind-value="id:${esc(device.identity)}">${esc(t('camBindLeft'))}</button>
-        <button class="btn small" data-bind-role="right" data-bind-value="id:${esc(device.identity)}">${esc(t('camBindRight'))}</button>
-        <button class="btn small" data-bind-role="main" data-bind-value="id:${esc(device.identity)}">${esc(t('camBindMain'))}</button>
-      </div>
-    </div>`;
-  }).join('') : (gentlDevices.length ? '' : `<div class="empty-line">${esc(t('camNone'))}</div>`);
-
-  const selected = state.preview.device
-    || (devices[0] && devices[0].identity) || '';
-  const deviceOptions = devices.map((device) => `<option value="${esc(device.identity)}" ${selected === device.identity ? 'selected' : ''}>#${device.order} ${esc(device.name || '')}</option>`).join('')
-    + gentlDevices.map((device) => {
-      const identity = `gentl:${device.serial}`;
-      return `<option value="${esc(identity)}" ${selected === identity ? 'selected' : ''}>GenTL ${esc(device.model || device.serial || '')}</option>`;
-    }).join('')
-    || `<option value="">${esc(t('camNone'))}</option>`;
-  const frame = previewFrame('cameras');
-  const status = state.preview.status['cameras'];
-  const err = previewError('cameras');
-  // 空状态必须分三种：正在开 / 打不开（附原因）/ 还没开始。
-  // 以前只有前两种和"选一台相机"，于是"打不开"看起来和"没开始"一模一样。
-  const emptyText = status === 'opening' ? t('prevOpening')
-    : err ? t('prevErrTitle') : t('prevNone');
-
-  stage.innerHTML = `<div class="panel wide">
-      <div class="panel-head"><div><h2>${esc(t('camDevice'))}</h2><p>${esc(t('camHint'))}</p></div><span class="panel-tag">${devices.length + gentlDevices.length}</span></div>
-      <div class="device-head"><span>#</span><span>${esc(t('camName'))} / ${esc(t('camIdentity'))}</span><span>${esc(t('camRole'))}</span><span></span></div>
-      <div class="device-list">${rows}${gentlRows}${gentlNote}</div>
-    </div>
-    <div class="panel">
-      <div class="panel-head"><div><h2>${esc(t('prevTitle'))}</h2><p>${esc(t('prevSub'))}</p></div><span class="panel-tag ${err ? 'bad' : ''}">${esc(previewTag('cameras'))}</span></div>
-      <div class="viewer-bar cam-bar">
-        <label>${esc(t('prevDevice'))}<select id="prev-device">${deviceOptions}</select></label>
-        <button class="btn primary" id="preview-start" ${(devices.length + gentlDevices.length) ? '' : 'disabled'}><svg><use href="#i-play"/></svg><span>${esc(t('prevStart'))}</span></button>
-        <button class="btn danger" id="preview-stop" ${previewActive('cameras') ? '' : 'disabled'}><svg><use href="#i-stop"/></svg><span>${esc(t('prevStop'))}</span></button>
-        <button class="btn" id="preview-snap" ${(devices.length + gentlDevices.length) ? '' : 'disabled'}><svg><use href="#i-camera"/></svg><span>${esc(t('prevSnap'))}</span></button>
-        <span class="task-state">${esc(state.preview.info['cameras'] || '')}</span>
-      </div>
-      ${previewErrorHtml('cameras')}
-      <div class="cam-frame">
-        <img data-preview-slot="cameras" class="${frame ? 'on' : ''}" ${frame ? `src="${frame}"` : ''} alt="">
-        <div class="cam-empty ${frame || err ? 'hide' : ''}" data-preview-empty="cameras">
-          <svg><use href="#${err ? 'i-warn' : 'i-camera'}"/></svg><span>${esc(emptyText)}</span>
-        </div>
-      </div>
-      <div class="cam-note">${esc(t('prevNote'))}</div>
-    </div>
-    <div class="panel">
-      <div class="panel-head"><div><h2>${esc(t('camBound'))}</h2><p>${esc(t('camIdentityHint'))}</p></div></div>
-      <div class="kv-list">${boundRows}</div>
-    </div>`;
+  if (window.Views && window.Views.cameras) {
+    window.Views.cameras.render(state.cameras);
+  }
 }
 
 function renderCapture() {
@@ -1771,9 +1788,14 @@ function renderStages() {
   if (window.Views && window.Views.profiles) window.Views.profiles.render();
   if (window.Views && window.Views.console) window.Views.console.render();
   if (window.Views && window.Views.mono) window.Views.mono.render();
+  if (window.Views?.stereo) window.Views.stereo.render();
+  if (window.Views?.help) window.Views.help.render();
 }
 
 function renderData() {
+  // 数据管理页已由模块化视图 window.Views.data 接管（S3-C）：该视图自己渲染
+  // .stage[data-stage="data"]，这里不再写旧内联面板，避免互相覆盖焦点与内容。
+  if (window.Views && window.Views.data) return;
   const stage = $('.stage[data-stage="data"]');
   if (!stage) return;
   stage.innerHTML = `<div class="panel wide">
@@ -2195,12 +2217,27 @@ async function bindCamera(role, identity) {
   state.cameras = result.data.cameras;
   toast(`${t('camBindOk')} · ${role}`);
   renderCameras();
+  syncCamerasModule();
   const status = await query('status');
   if (status.ok) {
     state.data.status = status.data;
     renderAll();
     if (state.preflight['record-stereo']) void refreshChecks('record-stereo', recordParams());
   }
+}
+
+// S4-A：相机模块已接管可见 stage。枚举/绑定变化后直接把权威快照推给它，
+// 避免再发一次 camera.list 造成"数据回来了但 DOM 还是旧的"竞态。
+function syncCamerasModule() {
+  if (window.Views && window.Views.cameras) window.Views.cameras.render(state.cameras);
+}
+
+function openTaskConsole(key) {
+  // 相机体检（doctor）任务后跳到任务控制台。console 公开契约没有按 key 选中任务的
+  // 方法，进入后其 activate() 会拉取完整任务列表，doctor 任务可在表中查看；
+  // 这里保留 key 以匹配宿主钩子签名。通用 viewer3d 跳转由共享 navigate 直接支持。
+  void key;
+  navigate('console');
 }
 
 // ---------- 事件 ----------
@@ -2234,13 +2271,16 @@ function bind() {
   ['#top-theme', '#rail-theme'].forEach((selector) => {
     $(selector).addEventListener('click', () => {
       setTheme($('#app').dataset.theme === 'dark' ? 'light' : 'dark');
+      persistShellPrefs();
     });
   });
   $('#collapse-sidebar').addEventListener('click', () => {
     $('#app').classList.add('sidebar-collapsed');
+    persistShellPrefs();
   });
   $('#expand-sidebar').addEventListener('click', () => {
     $('#app').classList.remove('sidebar-collapsed');
+    persistShellPrefs();
   });
   $('#nav-filter').addEventListener('input', (event) => {
     const q = event.target.value.trim().toLowerCase();
@@ -2264,6 +2304,34 @@ function bind() {
     if (event.ctrlKey && event.key.toLowerCase() === 'k') {
       event.preventDefault();
       $('#global-search').focus();
+      return;
+    }
+    // S10-A：Ctrl+1..9 跳侧栏第 N 个视图，Ctrl+/ 打开帮助并聚焦搜索框。
+    // 输入控件里不抢键，避免在输入框打字时误跳转。
+    const target = event.target;
+    if (target && target.closest
+      && target.closest('input, textarea, select, [contenteditable]')) return;
+    if (!event.ctrlKey || event.altKey || event.metaKey) return;
+    const navOrder = ['overview', 'cameras', 'realtime', 'capture', 'calibration',
+      'stereo', 'mono', 'profiles', 'viewer3d'];
+    if (/^[1-9]$/.test(event.key)) {
+      const view = navOrder[Number(event.key) - 1];
+      if (view && NAV_KEYS[view]) {
+        event.preventDefault();
+        navigate(view);
+      }
+      return;
+    }
+    if (event.key === '/') {
+      event.preventDefault();
+      navigate('help');
+      const focusHelp = () => {
+        const helpSearch = $('#help-search');
+        if (helpSearch) helpSearch.focus();
+      };
+      focusHelp();
+      // 帮助页进入时会异步重建搜索框；等重绘完成再聚焦一次，避免抓到旧节点。
+      void Promise.resolve(helpLoadPromise).then(focusHelp);
     }
   });
   $('#refresh-overview').addEventListener('click', () => { void refreshPrivilege(); });
@@ -2329,6 +2397,12 @@ function bind() {
       renderLauncher();
       return;
     }
+    const qs = event.target.closest('[data-qs-nav]');
+    if (qs) {
+      const view = qs.dataset.qsView;
+      if (view && NAV_KEYS[view]) navigate(view);
+      return;
+    }
     const goto = event.target.closest('[data-goto]');
     if (goto) { navigate(goto.dataset.goto); return; }
     const pair = event.target.closest('[data-pair]');
@@ -2339,6 +2413,18 @@ function bind() {
       return;
     }
     const bindRole = event.target.closest('[data-bind-role]');
+    if (event.target.closest('#camera-probe')) {
+      // S4-A：体检抽屉归 Views.cameras 管，这里只委托，避免一次点击跑两遍
+      // camera.probe（两个 doctor 任务 + 两条 toast）。
+      if (window.Views && window.Views.cameras
+          && typeof window.Views.cameras.runProbe === 'function') {
+        void window.Views.cameras.runProbe();
+      } else {
+        void window.shell.daemonCall('camera.probe', {}).then((res) =>
+          toast(res?.ok ? `相机体检已启动：${res.data.key}` : String(res?.error?.message || res?.error || '启动失败')));
+      }
+      return;
+    }
     if (bindRole) {
       void bindCamera(bindRole.dataset.bindRole, bindRole.dataset.bindValue);
       return;
@@ -2535,6 +2621,16 @@ function startClock() {
 }
 
 // ---------- 烟雾测试 ----------
+// CSP / 未捕获错误必须"零容忍"：style-src 'self' 下任何内联样式都会被浏览器
+// 拒绝，页面看着正常但控制台已经红了一片；这里把证据收进 SMOKE_JSON。
+const smokeViolations = [];
+window.addEventListener('securitypolicyviolation', (event) => {
+  smokeViolations.push(`CSP: ${event.violatedDirective || 'unknown'}`);
+});
+window.addEventListener('error', (event) => {
+  smokeViolations.push(`uncaught: ${event.message || 'unknown'}`);
+});
+
 function smokeWait(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
 async function waitUntil(predicate, timeout = 5000) {
@@ -2624,12 +2720,45 @@ async function runSmoke() {
   if (withTraj) await loadTrajectory(withTraj.rel);
   check('3D 页加载真实 traj3d.json',
     !!state.traj && state.traj.present === true
-    && Array.isArray(state.traj.points) && state.traj.points.length > 100);
+    && Array.isArray(state.traj.points) && state.traj.points.length > 0
+    && window.Views.viewer3d.snapshot().pointCount === state.traj.points.length);
   const canvas = $('#cloud');
   check('3D 画布有尺寸并完成绘制',
     !!canvas && canvas.width > 100 && canvas.height > 100);
   check('3D 统计显示真实匹配帧',
-    !!state.traj && state.traj.meta && Number(state.traj.meta.n_matched) > 0);
+    !!state.traj && state.traj.meta && Number(state.traj.meta.n_matched) > 0
+    && $('.stage[data-stage="viewer3d"] .cloud-stats')?.textContent.includes(String(state.traj.meta.n_matched)));
+
+  navigate('stereo');
+  const method = $('.stage[data-stage="stereo"] [data-stereo-field="method"]');
+  method.value = 'device90';
+  method.dispatchEvent(new Event('change', { bubbles: true }));
+  check('双目工作台 device90 显示专用输入并隐藏分化线',
+    !!$('.stage[data-stage="stereo"] [data-stereo-field="axis"]')
+    && !!$('.stage[data-stage="stereo"] [data-stereo-field="expected_baseline_mm"]')
+    && ![...$('.stage[data-stage="stereo"]').querySelectorAll('label')]
+      .some((label) => label.textContent.includes('分化线') && getComputedStyle(label).display !== 'none'));
+  check('双目工作台容器选项齐全',
+    ['auto', 'mp4', 'mkv', 'avi'].every((v) =>
+      !!$(`.stage[data-stage="stereo"] [data-stereo-field="container"] option[value="${v}"]`)));
+  check('双目工作台可强制采用标定结果',
+    !!$('.stage[data-stage="stereo"] [data-stereo-field="force_save"]'));
+
+  navigate('help');
+  await window.Views.help.load();
+  const originalHelpCount = $$('.stage[data-stage="help"] details').length;
+  check('操作指南加载 Python 帮助词条', originalHelpCount > 0);
+  const helpSearch = $('#help-search');
+  helpSearch.value = '不存在的帮助词条__smoke__';
+  helpSearch.dispatchEvent(new Event('input', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  check('操作指南搜索过滤词条', originalHelpCount > 0 && $$('.stage[data-stage="help"] details').length === 0);
+
+  navigate('cameras');
+  check('相机管理有体检按钮', !!$('#camera-probe'));
+  navigate('console');
+  check('任务控制台渲染列表', !!$('.stage[data-stage="console"]') &&
+    $('.stage[data-stage="console"]').textContent.includes('任务'));
 
   // 其它既有交互
   click('.nav-item[data-nav="capture"]');
@@ -2715,6 +2844,123 @@ async function runSmoke() {
   check('点「知道了」后错误条消失',
     !$('[data-preview-error="cameras"]') && !state.preview.errors['cameras']);
 
+  // ---- S4-A：9 个迁移视图 End-to-End ----
+  // 其余 4 个（stereo / help / viewer3d / cameras 入口）上面已覆盖，
+  // 这里补齐 mono / Device90 / data / cameras / console / profiles 的真实交互。
+
+  // ① 单目工作台
+  navigate('mono');
+  await waitUntil(() => !!$('#mono-cal-cols') && !!$('#mono-cal-rows') && !!$('#mono-cal-square'));
+  check('单目工作台棋盘参数输入齐全',
+    !!$('#mono-cal-cols') && !!$('#mono-cal-rows') && !!$('#mono-cal-square'));
+  check('单目工作台广角/固定主点开关齐全',
+    !!$('#mono-cal-wide[data-mono-field="calib.wide_angle"]')
+    && !!$('#mono-cal-fixpp[data-mono-field="calib.fix_principal_point"]'));
+  check('单目工作台容器选项齐全',
+    ['auto', 'mp4', 'mkv', 'avi'].every((v) => !!$(`#mono-container option[value="${v}"]`)));
+  check('单目工作台四个工具入口齐全',
+    ['#mono-focal-start', '#mono-color-start', '#mono-analyze-start', '#mono-realtime-start']
+      .every((selector) => !!$(selector))
+    && ['单点焦距估计', '球体颜色标定', '离线视频分析', '实时单目跟踪']
+      .every((label) => $('.stage[data-stage="mono"]').textContent.includes(label)));
+  $('#mono-cal-cols').value = '9';
+  $('#mono-cal-cols').dispatchEvent(new Event('input', { bubbles: true }));
+  check('单目棋盘列数可编辑', $('#mono-cal-cols').value === '9');
+  const wideBefore = $('#mono-cal-wide').checked;
+  $('#mono-cal-wide').checked = !wideBefore;
+  $('#mono-cal-wide').dispatchEvent(new Event('change', { bubbles: true }));
+  check('单目广角开关可切换', $('#mono-cal-wide').checked !== wideBefore);
+
+  // ② Device90 采集向导
+  navigate('calibration');
+  await waitUntil(() => !!$('#calib-d90-mount svg.d90-schematic'));
+  check('Device90 向导显示方位示意图', !!$('#calib-d90-mount svg.d90-schematic'));
+  check('Device90 步距输入为数字框',
+    !!$('#d90-step') && $('#d90-step').type === 'number');
+  check('Device90 初始状态显示待办',
+    !!$('#calib-d90-mount .pill') && /待/.test($('#calib-d90-mount .pill').textContent));
+  check('Device90 拍摄/重拍/推进/分段按钮齐全',
+    ['#d90-capture', '#d90-retake', '#d90-advance', '#d90-finish', '#d90-switch', '#d90-create']
+      .every((selector) => !!$(selector)));
+  check('Device90 质检表与标定启动按钮存在',
+    !!$('#calib-d90-mount table.d90-stations')
+    && $('#calib-d90-mount table.d90-stations').textContent.includes('质检')
+    && !!$('#d90-start'));
+  $('#d90-step').value = '0.5';
+  $('#d90-step').dispatchEvent(new Event('input', { bubbles: true }));
+  check('Device90 步距可编辑', $('#d90-step').value === '0.5');
+
+  // ③ 数据管理（daemon data.sessions.list / data.calibs.list）
+  navigate('data');
+  await window.Views.data.load(true);
+  check('数据管理表从 daemon 拉取会话',
+    !!$('#data-table') && $('#data-table').textContent.trim().length > 0
+    && $$('#data-table .data-row').length > 0);
+  for (const tab of ['all', 'stereo', 'archives', 'trash']) {
+    const button = $(`[data-data-tab="${tab}"]`);
+    if (button) button.click();
+    const active = $(`[data-data-tab="${tab}"]`);
+    check(`数据管理切到「${tab}」标签`,
+      !!active && active.classList.contains('active') && !!$('#data-table'));
+  }
+
+  // ④ 相机管理：可见 Views.cameras 独占 stage
+  await loadCameras();
+  navigate('cameras');
+  const camStage = $('#view-cameras-mount');
+  check('相机模块接管可见 stage',
+    !!camStage && camStage.classList.contains('stage')
+    && camStage.dataset.stage === 'cameras' && !camStage.hidden
+    && !!camStage.querySelector('.cm-shell'));
+  check('可见相机页显示真实设备行',
+    state.cameras && state.cameras.devices.length > 0
+    && $$('.stage[data-stage="cameras"] .device-row:not(.gentl-row)').length
+      === state.cameras.devices.length);
+  check('每台真实设备都有三个角色绑定按钮',
+    $$('.stage[data-stage="cameras"] .device-row:not(.gentl-row) [data-bind-role="left"]').length
+      === state.cameras.devices.length);
+  const gentlCount = (state.cameras.gentl && Array.isArray(state.cameras.gentl.devices)
+    ? state.cameras.gentl.devices : []).length;
+  check('GenTL 序列号徽标与设备数一致',
+    $$('.stage[data-stage="cameras"] .gentl-row .cm-serial-badge').length === gentlCount);
+  check('相机页角色摘要与体检抽屉齐全',
+    $$('.stage[data-stage="cameras"] .cm-role-chip').length === 3
+    && !!$('#camera-probe') && !!$('.cm-probe-toggle'));
+  click('#camera-probe');
+  await waitUntil(() => !!$('.stage[data-stage="cameras"] [data-probe-console]'), 10000);
+  check('相机体检抽屉渲染 doctor 记录与控制台跳转',
+    !!$('.stage[data-stage="cameras"] [data-probe-console]')
+    && !!$('.stage[data-stage="cameras"] .cm-probe-entry'));
+  check('相机页实时预览槽与入口齐全',
+    !!$('#prev-device') && !!$('#preview-start')
+    && !!$('.stage[data-stage="cameras"] img[data-preview-slot="cameras"]'));
+
+  // ⑤ 任务控制台
+  navigate('console');
+  await window.Views.console.load(true);
+  check('任务控制台渲染任务表',
+    !!$('#console-table') && $('#console-table').textContent.trim().length > 0);
+  for (const filter of ['all', 'running', 'done', 'failed']) {
+    const button = $(`[data-console-filter="${filter}"]`);
+    if (button) button.click();
+    const active = $(`[data-console-filter="${filter}"]`);
+    check(`任务控制台筛选「${filter}」`,
+      !!active && active.classList.contains('active') && !!$('#console-table'));
+  }
+  $('#console-search').value = '__smoke__';
+  $('#console-search').dispatchEvent(new Event('input', { bubbles: true }));
+  check('任务控制台搜索框可输入并重绘',
+    $('#console-search').value === '__smoke__' && !!$('#console-table'));
+
+  // ⑥ 装置档案（第 9 个迁移视图）
+  navigate('profiles');
+  check('装置档案页渲染档案列表',
+    !!$('.stage[data-stage="profiles"]')
+    && $('.stage[data-stage="profiles"]').textContent.trim().length > 0);
+
+  check('无内联样式（CSP style-src self）', $$('[style]').length === 0);
+  check('无 CSP 违规或未捕获错误', smokeViolations.length === 0);
+
   window.__SMOKE__ = {
     done: true,
     ok: results.every((entry) => entry[1]),
@@ -2754,8 +3000,34 @@ async function init() {
     } catch {
       // 读不到偏好就用默认组合
     }
+    // S10-A：恢复外壳偏好。preset / enabledModules 覆盖启动器档案，
+    // theme / sidebarCollapsed 在 applyProfile 之后再落地。
+    try {
+      if (window.shell.readShellPrefs) {
+        const prefs = await window.shell.readShellPrefs();
+        if (prefs && typeof prefs === 'object') {
+          if (STYLES[prefs.preset]) state.profile.preset = prefs.preset;
+          if (Array.isArray(prefs.enabledModules) && prefs.enabledModules.length) {
+            state.profile.modules = prefs.enabledModules.filter((name) => MODULES.includes(name));
+          }
+          restoredShellPrefs = {
+            theme: prefs.theme,
+            sidebarCollapsed: !!prefs.sidebarCollapsed,
+          };
+        }
+      }
+    } catch {
+      // 读不到外壳偏好就用界面默认，不阻断启动
+    }
   }
   applyProfile(state.profile);
+  if (restoredShellPrefs) {
+    if (restoredShellPrefs.theme === 'dark' || restoredShellPrefs.theme === 'light') {
+      setTheme(restoredShellPrefs.theme);
+    }
+    if (restoredShellPrefs.sidebarCollapsed) $('#app').classList.add('sidebar-collapsed');
+  }
+  shellPrefsReady = true;
   const viewCtx = {
     getLang: () => state.lang,
     toast,
@@ -2781,6 +3053,30 @@ async function init() {
   if (window.Views && window.Views.calibrationD90) window.Views.calibrationD90.init(viewCtx);
   if (window.Views && window.Views.mono) window.Views.mono.init(viewCtx);
   if (window.Views && window.Views.viewer3d) window.Views.viewer3d.init(viewCtx);
+  if (window.Views?.stereo) window.Views.stereo.init(viewCtx);
+  if (window.Views?.help) window.Views.help.init(viewCtx);
+  if (window.Views && window.Views.data) window.Views.data.init(viewCtx);
+  if (window.Views && window.Views.cameras) {
+    // S4-A：#view-cameras-mount 现在就是可见的 .stage[data-stage="cameras"]。
+    // 宿主把预览状态与 i18n 通过钩子交给模块，预览错误条 / 空状态文案与
+    // 原 app.js 逻辑逐字一致，DOM 契约仍由 app.js 的委托事件消费。
+    const camerasMount = $('#view-cameras-mount');
+    window.Views.cameras.init(
+      {
+        ...viewCtx,
+        mount: camerasMount,
+        openTaskConsole,
+        t,
+        getPreviewState: (slot) => ({
+          status: state.preview.status[slot] || '',
+          error: state.preview.errors[slot] || '',
+          frame: previewFrame(slot),
+          active: !!state.preview.active[slot],
+        }),
+      },
+      camerasMount,
+    );
+  }
   bind();
   applyI18n();
   navigate('overview');

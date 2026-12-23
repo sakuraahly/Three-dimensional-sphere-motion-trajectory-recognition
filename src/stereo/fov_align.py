@@ -124,7 +124,7 @@ class FovAlignment:
 
         try:
             rect = tuple(int(v) for v in self.crop_rect)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 f"crop_rect 必须是 4 个整数，收到 {self.crop_rect!r}") from exc
         if len(rect) != 4:
@@ -136,7 +136,7 @@ class FovAlignment:
 
         try:
             size = tuple(int(v) for v in self.target_size)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 f"target_size 必须是 2 个正整数，收到 {self.target_size!r}") from exc
         if len(size) != 2 or size[0] <= 0 or size[1] <= 0:
@@ -144,21 +144,21 @@ class FovAlignment:
 
         try:
             scale = float(self.scale)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"scale 必须是正数，收到 {self.scale!r}") from exc
         if not math.isfinite(scale) or scale <= 0.0:
             raise ValueError(f"scale 必须是有限正数，收到 {self.scale!r}")
 
         try:
             inliers = int(self.inliers)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"inliers 必须是整数，收到 {self.inliers!r}") from exc
         if inliers < 0:
             raise ValueError(f"inliers 不能为负，收到 {inliers}")
 
         try:
             quality = float(self.quality)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"quality 必须是 0..1，收到 {self.quality!r}") from exc
         if not math.isfinite(quality) or not 0.0 <= quality <= 1.0:
             raise ValueError(f"quality 必须在 [0, 1] 内，收到 {self.quality!r}")
@@ -187,11 +187,16 @@ class FovAlignment:
         """
         if side not in ("left", "right"):
             raise ValueError(f"side 必须是 'left' 或 'right'，收到 {side!r}")
-        if self.crop_side == "none":
-            return frame
         if not isinstance(frame, np.ndarray):
             raise ValueError(f"apply_side 需要 {side} 帧是 numpy.ndarray，"
                              f"收到 {type(frame).__name__}")
+        if frame.ndim not in (2, 3) or frame.size == 0:
+            raise ValueError(
+                f"apply_side 需要 {side} 帧为 HxW 或 HxWxC 非空数组，收到 {frame.shape}")
+        if frame.ndim == 3 and frame.shape[2] <= 0:
+            raise ValueError(f"apply_side 收到 {side} 帧通道数为 0：{frame.shape}")
+        if self.crop_side == "none":
+            return frame
 
         target_w, target_h = self.target_size
         if side == self.reference_side:
@@ -221,8 +226,11 @@ class FovAlignment:
             raise ValueError(
                 f"crop_rect {(x, y, w, h)} 小于 target_size "
                 f"{(target_w, target_h)}，拒绝放大裁剪区")
-        aligned = cv2.resize(region, (target_w, target_h),
-                             interpolation=cv2.INTER_AREA)
+        if w == target_w and h == target_h:
+            aligned = np.array(region, copy=True)
+        else:
+            aligned = cv2.resize(region, (target_w, target_h),
+                                 interpolation=cv2.INTER_AREA)
         if aligned.shape[0] != target_h or aligned.shape[1] != target_w:
             raise ValueError(
                 f"缩放后尺寸 {aligned.shape[:2]} 不等于 target_size "
@@ -231,10 +239,10 @@ class FovAlignment:
 
     def apply(self, left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """按本次估计归一化帧对，两路都输出 target_size。"""
-        if self.crop_side == "none":
-            return left, right
         if not isinstance(left, np.ndarray) or not isinstance(right, np.ndarray):
             raise ValueError("apply 需要 left/right 都是 numpy.ndarray")
+        if self.crop_side == "none":
+            return left, right
         return (self.apply_side(left, "left"), self.apply_side(right, "right"))
 
     def to_dict(self) -> dict[str, Any]:
@@ -314,21 +322,34 @@ def _as_gray(image: np.ndarray, side: str) -> np.ndarray:
     """转灰度并统一到 uint8；输入非法时给出带 side 的明确错误。"""
     if not isinstance(image, np.ndarray):
         raise ValueError(f"{side} 帧必须是 numpy.ndarray，收到 {type(image).__name__}")
+    if image.ndim not in (2, 3) or image.size == 0:
+        raise ValueError(f"{side} 帧形状不支持或为空：{image.shape}")
+    if image.dtype.kind not in "buif":
+        raise ValueError(f"{side} 帧数据类型不支持：{image.dtype}")
     if image.ndim == 2:
         gray = image
-    elif image.ndim == 3 and image.shape[2] == 1:
+    elif image.shape[2] == 1:
         gray = image[:, :, 0]
-    elif image.ndim == 3 and image.shape[2] == 3:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    elif image.ndim == 3 and image.shape[2] == 4:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+    elif image.shape[2] == 3:
+        try:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        except cv2.error as exc:
+            raise ValueError(f"{side} 帧转灰度失败：{exc}") from exc
+    elif image.shape[2] == 4:
+        try:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+        except cv2.error as exc:
+            raise ValueError(f"{side} 帧转灰度失败：{exc}") from exc
     else:
         raise ValueError(f"{side} 帧形状不支持：{image.shape}")
     if gray.size == 0:
         raise ValueError(f"{side} 帧为空")
 
     if gray.dtype != np.uint8:
-        data = gray.astype(np.float32)
+        try:
+            data = gray.astype(np.float32)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{side} 帧数据类型不支持：{gray.dtype}") from exc
         if not np.all(np.isfinite(data)):
             raise ValueError(f"{side} 帧含 NaN/Inf，无法提取特征")
         if float(data.max()) <= 1.0:
@@ -357,13 +378,18 @@ def _ratio_matches(matcher, desc_a: np.ndarray, desc_b: np.ndarray,
     if desc_a is None or desc_b is None or len(desc_a) < 2 or len(desc_b) < 2:
         return []
     try:
+        if not (math.isfinite(float(ratio)) and float(ratio) > 0.0):
+            return []
         pairs = matcher.knnMatch(desc_a, desc_b, k=2)
-    except cv2.error:
+    except (cv2.error, TypeError, ValueError, OverflowError):
         return []
     good = []
+    append = good.append
     for pair in pairs:
-        if len(pair) >= 2 and pair[0].distance < ratio * pair[1].distance:
-            good.append(pair[0])
+        if len(pair) >= 2:
+            first, second = pair[0], pair[1]
+            if first.distance < ratio * second.distance:
+                append(first)
     return good
 
 
@@ -385,18 +411,34 @@ def _match_features(gray_l: np.ndarray, gray_r: np.ndarray, method: str):
     # 交叉校验：右->左也算“最佳”的那些，才保留。
     reverse_set = {(m.trainIdx, m.queryIdx) for m in reverse}
     mutual = [m for m in forward if (m.queryIdx, m.trainIdx) in reverse_set]
+    if not mutual:
+        empty = np.zeros((0, 2), dtype=np.float32)
+        return len(kp_l), len(kp_r), 0, empty, empty.copy()
 
-    pts_l = np.float32([kp_l[m.queryIdx].pt for m in mutual])
-    pts_r = np.float32([kp_r[m.trainIdx].pt for m in mutual])
+    pts_l = np.array([kp_l[m.queryIdx].pt for m in mutual], dtype=np.float32)
+    pts_r = np.array([kp_r[m.trainIdx].pt for m in mutual], dtype=np.float32)
     return len(kp_l), len(kp_r), len(mutual), pts_l, pts_r
 
 
 # --------------------------------------------------------------------------
 # 几何模型
 # --------------------------------------------------------------------------
+def _valid_points(pts_l, pts_r) -> bool:
+    try:
+        a = np.asarray(pts_l, dtype=np.float64)
+        b = np.asarray(pts_r, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if a.ndim != 2 or a.shape[1] != 2 or b.shape != a.shape:
+        return False
+    if a.shape[0] == 0:
+        return False
+    return bool(np.all(np.isfinite(a)) and np.all(np.isfinite(b)))
+
+
 def _find_homography(pts_l: np.ndarray, pts_r: np.ndarray):
     """RANSAC homography；返回 (H, 内点布尔掩码, 内点数)，失败给 (None, None, 0)。"""
-    if len(pts_l) < 4:
+    if not _valid_points(pts_l, pts_r) or len(pts_l) < 4:
         return None, None, 0
     try:
         homography, mask = cv2.findHomography(
@@ -404,18 +446,22 @@ def _find_homography(pts_l: np.ndarray, pts_r: np.ndarray):
             maxIters=_RANSAC_ITERS, confidence=_RANSAC_CONFIDENCE)
     except cv2.error:
         return None, None, 0
-    if homography is None or mask is None or not np.all(np.isfinite(homography)):
+    if (homography is None or mask is None
+            or np.asarray(homography).shape != (3, 3)
+            or not np.all(np.isfinite(homography))):
         return None, None, 0
     if abs(float(homography[2, 2])) < 1e-12:
         return None, None, 0
     homography = homography / homography[2, 2]
     mask = mask.ravel().astype(bool)
+    if mask.size != len(pts_l):
+        return None, None, 0
     return homography, mask, int(mask.sum())
 
 
 def _find_affine(pts_l: np.ndarray, pts_r: np.ndarray):
     """RANSAC 仿射回退；返回 (嵌入 3x3 的 H, 掩码, 内点数)。"""
-    if len(pts_l) < 3:
+    if not _valid_points(pts_l, pts_r) or len(pts_l) < 3:
         return None, None, 0
     try:
         affine, mask = cv2.estimateAffine2D(
@@ -424,9 +470,13 @@ def _find_affine(pts_l: np.ndarray, pts_r: np.ndarray):
             maxIters=_RANSAC_ITERS, confidence=_RANSAC_CONFIDENCE)
     except cv2.error:
         return None, None, 0
-    if affine is None or mask is None or not np.all(np.isfinite(affine)):
+    if (affine is None or mask is None
+            or np.asarray(affine).shape != (2, 3)
+            or not np.all(np.isfinite(affine))):
         return None, None, 0
     mask = mask.ravel().astype(bool)
+    if mask.size != len(pts_l):
+        return None, None, 0
     n_inliers = int(mask.sum())
     homography = np.eye(3, dtype=np.float64)
     homography[:2] = affine
@@ -435,13 +485,14 @@ def _find_affine(pts_l: np.ndarray, pts_r: np.ndarray):
 
 def _similarity_scale(pts_l: np.ndarray, pts_r: np.ndarray):
     """用相似变换拟合内点，返回 left->right 尺度；失败返回 None。"""
-    if len(pts_l) < 3:
+    if not _valid_points(pts_l, pts_r) or len(pts_l) < 3:
         return None
     try:
         affine, _ = cv2.estimateAffinePartial2D(pts_l, pts_r, method=cv2.LMEDS)
-    except cv2.error:
+    except (cv2.error, TypeError, ValueError):
         return None
-    if affine is None or not np.all(np.isfinite(affine)):
+    if (affine is None or np.asarray(affine).shape != (2, 3)
+            or not np.all(np.isfinite(affine))):
         return None
     scale = float(np.hypot(float(affine[0, 0]), float(affine[1, 0])))
     if not math.isfinite(scale) or scale <= 0.0:
@@ -451,14 +502,23 @@ def _similarity_scale(pts_l: np.ndarray, pts_r: np.ndarray):
 
 def _homography_scale(homography: np.ndarray, x: float, y: float):
     """在 (x, y) 处取 homography 的局部面积尺度（Jacobian 行列式的平方根）。"""
-    if abs(float(homography[2, 2])) < 1e-12:
+    try:
+        h_arr = np.asarray(homography, dtype=np.float64)
+        x_f, y_f = float(x), float(y)
+    except (TypeError, ValueError, OverflowError):
         return None
-    h = homography / homography[2, 2]
-    w = h[2, 0] * x + h[2, 1] * y + h[2, 2]
+    if h_arr.shape != (3, 3) or not np.all(np.isfinite(h_arr)):
+        return None
+    if not (math.isfinite(x_f) and math.isfinite(y_f)):
+        return None
+    if abs(float(h_arr[2, 2])) < 1e-12:
+        return None
+    h = h_arr / h_arr[2, 2]
+    w = h[2, 0] * x_f + h[2, 1] * y_f + h[2, 2]
     if abs(float(w)) < 1e-12:
         return None
-    u = (h[0, 0] * x + h[0, 1] * y + h[0, 2]) / w
-    v = (h[1, 0] * x + h[1, 1] * y + h[1, 2]) / w
+    u = (h[0, 0] * x_f + h[0, 1] * y_f + h[0, 2]) / w
+    v = (h[1, 0] * x_f + h[1, 1] * y_f + h[1, 2]) / w
     j00 = (h[0, 0] - u * h[2, 0]) / w
     j01 = (h[0, 1] - u * h[2, 1]) / w
     j10 = (h[1, 0] - v * h[2, 0]) / w
@@ -471,7 +531,14 @@ def _homography_scale(homography: np.ndarray, x: float, y: float):
 
 def _scale_sane(scale: float, max_scale: float) -> bool:
     """左->右尺度是否在 [1/max_scale, max_scale] 内。"""
-    return math.isfinite(scale) and (1.0 / max_scale) <= scale <= max_scale
+    try:
+        s = float(scale)
+        m = float(max_scale)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not (math.isfinite(s) and math.isfinite(m) and s > 0.0 and m > 0.0):
+        return False
+    return (1.0 / m) <= s <= m
 
 
 def _quality(n_inliers: int, n_matches: int, min_inliers: int) -> float:
@@ -493,10 +560,27 @@ def _mapped_rect(corners: np.ndarray, homography: np.ndarray,
     像素尺度与视差会被静默污染。
     """
     try:
-        mapped = cv2.perspectiveTransform(corners, homography).reshape(-1, 2)
+        wide_w_f, wide_h_f = float(wide_w), float(wide_h)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"广角帧尺寸非法：{(wide_w, wide_h)!r}") from exc
+    if not (math.isfinite(wide_w_f) and math.isfinite(wide_h_f)
+            and wide_w_f > 0.0 and wide_h_f > 0.0):
+        raise ValueError(f"广角帧尺寸非法：{(wide_w, wide_h)!r}")
+    try:
+        h_arr = np.asarray(homography, dtype=np.float64)
+        corners_arr = np.asarray(corners, dtype=np.float32)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"homography / 四角坐标非法：{exc}") from exc
+    if h_arr.shape != (3, 3) or not np.all(np.isfinite(h_arr)):
+        raise ValueError("homography 必须是有限的 3x3 矩阵")
+    if corners_arr.size == 0:
+        raise ValueError("参考帧四角为空")
+    try:
+        mapped = cv2.perspectiveTransform(
+            corners_arr.reshape(-1, 1, 2), h_arr).reshape(-1, 2)
     except cv2.error as exc:
         raise ValueError(f"参考帧四角映射失败：{exc}") from exc
-    if not np.all(np.isfinite(mapped)):
+    if mapped.size == 0 or not np.all(np.isfinite(mapped)):
         raise ValueError("参考帧四角映射出了非有限坐标")
 
     # 每个角到广角帧矩形的外越量（px）：x / y 各自取正的外越部分。
@@ -520,12 +604,15 @@ def _mapped_rect(corners: np.ndarray, homography: np.ndarray,
         )
 
     # 越界量在容差内：按取整落到帧内，避免 floor/ceil 产生 -1 或 >宽 的坐标。
-    xs = np.clip(mapped[:, 0], 0.0, float(wide_w))
-    ys = np.clip(mapped[:, 1], 0.0, float(wide_h))
+    xs = np.clip(mapped[:, 0], 0.0, wide_w_f)
+    ys = np.clip(mapped[:, 1], 0.0, wide_h_f)
     x0 = int(np.floor(float(xs.min())))
     y0 = int(np.floor(float(ys.min())))
     x1 = int(np.ceil(float(xs.max())))
     y1 = int(np.ceil(float(ys.max())))
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError(
+            f"参考帧映射到广角帧后包围盒退化：{(x0, y0, x1 - x0, y1 - y0)}")
     return x0, y0, x1 - x0, y1 - y0
 
 
@@ -681,14 +768,14 @@ def estimate_fov_alignment(left: np.ndarray, right: np.ndarray, *,
     """
     try:
         min_inliers = int(min_inliers)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"min_inliers 必须是整数，收到 {min_inliers!r}") from exc
     if min_inliers < 4:
         raise ValueError("min_inliers 至少为 4（homography 需要 4 对点）")
 
     try:
         max_scale = float(max_scale)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"max_scale 必须是正数，收到 {max_scale!r}") from exc
     if not math.isfinite(max_scale) or max_scale <= 1.0:
         raise ValueError("max_scale 必须 > 1.0")

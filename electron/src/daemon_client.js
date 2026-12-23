@@ -22,6 +22,7 @@ const MEDIA_MAGIC = 'SM';
 const DEFAULT_STARTUP_TIMEOUT_MS = 8000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
 const STOP_KILL_DELAY_MS = 1500;
+const DEFAULT_TASK_EVENTS_INTERVAL_MS = 2000;
 
 /**
  * Convert supported binary inputs (Buffer, ArrayBufferView, ArrayBuffer) to a Buffer
@@ -440,6 +441,83 @@ class DaemonClient {
       child.once('exit', () => clearTimeout(timer));
     }
     return true;
+  }
+
+  /**
+   * Subscribe to task-ledger deltas via `task.events`.
+   *
+   * - Auto-deduplicates by `stamp`: unchanged polls never invoke the callback,
+   *   so an idle console performs no DOM work at all.
+   * - Returns a clean unsubscribe function (idempotent).
+   * - If the daemon restarts/reconnects, the stamp cache is discarded and a
+   *   fresh full snapshot is requested. If the daemon is unavailable, the
+   *   callback is invoked once with `null` so the caller can use its own
+   *   legacy fallback.
+   *
+   * @param {(event: import('./daemon_types').TaskEventsResult | null) => void} callback
+   * @param {number} [intervalMs] Poll interval (default 2000 ms).
+   * @returns {() => void} Unsubscribe function.
+   */
+  subscribeTaskEvents(callback, intervalMs = DEFAULT_TASK_EVENTS_INTERVAL_MS) {
+    if (typeof callback !== 'function') {
+      throw new TypeError('subscribeTaskEvents requires a callback function');
+    }
+    const interval = Number(intervalMs) > 0 ? Number(intervalMs) : DEFAULT_TASK_EVENTS_INTERVAL_MS;
+    let active = true;
+    let timer = null;
+    let inFlight = false;
+    let lastStamp = '';
+    let lastChild = this._child;
+    let unavailableNotified = false;
+
+    const schedule = () => {
+      if (!active) return;
+      timer = setTimeout(tick, interval);
+    };
+
+    const tick = async () => {
+      if (!active || inFlight) return;
+      inFlight = true;
+      try {
+        // 守护进程换过（重启/重连）就丢掉旧 stamp，重新拉全量。
+        const child = this._child;
+        if (child !== lastChild) {
+          lastChild = child;
+          lastStamp = '';
+        }
+        const res = await this.call(
+          'task.events', lastStamp ? { since_stamp: lastStamp } : {},
+        );
+        if (!active) return;
+        if (!res || !res.ok || !res.data) {
+          if (!unavailableNotified) {
+            unavailableNotified = true;
+            callback(null);
+          }
+          return;
+        }
+        unavailableNotified = false;
+        const data = res.data;
+        if (typeof data.stamp === 'string' && data.stamp) lastStamp = data.stamp;
+        // stamp 去重：没变化就不打扰调用方。
+        if (data.changed !== false) callback(data);
+      } catch {
+        if (active && !unavailableNotified) {
+          unavailableNotified = true;
+          callback(null);
+        }
+      } finally {
+        inFlight = false;
+        if (active) schedule();
+      }
+    };
+
+    void tick();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
   }
 
   /**

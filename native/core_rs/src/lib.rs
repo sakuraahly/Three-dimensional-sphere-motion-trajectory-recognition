@@ -3,8 +3,22 @@
 //! Zero external crates: builds completely offline in ~2 seconds and exposes a
 //! flat C ABI (`sphere_core.dll`) consumed by `src/sphere_tracker/_native_core.py`.
 
+pub mod blob_circle;
 pub mod capture_queue;
+pub mod circle;
+pub mod color_blob;
 pub mod frame_ring;
+pub mod hough_rs;
+pub mod hsv_mask;
+pub mod lighting;
+pub mod median;
+pub mod morph;
+pub mod motion_diff;
+pub mod par;
+pub mod quality_metrics;
+pub mod ring;
+pub mod saddle_f32;
+pub mod solid_bg;
 
 use std::f64::consts::PI;
 
@@ -13,9 +27,43 @@ const DEFAULT_MIN_ALIGNMENT: f64 = 0.65;
 const DEFAULT_REFINE_STEP: f64 = 0.25;
 const DEFAULT_MIN_GRADIENT: f64 = 15.0;
 
+/// Native core ABI version.
+///
+/// * v5 — fused saddle Hessian + NMS, hybrid `sm_saddle_nms_peaks`, lattice BFS.
+/// * v6 — adds `median`, `circle`, `solid_bg`, `color_blob` and `saddle_f32`
+///   kernels. Every v5 symbol keeps its signature and behaviour.
+/// * v7 — adds the fused, row-parallel `sm_color_hsv_mask_multi` (bit-exact
+///   `BGR2HSV` + N-range `inRange` + OR) and monomorphised `n_ranges == 1/2`
+///   fast paths inside `sm_color_mask_centroid_multi`. Every v5/v6 symbol keeps
+///   its signature and behaviour.
+/// * v8 — adds `sm_frame_quality_u8` / `sm_frames_quality_u8_batch`
+///   (single-pass centre-crop sharpness / brightness / contrast / over / under,
+///   exact to OpenCV/NumPy) and `sm_binary_morph_u8` /
+///   `sm_binary_morph_open_close` (bit-exact row-parallel binary erode / dilate
+///   / open / close for RECT, CROSS and ELLIPSE kernels). Every v5/v6/v7 symbol
+///   keeps its signature and behaviour.
+/// * v9 — adds `sm_binary_circle_blobs_u8` (RLE scanline union-find + Moore
+///   outer-contour extraction: contourArea / arcLength / minEnclosingCircle /
+///   moments / robust circle fit / radial consistency in one call) and
+///   `sm_hough_circles_u8` (parallel fused Sobel+Canny + gradient Hough circle
+///   detector). Every v5..v8 symbol keeps its signature and behaviour.
+/// * v10 — adds `sm_static_scene_diff_stats_u8` (parallel changed-pixel count
+///   + sum abs diff for the camera-motion static fast path),
+///   `sm_signed_diff_otsu_pair_u8` (fused dual-polarity signed diff + exact
+///   OpenCV-compatible Otsu thresholds/masks for compensated motion
+///   detection) and `sm_gray_bg_diff_mask_u8` (fast single-channel background
+///   diff + EMA snapshot update for MotionDetector's static path). Every
+///   v5..v9 symbol keeps its signature and behaviour.
+/// * v11 — adds adaptive-lighting kernels in `lighting`: strided lighting
+///   profile stats with Laplacian noise estimate (`sm_lighting_stats_bgr_u8`),
+///   fused WB LUT + OpenCV-exact HSV range mask (`sm_adaptive_wb_hsv_mask_u8`),
+///   tile-adaptive gray denoise/enhance (`sm_denoise_enhance_gray_u8`) and
+///   photometric difference mask with optional 3x3 smoothing
+///   (`sm_photometric_diff_mask_u8`). Every v5..v10 symbol keeps its signature
+///   and behaviour.
 #[no_mangle]
 pub extern "C" fn sm_core_version() -> u32 {
-    5
+    11
 }
 
 #[inline(always)]
@@ -1759,8 +1807,8 @@ mod tests {
     }
 
     #[test]
-    fn version_is_five() {
-        assert_eq!(sm_core_version(), 5);
+    fn version_is_eleven() {
+        assert_eq!(sm_core_version(), 11);
     }
 
     /// 合成鞍点阵：内圈两个峰，边界铺满更大的噪声（模拟调用方未清边的缓冲区）。

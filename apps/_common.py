@@ -27,6 +27,7 @@ from sphere_tracker.video_profiles import DEFAULT_FPS, fps_type
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -39,6 +40,37 @@ ROOT = Path(__file__).resolve().parent.parent
 #: 旧名保留：日志根已上移到 ``<项目根>/logs``（见 `sphere_tracker.paths.LOGS_ROOT`）。
 #: 不再有 ``outputs/logs`` 这个写入位置，`LOG_DIR` 现在指向新的根。
 LOG_DIR = LOGS_ROOT
+
+
+def ensure_utf8_stdio() -> None:
+    """让 stdout/stderr 在中文 Windows 上**永不因 ✔/✘ 等符号崩溃**（2026-12-14）。
+
+    根因：安装版 GUI 由 ``launcher.exe → run.bat guiw → pythonw`` 启动，**没有控制台**；
+    Python 的 stdout/stderr 落到管道/文件（或无控制台）时默认用 ANSI 码页——中文系统
+    是 GBK，而 ``sources.py`` / ``cameras.py`` 的进度行带 ✔(U+2714)/✘(U+2718)，GBK
+    编不出 → ``UnicodeEncodeError``，相机预览整个失败（用户截图：正在打开 + 红错）。
+
+    处置：**非终端**（管道/文件/无控制台）一律改 UTF-8；真终端保留原码页但把 errors
+    设为 replace（真终端本就用宽字符 API 能显示 ✔，这里只是兜底）。幂等、可重复调用；
+    stdout 为 ``None``（纯 pythonw）或不可 reconfigure 时安全跳过，绝不抛。
+
+    入口（``gui_main`` / ``cameras`` / ``cli_main``）在最早处调一次；``run.bat`` 另设
+    ``PYTHONUTF8=1`` 作系统级兜底（覆盖所有经它启动的工具与子进程）。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            try:
+                tty = stream.isatty()
+            except (ValueError, OSError):
+                tty = False
+            if tty:
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError, AttributeError, TypeError):
+            pass
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-5s %(message)s"
 _LOG_DATEFMT = "%H:%M:%S"
@@ -253,6 +285,36 @@ def calib_capture_size(calib_base) -> tuple[int, int] | None:
     return None
 
 
+def active_profile() -> object | None:
+    """当前装置档案；读不到返回 ``None``。
+
+    档案读取失败**不阻断**后续流程：此时继续用后端默认档，但调用方不得
+    把失败伪装成“档案已应用”。
+    """
+    try:
+        from stereo.profiles import get_active
+        return get_active()
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def profile_fps(profile: object | None = None) -> float | None:
+    """装置档案配置的采集帧率；未配置/非法返回 ``None``。
+
+    预览、标定、采集、录制、实时链路统一按这个优先级解析：
+    高速预设 > 界面/CLI 显式值 > 档案值 > 后端默认。
+    """
+    source = active_profile() if profile is None else profile
+    value = getattr(source, "fps", None)
+    if isinstance(value, bool):
+        return None
+    try:
+        fps = float(value)
+    except (TypeError, ValueError):
+        return None
+    return fps if math.isfinite(fps) and fps > 0 else None
+
+
 def capture_size_from_profile(profile: object | None = None) -> tuple[int, int, str]:
     """采集档 ``(宽, 高, 来源说明)``：**装置档案优先**，没填就用 1080 安全档。
 
@@ -277,6 +339,7 @@ def capture_size_from_profile(profile: object | None = None) -> tuple[int, int, 
 
     w = getattr(profile, "width", None)
     h = getattr(profile, "height", None)
+    fps = getattr(profile, "fps", None)
     if isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0:
         return w, h, f"装置档案采集档 {w}x{h}"
     safe = video_profiles.parse("1920x1080")
@@ -361,9 +424,20 @@ def apply_mono_calibration(cfg, args) -> str:
                 f"焦距按 {cfg.camera.hfov_deg:g}° 视场估算，"
                 f"1% 焦距误差 = 0.6 m 处 6 mm")
 
-    if getattr(args, "focal", None):
-        cfg.camera.fx = args.focal
-        note += f"；--focal 又覆盖为 {args.focal:.0f}"
+    focal = getattr(args, "focal", None)
+    if focal is not None:
+        # fx 是 Z = f·D/(2r) 的乘数：0/负数/NaN 会让整列深度变成 0、镜像或 nan，
+        # 而界面/CSV 看起来只是“跑完了”。非法值**明确忽略并写进来源说明**，
+        # 不静默采用，也不因为一个笔误让整段录像跑不起来。
+        try:
+            focal_f = float(focal)
+        except (TypeError, ValueError):
+            focal_f = float("nan")
+        if math.isfinite(focal_f) and focal_f > 0.0:
+            cfg.camera.fx = focal_f
+            note += f"；--focal 又覆盖为 {focal_f:.0f}"
+        else:
+            note += f"；[警告] --focal={focal!r} 不是有限正数，已忽略"
     return note
 
 
@@ -513,6 +587,51 @@ def tmp_name(path: str | Path) -> str:
     return _TMP_FMT.format(name=Path(path).name, pid=os.getpid())
 
 
+def atomic_write_text(path: str | Path, text: str, *,
+                      encoding: str = "utf-8", newline: str = "\n") -> Path:
+    """同目录临时文件 + ``fsync`` + ``os.replace``：**不备份**的原子文本写。
+
+    与 :func:`atomic_write_with_backup` 共用 ``tmp_name()`` 与 ``os.replace`` 口径，
+    区别只有一个：目标是要**新建/覆盖派生产物**（session.json、`_capture.json`、
+    导出的 JSON）而旧内容没有回滚价值，因此不生成 ``.bak-*``。
+
+    为什么需要它（2026-12-14）：本仓库有十几处 ``path.write_text(json.dumps(...))``
+    直接覆盖会话元数据。进程在写到一半时被杀（任务管理器、断电、`taskkill /F`）
+    会留下**半截 JSON**：下次 `load_session` / 标定读边车直接报“不是合法 JSON”，
+    而原始视频明明是好的。临时文件 + 原子改名保证目标“要么是旧的、要么是完整的”。
+    写失败时临时文件会被清掉，**原文件不动**。
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(tmp_name(p))
+    try:
+        with open(tmp, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except OSError as exc:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise OSError(f"写入 {p} 失败（原文件未改动）：{exc}") from exc
+    return p
+
+
+def atomic_write_json(path: str | Path, data, *, indent: int | None = 2,
+                      newline: bool = True, allow_nan: bool = True) -> Path:
+    """:func:`atomic_write_text` 的 JSON 便捷版；默认保留历史写法（允许 NaN）。
+
+    ``allow_nan=True`` 与全仓库既有的 ``json.dumps(..., ensure_ascii=False,
+    indent=2)`` 逐字一致 —— 换成 ``False`` 会让含 NaN 的旧数据写不进去，
+    这不是本次要做的语义变更。
+    """
+    text = json.dumps(data, ensure_ascii=False, indent=indent, allow_nan=allow_nan)
+    return atomic_write_text(path, text + ("\n" if newline else ""))
+
+
 def atomic_write_with_backup(path: str | Path, data, *,
                              keep_backups: int | None = DEFAULT_KEEP_BACKUPS) -> Path | None:
     """备份 → 同目录临时文件 → ``os.replace``；返回备份路径（没备份则 None）。
@@ -600,6 +719,8 @@ __all__ = [
     "SESSION_KEEP_BACKUPS",
     "add_mono_pipeline_args",
     "add_stereo_source_args",
+    "atomic_write_json",
+    "atomic_write_text",
     "atomic_write_with_backup",
     "backup_glob",
     "calib_capture_size",

@@ -44,7 +44,6 @@ import matplotlib
 matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
-from mpl_toolkits.mplot3d import proj3d
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from PIL import Image, ImageTk
@@ -154,45 +153,244 @@ def _degraded_view(session_dir: Path, reason: str) -> dict:
 
 
 def load_view(path: str | Path) -> dict:
-    """读一份 3D 数据；**会话目录没有三维结果时不抛错**，返回降级视图。
+    """读一份 3D 数据；**按证据强度降级**，与 `_workbench.summarize_session` 同序。
 
-    降级的两条来源（都是"这段会话没有三维结果"，不是"源坏了"）：
-      ① 目录下没有 `derived/visualization.json` / `traj3d.json`；
-      ② JSON 在，但 `trajectory`/`samples` 里一个可用点都没有。
+    顺序（前面的命中就不看后面的）：
 
-    schema / version / JSON 语法错仍然抛 —— 那才叫源坏了；换源遇到它会保持
-    当前视图不动（见 `_switch_to`）。空目录也抛（它不像会话，见
-    `_looks_like_session`）。
+      ① `derived/visualization.json`（带视频叠加信息）
+      ② `derived/traj3d.json`
+      ③ `derived/traj3d.csv` —— **内存重建**，不写任何文件
+      ④ 降级视图（空场景 + 原因）
+
+    为什么不能按"文件存在"二选一（2026-12-13，§6.16）：`traj3d.json` 在但内容
+    坏了时，旧实现直接 `json.loads` 抛 `JSONDecodeError`，而同目录合法的
+    `traj3d.csv` 永远没机会被读 —— 数据管理/工作台已经按 CSV 判成「有三维」，
+    查看器却打不开。现在 JSON 解析/结构失败会继续试下一个 JSON，最后才用 CSV。
+
+    `traj3d.csv` 只在**没有可解析的 JSON** 时作为证据，且必须能读出至少一行
+    （`frame` 表头由 `read_trajectory_csv` 保证）。CSV 回退全部在内存里完成，
+    坏 JSON / 原 CSV 的字节不受影响。
+
+    降级视图的两条来源（都是"这段会话没有三维结果"，不是"源坏了"）：
+      ① 目录下没有任何三维证据（JSON/CSV）；
+      ② JSON/CSV 能解析，但一个可用点都没有。
+
+    JSON 全坏且 CSV 也不合格仍然抛 `ValueError`（明确失败，不静默降级）；
+    空目录也抛（它不像会话，见 `_looks_like_session`）。
     """
+    p = Path(path)
+    if p.is_dir():
+        session = p
+        candidates = [p / "derived" / "visualization.json",
+                      p / "derived" / "traj3d.json"]
+    else:
+        session = p.parent.parent if p.parent.name == "derived" else p.parent
+        candidates = [p]
+
+    parsed_empty: _NoTrajectory | None = None
+    broken: list[tuple[Path, Exception]] = []
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            return _read_json_file(cand)
+        except _NoTrajectory as exc:
+            # JSON 能解析、只是没有点：这是"零结果"，不是坏源。
+            parsed_empty = exc
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            # `json.JSONDecodeError` 是 ValueError 子类；schema/version/字段类型错也在内。
+            broken.append((cand, exc))
+
+    if parsed_empty is not None:
+        if _looks_like_session(session):
+            return _degraded_view(session, str(parsed_empty))
+        raise parsed_empty
+
+    # 没有可解析的 JSON：下一级证据是 CSV。只有"没有 JSON 文件"或"JSON 全坏"
+    # 才走到这里；CSV 回退只读，不写回 derived/。
+    csv_path = session / "derived" / "traj3d.csv"
+    csv_error = ""
+    if csv_path.is_file():
+        samples, csv_error = _read_csv_samples(csv_path)
+        if samples:
+            source_path = next((c for c in candidates if c.is_file()), csv_path)
+            points = _matched_points(samples)
+            if points:
+                return _csv_visualization(session, samples, source_path, csv_path)
+            # 有表头/数据行但 0 匹配：是零结果（查看器照旧降级），不是坏 CSV。
+            if _looks_like_session(session):
+                return _degraded_view(
+                    session,
+                    f"traj3d.json 已损坏，改用 traj3d.csv："
+                    f"{len(samples)} 帧但没有匹配点")
+            raise _NoTrajectory("traj3d.csv 里没有匹配点")
+
+    details = "；".join(f"{c.name}: {exc}" for c, exc in broken)
+    if csv_error:
+        details = (details + "；" if details else "") + f"traj3d.csv: {csv_error}"
+    if broken or csv_error:
+        raise ValueError(
+            "三维 JSON 读不了，traj3d.csv 也不能作为轨迹证据"
+            f"（需要 frame 表头且至少 1 行数据）：{details}")
+    if _looks_like_session(session):
+        return _degraded_view(
+            session, f"目录下没有 derived/visualization.json：{session}")
+    raise FileNotFoundError(f"目录下没有 derived/visualization.json：{session}")
+
+
+def _coerce_finite_float(val: object, field: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{field} 不能是布尔值")
     try:
-        return _load_view_strict(path)
-    except (FileNotFoundError, _NoTrajectory) as exc:
-        p = Path(path)
-        session = p if p.is_dir() else (
-            p.parent.parent if p.parent.name == "derived" else p.parent)
-        if not _looks_like_session(session):
-            raise
-        return _degraded_view(session, str(exc))
+        num = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} 不是数字：{val!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{field} 不是有限数字：{val!r}")
+    return num
 
 
-def _load_view_strict(path: str | Path) -> dict:
-    p = resolve_json(path)
-    data = json.loads(p.read_text(encoding="utf-8"))
+def _coerce_point(item: object) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError(f"点数据不是对象：{item!r}")
+    xyz = item.get("xyz")
+    if not isinstance(xyz, (list, tuple)) or len(xyz) != 3:
+        raise ValueError(f"xyz 格式无效：{xyz!r}")
+    vals = [_coerce_finite_float(v, "xyz") for v in xyz]
+    out = dict(item)
+    out["xyz"] = vals
+    if "t" in out:
+        out["t"] = _coerce_finite_float(out["t"], "t")
+    if "frame" in out:
+        fr = out["frame"]
+        if isinstance(fr, bool):
+            raise ValueError(f"frame 不能是布尔值：{fr!r}")
+        if isinstance(fr, float) and not math.isfinite(fr):
+            raise ValueError(f"frame 不是有限数字：{fr!r}")
+        try:
+            out["frame"] = int(fr)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"frame 不是整数：{fr!r}") from exc
+    return out
+
+
+def _read_json_file(path: Path) -> dict:
+    """严格读一份三维 JSON（不负责 resolve / 不负责降级）。"""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"不是三维 JSON 对象：{path}")
     schema = data.get("schema")
     if schema not in SCHEMAS:
         raise ValueError(f"不是 {'/'.join(SCHEMAS)}：{schema}")
-    if int(data.get("version", 0)) != 1:
-        raise ValueError(f"不支持的 version：{data.get('version')}")
-    points = data.get("trajectory")
-    if not isinstance(points, list):
-        points = [s for s in (data.get("samples") or []) if s.get("matched") and s.get("xyz")]
-    points = [p for p in points if isinstance(p.get("xyz"), (list, tuple)) and len(p["xyz"]) == 3]
+    version = data.get("version", 0)
+    if isinstance(version, bool):
+        raise ValueError(f"不支持的 version：{version}")
+    try:
+        ver_num = int(version)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"不支持的 version：{version}") from exc
+    if (isinstance(version, float) and version != ver_num) or ver_num != 1:
+        raise ValueError(f"不支持的 version：{version}")
+
+    raw_traj = data.get("trajectory")
+    raw_samples = data.get("samples")
+    if raw_traj is not None:
+        if not isinstance(raw_traj, list):
+            raise ValueError(f"trajectory 不是列表：{type(raw_traj).__name__}")
+        points = [_coerce_point(p) for p in raw_traj]
+    elif raw_samples is not None:
+        if not isinstance(raw_samples, list):
+            raise ValueError(f"samples 不是列表：{type(raw_samples).__name__}")
+        points = []
+        for s in raw_samples:
+            if not isinstance(s, dict):
+                raise ValueError(f"samples 元素不是对象：{s!r}")
+            if s.get("matched") and s.get("xyz"):
+                points.append(_coerce_point(s))
+    else:
+        points = []
+
     if not points:
         raise _NoTrajectory("没有可用的三维点（trajectory/samples 都为空）")
     data = dict(data)
     data["trajectory"] = points
-    data["_path"] = str(p)
+    data["_path"] = str(path)
     return data
+
+
+def _read_csv_samples(path: Path) -> tuple[list[dict], str]:
+    """把 `traj3d.csv` 读成 samples，返回 `(samples, 错误说明)`。
+
+    读不了时 samples 为空、错误非空 —— **不静默当成"没有 CSV"**：文件明明在
+    却解析失败，必须让调用方把原因写进失败消息（否则双坏只剩 JSON 的错）。
+    只有表头但 0 行数据不算错误：samples 为空、错误为空，下游按"零结果"处理。
+    """
+    from stereo.visualization import read_trajectory_csv
+
+    try:
+        return list(read_trajectory_csv(path) or []), ""
+    except Exception as exc:                            # noqa: BLE001
+        return [], f"{type(exc).__name__}: {exc}"
+
+
+def _matched_points(samples: list[dict]) -> list[dict]:
+    """从 CSV samples 里取出查看器能画的点（数值化，坏行跳过）。"""
+    out: list[dict] = []
+    for s in samples:
+        xyz = s.get("xyz")
+        if not s.get("matched") or not isinstance(xyz, (list, tuple)) or len(xyz) != 3:
+            continue
+        try:
+            vals = [float(v) for v in xyz]
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "frame": s.get("frame", len(out)),
+            "t": float(s.get("t") or 0.0),
+            "xyz": vals,
+            "confident": bool(s.get("confident")),
+        })
+    return out
+
+
+def _csv_visualization(session: Path, samples: list[dict],
+                       source_path: Path, csv_path: Path) -> dict:
+    """用既有 canonical 转换器在内存里生成查看器数据（**不写盘**）。"""
+    points = _matched_points(samples)
+    xs = [p["xyz"][0] for p in points]
+    ys = [p["xyz"][1] for p in points]
+    zs = [p["xyz"][2] for p in points]
+    bounds = {"min": [min(xs), min(ys), min(zs)],
+              "max": [max(xs), max(ys), max(zs)]}
+    try:
+        from stereo.visualization import (build_trajectory_payload,
+                                          build_visualization_payload)
+        trajectory = build_trajectory_payload(session, csv_name=csv_path.name)
+        vis = build_visualization_payload(trajectory)
+    except Exception:                                   # noqa: BLE001
+        # session.json / seeds.json 缺失或坏了也要能看：用同一台转换器，
+        # 只喂它从 CSV 读出来的最小轨迹载荷。
+        from stereo.visualization import build_visualization_payload
+        vis = build_visualization_payload({
+            "session": session.name,
+            "unit": "m",
+            "stereo_mode": "parallel",
+            "coordinate_system": "rectified_left_camera",
+            "bounds": bounds,
+            "samples": samples,
+        })
+    vis = dict(vis)
+    # `_path` 指向实际被尝试的 derived 文件（坏 JSON 也在）：视频解析按
+    # `parent.name == "derived"` 往上找会话，数据源下拉也靠它保持身份。
+    vis["_path"] = str(source_path)
+    vis["csv_fallback"] = True
+    vis["csv_fallback_reason"] = (
+        "traj3d.json 已损坏，本次从 traj3d.csv 内存重建查看数据（原文件未改动）")
+    return vis
+
+
+def _load_view_strict(path: str | Path) -> dict:
+    return _read_json_file(resolve_json(path))
 
 
 def bounds_of(points: list[dict]) -> tuple[list[float], list[float]]:
@@ -200,6 +398,101 @@ def bounds_of(points: list[dict]) -> tuple[list[float], list[float]]:
     ys = [float(p["xyz"][1]) for p in points]
     zs = [float(p["xyz"][2]) for p in points]
     return [min(xs), min(ys), min(zs)], [max(xs), max(ys), max(zs)]
+
+
+#: 连续播放时，最多允许用 `grab()` 向前跳过多少帧仍走「顺序读」快路径。
+#: 1 = 直接 `read()` 下一帧；2..4 = 先 grab 掉中间几帧再 read。
+#: 超过这个间隔（或向后 seek）才值得付 `cap.set()` 的代价。
+SEQ_READ_MAX_GAP = 4
+
+
+def _read_video_frame(cap, target_idx: int, last_idx: int | None,
+                      *, max_gap: int = SEQ_READ_MAX_GAP
+                      ) -> tuple[bool, "np.ndarray | None", int | None]:
+    """从 ``cap`` 取第 ``target_idx`` 帧，能顺序读就**不** seek。
+
+    为什么需要（2026-12-15）：压缩视频上每次 ``cap.set(POS_FRAMES, n)``
+    都要回关键帧再解码到目标帧，实测 30–120 ms/帧；而播放时绝大多数请求
+    恰好是 ``last + 1``。顺序 ``read()`` 只需解一帧。
+
+    规则：
+      - ``target == last + 1`` → 直接 ``read()``；
+      - ``last + 1 < target <= last + max_gap`` → 先 ``grab()`` 掉中间帧
+        （``grab`` 只解码到下一帧、不取图像，比 seek 便宜），再 ``read()``；
+      - 向后 / 大跳 / 首次（``last is None``）→ ``cap.set(POS_FRAMES)``；
+      - 顺序读失败（EOF、坏帧）→ 退回 ``cap.set`` 再读一次，仍失败则
+        返回 ``(False, None, None)``，让下一次重新 seek，不把坏位置当基准。
+
+    返回 ``(ok, frame, last_idx)``：``last_idx`` 是**刚读出来的那一帧**的
+    下标，供下一次调用判断能否继续顺序读。
+    """
+    target = int(target_idx)
+    if target < 0:
+        return False, None, None
+    delta = (target - int(last_idx)) if last_idx is not None else None
+    if delta is not None and 1 <= delta <= max(1, int(max_gap)):
+        ok = True
+        if delta > 1:
+            for _ in range(delta - 1):
+                try:
+                    grabbed = cap.grab()
+                except Exception:                           # noqa: BLE001
+                    grabbed = False
+                if not grabbed:
+                    ok = False
+                    break
+        if ok:
+            try:
+                ok, img = cap.read()
+            except Exception:                               # noqa: BLE001
+                ok, img = False, None
+            if ok and img is not None:
+                return True, img, target
+        # 顺序读失败不能直接报错：某些后端在 EOF 后 seek 回目标帧仍能成功，
+        # 这正是"播放到末尾再拖回去"要走的路径。
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+        ok, img = cap.read()
+    except Exception:                                       # noqa: BLE001
+        return False, None, None
+    if ok and img is not None:
+        return True, img, target
+    return False, None, None
+
+
+def project_points_px(P: np.ndarray, ax) -> np.ndarray:
+    """把 ``(N, 3)`` 三维点**一次性**投影到屏幕像素，返回 ``(N, 2)``。
+
+    为什么单独抽成模块级函数（2026-12-14 性能整改）：
+
+    * **只有一个变换**：先补一列 1 做 4x4 齐次变换（``vec @ M.T``），再拿
+      齐次坐标除以 w，最后用一次 ``transData.transform`` 把"投影后的三维
+      平面坐标"换成画布像素。每个点都走一遍 Python 循环的写法在 1 万点时
+      会明显拖慢播放；这里点数只影响 NumPy 的循环长度，不影响 Python 的
+      语句条数。
+    * **与 mplot3d 自己画点用的是同一套矩阵**：``M = ax.get_proj()`` 正是
+      `proj3d.proj_transform` 用的那个投影矩阵，``transData`` 也正是
+      `Axes3D` 把投影结果落到屏幕上的那个变换 —— 所以"点击拾取用的像素"
+      与"眼睛看到的像素"误差仍在 0.3 px 量级（2026-11-05 的实测口径）。
+    * w == 0（点在相机平面上）与 mplot3d 一样置 NaN，交给调用方/拾取逻辑
+      跳过，不做"猜一个方向"的兜底。
+
+    判据在 ``tests/selftest_viz_scale.py`` §17：与逐点 ``proj3d.proj_transform``
+    对拍（误差 < 1e-6 px）、调用次数证明是**一次** ``transData.transform``、
+    以及 1 万点的耗时上界。
+    """
+    P = np.asarray(P, dtype=np.float64).reshape(-1, 3)
+    n = int(len(P))
+    if n == 0:
+        return np.zeros((0, 2), dtype=np.float64)
+    M = np.asarray(ax.get_proj(), dtype=np.float64)
+    vec = np.column_stack([P, np.ones(n, dtype=np.float64)])
+    vecw = vec @ M.T
+    w = vecw[:, 3]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        xy = vecw[:, :2] / w[:, None]
+    xy[w == 0.0] = np.nan
+    return np.asarray(ax.transData.transform(xy), dtype=np.float64)
 
 
 #: 右下角俯视小图的 axes 矩形（figure 坐标）。尺寸不能动主图：
@@ -455,10 +748,98 @@ def draw_xz_inset(ax, P_raw: np.ndarray, P_smooth: np.ndarray,
 #: 会话结果最多列几个（够选就行；下拉太长反而难找）
 SOURCE_LIMIT = 40
 
+#: 扫描 CSV-only 会话时最多读多少字节 / 多少数据行（2026-12-13，§6.17）。
+#:
+#: 下拉刷新发生在 **UI 主线程**，所以只取「有没有可画点」的轻量证据，不做全量
+#: `read_trajectory_csv`：正常文件第一条 `matched` 行就命中，远不到上限。
+#: 选中后 `load_view()` 仍会完整复核 —— 扫描负责「列不列」，加载负责「能不能看」。
+#:
+#: **这是真正的 IO / 内存硬上限**（2026-12-13 性能验收）：以二进制 `read(n)` 一次性
+#: 最多读这么多**字节**，不再用 `for line in f` —— 后者遇到一条超长无换行的记录会先把
+#: 整行读进内存才轮到判上限，所谓 256 KiB 上限形同虚设，正是可能卡住 Tk 主线程的地方。
+CSV_SCAN_MAX_BYTES = 256 * 1024
+CSV_SCAN_MAX_ROWS = 5000
+
+
+def _csv_scan_prefix(path: Path) -> str:
+    """读取 `traj3d.csv` 的前缀，**最多 `CSV_SCAN_MAX_BYTES` 字节**，保证不误信半行。
+
+    返回已解码文本，且**绝不以截断的半行结尾**：
+    - 二进制 `read(limit)` 只取前 N 字节（真正的 IO 上限，不依赖行长度）；
+    - UTF-8 解码用 `errors="replace"`，坏字节不会抛异常；
+    - 若读满了上限且末尾不是行结束符，说明最后一行被截断 —— 把这段半行整段丢掉，
+      否则一串残缺字段可能恰好看着像 `matched=1` 的「完整」行。
+    """
+    with open(path, "rb") as f:
+        raw = f.read(CSV_SCAN_MAX_BYTES)
+    truncated = len(raw) >= CSV_SCAN_MAX_BYTES
+    text = raw.decode("utf-8", errors="replace")
+    if truncated and not text.endswith(("\n", "\r")):
+        cut = max(text.rfind("\n"), text.rfind("\r"))
+        text = text[: cut + 1] if cut >= 0 else ""
+    return text
+
+
+def _csv_has_viewer_points(path: Path) -> bool:
+    """这个 `traj3d.csv` 是否**至少有一个可画点**（轻量、有硬上限地读前缀）。
+
+    判据与 `load_view` 的 CSV 回退同源：需要 `frame` 表头，且前缀范围内有一行
+    `matched=1`、X/Y/Z 都能转成数字。坏表头 / 只有表头 / 0 匹配都返回 False，
+    它们不该被当成「有结果」列进下拉（§6.17）。
+
+    只读 `CSV_SCAN_MAX_BYTES` 字节 / `CSV_SCAN_MAX_ROWS` 行：扫描不能因为某个
+    超大 CSV 把界面卡住；最终是否真能打开由 `load_view()` 复核。
+    """
+    import csv as _csv
+    import io as _io
+
+    try:
+        text = _csv_scan_prefix(path)
+    except OSError:
+        # 读不了就当「证据不足」：宁可不在下拉里出现，也不要把坏 CSV 冒充结果。
+        return False
+
+    reader = _csv.reader(_io.StringIO(text, newline=""))
+    try:
+        header = next(reader)
+    except StopIteration:
+        return False
+    col = {str(name).strip(): i for i, name in enumerate(header)}
+    if "frame" not in col:
+        return False
+
+    def cell(row: list[str], key: str) -> str:
+        i = col.get(key, -1)
+        return (row[i] if 0 <= i < len(row) else "").strip()
+
+    try:
+        for n, row in enumerate(reader, 1):
+            if n > CSV_SCAN_MAX_ROWS:
+                break
+            if not row or len(row) < 3:
+                continue
+            try:
+                if int(float(cell(row, "matched") or 0)) != 1:
+                    continue
+                float(cell(row, "frame"))
+                [float(cell(row, k)) for k in ("X", "Y", "Z")]
+            except (TypeError, ValueError):
+                continue
+            return True
+        return False
+    except _csv.Error:
+        return False
+
 
 def scan_sources(limit: int = SOURCE_LIMIT,
                  roots: tuple[Path, ...] | None = None) -> list[Path]:
     """所有**真有**三维结果的会话（单目 + 双目），新的在前。
+
+    证据顺序与 `load_view` 一致（2026-12-13，§6.17）：`visualization.json` >
+    `traj3d.json` > `traj3d.csv`。前两个只看**文件是否存在**（保持旧行为：
+    坏 JSON 也仍由加载入口按证据降级处理）；两个都没有时，才用**轻量前缀**
+    校验 `traj3d.csv` 是否真有可画点。只有 CSV 的旧会话因此也能进下拉，
+    但坏/空/0 匹配的 CSV 不会被冒充成结果。
 
     扫三个地方（2026-10-29 按类型分目录之后）：
 
@@ -492,9 +873,9 @@ def scan_sources(limit: int = SOURCE_LIMIT,
     # 查下来不是排序问题，是根本没扫到）。
     #
     # 判据用**宽**（`strict=False`）而不是"只认 session.json"：这里要的是
-    # "哪个目录里有 derived/visualization.json 或 traj3d.json"，不是"哪段会话
-    # 完整"。用户把结果目录单独拷出来（只有 `derived/`、没有 session.json）
-    # 也要能在下拉里选到 —— selftest_viz_scale 就钉着这一条。
+    # "哪个目录里有 derived/visualization.json / traj3d.json / 有效 traj3d.csv"，
+    # 不是"哪段会话完整"。用户把结果目录单独拷出来（只有 `derived/`、没有
+    # session.json）也要能在下拉里选到 —— selftest_viz_scale 就钉着这一条。
     from sphere_tracker.discovery import discover_session_dirs
 
     found: dict[Path, Path] = {}
@@ -502,13 +883,21 @@ def scan_sources(limit: int = SOURCE_LIMIT,
         if not base.is_dir():
             continue
         for sess in discover_session_dirs(base, recursive=True, strict=False):
+            # 同一个会话两种 JSON 都写时，优先 visualization.json（它带视频叠加信息）
+            chosen: Path | None = None
             for name in ("visualization.json", "traj3d.json"):
                 f = sess / "derived" / name
-                if not f.exists():
-                    continue
-                # 同一个会话两种都写时，优先 visualization.json（它带视频叠加信息）
-                if sess not in found or name == "visualization.json":
-                    found[sess] = f
+                if f.exists():
+                    chosen = f
+                    break
+            if chosen is None:
+                # 没有 JSON 才看 CSV：这是 §6.16 加载器已支持的证据。
+                # 只认**轻量校验通过**的 CSV —— 坏表头/空/0 匹配不列表。
+                csv_file = sess / "derived" / "traj3d.csv"
+                if csv_file.is_file() and _csv_has_viewer_points(csv_file):
+                    chosen = csv_file
+            if chosen is not None:
+                found[sess] = chosen
 
     def key(f: Path) -> tuple[str, float]:
         name = f.parent.parent.name
@@ -527,7 +916,13 @@ def source_kind(f: Path) -> str:
     **读文件里的 schema，不看路径**：单目会话可以被拷到 `data/` 下（早期位置），
     按目录判会把类型说错，而类型正是下拉里那个前缀要说的事。
     文件坏了就返回空串 —— 下拉里只显示名字，选它会当场报错，不静默。
+
+    `traj3d.csv`（只有 CSV 的旧会话，§6.17）没有 schema 可读：它是双目离线
+    重建产物，按 `[双目]` 标注 —— 与它的加载入口（`load_view` 内存回退）
+    同源，别让下拉把它说成 `[?]`。
     """
+    if Path(f).suffix.lower() == ".csv":
+        return "stereo"
     try:
         schema = json.loads(Path(f).read_text(encoding="utf-8")).get("schema")
     except (OSError, ValueError):
@@ -557,6 +952,7 @@ class Viewer3D:
                  auto_video: bool = True, video_source: str = "annotated") -> None:
         self.root = root
         self.playing = False
+        self._tick_after_id: str | None = None
         self.speed = 1.0
         self._syncing = False
         self.cap: cv2.VideoCapture | None = None
@@ -568,6 +964,16 @@ class Viewer3D:
         self.cap_r: cv2.VideoCapture | None = None
         self.cap_frames_l = 0
         self.cap_frames_r = 0
+        # 顺序读用的"上一帧下标"：None = 解码器位置不确定，下一次必须先 seek。
+        # 三个 cap 各记各的（raw 模式左右是两条独立流）。`_release_cap()` /
+        # `_apply()` 都会把它们清回 None，绝不把上一段视频的位置带进新会话。
+        self._cap_last_idx: int | None = None
+        self._cap_l_last_idx: int | None = None
+        self._cap_r_last_idx: int | None = None
+        # 播放时的"原地更新"：记住整幅场景的静态签名与当前帧标记 artist。
+        # 签名一致 = 只有 cur 帧号变了，不必 `ax.clear()` 重建整个 3D 场景。
+        self._last_scene_stamp = None
+        self._frame_artists: dict | None = None
         self.video_source = video_source
         self.sync_offset = 0
         self._left_raw = None
@@ -617,6 +1023,9 @@ class Viewer3D:
         # 不重投影 —— 每次点击都算 252 个点会有肉眼可见的卡顿。
         self._pt_px: "np.ndarray | None" = None
         self._press_px: tuple[int, int] | None = None
+        # 右下角俯视小图最近一次画的是哪套数据。`draw_xz_inset` 与 `idx` 无关
+        # （画的是整条 P_raw/P_smooth），播放时每帧重画纯属白烧 CPU。
+        self._inset_drawn: tuple[int, int, bool] | None = None
         self._pan_active: bool = False
         self._pan_button: int = 3
         # ax2d 当前画的是哪两个物理轴（_redraw_flat 里设）。切换 k（前视↔右视）
@@ -648,6 +1057,10 @@ class Viewer3D:
         "标题换了、画面还是上一条"的假象，且不报任何错。
         """
         self._release_cap()
+        # 新数据 = 新场景：旧的 artist 引用与静态签名一律作废，下一次 `_redraw`
+        # 必须完整重建（绝不能拿上一段会话的坐标轴去"原地更新"）。
+        self._last_scene_stamp = None
+        self._frame_artists = None
         self._left_raw = None
         self._right_raw = None
         # 换会话重置原始视频源状态（三个 cap 已由 _release_cap 放掉并置 None）。
@@ -666,6 +1079,7 @@ class Viewer3D:
         # Savitzky-Golay 是 O(n)，播放时每秒要重画 30 次，重算纯属白烧 CPU。
         # 注意「平滑」开关本身不在这里重置（那是用户偏好，见 `__init__`）。
         _t, self.P_raw, self.P_smooth, self.smooth_valid = track_arrays(self.points)
+        self._inset_drawn = None        # 新数组 -> 小图必须重画
         self.video_error = ""
         self.video_disabled = (video_path is None or video_path == "") and not auto_video
         self.degraded = bool(data.get("degraded"))
@@ -1292,6 +1706,19 @@ class Viewer3D:
             if cap is not None:
                 cap.release()
                 setattr(self, attr, None)
+        # 句柄没了，解码位置也不再可信；下次打开必须从 seek 开始。
+        self._cap_last_idx = None
+        self._cap_l_last_idx = None
+        self._cap_r_last_idx = None
+
+    def _cancel_tick(self) -> None:
+        aid = getattr(self, "_tick_after_id", None)
+        if aid is not None:
+            self._tick_after_id = None
+            try:
+                self.root.after_cancel(aid)
+            except tk.TclError:
+                pass
 
     def close(self) -> None:
         """释放视频句柄并关窗。
@@ -1300,6 +1727,8 @@ class Viewer3D:
         Windows 上 `cap` 不 release，`annotated.mp4` 就一直被占着 ——
         关掉查看器之后删不掉、覆盖不了，报"另一个程序正在使用此文件"。
         """
+        self.playing = False
+        self._cancel_tick()
         self._release_cap()
         self.root.destroy()
 
@@ -1467,11 +1896,9 @@ class Viewer3D:
                 self._pt_px_box = None
             return
         try:
-            M = self.ax.get_proj()
-            x2, y2, _ = proj3d.proj_transform(
-                self.P_raw[:, 0], self.P_raw[:, 1], self.P_raw[:, 2], M)
-            self._pt_px = self.ax.transData.transform(
-                np.column_stack([x2, y2]))
+            # 整批一次算完（见 `project_points_px` 的说明）：1 万点也只有一次
+            # 4x4 变换 + 一次 `transData.transform`，没有逐点 Python 循环。
+            self._pt_px = project_points_px(self.P_raw, self.ax)
             # 记下当时的画布尺寸：窗口一拉，`transData` 就变了，缓存全作废。
             # 只靠 `resize_event` 不够（它触发时 transData 还没更新），
             # 所以在 `_pick_at` 里按 bbox 比对一次，最稳。
@@ -2422,18 +2849,24 @@ class Viewer3D:
         self.ax2d.grid(True, color="#cbd5e1", linewidth=0.5, alpha=0.6)
         # 所有点线全画。**clip_on=True** 是"线不越界"的唯一手段，画布外的数据
         # 仍原封不动留在数组里，拖过去就能看到（与删数据/NaN 抹点彻底分开）。
-        self.ax2d.plot(P[:, h], P[:, v], color="#93c5fd", linewidth=1.2,
-                       alpha=0.8, clip_on=True, label="trajectory")
+        # 前两条线 / 两个 scatter 的引用留给 `_update_frame_in_place()`：
+        # 播放时只改尾迹与当前球点，轨迹全程线与采样点原样保留。
+        self._traj_line = self.ax2d.plot(
+            P[:, h], P[:, v], color="#93c5fd", linewidth=1.2,
+            alpha=0.8, clip_on=True, label="trajectory")[0]
         k = min(self.idx + 1, self.n)
-        self.ax2d.plot(P[:k, h], P[:k, v], color="#2563eb", linewidth=2.0,
-                       clip_on=True, label="trail")
-        self.ax2d.scatter(self.P_raw[:, h], self.P_raw[:, v],
-                          s=SAMPLE_DOT_SIZE, c=SAMPLE_DOT_COLOR,
-                          alpha=SAMPLE_DOT_ALPHA, edgecolors="none",
-                          clip_on=True, label="samples")
+        self._trail_line = self.ax2d.plot(
+            P[:k, h], P[:k, v], color="#2563eb", linewidth=2.0,
+            clip_on=True, label="trail")[0]
+        self._samples_artist = self.ax2d.scatter(
+            self.P_raw[:, h], self.P_raw[:, v],
+            s=SAMPLE_DOT_SIZE, c=SAMPLE_DOT_COLOR,
+            alpha=SAMPLE_DOT_ALPHA, edgecolors="none",
+            clip_on=True, label="samples")
         cur = self.points[self.idx]
-        self.ax2d.scatter([cur["xyz"][h]], [cur["xyz"][v]],
-                          color="#f97316", s=80, clip_on=True, label="ball")
+        self._ball_artist = self.ax2d.scatter(
+            [cur["xyz"][h]], [cur["xyz"][v]],
+            color="#f97316", s=80, clip_on=True, label="ball")
         _labels = self._axis_labels()
         self.ax2d.set_xlabel(_labels[h])
         self.ax2d.set_ylabel(_labels[v])
@@ -2455,16 +2888,32 @@ class Viewer3D:
 
     def _redraw(self) -> None:
         if not self.points:
+            self._last_scene_stamp = None
+            self._frame_artists = None
             self._redraw_degraded()
             return
         self._capture_lims()           # clear 会重置范围，先回读用户改过的范围
+        fa = self._flat_axes()
+        # 播放/拖滑杆时只有 `self.idx` 变：轨迹、范围、视角、参考平面都没动。
+        # 这时只更新球点/尾迹/标题，不付 `ax.clear()` 重建整幅 3D 场景的代价
+        # （压缩视频播放时这一项曾经和逐帧 seek 一起把帧率拖到个位数）。
+        # 任何一个静态条件变了 → 签名对不上 → 立刻退回完整重建。
+        if self._update_frame_in_place(fa):
+            self.canvas.draw_idle()
+            self._update_video()
+            self._status()
+            return
+        # 完整重建期间先作废旧引用：重建中途抛错时，下一次绝不能拿半套
+        # artist 去"原地更新"。
+        self._last_scene_stamp = None
+        self._frame_artists = None
         # 视角角度始终同步到 3D 主图，即使正视 2D 模式把它藏起来了：
         # 旧判据（selftest_launcher_params 的「选俯视/前视后 ax 角度变了」）读的是
         # `ax.elev/azim`。隐藏的 ax 上 view_init 没有副作用，兼容成本为零。
         self._apply_view()
-        fa = self._flat_axes()
         if fa is not None:
             self._redraw_flat(fa)
+            self._remember_scene(fa)
             return
         # 非正视：恢复 3D 主图可见，隐藏 2D 方格纸；下面整条 3D 渲染路径不变。
         self.ax.set_visible(True)
@@ -2478,24 +2927,30 @@ class Viewer3D:
         # 只动 artist 的临时副本，`self.P_raw` 一个点都没少。平移时 `_on_motion`
         # 调同一个函数重算，拖过去那些点立刻回来。
         # 正视 2D 路径完全不同：零 NaN，靠 ax2d 的 clip_on 裁剪。
-        self.ax.plot(P[:, 0], P[:, 1], P[:, 2], color="#93c5fd", linewidth=1.2,
-                     alpha=0.8, label="trajectory")
+        # 引用留给 `_update_frame_in_place()`；`ax.lines` 的前两条仍然是
+        # 轨迹/尾迹（`_refresh_3d_clip` 与平移路径依赖这个顺序）。
+        self._traj_line = self.ax.plot(
+            P[:, 0], P[:, 1], P[:, 2], color="#93c5fd", linewidth=1.2,
+            alpha=0.8, label="trajectory")[0]
         k = min(self.idx + 1, self.n)
-        self.ax.plot(P[:k, 0], P[:k, 1], P[:k, 2], color="#2563eb",
-                     linewidth=2.0, label="trail")
+        self._trail_line = self.ax.plot(
+            P[:k, 0], P[:k, 1], P[:k, 2], color="#2563eb",
+            linewidth=2.0, label="trail")[0]
         # 真实采样点：`trajectory` 里的每个点就是一次 matched 的帧
         # （252 个 matched 帧逐点对应，不是插值出来的）。画成小点，让人看出
         # "线是这些实测点连起来的"；点太小会看不见，太大会糊成一条粗带，
         # 7pt² 在 252 点的密度下刚好是"一串珠子"（2026-11-05 用户要求）。
         # **始终用 P_raw**：勾了平滑时线是平滑的，但采样点仍该是实测位置。
         # 同样：所有采样点都画，不按窗口删（拖过去要能找到每一个点）。
-        self.ax.scatter(self.P_raw[:, 0], self.P_raw[:, 1], self.P_raw[:, 2],
-                        s=SAMPLE_DOT_SIZE, c=SAMPLE_DOT_COLOR,
-                        alpha=SAMPLE_DOT_ALPHA, depthshade=False,
-                        edgecolors="none", label="samples")
+        self._samples_artist = self.ax.scatter(
+            self.P_raw[:, 0], self.P_raw[:, 1], self.P_raw[:, 2],
+            s=SAMPLE_DOT_SIZE, c=SAMPLE_DOT_COLOR,
+            alpha=SAMPLE_DOT_ALPHA, depthshade=False,
+            edgecolors="none", label="samples")
         cur = self.points[self.idx]
-        self.ax.scatter([cur["xyz"][0]], [cur["xyz"][1]], [cur["xyz"][2]],
-                        color="#f97316", s=80, depthshade=False, label="ball")
+        self._ball_artist = self.ax.scatter(
+            [cur["xyz"][0]], [cur["xyz"][1]], [cur["xyz"][2]],
+            color="#f97316", s=80, depthshade=False, label="ball")
         _xl, _yl, _zl = self._axis_labels()
         self.ax.set_xlabel(_xl)
         self.ax.set_ylabel(_yl)
@@ -2536,6 +2991,107 @@ class Viewer3D:
         self.canvas.draw_idle()
         self._update_video()
         self._status()
+        self._remember_scene(fa)
+
+    def _scene_signature(self, fa: tuple[int, int] | None) -> tuple:
+        """整幅场景的静态签名：一致 = 只有当前帧号变了，可以原地更新。
+
+        覆盖 `_redraw` / `_redraw_flat` 里所有**不随 idx 变**的输入：数据身份、
+        平滑开关、2D/3D 模式、范围、轴盒缩放、投影、参考平面、等比例/立方体、
+        分度值、视角、选中点、单目标记与会话名。宁可比实际需要多，也不能漏 ——
+        漏一项就会在"该完整重建"时走原地更新，画面停在旧状态。
+
+        范围用 9 位小数比较：`ax.set_*lim` 之后 `get_*lim` 可能有末位浮点抖动，
+        那不是用户改动，不该触发重建（9 位小数 = 纳米级，远小于任何真实变化）。
+        """
+        if self.lims is None:
+            lims_sig = None
+        else:
+            lims_sig = (
+                tuple(round(float(v), 9) for v in self.lims[0]),
+                tuple(round(float(v), 9) for v in self.lims[1]),
+            )
+        return (
+            id(self.P_raw), id(self.P_smooth), bool(self._smooth_active()),
+            fa, lims_sig, round(float(self.box_zoom), 9),
+            bool(self.ortho.get()),
+            tuple(bool(self.show_planes[n].get()) for n in PLANE_STYLES),
+            bool(self.equal_axes.get()), bool(self.keep_cube.get()),
+            tuple(self.tick_vars[k].get().strip() for k in ("x", "y", "z")),
+            float(self.view["elev"]), float(self.view["azim"]),
+            float(self.view["roll"]),
+            self.sel_idx, bool(self.mono), int(self.n),
+            str(self.data.get("session", "")),
+        )
+
+    def _remember_scene(self, fa: tuple[int, int] | None) -> None:
+        """完整重建成功后登记"当前场景 + 帧标记 artist"，供下一次原地更新用。"""
+        self._frame_artists = {
+            "flat": fa is not None,
+            "trail": getattr(self, "_trail_line", None),
+            "ball": getattr(self, "_ball_artist", None),
+        }
+        self._last_scene_stamp = self._scene_signature(fa)
+
+    def _update_frame_in_place(self, fa: tuple[int, int] | None) -> bool:
+        """只改"当前帧"相关的 artist；返回 False = 必须完整重建。
+
+        原地更新只碰三样东西：尾迹线（`P[:idx+1]`）、当前球点、标题里的
+        `idx+1/n`。轨迹全程线、采样点、坐标轴、参考平面、极值面板、选中标记、
+        右下小图都与 idx 无关，原样保留。任何 artist 不是**当前可见 axes**
+        的子对象（换过会话 / 模式 / 被 clear 过）都判失败，交给完整重建。
+        """
+        artists = self._frame_artists
+        if not isinstance(artists, dict):
+            return False
+        if artists.get("flat") != (fa is not None):
+            return False
+        active = self.ax2d if fa is not None else self.ax
+        trail = artists.get("trail")
+        ball = artists.get("ball")
+        if (trail is None or ball is None
+                or trail.axes is not active or ball.axes is not active):
+            return False
+        if self._scene_signature(fa) != self._last_scene_stamp:
+            return False
+        if not (0 <= self.idx < self.n):
+            return False
+        P = self.P_smooth if self._smooth_active() else self.P_raw
+        k = min(self.idx + 1, self.n)
+        cur = self.points[self.idx]["xyz"]
+        try:
+            if fa is not None:
+                h, v = fa
+                trail.set_data(P[:k, h], P[:k, v])
+                ball.set_offsets(np.asarray(
+                    [[float(cur[h]), float(cur[v])]], dtype=np.float64))
+                self.ax2d.set_title(
+                    f"{'[单目] ' if self.mono else ''}"
+                    f"{self.data.get('session', '')} · {self.idx + 1}/{self.n}",
+                    fontfamily=list(INSET_FONTS))
+            else:
+                lo = [float(self.ax.get_xlim()[0]), float(self.ax.get_ylim()[0]),
+                      float(self.ax.get_zlim()[0])]
+                hi = [float(self.ax.get_xlim()[1]), float(self.ax.get_ylim()[1]),
+                      float(self.ax.get_zlim()[1])]
+                xc, yc, zc = self._clip_3d_line(P[:k], lo, hi)
+                trail.set_data(xc, yc)
+                trail.set_3d_properties(zc)
+                # 3D scatter 的 `set_offsets` 只更新二维 `_offsets`，真正参与
+                # `do_3d_projection()` 的是 `_offsets3d`。顺序照 `Axes3D.scatter`
+                # 的构造方式：先 offsets(x,y) 再 set_3d_properties(z)。
+                ball.set_offsets(np.asarray(
+                    [[float(cur[0]), float(cur[1])]], dtype=np.float64))
+                ball.set_3d_properties(np.asarray([float(cur[2])]), "z")
+                self.ax.set_title(
+                    f"{'[单目] ' if self.mono else ''}"
+                    f"{self.data.get('session', '')} · {self.idx + 1}/{self.n}",
+                    fontfamily=list(INSET_FONTS))
+        except Exception:                                   # noqa: BLE001
+            # artist 状态异常（后端差异 / 被外部改过）就老实完整重建，
+            # 不在这里抛半个异常让画面停在上一帧。
+            return False
+        return True
 
     def _redraw_degraded(self) -> None:
         """没有三维点时的**空场景**：坐标轴 + 网格 + 会话信息，不画轨迹。
@@ -2545,6 +3101,8 @@ class Viewer3D:
         "能看到这段会话是什么、为什么没有结果"，而不是一个崩掉的程序。
         """
         # 降级场景没有三维点，沿用原来的 3D 空场景；确保 2D 方格纸不残留。
+        self._last_scene_stamp = None
+        self._frame_artists = None
         self.ax.set_visible(True)
         self.ax2d.set_visible(False)
         self.ax2d.clear()
@@ -2565,6 +3123,7 @@ class Viewer3D:
                        transform=self.ax.transAxes, fontsize=8,
                        fontfamily=list(INSET_FONTS), color="#b45309")
         self.ax_inset.clear()
+        self._inset_drawn = None        # 清空后用文字占位，下一份数据必须重画
         self.ax_inset.set_xticks([])
         self.ax_inset.set_yticks([])
         self.ax_inset.text(0.5, 0.5, "没有三维结果", ha="center", va="center",
@@ -2578,9 +3137,19 @@ class Viewer3D:
         self._status()
 
     def _redraw_inset(self) -> None:
-        """重画右下角俯视小图（画法在模块级 `draw_xz_inset`，见那里为什么）。"""
+        """重画右下角俯视小图（画法在模块级 `draw_xz_inset`，见那里为什么）。
+
+        小图画的是**整条** ``P_raw`` / ``P_smooth``，与当前帧号 ``idx`` 无关；
+        播放时每帧重画一遍是纯浪费（1 万点实测 5.0 ms/次，占 `_redraw` 的三分之一）。
+        所以按"数据身份 + 是否启用平滑"缓存：换会话（`_apply` 换数组）、
+        切平滑开关、降级视图清空小图都会让键失效，其余重绘直接跳过。
+        """
+        key = (id(self.P_raw), id(self.P_smooth), bool(self._smooth_active()))
+        if self._inset_drawn == key:
+            return
         draw_xz_inset(self.ax_inset, self.P_raw, self.P_smooth,
                       self._smooth_active())
+        self._inset_drawn = key
 
     def _render_video(self) -> None:
         for raw, canvas, attr, empty in (
@@ -2636,13 +3205,13 @@ class Viewer3D:
                      max(0, self.cap_frames_r - 1))
             self._left_raw = self._right_raw = None
             if self.cap_l is not None and self.cap_l.isOpened():
-                self.cap_l.set(cv2.CAP_PROP_POS_FRAMES, lf)
-                ok, img = self.cap_l.read()
+                ok, img, self._cap_l_last_idx = _read_video_frame(
+                    self.cap_l, lf, self._cap_l_last_idx)
                 if ok and img is not None:                 # 越界 / 解码失败 → 留 None
                     self._left_raw = img
             if self.cap_r is not None and self.cap_r.isOpened():
-                self.cap_r.set(cv2.CAP_PROP_POS_FRAMES, rf)
-                ok, img = self.cap_r.read()
+                ok, img, self._cap_r_last_idx = _read_video_frame(
+                    self.cap_r, rf, self._cap_r_last_idx)
                 if ok and img is not None:
                     self._right_raw = img
             self._render_video()
@@ -2663,8 +3232,8 @@ class Viewer3D:
             self._left_raw = self._right_raw = None
             self._render_video()
             return
-        self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
-        ok, img = self.cap.read()
+        ok, img, self._cap_last_idx = _read_video_frame(
+            self.cap, frame, self._cap_last_idx)
         if not ok or img is None:
             # 帧号在范围内却读不出来：真正的解码失败（文件损坏/编码不支持）。
             self.video_error = (f"frame {frame} 解码失败"
@@ -2704,16 +3273,19 @@ class Viewer3D:
         x, y, z = p["xyz"]
         mode = ("mono" if self.mono
                 else self.data.get("stereo_mode", "parallel"))
-        self.status.configure(
-            text=i18n.tf(
-                "frame {frame}   t={t:.3f}s   "
-                "X={x:.4f}  Y={y:.4f}  Z={z:.4f} m   "
-                "模式={mode}   坐标={coord}   视角 {elev:.0f}/{azim:.0f}/"
-                "{roll:.0f}°",
-                frame=frame, t=float(t), x=float(x), y=float(y), z=float(z),
-                mode=mode, coord=self.data.get("coordinate_system", "?"),
-                elev=self.view["elev"], azim=self.view["azim"],
-                roll=self.view["roll"]))
+        text = i18n.tf(
+            "frame {frame}   t={t:.3f}s   "
+            "X={x:.4f}  Y={y:.4f}  Z={z:.4f} m   "
+            "模式={mode}   坐标={coord}   视角 {elev:.0f}/{azim:.0f}/"
+            "{roll:.0f}°",
+            frame=frame, t=float(t), x=float(x), y=float(y), z=float(z),
+            mode=mode, coord=self.data.get("coordinate_system", "?"),
+            elev=self.view["elev"], azim=self.view["azim"],
+            roll=self.view["roll"])
+        if self.data.get("csv_fallback"):
+            text += "   " + i18n.t(
+                "traj3d.json 已损坏，按 traj3d.csv 内存回退（原文件未改动）")
+        self.status.configure(text=text)
 
     # ------------------------------------------------------------------
     def _step_frames(self, delta: int) -> None:
@@ -2767,20 +3339,46 @@ class Viewer3D:
             return
         self.playing = not self.playing
         self.play_btn.configure(text="暂停" if self.playing else "播放")
+        self._cancel_tick()
         if self.playing:
             self._tick()
 
     def _tick(self) -> None:
+        self._tick_after_id = None
         if not self.playing or not self.points:
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
             return
         self.idx = (self.idx + 1) % self.n
         self._set_slider(self.idx)
         self._redraw()
-        self.root.after(max(16, int(33 / max(self.speed, 1e-6))), self._tick)
+        if not self.playing:
+            return
+        try:
+            if self.root.winfo_exists():
+                self._tick_after_id = self.root.after(
+                    max(16, int(33 / max(self.speed, 1e-6))), self._tick)
+        except tk.TclError:
+            self._tick_after_id = None
+
+
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="离线 3D 轨迹查看器（读 visualization.json）")
+    from apps._common import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
+    ap = _CliParser(description="离线 3D 轨迹查看器（读 visualization.json）")
     # 省略 source = **自动打开最新的会话**（2026-11-05 用户："每次打开应该
     # 默认打开最新的会话的结果"）。之前是必填参数，直接跑 `view_3d.py`
     # 只会报 usage，用户还得从主界面挑一次。
@@ -2827,12 +3425,17 @@ def main() -> int:
               f"mode={'mono' if mono else 'stereo'}")
         print(f"session={data.get('session')} points={len(data['trajectory'])}")
         print(f"coordinate_system={data.get('coordinate_system')} unit={data.get('unit')}")
+        if data.get("csv_fallback"):
+            print(f"[回退] {data.get('csv_fallback_reason')}")
         if mono:
             # 尺度来源必须进 --check 的输出：它是这份数据能不能当测量的前提
             print(f"ball_diameter_mm={data.get('ball_diameter_mm')} fx={data.get('fx')}")
         print(f"bounds min={lo} max={hi}")
-        if args.no_video:
-            print("video=disabled (--no-video)")
+        if args.no_video or args.video_source == "none":
+            # --video-source none 与 --no-video 在窗口模式等价；--check 也必须一致，
+            # 否则批处理用 --video-source none 关闭视频校验时仍会去找 annotated.mp4。
+            reason = "--no-video" if args.no_video else "--video-source none"
+            print(f"video=disabled ({reason})")
         else:
             p = Path(data["_path"])
             session = p.parent.parent if p.parent.name == "derived" else p.parent

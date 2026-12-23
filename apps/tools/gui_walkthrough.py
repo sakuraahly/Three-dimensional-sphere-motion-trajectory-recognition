@@ -66,6 +66,8 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from sphere_tracker.camera_registry import no_window_kwargs  # noqa: E402
+
 #: 走查窗口的短名 → 人读标题。``stereo`` 会展开成 parallel + angled 两个窗。
 WINDOWS = {
     "hub": "门厅",
@@ -1275,7 +1277,8 @@ class Walker:
         t0 = time.monotonic()
         proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
-                                encoding="utf-8", errors="replace")
+                                encoding="utf-8", errors="replace",
+                                **no_window_kwargs())
         found: list[tuple[int, str]] = []
         img = None
         rect = (0, 0, 0, 0)
@@ -1404,7 +1407,8 @@ class Walker:
                 r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
                                    encoding="utf-8", errors="replace",
                                    timeout=max(90, self.args.task_timeout * 2),
-                                   stdin=subprocess.DEVNULL)
+                                   stdin=subprocess.DEVNULL,
+                                   **no_window_kwargs())
                 code, out = r.returncode, (r.stdout or "") + (r.stderr or "")
             except subprocess.TimeoutExpired:
                 code, out = -9, "超时"
@@ -1489,7 +1493,8 @@ class Walker:
             try:
                 r = subprocess.run([sys.executable, info["script"], "--help"],
                                    cwd=str(ROOT), capture_output=True, text=True,
-                                   encoding="utf-8", errors="replace", timeout=30)
+                                   encoding="utf-8", errors="replace", timeout=30,
+                                   **no_window_kwargs())
                 code, out = r.returncode, (r.stdout or "") + (r.stderr or "")
             except subprocess.TimeoutExpired:
                 code, out = -9, "30 秒未退出"
@@ -2273,7 +2278,9 @@ def _kill_tree(pid: int) -> None:
     """收尾杀整棵树。**按结果判定**：杀完再问一次还在不在。"""
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True,
+                       encoding="mbcs" if sys.platform == "win32" else "utf-8",
+                       errors="replace", **no_window_kwargs())
     else:
         try:
             os.killpg(os.getpgid(pid), 9)
@@ -2288,7 +2295,9 @@ def _pids_alive(pids: list[int]) -> list[int]:
             continue
         if os.name == "nt":
             r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                               capture_output=True, text=True)
+                               capture_output=True, text=True,
+                               encoding="mbcs" if sys.platform == "win32" else "utf-8",
+                               errors="replace", **no_window_kwargs())
             if str(pid) in (r.stdout or ""):
                 alive.append(pid)
         else:
@@ -2437,6 +2446,9 @@ def _rel(p: Path) -> str:
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
+DEFAULT_STEREO_SESSION = "20261024-173619"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="新 GUI 的真人走查（截图 + 缺陷清单）。不碰硬件、不写 data/。")
@@ -2448,7 +2460,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="只跑到第 N 步就停（0 = 跑完）")
     ap.add_argument("--mono-session", default="20261029-205522",
                     help="单目窗里要选中的那段会话（只读）")
-    ap.add_argument("--stereo-session", default="20261024-173619",
+    ap.add_argument("--stereo-session", default=DEFAULT_STEREO_SESSION,
                     help="双目窗/工作台里要选中的那段会话（只读）")
     ap.add_argument("--external-timeout", type=float, default=15.0,
                     help="等独立进程窗口出现的秒数")
@@ -2704,7 +2716,7 @@ def _config_key_diff() -> list[str]:
 
 
 def _resolve_session(arg: str, kind: str) -> str:
-    """会话参数 → 绝对路径；找不到就返回空串（**不许静默降级成"没会话"**）。
+    """会话参数 → 绝对路径；默认双目会话缺席时回落到最新现存双目会话，显式指定找不到仍返回空串。
 
     三段兜底：绝对路径 → 相对仓库根 → 只给了会话 id（在各根下同名目录里找）。
     目录名一律来自 ``sphere_tracker.paths``，不在工具里手写 `data/xxx` ——
@@ -2712,24 +2724,35 @@ def _resolve_session(arg: str, kind: str) -> str:
     """
     from sphere_tracker.paths import MONO_ROOT, stereo_roots
 
-    p = Path(arg)
-    cand = p if p.is_absolute() else (ROOT / p)
-    if cand.is_dir():
-        return str(cand)
-    if kind == "stereo":
-        # 2026-11-04 起双目会话按装置分区（data/stereo/parallel/<id>），
-        # 不能再只试 `data/stereo/<id>` —— 那会找不到旧会话，报告里就会
-        # 出现"选择器列表找不到 <空>"这种**工具造成的**假缺陷。
-        from apps._stereo_layout import candidate_session_dirs
+    p = Path(arg) if arg else Path("")
+    if arg:
+        cand = p if p.is_absolute() else (ROOT / p)
+        if cand.is_dir():
+            return str(cand)
+        if kind == "stereo":
+            # 2026-11-04 起双目会话按装置分区（data/stereo/parallel/<id>），
+            # 不能再只试 `data/stereo/<id>` —— 那会找不到旧会话，报告里就会
+            # 出现"选择器列表找不到 <空>"这种**工具造成的**假缺陷。
+            from apps._stereo_layout import candidate_session_dirs
 
-        for d in candidate_session_dirs():
-            if d.name == p.name and d.is_dir():
+            for d in candidate_session_dirs():
+                if d.name == p.name and d.is_dir():
+                    return str(d)
+        bases = (MONO_ROOT,) if kind == "mono" else stereo_roots()
+        for base in bases:
+            hit = base / p.name
+            if hit.is_dir():
+                return str(hit)
+    if kind == "stereo" and arg in ("", DEFAULT_STEREO_SESSION):
+        from apps._stereo_layout import candidate_session_dirs
+        from sphere_tracker.video_files import pick_left_video, pick_right_video
+
+        dirs = [d for d in candidate_session_dirs() if d.is_dir()]
+        for d in dirs:
+            if pick_left_video(d) is not None and pick_right_video(d) is not None:
                 return str(d)
-    bases = (MONO_ROOT,) if kind == "mono" else stereo_roots()
-    for base in bases:
-        hit = base / p.name
-        if hit.is_dir():
-            return str(hit)
+        if dirs:
+            return str(dirs[0])
     return ""
 
 

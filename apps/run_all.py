@@ -50,6 +50,7 @@ if str(ROOT) not in sys.path:       # 只为读检测器注册表（R7）；执�
 PY = sys.executable
 
 # import 注册模块即完成注册（R1 要求显式，不扫描目录）
+from sphere_tracker.camera_registry import no_window_kwargs          # noqa: E402
 from sphere_tracker.detectors import registry as _detector_registry   # noqa: E402,F401
 from sphere_tracker.plugins import default as default_method          # noqa: E402
 from sphere_tracker.plugins import describe, names as method_names    # noqa: E402
@@ -370,7 +371,8 @@ def _run(cmd: list[str], *, echo, metric_prefix: tuple[str, ...]) -> tuple[int, 
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     proc = subprocess.Popen(
         cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", env=env)
+        text=True, encoding="utf-8", errors="replace", env=env,
+        **no_window_kwargs())
     tail: deque = deque(maxlen=20)
     metrics: list[str] = []
     quality_lines: list[str] = []

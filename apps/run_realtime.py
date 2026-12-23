@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
 from pathlib import Path
 
@@ -57,7 +58,7 @@ from sphere_tracker.sources import (
 )
 from sphere_tracker.stats import FramePump, Health
 from apps._common import (add_mono_pipeline_args, apply_mono_calibration,
-                          log_environment, setup_logging)
+                          ensure_utf8_stdio, log_environment, setup_logging)
 from apps._window import WindowManager
 
 _log = logging.getLogger("realtime")
@@ -81,13 +82,66 @@ def _describe(info) -> str:
     return "，".join(bits)
 
 WINDOW = "sphere tracker (real-time)"
+#: 显示节流到 ~30 Hz。`pipe.process()` 仍**每帧**跑（500+ FPS 的处理能力不受影响），
+#: 但 `pipe.render` / WindowManager.show / `cv2.waitKey` 是同步 GDI 开销，每帧都做
+#: 会把主循环拖到 ~30 fps。按键轮询在节流点做，30 Hz 对人工反应足够快。
+PREVIEW_EVERY_S = 1.0 / 30.0
 # 按 'c' 轮换检测方法：**顺序与可选项都取自注册表**（R7）。
 # 这里原来是手写 6 项（漏了 specular），于是"能按 c 切到的"与"--method 能写的"不一致。
 METHOD_CYCLE = method_names("detector")
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="实时球体轨迹识别与预测")
+def __getattr__(name: str):
+    """按需暴露共享的 `_AsyncVideoWriter`（延迟 import，保持启动轻量）。"""
+    if name == "_AsyncVideoWriter":
+        from apps.record_stereo import _AsyncVideoWriter
+        return _AsyncVideoWriter
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _finish_recording_writer(writer) -> tuple[BaseException | None, int]:
+    """关闭录制用的 `_AsyncVideoWriter`，返回 `(error, dropped_frames)`；绝不抛。
+
+    后台写线程必须排空并等内层 writer.release()（moov atom 落盘）完成，
+    否则停止录制后视频可能打不开。错误 / 丢帧由调用方决定怎么呈现。
+    """
+    if writer is None:
+        return None, 0
+    close_exc: BaseException | None = None
+    try:
+        writer.close()
+    except BaseException as exc:                        # noqa: BLE001
+        close_exc = exc
+    err = getattr(writer, "error", None) or close_exc
+    try:
+        dropped = int(getattr(writer, "dropped_frames", 0) or 0)
+    except (TypeError, ValueError):
+        dropped = 0
+    return err, dropped
+
+
+def _close_recording_writer(writer) -> None:
+    """去初始化 + 报告实时录制的写入错误与丢帧（drop=True 时可能发生）。"""
+    err, dropped = _finish_recording_writer(writer)
+    if err is not None:
+        print(f"[警告] 录制写入/关闭失败：{err}")
+        _log.warning("录制写入/关闭失败：%s", err)
+    if dropped > 0:
+        print(f"[提示] 录制期间因写盘跟不上丢弃 {dropped} 帧（实时跟踪不阻塞）")
+        _log.warning("录制丢帧 %d 帧（drop=True）", dropped)
+
+
+class _CliParser(argparse.ArgumentParser):
+    """命令行参数错误统一给中文前缀，退出码仍为 2。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"[参数错误] {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = _CliParser(description="实时球体轨迹识别与预测")
     p.add_argument("--camera", default=None,
                    help="摄像头：索引(0) / 角色名(main，查 config/cameras.json)；"
                         "默认自动挑最优（优先外接、避开内置/红外、非全黑）")
@@ -135,7 +189,31 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--detect-width", type=int, default=0,
                    help="检测跑在多宽的图上（0=原始分辨率）。fusion/hough 在真实"
                         "纹理下要几秒一帧，给 960 会快一个量级")
-    return p.parse_args()
+    p.add_argument("--no-roi", action="store_true",
+                   help="关闭自适应 ROI 跟踪（默认开：跟踪稳定后只在球附近检测，"
+                        "0 检出自动回退整帧）")
+    args = p.parse_args(argv)
+    # 数值参数先于开相机校验：nan/inf/0/负数会让采集、缩放、预测或日志节流
+    # 静默失效或中途抛异常；参数错应当是干净的退出码 2（不是 traceback）。
+    if args.width <= 0 or args.height <= 0:
+        p.error(f"--width/--height 必须是正整数（收到 {args.width}x{args.height}）")
+    if not math.isfinite(args.fps) or args.fps <= 0:
+        p.error(f"--fps 必须是有限正数（收到 {args.fps!r}）")
+    if args.ball_diameter is not None and (
+            not math.isfinite(args.ball_diameter) or args.ball_diameter <= 0):
+        p.error(f"--ball-diameter 必须是有限正数（米），收到 {args.ball_diameter!r}")
+    if args.horizon is not None and (
+            not math.isfinite(args.horizon) or args.horizon <= 0):
+        p.error(f"--horizon 必须是有限正数（秒），收到 {args.horizon!r}")
+    if not math.isfinite(args.scale) or args.scale <= 0:
+        p.error(f"--scale 必须是有限正数，收到 {args.scale!r}")
+    if args.display_width < 0:
+        p.error(f"--display-width 不能是负数（0=不缩放），收到 {args.display_width}")
+    if args.detect_width < 0:
+        p.error(f"--detect-width 不能是负数（0=原始分辨率），收到 {args.detect_width}")
+    if not math.isfinite(args.log_every) or args.log_every < 0:
+        p.error(f"--log-every 必须是有限非负数（0=不写），收到 {args.log_every!r}")
+    return args
 
 
 def build_config(args: argparse.Namespace) -> AppConfig:
@@ -144,11 +222,11 @@ def build_config(args: argparse.Namespace) -> AppConfig:
         cfg.detector.method = args.method
     if args.preset:
         cfg.detector.color = ColorConfig.preset(args.preset)
-    if args.ball_diameter:
+    if args.ball_diameter is not None:
         cfg.camera.ball_diameter_m = args.ball_diameter
     # 内参：标定文件（含畸变）优先，--focal 再覆盖；**来源每次都打印**
     print(f"[{apply_mono_calibration(cfg, args)}]")
-    if args.horizon:
+    if args.horizon is not None:
         cfg.predict.horizon_s = args.horizon
     if args.predict:
         cfg.predict.method = args.predict
@@ -160,10 +238,16 @@ def build_config(args: argparse.Namespace) -> AppConfig:
     return cfg
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     quiet_repeated_grab_warnings()
-    args = parse_args()
-    cfg = build_config(args)
+    args = parse_args(argv)
+    try:
+        cfg = build_config(args)
+    except (OSError, ValueError) as exc:
+        print(f"[错误] 配置文件不可用：{args.config}")
+        print(f"       原因：{exc}")
+        return 2
 
     # ---- 日志：实时检测过去**一份都不落盘**（2026-10-14 升级）----
     #
@@ -226,7 +310,13 @@ def main() -> int:
         print(f"检测跑在 {args.detect_width}px 宽的图上（坐标会自动换算回原图）。"
               f"\\n  代价：小目标的定位精度会下降；换来的是 hough/fusion 从几秒一帧"
               f"降到可用的量级。")
-    writer: cv2.VideoWriter | None = None
+    pipe.set_roi_tracking(not args.no_roi)
+    if not args.no_roi:
+        print("自适应 ROI 跟踪：开（跟踪稳定后只在球附近检测，0 检出自动回退整帧；"
+              "--no-roi 可关）")
+    # 实际类型是 apps.record_stereo._AsyncVideoWriter（drop=True：实时录制优先
+    # 保跟踪循环不被磁盘拖住）；writer 在第一帧真正要写时懒开。
+    writer = None
     recording = False
     paused = False
     last_frame: np.ndarray | None = None
@@ -244,10 +334,22 @@ def main() -> int:
     #   采集给了多少帧（cap）、我们处理了多少帧（loop）、
     #   有没有帧被覆盖掉（dropped）、当前这帧是多久以前抓的（age）、
     #   以及**采集是不是已经停住**（stalled）。
-    cam_thread = LatestFrameCamera(src)
-    health = Health()
-    pump = FramePump(cam_thread, health, stalled_after_s=1.0)
-    t_start = time.perf_counter()
+    try:
+        cam_thread = LatestFrameCamera(src)
+        health = Health()
+        pump = FramePump(cam_thread, health, stalled_after_s=1.0)
+        t_start = time.perf_counter()
+    except BaseException:                                   # noqa: BLE001
+        # 采集线程都还没起来：先释放相机，别把设备占住。
+        try:
+            src.release()
+        except Exception:                                   # noqa: BLE001
+            pass
+        try:
+            cv2.destroyAllWindows()
+        except Exception:                                   # noqa: BLE001
+            pass
+        raise
     _log.info("相机 %s 已打开：%s", index, _describe(info))
     _log.info("检测方法 %s；显示宽度 %s；预测 %s",
               cfg.detector.method,
@@ -282,165 +384,255 @@ def main() -> int:
                 "画面会顿。可调小窗口或 --display-width，或换更快的方法（color）",
                 health.drop_rate * 100, health.capture_fps, health.loop_fps)
 
+    last_ui = 0.0
+    last_result = None
+    # 录制路径 / 帧率：writer 在**第一帧真正要写**时按 `rec_vis` 的实际尺寸懒开
+    # （以前用 960 显示小图尺寸开 writer、却写全分辨率 rec_vis，VideoWriter
+    # 对尺寸不符只静默丢弃 → 录出来是空视频）。
+    rec_path: str | None = None
+    rec_fps = 30.0
+    stalled_since = 0.0
+    stall_reported = False
     try:
         while True:
             if not paused:
                 got = pump.next()
                 if got.frame is None or not got.is_new:
+                    # 相机停住要说清（不是静默冻结）：连续 3 秒没有新帧就报一次，
+                    # 有新帧后明确说恢复；`health.frame_age_ms` 也会继续增长。
+                    now_st = time.perf_counter()
+                    if got.stalled:
+                        if stalled_since <= 0.0:
+                            stalled_since = now_st
+                        if (not stall_reported) and now_st - stalled_since >= 3.0:
+                            stall_reported = True
+                            _log.warning("相机 %.0f 秒没有新帧（stalled）：检查 USB / 占用 / 曝光",
+                                         now_st - stalled_since)
+                            print(f"[警告] 相机 {now_st - stalled_since:.0f} 秒没有新帧"
+                                  "（采集停住）—— 检查 USB 连接/设备占用")
+                    else:
+                        stalled_since = 0.0
                     # 没有新帧：睡一下让出 CPU。"等多久"是这里的策略，
                     # `FramePump` 刻意不管（带上时序就难测了）。
                     time.sleep(0.002)
-                    continue
-                frame = got.frame
-                t0 = time.perf_counter()
-                # 时间轴用**这一帧被采到的时刻**，不是"我开始处理它的时刻"（2026-10-27）。
-                # 两者差 = 处理延迟：用它当 t 会让整条轴随负载后移且抖动，
-                # 而预测器吃的就是这条轴（交接文档 §P0-1：滞后 1 帧 → 三维误差 440 mm）。
-                # `got.frame_t` 由采集线程在 `read()` 返回时就记下；源没给（=0）才退回旧口径。
-                t_frame = (got.frame_t - t_start) if got.frame_t > 0 \
-                    else (time.perf_counter() - t_start)
-                result = pipe.process(frame, t_frame)
-                result.stalled = got.stalled
-                # ---- 逐帧 DEBUG 记录（**只有文件收**，终端不受影响）----
-                #
-                # 为什么值得每帧写一行：事后想回答的问题几乎都是逐帧量的 ——
-                # "球在第几帧丢的""丢那一下检测耗时是不是飙了""坐标是不是跳了"。
-                # 只在 INFO 记汇总的话，这些**永远查不出来**，只能重跑一次复现
-                # （而现场往往已经变了）。`_common.setup_logging` 的分工就是
-                # 文件收 DEBUG、终端只 INFO，所以这里写 DEBUG 不会刷屏。
-                det = result.detection
-                _log.debug(
-                    "帧 %d  seq=%s  detect %.1fms  found=%s  r=%s  c=(%s,%s)  "
-                    "trail=%d  age=%.1fms  stalled=%s",
-                    health.processed_frames,
-                    getattr(got, "seq", "?"),
-                    result.detect_ms,
-                    det is not None,
-                    f"{det.radius:.1f}" if det is not None else "-",
-                    f"{det.center[0]:.0f}" if det is not None else "-",
-                    f"{det.center[1]:.0f}" if det is not None else "-",
-                    len(result.trail or ()),
-                    health.frame_age_ms,
-                    got.stalled,
-                )
-                vis = pipe.render(frame, result, health=health,
-                                  display_width=args.display_width)
-                process_ms = (time.perf_counter() - t0) * 1000.0
-                frame_times.append(process_ms / 1000.0)
-                if len(frame_times) > 60:
-                    frame_times.pop(0)
-                health.end_frame(detect_ms=result.detect_ms, track_ms=0.0, render_ms=0.0,
-                                 process_ms=process_ms)
-                last_frame, last_vis = frame, vis
-                if recording and writer is not None:
-                    # ⚠️ 录制**不能**录那张 960 的小图 —— 显示要小（省 imshow 开销），
-                    # 但存档要好。所以录制时按原始分辨率另渲一张（只有录制才付这份钱）。
-                    if args.display_width:
+                else:
+                    frame = got.frame
+                    if stall_reported:
+                        stall_reported = False
+                        stalled_since = 0.0
+                        _log.info("相机恢复出帧（此前停住已上报）")
+                        print("[提示] 相机恢复出帧")
+                    t0 = time.perf_counter()
+                    # 时间轴用**这一帧被采到的时刻**，不是"我开始处理它的时刻"（2026-10-27）。
+                    # 两者差 = 处理延迟：用它当 t 会让整条轴随负载后移且抖动，
+                    # 而预测器吃的就是这条轴（交接文档 §P0-1：滞后 1 帧 → 三维误差 440 mm）。
+                    # `got.frame_t` 由采集线程在 `read()` 返回时就记下；源没给（=0）才退回旧口径。
+                    t_frame = (got.frame_t - t_start) if got.frame_t > 0 \
+                        else (time.perf_counter() - t_start)
+                    result = pipe.process(frame, t_frame)
+                    result.stalled = got.stalled
+                    # ---- 逐帧 DEBUG 记录（**只有文件收**，终端不受影响）----
+                    #
+                    # 为什么值得每帧写一行：事后想回答的问题几乎都是逐帧量的 ——
+                    # "球在第几帧丢的""丢那一下检测耗时是不是飙了""坐标是不是跳了"。
+                    # 只在 INFO 记汇总的话，这些**永远查不出来**，只能重跑一次复现
+                    # （而现场往往已经变了）。`_common.setup_logging` 的分工就是
+                    # 文件收 DEBUG、终端只 INFO，所以这里写 DEBUG 不会刷屏。
+                    # 500 fps 下每帧都拼一串 f-string 是白付的：只在真的要写时构造。
+                    if _log.isEnabledFor(logging.DEBUG):
+                        det = result.detection
+                        _log.debug(
+                            "帧 %d  seq=%s  detect %.1fms  found=%s  r=%s  c=(%s,%s)  "
+                            "trail=%d  age=%.1fms  stalled=%s",
+                            health.processed_frames,
+                            getattr(got, "seq", "?"),
+                            result.detect_ms,
+                            det is not None,
+                            f"{det.radius:.1f}" if det is not None else "-",
+                            f"{det.center[0]:.0f}" if det is not None else "-",
+                            f"{det.center[1]:.0f}" if det is not None else "-",
+                            len(result.trail or ()),
+                            health.frame_age_ms,
+                            got.stalled,
+                        )
+                    process_ms = (time.perf_counter() - t0) * 1000.0
+                    frame_times.append(process_ms / 1000.0)
+                    if len(frame_times) > 60:
+                        frame_times.pop(0)
+                    health.end_frame(detect_ms=result.detect_ms, track_ms=0.0, render_ms=0.0,
+                                     process_ms=process_ms)
+                    last_frame = frame
+                    last_result = result
+                    if recording:
+                        # ⚠️ 录制**不能**录那张 960 的小图 —— 显示要小（省 imshow 开销），
+                        # 但存档要好。所以录制时按原始分辨率另渲一张（只有录制才付这份钱）。
+                        # 录制必须**逐帧**写：显示节流到 30 Hz 不等于视频只能录 30 fps。
                         rec_vis = pipe.render(frame, result, health=health,
                                               render_scale=1.0)
-                    else:
-                        rec_vis = vis
-                    writer.write(rec_vis)
+                        if writer is None and rec_path is not None:
+                            try:
+                                Path(rec_path).parent.mkdir(
+                                    parents=True, exist_ok=True)
+                                h, w = rec_vis.shape[:2]
+                                raw_writer = cv2.VideoWriter(
+                                    rec_path, cv2.VideoWriter.fourcc(*"mp4v"),
+                                    rec_fps, (w, h))
+                                if not raw_writer.isOpened():
+                                    raw_writer.release()
+                                    recording = False
+                                    print(f"录制失败（编码器不可用）：{rec_path}")
+                                    _log.warning("录制失败：编码器不可用 %s", rec_path)
+                                    rec_path = None
+                                else:
+                                    from apps.record_stereo import _AsyncVideoWriter
+                                    writer = _AsyncVideoWriter(
+                                        raw_writer, drop=True,
+                                        name="realtime-record")
+                            except Exception as exc:        # noqa: BLE001
+                                writer = None
+                                recording = False
+                                print(f"录制打不开：{rec_path}（{exc}）")
+                                _log.warning("录制打不开 %s：%s", rec_path, exc)
+                                rec_path = None
+                        if recording and writer is not None:
+                            try:
+                                writer.write(rec_vis)
+                            except Exception as exc:        # noqa: BLE001
+                                _log.warning("录制写帧失败：%s", exc)
+                                print(f"[警告] 录制写帧失败，已停止录制：{exc}")
+                                recording = False
+                                try:
+                                    writer.close()
+                                except Exception:           # noqa: BLE001
+                                    pass
+                                writer = None
+                                rec_path = None
             else:
-                vis = (
-                    last_vis
-                    if last_vis is not None
-                    else np.zeros((480, 640, 3), np.uint8)
-                )
+                # 暂停：不读新帧、不检测，10 ms 轮询一次按键即可，别空转吃满 CPU。
+                time.sleep(0.01)
 
-            wins.show(WINDOW, vis)
-            key = cv2.waitKey(1) & 0xFF
-            # 全屏相关的键先处理：Esc 在全屏时是退出全屏，只有不在全屏时
-            # 才轮到下面的退出程序。否则用户全屏之后一按 Esc 就把程序关了。
-            if wins.handle_key(WINDOW, key, vis):
-                continue
-            _report_health()
-
-            if key in (ord("q"), 27):
-                _log.info("用户按 q 退出")
-                break
-            if key == ord(" "):
-                paused = not paused
-                print("已暂停" if paused else "继续")
-                _log.info("用户%s", "暂停" if paused else "继续")
-            elif key == ord("r"):
-                pipe.reset()
-                print("轨迹已重置")
-                _log.info("用户重置轨迹")
-            elif key == ord("p"):
-                cfg.predict.enable = not cfg.predict.enable
-                print(f"预测：{'开' if cfg.predict.enable else '关'}")
-                _log.info("用户切换预测：%s", cfg.predict.enable)
-            elif key == ord("m"):
-                cfg.viz.show_mask = not cfg.viz.show_mask
-                _log.info("用户切换掩膜显示：%s", cfg.viz.show_mask)
-            elif key == ord("3"):
-                cfg.viz.show_axes_3d = not cfg.viz.show_axes_3d
-                _log.info("用户切换三维坐标轴：%s", cfg.viz.show_axes_3d)
-            elif key == ord("c"):
-                i = (
-                    METHOD_CYCLE.index(cfg.detector.method)
-                    if cfg.detector.method in METHOD_CYCLE
-                    else 0
-                )
-                cfg.detector.method = METHOD_CYCLE[(i + 1) % len(METHOD_CYCLE)]
-                pipe.detector = build_detector(cfg.detector)
-                print(f"检测方法切换为：{cfg.detector.method}")
-                _log.info("用户切换检测方法为 %s", cfg.detector.method)
-            elif key == ord("s"):
-                stamp = time.strftime("%Y%m%d_%H%M%S")
-                out_dir = ROOT / "outputs" / "images"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                if last_frame is not None and last_vis is not None:
-                    cv2.imwrite(str(out_dir / f"snapshot_{stamp}.png"), last_vis)
-                    cv2.imwrite(str(out_dir / f"raw_{stamp}.png"), last_frame)
-                    print(f"已保存快照：outputs/images/snapshot_{stamp}.png")
-                    _log.info("用户保存快照 %s", stamp)
-                save_config(cfg, args.save_config)
-                print(f"配置已保存：{args.save_config}")
-            elif key == ord("v"):
-                if not recording:
-                    path = args.record or str(
-                        ROOT
-                        / "outputs"
-                        / "videos"
-                        / f"session_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
-                    )
-                    Path(path).parent.mkdir(parents=True, exist_ok=True)
-                    h, w = vis.shape[:2]
-                    rec_fps = (
-                        src.info.fps if (src.info.fps and src.info.fps > 1.0) else 30.0
-                    )
-                    writer = cv2.VideoWriter(
-                        path, cv2.VideoWriter.fourcc(*"mp4v"), rec_fps, (w, h)
-                    )
-                    recording = writer.isOpened()
-                    print(
-                        f"{'开始录制：' + path if recording else '录制失败（编码器不可用）'}"
-                    )
-                    _log.info("录制%s：%s", "开始" if recording else "失败", path)
+            # ---- UI 节流：render / show / waitKey 只在 ~30 Hz 做 ----
+            now = time.perf_counter()
+            if now - last_ui >= PREVIEW_EVERY_S:
+                last_ui = now
+                if not paused and last_result is not None and last_frame is not None:
+                    vis = pipe.render(last_frame, last_result, health=health,
+                                      display_width=args.display_width)
+                    last_vis = vis
                 else:
-                    recording = False
-                    if writer is not None:
-                        writer.release()
-                        writer = None
-                    print("录制已停止")
-                    _log.info("录制已停止")
+                    vis = (
+                        last_vis
+                        if last_vis is not None
+                        else np.zeros((480, 640, 3), np.uint8)
+                    )
+                wins.show(WINDOW, vis)
+                key = cv2.waitKey(1) & 0xFF
+                # 全屏相关的键先处理：Esc 在全屏时是退出全屏，只有不在全屏时
+                # 才轮到下面的退出程序。否则用户全屏之后一按 Esc 就把程序关了。
+                if wins.handle_key(WINDOW, key, vis):
+                    continue
+                _report_health()
+
+                if key in (ord("q"), 27):
+                    _log.info("用户按 q 退出")
+                    break
+                if key == ord(" "):
+                    paused = not paused
+                    print("已暂停" if paused else "继续")
+                    _log.info("用户%s", "暂停" if paused else "继续")
+                elif key == ord("r"):
+                    pipe.reset()
+                    print("轨迹已重置")
+                    _log.info("用户重置轨迹")
+                elif key == ord("p"):
+                    cfg.predict.enable = not cfg.predict.enable
+                    print(f"预测：{'开' if cfg.predict.enable else '关'}")
+                    _log.info("用户切换预测：%s", cfg.predict.enable)
+                elif key == ord("m"):
+                    cfg.viz.show_mask = not cfg.viz.show_mask
+                    _log.info("用户切换掩膜显示：%s", cfg.viz.show_mask)
+                elif key == ord("3"):
+                    cfg.viz.show_axes_3d = not cfg.viz.show_axes_3d
+                    _log.info("用户切换三维坐标轴：%s", cfg.viz.show_axes_3d)
+                elif key == ord("c"):
+                    i = (
+                        METHOD_CYCLE.index(cfg.detector.method)
+                        if cfg.detector.method in METHOD_CYCLE
+                        else 0
+                    )
+                    cfg.detector.method = METHOD_CYCLE[(i + 1) % len(METHOD_CYCLE)]
+                    pipe.detector = build_detector(cfg.detector)
+                    print(f"检测方法切换为：{cfg.detector.method}")
+                    _log.info("用户切换检测方法为 %s", cfg.detector.method)
+                elif key == ord("s"):
+                    stamp = time.strftime("%Y%m%d_%H%M%S")
+                    try:
+                        out_dir = ROOT / "outputs" / "images"
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        if last_frame is not None and last_vis is not None:
+                            cv2.imwrite(str(out_dir / f"snapshot_{stamp}.png"), last_vis)
+                            cv2.imwrite(str(out_dir / f"raw_{stamp}.png"), last_frame)
+                            print(f"已保存快照：outputs/images/snapshot_{stamp}.png")
+                            _log.info("用户保存快照 %s", stamp)
+                        save_config(cfg, args.save_config)
+                        print(f"配置已保存：{args.save_config}")
+                    except (OSError, ValueError, TypeError, cv2.error) as exc:
+                        print(f"[警告] 保存快照/配置失败：{exc}")
+                        _log.warning("保存快照/配置失败：%s", exc)
+                elif key == ord("v"):
+                    if not recording:
+                        path = args.record or str(
+                            ROOT
+                            / "outputs"
+                            / "videos"
+                            / f"session_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+                        )
+                        rec_path = path
+                        rec_fps = float(
+                            src.info.fps
+                            if (src.info.fps and src.info.fps > 1.0) else 30.0
+                        )
+                        # writer 延迟到第一帧（知道 rec_vis 真实尺寸后）再开。
+                        recording = True
+                        print(f"开始录制：{path}")
+                        _log.info("开始录制：%s", path)
+                    else:
+                        recording = False
+                        if writer is not None:
+                            _close_recording_writer(writer)
+                            writer = None
+                        rec_path = None
+                        print("录制已停止")
+                        _log.info("录制已停止")
     finally:
         # 先停采集线程再放相机 —— 反了的话采集线程会在已释放的源上继续 read
-        cam_thread._stop = True
-        cam_thread._thread.join(timeout=1.0)
+        try:
+            cam_thread._stop = True
+            cam_thread._thread.join(timeout=1.0)
+        except Exception as exc:                            # noqa: BLE001
+            _log.warning("停止采集线程失败：%s", exc)
         if writer is not None:
-            writer.release()
-        src.release()
-        cv2.destroyAllWindows()
+            try:
+                _close_recording_writer(writer)
+            except Exception as exc:                        # noqa: BLE001
+                _log.warning("释放录制 writer 失败：%s", exc)
+            writer = None
+        try:
+            src.release()
+        except Exception as exc:                            # noqa: BLE001
+            _log.warning("释放相机失败：%s", exc)
+        try:
+            cv2.destroyAllWindows()
+        except Exception:                                   # noqa: BLE001
+            pass
         if frame_times:
             avg = sum(frame_times) / len(frame_times)
-            print(
-                f"平均每帧处理耗时 {avg * 1000:.1f} ms（约 {1.0 / avg:.1f} FPS 的处理能力）"
-            )
-            _log.info("平均每帧处理耗时 %.1f ms（约 %.1f FPS 的处理能力）",
-                      avg * 1000, 1.0 / avg)
+            if avg > 0:
+                print(
+                    f"平均每帧处理耗时 {avg * 1000:.1f} ms（约 {1.0 / avg:.1f} FPS 的处理能力）"
+                )
+                _log.info("平均每帧处理耗时 %.1f ms（约 %.1f FPS 的处理能力）",
+                          avg * 1000, 1.0 / avg)
         # 结尾把三个口径一起打出来：cap 与 loop 差得远 = 瓶颈在检测，不是相机
         print(f"本次运行健康度：{health.summary_line()}")
         _report_health(force=True)

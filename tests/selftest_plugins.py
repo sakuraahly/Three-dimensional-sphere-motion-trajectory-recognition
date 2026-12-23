@@ -48,8 +48,16 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import sys
 from pathlib import Path
+
+# 与 tests/runner.py 同一口径：本文件用中文关键词断言界面文案（"不适用" /
+# "别套装置" / "全局"），而用户本机 config/language.txt 可能是 en-US ——
+# runner 会注入 SM_LANG，直接 `python tests/selftest_plugins.py` 却没人注入，
+# 于是同一份代码在两处跑出两种结果（2026-12-14 实测）。这里补上默认值，
+# 显式传了 SM_LANG 的调用方仍然优先。
+os.environ.setdefault("SM_LANG", "zh-CN")
 
 ROOT = Path(__file__).resolve().parent
 while not (ROOT / "apps").is_dir() and ROOT.parent != ROOT:
@@ -70,6 +78,7 @@ import calib.export                     # noqa: E402,F401  注册 exporter
 import calib.methods                    # noqa: E402,F401  注册 calib_method
 import sphere_tracker.predict           # noqa: E402,F401  注册 predictor
 import sphere_tracker.sources           # noqa: E402,F401  注册 source
+import sphere_tracker.track             # noqa: E402,F401  注册 tracker
 from sphere_tracker.plugins import (                                   # noqa: E402
     UnknownPlugin, clear, default, describe, names, register, resolve,
 )
@@ -1086,8 +1095,17 @@ def _check_size_ladder_and_gui_state() -> list[tuple[str, bool]]:
     a_ok, a_txt = par.angled_status()
     out.append(("档案=平行+有平行标定 → 平行就绪、大角度不适用",
                 p_ok and not a_ok and "不适用" in a_txt))
-    out.append(("门厅读到的是档案自己的标定（68.8mm，不是顶层 66.3mm）",
-                abs((par.baseline_mm() or 0) - 68.84) < 0.1))
+    # 判据要证明的是"读到档案自己的标定，而不是顶层那份"，**不是**某个
+    # 具体毫米数（标定会重做：2026-12-09 17:34 用户把这份档案从 68.84 mm
+    # 重标成 66.70 mm，写死数字的判据就变成"用户一重标测试就红"）。
+    # 所以期望值从档案文件本身读，并先证明它和顶层确实不同（判据不空转）。
+    from calib.params import StereoRig
+    prof_rig = StereoRig.load(root / "config" / "calib" / "平行装置")
+    top_rig = StereoRig.load(root / "config" / "stereo_calibration")
+    out.append(("前提：档案标定与顶层标定的基线确实不同（判据不空转）",
+                abs(prof_rig.baseline_mm - top_rig.baseline_mm) > 0.1))
+    out.append(("门厅读到的是档案自己的标定（与档案文件一致，不是顶层）",
+                abs((par.baseline_mm() or 0) - prof_rig.baseline_mm) < 0.1))
     out.append(("反证：大角度卡不再念平行标定的基线数字",
                 "基线" not in a_txt))
 
@@ -2504,7 +2522,7 @@ def _check_raw_video_names() -> list[tuple[str, bool]]:
                 and not any(isinstance(n, ast.Name) and n.id == "_VIDEO_NAMES"
                             for n in ast.walk(fd_tree))))
 
-    # 判据6：record_stereo 源码 AST —— --container choices 仅 mkv/avi（无 mp4）、
+    # 判据6：record_stereo 源码 AST —— --container choices 包含 auto/mp4/mkv/avi、
     # 左右路径动态拼装、无 left.mkv 字面量。
     rs_tree = ast.parse((ROOT / "apps" / "record_stereo.py").read_text(encoding="utf-8"))
     container_choices: tuple[str, ...] | None = None
@@ -2514,9 +2532,18 @@ def _check_raw_video_names() -> list[tuple[str, bool]]:
                 and isinstance(node.args[0], ast.Constant)
                 and node.args[0].value == "--container"):
             for kw in node.keywords:
-                if kw.arg == "choices" and isinstance(kw.value, (ast.Tuple, ast.List)):
-                    container_choices = tuple(
-                        e.value for e in kw.value.elts if isinstance(e, ast.Constant))
+                if kw.arg == "choices":
+                    choices_node = kw.value
+                    if isinstance(choices_node, ast.Name) and choices_node.id == "SUPPORTED_CONTAINERS":
+                        choices_node = next(
+                            (assignment.value for assignment in rs_tree.body
+                             if isinstance(assignment, ast.Assign)
+                             and any(isinstance(target, ast.Name)
+                                     and target.id == "SUPPORTED_CONTAINERS"
+                                     for target in assignment.targets)), choices_node)
+                    if isinstance(choices_node, (ast.Tuple, ast.List)):
+                        container_choices = tuple(
+                            e.value for e in choices_node.elts if isinstance(e, ast.Constant))
             break
 
     def _dynamic_path(tree: ast.AST, prefix: str) -> bool:
@@ -2533,9 +2560,9 @@ def _check_raw_video_names() -> list[tuple[str, bool]]:
     left_mkv_literals = [n for n in ast.walk(rs_tree)
                          if isinstance(n, ast.Constant) and isinstance(n.value, str)
                          and "left.mkv" in n.value]
-    out.append(("判据6 record_stereo AST：--container 仅 mkv/avi（无 mp4）、"
+    out.append(("判据6 record_stereo AST：--container 为 auto/mp4/mkv/avi、"
                 f"左右路径动态拼装、无 left.mkv 字面量（choices={container_choices}）",
-                container_choices == ("mkv", "avi")
+                container_choices == ("auto", "mp4", "mkv", "avi")
                 and _dynamic_path(rs_tree, "left.")
                 and _dynamic_path(rs_tree, "right.")
                 and not left_mkv_literals))

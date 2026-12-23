@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import math
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import cv2
@@ -19,6 +21,29 @@ from .board import BoardObservation, BoardSpec, detect_board, detect_board_in_ro
 
 # 库层只取 logger、只写记录；装 handler / 定路径是 app 的事（见 apps/_common.setup_logging）。
 logger = logging.getLogger(__name__)
+
+
+def _safe_fps(value: object) -> float:
+    """帧率收口：非数字 / NaN / Inf / 非正一律记 0.0（未知，沿用老默认）。"""
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        v = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) and v > 0.0 else 0.0
+
+
+def _valid_frame(gray: object) -> bool:
+    """offer() 的输入守卫：必须是可用的 2D / 3 通道 ndarray 非空帧。"""
+    if gray is None or not isinstance(gray, np.ndarray) or gray.size == 0:
+        return False
+    if gray.ndim == 2:
+        return gray.shape[0] > 0 and gray.shape[1] > 0
+    if gray.ndim == 3:
+        return (gray.shape[0] > 0 and gray.shape[1] > 0
+                and gray.shape[2] in (1, 3))
+    return False
 
 
 def reject_category(reason: str) -> str:
@@ -69,16 +94,48 @@ def focus_gate(
          正常的冷启动会被当成"异常糊"误杀。
     """
     prefix = f"{label}图" if label else "画面"
-    if abs_min is not None and focus < abs_min:
-        return False, f"{prefix}模糊（focus {focus:.0f} < 绝对下限 {abs_min:.0f}）"
-    if focus < floor:
-        return False, f"{prefix}糊（focus {focus:.0f} < 地板 {floor:.0f}）"
-    med = float(median_focus)
-    if (n_samples >= min_samples and np.isfinite(med) and med > 0
-            and focus < min_ratio * med):
-        return False, (f"{prefix}偏糊（focus {focus:.0f}，只有本组中位数 "
-                       f"{med:.0f} 的 {focus / med * 100:.0f}%，"
-                       f"阈值 {min_ratio * 100:.0f}%）")
+    # 非数值 / NaN / Inf / 非正 focus 是"度量无效"，不是"清晰"：拒绝并说明原因，
+    # 绝不让 NaN 穿过所有 `<` 比较而被当成合格帧收进来。
+    if isinstance(focus, bool):
+        return False, f"{prefix}清晰度无效（focus 不是数字：{focus!r}）"
+    try:
+        f = float(focus)
+    except (TypeError, ValueError):
+        return False, f"{prefix}清晰度无效（focus 缺失或不是数字：{focus!r}）"
+    if not math.isfinite(f):
+        return False, f"{prefix}清晰度无效（focus 非有限：{focus!r}）"
+    if f <= 0.0:
+        return False, f"{prefix}清晰度无效（focus {f:.0f} ≤ 0）"
+    if abs_min is not None:
+        try:
+            abs_v = float(abs_min)
+        except (TypeError, ValueError):
+            abs_v = float("nan")
+        if math.isfinite(abs_v) and f < abs_v:
+            return False, f"{prefix}模糊（focus {f:.0f} < 绝对下限 {abs_v:.0f}）"
+    try:
+        floor_v = float(floor)
+    except (TypeError, ValueError):
+        floor_v = float("nan")
+    if math.isfinite(floor_v) and f < floor_v:
+        return False, f"{prefix}糊（focus {f:.0f} < 地板 {floor_v:.0f}）"
+    try:
+        med = float(median_focus)
+    except (TypeError, ValueError):
+        med = float("nan")
+    try:
+        enough = int(n_samples) >= int(min_samples)
+    except (TypeError, ValueError):
+        enough = False
+    try:
+        ratio = float(min_ratio)
+    except (TypeError, ValueError):
+        ratio = float("nan")
+    if (enough and math.isfinite(med) and med > 0
+            and math.isfinite(ratio) and f < ratio * med):
+        return False, (f"{prefix}偏糊（focus {f:.0f}，只有本组中位数 "
+                       f"{med:.0f} 的 {f / med * 100:.0f}%，"
+                       f"阈值 {ratio * 100:.0f}%）")
     return True, ""
 
 
@@ -109,6 +166,17 @@ class StillnessGate:
     scaled: bool
 
 
+def _finite_float_or(value: object, default: float) -> float:
+    """把输入收成有限 float；``None`` / 非数字 / NaN / Inf 一律回落 ``default``。"""
+    if isinstance(value, bool):
+        return float(default)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return v if math.isfinite(v) else float(default)
+
+
 def stillness_gate(fps: float, *, stationary_max_px: float = 3.0,
                    auto_hold: int = 6) -> StillnessGate:
     """把"停稳"判据从**帧域**换算到**时间域**（纯函数）。
@@ -129,10 +197,20 @@ def stillness_gate(fps: float, *, stationary_max_px: float = 3.0,
     ``ceil(0.20 × fps)``。
 
     ``fps <= 60``（或未知 0）时**逐项返回老默认** —— 24/30 fps 的行为不变。
+    NaN / Inf / 非数字 / 非正 fps 都按"未知 0"处理（不崩、不产生 NaN 门限）。
     """
-    fx = float(fps or 0.0)
-    base_px = max(float(stationary_max_px), 0.0)
-    base_hold = max(1, int(auto_hold))
+    fx = _finite_float_or(fps, 0.0)
+    if fx <= 0.0:
+        fx = 0.0
+    base_px = max(_finite_float_or(stationary_max_px, 0.0), 0.0)
+    if isinstance(auto_hold, bool):
+        hold_i = 1
+    else:
+        try:
+            hold_i = int(auto_hold)
+        except (TypeError, ValueError, OverflowError):
+            hold_i = 1
+    base_hold = max(1, hold_i)
     velocity = base_px * STILLNESS_REF_FPS
     if fx <= STILLNESS_SCALE_ABOVE_FPS:
         return StillnessGate(
@@ -153,10 +231,32 @@ def still_px_limit(gate: StillnessGate, dt_s: float) -> float:
     ``scaled=False`` 时返回老门限（与观测间隔无关，行为逐项不变）。
     高帧率下按速度换算：检测被节流到 5 Hz 时，0.2 s 的观测间隔就该允许
     0.2 s × 90 px/s = 18 px —— 继续拿"每帧 3 px"去卡，测的根本不是同一个时间窗。
+
+    门限/间隔含 NaN/Inf/非正/非法类型时返回有限非负数（不把 NaN 漏给比较）。
     """
-    if not gate.scaled:
-        return gate.max_px_per_frame
-    return gate.velocity_px_s * max(float(dt_s), 0.0)
+    if gate is None:
+        return 0.0
+    try:
+        max_px = float(gate.max_px_per_frame)
+    except (AttributeError, TypeError, ValueError):
+        max_px = 0.0
+    if not math.isfinite(max_px) or max_px < 0.0:
+        max_px = 0.0
+    if not bool(getattr(gate, "scaled", False)):
+        return max_px
+    try:
+        velocity = float(gate.velocity_px_s)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(velocity) or velocity < 0.0:
+        return 0.0
+    try:
+        dt = float(dt_s)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(dt) or dt <= 0.0:
+        return 0.0
+    return velocity * dt
 
 
 @dataclass
@@ -213,6 +313,58 @@ class CapturedPair:
     quality: dict = field(default_factory=dict)
 
 
+def _coerce_gray_u8(gray: object) -> np.ndarray | None:
+    """把一帧收成 2D uint8 灰度；None / 空图 / 坏维度 / 非有限浮点一律返回 None。"""
+    if gray is None or not isinstance(gray, np.ndarray) or gray.size == 0:
+        return None
+    try:
+        if gray.ndim == 3:
+            ch = gray.shape[2]
+            if ch == 1:
+                gray = gray[:, :, 0]
+            elif ch == 3:
+                gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+            elif ch == 4:
+                gray = cv2.cvtColor(gray, cv2.COLOR_BGRA2GRAY)
+            else:
+                return None
+        elif gray.ndim != 2:
+            return None
+    except cv2.error:
+        return None
+    if gray.size == 0:
+        return None
+    if np.issubdtype(gray.dtype, np.floating):
+        if not np.all(np.isfinite(gray)):
+            return None
+        gray = np.clip(gray, 0.0, 255.0).astype(np.uint8)
+    elif gray.dtype != np.uint8:
+        if np.issubdtype(gray.dtype, np.complexfloating) or gray.dtype == object:
+            return None
+        try:
+            gray = np.clip(gray, 0, 255).astype(np.uint8)
+        except (TypeError, ValueError):
+            return None
+    return gray
+
+
+def _hist_percentiles(cumulative: np.ndarray, total: float,
+                      qs: tuple[float, ...]) -> tuple[float, ...]:
+    """由 256 级**累积直方图**算分位值，等价于 ``np.percentile(..., method="linear")``。"""
+    n = int(round(total))
+    if n <= 0:
+        return tuple(0.0 for _ in qs)
+    out: list[float] = []
+    for q in qs:
+        rank = (n - 1) * (float(q) / 100.0)
+        lo = int(math.floor(rank))
+        hi = min(lo + 1, n - 1)
+        v_lo = min(max(int(np.searchsorted(cumulative, lo, side="right")), 0), 255)
+        v_hi = min(max(int(np.searchsorted(cumulative, hi, side="right")), 0), 255)
+        out.append(float(v_lo + (v_hi - v_lo) * (rank - lo)))
+    return tuple(out)
+
+
 def diagnose_frame(gray: np.ndarray, work_width: int = 640) -> str:
     """棋盘没检测到时，用**整幅画面**的统计量给一句人话会诊。
 
@@ -221,26 +373,42 @@ def diagnose_frame(gray: np.ndarray, work_width: int = 640) -> str:
     在标定窗口前反复调整却没有任何反馈，是最耗时间的一种卡住。
     这里只用几个极便宜的统计量（缩到 320 宽算），把最常见的原因指出来。
 
+    统计量全部来自**一趟** ``cv2.calcHist``（256 级直方图）：
+    ``mean`` / ``white`` / ``black`` / ``p5`` / ``p95`` 都由它一次算出，
+    不再在每帧漏检路径上做多次 numpy 全图布尔规约与排序。
+    None / 空图 / 坏维度 / 非有限浮点返回空串（不崩）。
+
     返回空字符串表示"画面本身看不出毛病"（那多半是板不对或没在画面里）。
     """
     try:
-        h, w = gray.shape[:2]
+        frame = _coerce_gray_u8(gray)
+        if frame is None:
+            return ""
+        h, w = frame.shape[:2]
         if h < 8 or w < 8:
             return ""
         scale = 320.0 / float(w)
-        small = cv2.resize(gray, (320, max(8, int(round(h * scale)))),
+        small = cv2.resize(frame, (320, max(8, int(round(h * scale)))),
                            interpolation=cv2.INTER_AREA)
-    except cv2.error:
+        if small is None or small.size == 0:
+            return ""
+        total = float(small.size)
+        hist = cv2.calcHist([small], [0], None, [256], [0, 256]).ravel()
+        if total <= 0 or hist.size != 256:
+            return ""
+        hist = hist.astype(np.float64, copy=False)
+        mean = float(np.dot(hist, np.arange(256, dtype=np.float64)) / total)
+        white = float(hist[246:].sum() / total)      # 过曝比例 (>245)
+        black = float(hist[:12].sum() / total)       # 死黑比例 (<12)
+        sharp = float(cv2.Laplacian(small, cv2.CV_64F).var())
+        cum = np.cumsum(hist)
+        p5, p95 = _hist_percentiles(cum, total, (5.0, 95.0))
+    except (cv2.error, TypeError, ValueError):
         return ""
 
-    mean = float(small.mean())
-    white = float((small > 245).mean())      # 过曝比例
-    black = float((small < 12).mean())       # 死黑比例
-    sharp = float(cv2.Laplacian(small, cv2.CV_64F).var())
     # 实际用到的动态范围。**"蒙雾"的指纹在这里，不在整幅标准差上**：
     # 蒙雾/脏镜头/起雾会把黑压不到底、白提不到顶，直方图挤成很窄一条；
     # 而画面里有大块纯色（白墙、木桌）也会让标准差偏大，用标准差判会漏判。
-    p5, p95 = (float(v) for v in np.percentile(small, (5.0, 95.0)))
     spread = p95 - p5
 
     if mean < 12:
@@ -267,7 +435,8 @@ def diagnose_frame(gray: np.ndarray, work_width: int = 640) -> str:
 
 
 def partial_board_hint(gray: np.ndarray, spec: BoardSpec,
-                       work_width: int = 640) -> str:
+                       work_width: int = 640,
+                       allow_enhance: bool = True) -> str:
     """板"大部分在"但检不全时，指出**少了哪一边**。
 
     ## 为什么需要（2026-12-02，用户照片里的 T 型夹具）
@@ -299,7 +468,8 @@ def partial_board_hint(gray: np.ndarray, spec: BoardSpec,
     for _key, smaller, direction in trials:
         try:
             obs = detect_board(gray, smaller, work_width=work_width,
-                               exhaustive=False, use_sb=True)
+                               exhaustive=False, use_sb=True,
+                               allow_enhance=allow_enhance)
         except Exception:                                  # noqa: BLE001
             continue
         if obs.found:
@@ -319,6 +489,108 @@ def partial_board_hint(gray: np.ndarray, spec: BoardSpec,
             "（夹具/手指压住边缘也会这样）")
 
 
+def _render_coverage_image(
+    pairs,
+    region_count: dict,
+    image_size: tuple[int, int] | None,
+    cfg: CaptureConfig,
+    out_size: tuple[int, int] | None = None,
+    scale: float = 0.5,
+) -> np.ndarray:
+    """覆盖率示意图的纯绘制实现（AutoPairCollector / 只读快照共用）。"""
+    src_w, src_h = image_size if image_size else (640, 480)
+    if out_size is not None:
+        ow, oh = max(1, int(out_size[0])), max(1, int(out_size[1]))
+        s = min(ow / src_w, oh / src_h)          # 等比，保证不裁切
+    else:
+        s = float(scale)
+        ow, oh = max(1, int(src_w * s)), max(1, int(src_h * s))
+
+    off_x = (ow - src_w * s) / 2.0               # 居中留边
+    off_y = (oh - src_h * s) / 2.0
+
+    canvas = np.zeros((oh, ow, 3), dtype=np.uint8)
+    canvas[:] = (28, 28, 32)
+
+    def _to_canvas(pts: np.ndarray) -> np.ndarray:
+        return pts * s + np.array([off_x, off_y], np.float32)
+
+    g = cfg.region_grid
+    for i in range(1, g):
+        x = int(off_x + src_w * s * i / g)
+        y = int(off_y + src_h * s * i / g)
+        cv2.line(canvas, (x, 0), (x, oh), (60, 60, 66), 1)
+        cv2.line(canvas, (0, y), (ow, y), (60, 60, 66), 1)
+
+    # 宫格占用数：**直接写在格子上** —— 用户要的是"还缺哪儿"，
+    # 让他自己数四边形是"需要思考"，不符合交互原则。
+    cell_w, cell_h = src_w * s / g, src_h * s / g
+    for (gx, gy), n in sorted(region_count.items()):
+        cap = cfg.max_per_region
+        full = n >= cap
+        cx = int(off_x + (gx + 0.5) * cell_w)
+        cy = int(off_y + (gy + 0.5) * cell_h)
+        cv2.putText(canvas, f"{n}/{cap}", (cx - 12, cy + 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                    (90, 220, 120) if full else (200, 200, 90), 1, cv2.LINE_AA)
+
+    for p in pairs:
+        quad = cv2.perspectiveTransform(
+            np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32).reshape(-1, 1, 2),
+            p.homography_left,
+        ).reshape(-1, 2)
+        cv2.polylines(canvas, [_to_canvas(quad).astype(np.int32)], True,
+                      (0, 200, 90), 1, cv2.LINE_AA)
+        c = _to_canvas(np.array([p.center_left], np.float32))[0]
+        cv2.circle(canvas, (int(c[0]), int(c[1])), 2, (0, 220, 255), -1)
+
+    cv2.putText(canvas, f"{len(pairs)}/{cfg.target_pairs}", (6, 16),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+    return canvas
+
+
+class CollectorSnapshot:
+    """AutoPairCollector 的只读快照。
+
+    实时预览把 `offer()` 放到后台线程跑时，主线程不能直接读正在被改的
+    collector（list/dict 并发读写会出错）；主线程只读这个快照。
+    """
+
+    def __init__(self, collector: "AutoPairCollector") -> None:
+        self.count = int(collector.count)
+        self.target_pairs = int(collector.cfg.target_pairs)
+        self.full = bool(collector.full)
+        self.last_accepted = bool(collector.last_accepted)
+        self.last_obs = (collector.last_obs[0], collector.last_obs[1])
+        self._last_reason = str(collector.last_reason)
+        self._status_lines = tuple(collector.status_lines())
+        self._side_lines = tuple(collector.side_lines())
+        self._pairs = tuple(collector.pairs)
+        self._region_count = dict(collector._region_count)
+        self._image_size = collector.image_size
+        self._cfg = collector.cfg
+
+    @property
+    def last_reason(self) -> str:
+        return self._last_reason
+
+    def status_lines(self, top: int = 4) -> list[str]:
+        del top
+        return list(self._status_lines)
+
+    def side_lines(self) -> list[str]:
+        return list(self._side_lines)
+
+    def coverage_image(
+        self,
+        out_size: tuple[int, int] | None = None,
+        scale: float = 0.5,
+    ) -> np.ndarray:
+        return _render_coverage_image(
+            self._pairs, self._region_count, self._image_size, self._cfg,
+            out_size=out_size, scale=scale)
+
+
 class AutoPairCollector:
     """自动收集标定图像对。
 
@@ -335,7 +607,11 @@ class AutoPairCollector:
         #: 实际处理帧率。0 = 未知 → 停稳判据沿用老默认（24/30 fps 行为不变）。
         #: 高帧率（526 fps）下 `stationary_max_px` 必须按时间域换算，否则
         #: 3 px/帧 会变成 1578 px/s（见 `stillness_gate`）。
-        self._fps = max(float(fps or 0.0), 0.0)
+        self._fps = _safe_fps(fps)
+        #: 左右两路并行检测用的 2-worker 线程池（懒创建；close()/__del__ 清理）。
+        #: 关闭或正在关闭时 `_run_pair` 自动退回串行，结果不变。
+        self._pool: ThreadPoolExecutor | None = None
+        self._pool_closed = False
         self.pairs: list[CapturedPair] = []
         self._prev_h: dict[str, np.ndarray | None] = {"left": None, "right": None}
         self._region_count: dict[tuple[int, int], int] = {}
@@ -366,6 +642,11 @@ class AutoPairCollector:
         self._focus_hist: dict[str, list[float]] = {"左": [], "右": []}
         # "画面偏软"提示只打一次：站在相机前的人需要知道一次，不需要每帧刷屏。
         self._soft_hinted = False
+        # 缺边诊断（partial_board_hint）每次要跑 2 次 SB，预览路径按时间节流；
+        # 0 = 不节流（默认，保持离线/自测逐帧行为不变）。
+        self._last_partial_hint_t = float("-inf")
+        # 高帧率停稳判据的时间基准：最近一次参与静止比较的帧时刻。
+        self._last_still_ts: float | None = None
 
     # ------------------------------------------------------------------
     @property
@@ -375,7 +656,70 @@ class AutoPairCollector:
 
     @fps.setter
     def fps(self, value: float) -> None:
-        self._fps = max(float(value or 0.0), 0.0)
+        self._fps = _safe_fps(value)
+
+    def close(self) -> None:
+        """停掉并行检测线程池（幂等）。收集器用完应调用，`__del__` 也会兜底。
+
+        关闭后该收集器后续 offer 走串行（不再懒创建新线程池），保证 close()
+        之后不会有新的 worker 线程冒出来。
+        """
+        self._pool_closed = True
+        pool = getattr(self, "_pool", None)
+        self._pool = None
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:                                  # noqa: BLE001
+            pass
+
+    def _ensure_pool(self) -> ThreadPoolExecutor:
+        pool = self._pool
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=2,
+                                      thread_name_prefix="calib-pair-detect")
+            self._pool = pool
+        return pool
+
+    def _run_pair(self, fn_left, fn_right):
+        """左右两路并行执行；线程池已关闭/正在关闭时安全退回串行。"""
+        if getattr(self, "_pool_closed", False):
+            return fn_left(), fn_right()
+        pool = self._pool
+        if pool is None:
+            try:
+                pool = self._ensure_pool()
+            except Exception:                              # noqa: BLE001
+                pool = None
+        if pool is not None:
+            try:
+                fut_l = pool.submit(fn_left)
+            except RuntimeError:
+                # executor 已 shutdown（可能在另一线程 close()）-> 之后都走串行
+                self._pool = None
+                self._pool_closed = True
+            else:
+                try:
+                    fut_r = pool.submit(fn_right)
+                except RuntimeError:
+                    self._pool = None
+                    self._pool_closed = True
+                    return fut_l.result(), fn_right()
+                try:
+                    return fut_l.result(), fut_r.result()
+                except BaseException:
+                    fut_l.cancel()
+                    fut_r.cancel()
+                    for fut in (fut_l, fut_r):
+                        try:
+                            fut.exception(timeout=5.0)
+                        except BaseException:              # noqa: BLE001
+                            pass
+                    raise
+        return fn_left(), fn_right()
 
     @property
     def area_ratio_median(self) -> float:
@@ -431,6 +775,8 @@ class AutoPairCollector:
         self.frames_with_board = 0
         self._focus_hist = {"左": [], "右": []}
         self._soft_hinted = False
+        self._last_partial_hint_t = float("-inf")
+        self._last_still_ts = None
         self.last_obs = (None, None)
         self.last_accepted = False
 
@@ -488,28 +834,50 @@ class AutoPairCollector:
         left_gray: np.ndarray,
         right_gray: np.ndarray,
         spec: BoardSpec | None = None,
+        *,
+        allow_enhance: bool = True,
+        timestamp: float | None = None,
+        hint_interval_s: float = 0.0,
     ) -> tuple[bool, str]:
-        """尝试收一帧。返回 (是否收下, 原因)。"""
+        """尝试收一帧。返回 (是否收下, 原因)。
+
+        ``allow_enhance=False`` 供实时预览快速门控使用：只跑原图 SB（含
+        normalize），不在无板帧上触发 4 级重度增强回退；真正收帧前的
+        `detect_board_in_roi` 精确复核仍保留完整高精度+增强回退。
+        ``timestamp`` 是这帧的采集时刻（perf_counter），用于高帧率停稳
+        判据按真实观测间隔换算；不给则保持旧的逐帧行为。
+        ``hint_interval_s > 0`` 时节流缺边诊断（partial_board_hint）。
+        """
         cfg = self.cfg
         spec = spec or self.spec
         self.frames += 1
+        self.last_accepted = False
+        # 空帧 / 坏维度（解码失败、0×0）：明确拒收并写清原因，不把空/None 交给
+        # 检测器或 `shape[:2]` 去抛裸异常。两路都要是有效非空帧。
+        if not _valid_frame(left_gray) or not _valid_frame(right_gray):
+            self.last_obs = (None, None)
+            return self._reject("输入图像无效（空帧或维度错误）")
         h, w = left_gray.shape[:2]
         self.image_size = (w, h)
         diag = math.hypot(w, h)
 
-        # 每帧只做"粗检"：降分辨率 + 不开 EXHAUSTIVE，约 12 ms/路
+        # 每帧只做"粗检"：降分辨率 + 不开 EXHAUSTIVE，约 12 ms/路；左右两路
+        # 走 `_run_pair` 并行（2 worker 线程池；不可用时自动退回串行）。
         #
         # ⚠️ 这里**显式打开**经典回退，是有意的，理由有实测依据：
         # 强行模糊对照（outputs/_probe_detector_coverage.py）显示，高斯模糊 k=15 时
         # **SB 失败而经典成功** —— 真机上"左路偏糊"正是已知现象，关掉回退会真的少收帧。
         # 但回退有代价：经典与 SB 的角点顺序**整体反序**。所以策略是
         # "**允许回退，但绝不允许一对之内混用**" —— 见下面 0) 与 7b) 两道守卫。
-        obs_l = detect_board(left_gray, spec, work_width=cfg.gate_work_width,
-                             exhaustive=False, allow_classic_fallback=True)
-        obs_r = detect_board(right_gray, spec, work_width=cfg.gate_work_width,
-                             exhaustive=False, allow_classic_fallback=True)
+        obs_l, obs_r = self._run_pair(
+            lambda: detect_board(left_gray, spec, work_width=cfg.gate_work_width,
+                                 exhaustive=False, allow_classic_fallback=True,
+                                 allow_enhance=allow_enhance),
+            lambda: detect_board(right_gray, spec, work_width=cfg.gate_work_width,
+                                 exhaustive=False, allow_classic_fallback=True,
+                                 allow_enhance=allow_enhance),
+        )
         self.last_obs = (obs_l, obs_r)
-        self.last_accepted = False
 
         # 这里**不是**一条门限，只是记录 —— 所以编号单独用 ⓿，
         # 免得后面 1)~N) 的门限序号被搅乱。
@@ -541,6 +909,14 @@ class AutoPairCollector:
             else:
                 why = "右路未检测到棋盘（左路正常）"
             notes = []
+            now_h = time.perf_counter()
+            if hint_interval_s <= 0.0:
+                run_partial_hint = True
+            elif now_h - self._last_partial_hint_t >= float(hint_interval_s):
+                run_partial_hint = True
+                self._last_partial_hint_t = now_h
+            else:
+                run_partial_hint = False
             for name, obs, gray in (("左", obs_l, left_gray), ("右", obs_r, right_gray)):
                 if not obs.found:
                     note = diagnose_frame(gray, cfg.gate_work_width)
@@ -548,10 +924,12 @@ class AutoPairCollector:
                         notes.append(f"{name}：{note}")
                     # 全局统计看不出毛病时，再问一句"是不是只缺了一边" ——
                     # 夹具/手指压住板边就是这种形态（用户 2026-12-02 的照片）。
-                    # 只在**这里**跑（检出失败后），不在每帧路径上。
-                    else:
+                    # 只在**这里**跑（检出失败后），不在每帧路径上；预览路径
+                    # 传 allow_enhance=False + hint_interval_s 再做一层限频。
+                    elif run_partial_hint:
                         hint = partial_board_hint(gray, spec,
-                                                  work_width=cfg.gate_work_width)
+                                                  work_width=cfg.gate_work_width,
+                                                  allow_enhance=allow_enhance)
                         if hint:
                             notes.append(f"{name}：{hint}")
             if notes:
@@ -584,14 +962,27 @@ class AutoPairCollector:
         if cfg.require_stationary:
             gate = stillness_gate(self._fps,
                                   stationary_max_px=cfg.stationary_max_px)
+            limit_px = gate.max_px_per_frame
+            if timestamp is not None and self._last_still_ts is not None:
+                dt = float(timestamp) - float(self._last_still_ts)
+                if math.isfinite(dt) and dt > 0.0:
+                    # 有帧时刻时统一按时间域换算（30fps 参考 = stationary×30 px/s）：
+                    # 异步预览把观测节流到 ~8 Hz 后，仍拿"3 px/次"会把门限
+                    # 隐性收紧 3 倍；高帧率 526fps 也靠同一公式保持物理语义。
+                    # 上限 0.25 s：长时间无新帧后不能拿几十 px 的门限误收移动帧。
+                    limit_px = gate.velocity_px_s * min(dt, 0.25)
             for side, obs in (("left", obs_l), ("right", obs_r)):
                 prev = self._prev_h[side]
                 if prev is not None:
                     d = pose_distance(prev, obs.homography, diag)
-                    if d * diag > gate.max_px_per_frame:
+                    if d * diag > limit_px:
                         self._prev_h["left"], self._prev_h["right"] = obs_l.homography, obs_r.homography
+                        if timestamp is not None:
+                            self._last_still_ts = float(timestamp)
                         return self._reject("棋盘还在移动，请停稳再收")
         self._prev_h["left"], self._prev_h["right"] = obs_l.homography, obs_r.homography
+        if timestamp is not None:
+            self._last_still_ts = float(timestamp)
 
         # 5) 多样性：别把 25 张全收成同一个角度
         for p in self.pairs:
@@ -608,10 +999,14 @@ class AutoPairCollector:
         if self._region_count.get((gx, gy), 0) >= cfg.max_per_region:
             return self._reject("该区域已收够，请换个位置")
 
-        # 7) 全部通过 -> 在棋盘附近做全分辨率精确检测（只在这一帧做，约 40 ms/路）
-        #    同样显式允许回退（理由见粗检那一段），并紧跟着核对出身
-        acc_l = detect_board_in_roi(left_gray, spec, obs_l.corners, allow_classic_fallback=True)
-        acc_r = detect_board_in_roi(right_gray, spec, obs_r.corners, allow_classic_fallback=True)
+        # 7) 全部通过 -> 在棋盘附近做全分辨率精确检测（只在这一帧做，约 40 ms/路；
+        #    左右两路同样并行）。显式允许回退（理由见粗检那一段），并紧跟着核对出身
+        acc_l, acc_r = self._run_pair(
+            lambda: detect_board_in_roi(left_gray, spec, obs_l.corners,
+                                        allow_classic_fallback=True),
+            lambda: detect_board_in_roi(right_gray, spec, obs_r.corners,
+                                        allow_classic_fallback=True),
+        )
         if acc_l is None or acc_r is None:
             return self._reject("精确复核失败（板太靠边或被遮挡）")
 
@@ -683,56 +1078,13 @@ class AutoPairCollector:
         面板看起来是空的。用户因此"看不到已经标定的姿态和位置"。
         所以现在明确区分"源"与"输出"，并自己算缩放。
         """
-        src_w, src_h = self.image_size if self.image_size else (640, 480)
+        return _render_coverage_image(
+            self.pairs, self._region_count, self.image_size, self.cfg,
+            out_size=out_size, scale=scale)
 
-        if out_size is not None:
-            ow, oh = max(1, int(out_size[0])), max(1, int(out_size[1]))
-            s = min(ow / src_w, oh / src_h)          # 等比，保证不裁切
-        else:
-            s = float(scale)
-            ow, oh = max(1, int(src_w * s)), max(1, int(src_h * s))
-
-        off_x = (ow - src_w * s) / 2.0               # 居中留边
-        off_y = (oh - src_h * s) / 2.0
-
-        canvas = np.zeros((oh, ow, 3), dtype=np.uint8)
-        canvas[:] = (28, 28, 32)
-
-        def _to_canvas(pts: np.ndarray) -> np.ndarray:
-            return pts * s + np.array([off_x, off_y], np.float32)
-
-        g = self.cfg.region_grid
-        for i in range(1, g):
-            x = int(off_x + src_w * s * i / g)
-            y = int(off_y + src_h * s * i / g)
-            cv2.line(canvas, (x, 0), (x, oh), (60, 60, 66), 1)
-            cv2.line(canvas, (0, y), (ow, y), (60, 60, 66), 1)
-
-        # 宫格占用数：**直接写在格子上** —— 用户要的是"还缺哪儿"，
-        # 让他自己数四边形是"需要思考"，不符合交互原则。
-        cell_w, cell_h = src_w * s / g, src_h * s / g
-        for (gx, gy), n in sorted(self._region_count.items()):
-            cap = self.cfg.max_per_region
-            full = n >= cap
-            cx = int(off_x + (gx + 0.5) * cell_w)
-            cy = int(off_y + (gy + 0.5) * cell_h)
-            cv2.putText(canvas, f"{n}/{cap}", (cx - 12, cy + 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.38,
-                        (90, 220, 120) if full else (200, 200, 90), 1, cv2.LINE_AA)
-
-        for p in self.pairs:
-            quad = cv2.perspectiveTransform(
-                np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32).reshape(-1, 1, 2),
-                p.homography_left,
-            ).reshape(-1, 2)
-            cv2.polylines(canvas, [_to_canvas(quad).astype(np.int32)], True,
-                          (0, 200, 90), 1, cv2.LINE_AA)
-            c = _to_canvas(np.array([p.center_left], np.float32))[0]
-            cv2.circle(canvas, (int(c[0]), int(c[1])), 2, (0, 220, 255), -1)
-
-        cv2.putText(canvas, f"{len(self.pairs)}/{self.cfg.target_pairs}", (6, 16),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
-        return canvas
+    def snapshot(self) -> CollectorSnapshot:
+        """当前状态的只读快照（供后台线程跑 offer 时主线程安全展示）。"""
+        return CollectorSnapshot(self)
 
     def status_lines(self, top: int = 4) -> list[str]:
         """给实时窗口用的状态文本（**放在画面之外的条带里**，不遮图像）。

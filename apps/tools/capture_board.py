@@ -47,11 +47,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import inspect
 import json
 import logging
-import subprocess
+import math
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -81,7 +84,7 @@ from calib.board_coverage import (  # noqa: E402
 from calib.capture import (  # noqa: E402
     CaptureConfig, focus_gate, still_px_limit, stillness_gate)
 from sphere_tracker import camera_registry as cr  # noqa: E402
-from sphere_tracker.sources import open_source  # noqa: E402
+from sphere_tracker.sources import open_camera_source, open_source  # noqa: E402
 from sphere_tracker.video_profiles import fps_type  # noqa: E402
 from stereo.pair_source import (  # noqa: E402
     HIGH_SPEED_EXPOSURE_US, HIGH_SPEED_FPS, HIGH_SPEED_HEIGHT, HIGH_SPEED_WIDTH)
@@ -101,6 +104,25 @@ GATE_WORK_WIDTH = 960
 #: 卡的是这一步，不是 Python。而"板停稳了没有"是秒级判断，5 Hz 完全够。
 GATE_EVERY_S = 0.2
 
+# 实时取景窗的**预览节流**（2026-12-07）：HUD 画到 30 Hz 就够人眼跟手；
+# 但相机（工业相机可达 500 fps）的 read/检测仍全速跑。把 `_compose` +
+# `imshow` + `waitKey(1)` 限到 30 Hz，避免 GDI/HighGUI 把采集循环拖到 30 fps。
+PREVIEW_EVERY_S = 1.0 / 30.0
+# 实时预览后台粗检的投帧节流：单槽 worker 已会丢弃旧帧，再加一层最低间隔
+# 防止 100+ fps 相机把后台检测线程烧满 CPU（检测结果只用于 HUD/停稳判定）。
+LIVE_GATE_EVERY_S = 0.06
+# 异步停稳结果的最大可接受年龄：超过它说明后台检测没跟上，自动存必须等新结果。
+ASYNC_STILL_MAX_AGE_S = 0.5
+#: 实时相机连续取不到帧的最大容忍时长（秒）：超过就报错退出，避免无限空转。
+LIVE_EMPTY_TIMEOUT_S = 5.0
+# 实时 HUD 的快速粗检宽度 / 局部降级检测上限宽度（都只在 `show=True` 的预览里用）。
+# 实测 1920 宽图：整板检测 960 宽 27.5 ms → 640 宽约 7 ms；满屏无白边时
+# 全分辨率 `_detect_partial_board` 209 ms，降到 800 宽后约 30 ms —— 主线程不再被卡住。
+# **落盘时的精确复核仍用全分辨率**（`exhaustive=True` + 默认 `max_width=0`），
+# 这两条路径绝不共用参数。
+FAST_GATE_WORK_WIDTH = 640
+FAST_PARTIAL_MAX_WIDTH = 800
+
 # 同框图（`--pair`）取景窗的实时双板 HUD：缩到这个宽度跑 `detect_two_boards`
 # （与 `detect_two_boards` 在 960 宽 5/5 BOTH 的实测口径一致），每 0.4 s 一次。
 # HUD **只显示**，不参与保存判定 —— 能不能用由 `check_chain_inputs.check_pairs`
@@ -116,14 +138,15 @@ SIDECAR_SCHEMA = "capture-board/1"
 
 
 def _tool_version() -> str:
-    """工具版本：git 短哈希；取不到写 "unknown"（不为它新增依赖）。"""
+    """工具版本：git 短哈希；取不到写 "unknown"（纯 Python 读 .git/HEAD，不 spawn git）。
+
+    旧实现每次调用都 spawn ``git rev-parse --short HEAD``：Windows 上 ~1 s/次。
+    ``capture_board --headless`` 500 帧循环因此 96% 时间在等子进程，500 FPS 门槛
+    被测成 490 FPS。改走 ``stereo.sessions.git_short_head``（同值，读取几十微秒）。
+    """
     try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT),
-            capture_output=True, text=True, timeout=5, check=True)
-        v = proc.stdout.strip()
-        if v:
-            return v
+        from stereo.sessions import git_short_head
+        return git_short_head(ROOT)
     except Exception as exc:                                 # noqa: BLE001
         log.debug("取 git 版本失败（边车写 unknown）：%s", exc)
     return "unknown"
@@ -216,8 +239,12 @@ def write_capture_sidecar(out_dir: Path, spec: BoardSpec, *, camera: str,
             summary[key] = int(summary.get(key, 0)) + 1
         payload["detector_summary"] = summary
     path = out_dir / SIDECAR_NAME
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8")
+    # 原子写：`_capture.json` 被半截写坏时，`calibrate_mono` 会以“[参数错误]
+    # 采集边车的板规格不可读”拒绝整批图，而图本身是好的。临时文件 + os.replace
+    # 保证边车“要么是旧的、要么是完整的”。
+    from apps._common import atomic_write_json
+
+    atomic_write_json(path, payload, newline=False)
     return path
 
 # 版式常量见下方 `GUIDE_MARGIN` / `GUIDE_AREA_RANGE` / `CANVAS_MIN`。
@@ -324,32 +351,50 @@ def _grid_step_px(pts: np.ndarray) -> float:
     return float(np.median(d.min(axis=1)))
 
 
-def _detect_partial_board(gray: np.ndarray, spec: BoardSpec) -> BoardObservation:
+def _detect_partial_board(gray: np.ndarray, spec: BoardSpec,
+                          max_width: int = 0) -> BoardObservation:
     """整板 SB 拒检时，用**鞍点格网**做局部/遮挡降级检测。
 
     边界裁剪（去掉最外一圈被 NMS 截断的点）、行列 ≥5、角点 ≥25、步长连续性、
     覆盖面积门限全部复用 `calib.mono_calib._partial_board_from_lattice` ——
     它的底层正是 `calib.subgrid_axial.detect_saddle_lattice`，这里不重造轮子。
 
-    `gray` 必须是**全分辨率**灰度图：缩到 960 宽会让鞍点响应变弱、小格网直接
+    `gray` 默认是**全分辨率**灰度图：缩到 960 宽会让鞍点响应变弱、小格网直接
     检不出。成功返回 `detector="partial_subgrid"` 的观测（`focus` 与 board 同口径）；
     失败返回 `found=False` 的观测，调用方据此保留整板失败原因。
+
+    `max_width>0` 是**实时 HUD 专用**的快路径：先把 gray 降到这么宽再跑鞍点格网，
+    角点按 `1/scale` 换算回全分辨率（与 `detect_board(work_width=...)` 同一口径），
+    focus 按 `1/scale**3` 估回全分辨率（Laplacian 方差 ∝ s²、格距 ∝ s）。
+    `area_ratio` 是面积比，天然尺度无关，不用换算。默认 `max_width=0` 时
+    **逐位保持旧行为**（落盘精确复核仍走这条路）。
     """
     from calib.mono_calib import _partial_board_from_lattice  # 惰性：它拉 scipy
 
     h, w = gray.shape[:2]
+    scale = 1.0
+    work = gray
+    if max_width > 0 and w > max_width:
+        scale = max_width / float(w)
+        work = cv2.resize(gray, (max_width, max(1, int(round(h * scale)))),
+                          interpolation=cv2.INTER_AREA)
+    wh = work.shape[1], work.shape[0]
     try:
-        obj3, uv, meta = _partial_board_from_lattice(gray, spec, (w, h))
+        obj3, uv, meta = _partial_board_from_lattice(work, spec, wh)
     except (ValueError, cv2.error) as exc:
         obs = BoardObservation()
         obs.note = f"局部格网不可用（{exc}）"
         return obs
 
     pts = np.asarray(uv, np.float64).reshape(-1, 2)
+    if scale != 1.0:
+        pts = pts / scale                       # 换算回全分辨率坐标
+        meta = dict(meta)
+        meta["focus"] = float(meta["focus"]) / (scale ** 3)
     obs = BoardObservation()
     obs.found = True
     obs.detector = "partial_subgrid"
-    obs.precise = True
+    obs.precise = (scale == 1.0)
     obs.corners = pts.astype(np.float32).reshape(-1, 1, 2)
     obs.area_ratio = float(meta["area_ratio"])
     obs.focus = float(meta["focus"])
@@ -360,6 +405,7 @@ def _detect_partial_board(gray: np.ndarray, spec: BoardSpec) -> BoardObservation
     obs.sharpness = obs.focus / obs.square_px if obs.square_px > 0 else 0.0
     obs.margin_px = float(min(pts[:, 0].min(), pts[:, 1].min(),
                               w - 1 - pts[:, 0].max(), h - 1 - pts[:, 1].max()))
+    # 亮度从**全分辨率**原图取（pts 已换算回去），避免快路径索引越界 / 口径漂移。
     xi = np.clip(pts[:, 0].astype(np.int32), 0, w - 1)
     yi = np.clip(pts[:, 1].astype(np.int32), 0, h - 1)
     obs.brightness = float(gray[yi, xi].mean())
@@ -368,23 +414,35 @@ def _detect_partial_board(gray: np.ndarray, spec: BoardSpec) -> BoardObservation
 
 def gate_frame(gray: np.ndarray, spec: BoardSpec, prev_corners: np.ndarray | None,
                stationary_px: float, min_sharpness: float | None,
-               focus_hist: list[float] | None = None
+               focus_hist: list[float] | None = None,
+               *, work_width: int = GATE_WORK_WIDTH,
+               partial_max_width: int = 0,
+               allow_enhance: bool = False,
                ) -> tuple[BoardObservation, float, bool, str, np.ndarray | None]:
     """粗检一帧并给出判据：返回 (观测, 位移, 可存, 原因, 新基准帧)。
 
     只有检出时才更新基准帧：板短暂丢失（手挡了一下）不该把下一帧判成"还在动"，
     否则用户会莫名其妙地被卡住。
 
-    整板拒检（铺满画幅 / 裁切无白边 / 局部遮挡）时用**全分辨率**鞍点格网降级，
-    不再让 `judge_capture` 在整板失败时直接锁死。降级失败就保留原整板 `obs`。
+    整板拒检（铺满画幅 / 裁切无白边 / 局部遮挡）时用鞍点格网降级，不再让
+    `judge_capture` 在整板失败时直接锁死。降级失败就保留原整板 `obs`。
 
     ``focus_hist`` 是**已存下**各帧的 focus（相对判据的基准）。只看已存下的帧：
     被拒的帧不该把中位数拉低，否则"越来越糊"的一组会互相掩护着全进来。
+
+    ``work_width`` / ``partial_max_width`` 只影响这条**粗检**路径：默认
+    （960 / 0）与旧行为逐位相同。实时预览传 640 / 800 把粗检从 ~245 ms 压到
+    ~30 ms；**落盘的精确复核不走这里**（`exhaustive=True` + 全分辨率），
+    所以快路径不会牺牲存下来的图的质量。
+
+    ``allow_enhance`` 默认 **False**（预览快速模式）：不在无板帧上跑
+    pct/gamma/CLAHE 四级增强回退；落盘前的全分辨率精确复核仍保留完整增强。
     """
     hist = focus_hist if focus_hist is not None else []
-    obs = detect_board(gray, spec, work_width=GATE_WORK_WIDTH, exhaustive=False)
+    obs = detect_board(gray, spec, work_width=work_width, exhaustive=False,
+                       allow_enhance=allow_enhance)
     if not obs.found:
-        partial = _detect_partial_board(gray, spec)
+        partial = _detect_partial_board(gray, spec, max_width=partial_max_width)
         if partial.found:
             obs = partial
     still = corner_shift_px(prev_corners, obs.corners if obs.found else None)
@@ -395,6 +453,100 @@ def gate_frame(gray: np.ndarray, spec: BoardSpec, prev_corners: np.ndarray | Non
     if obs.found:
         prev_corners = obs.corners.copy()
     return obs, still, can, reason, prev_corners
+
+
+class _AsyncGateWorker:
+    """非阻塞单槽检测执行器：主循环只投帧 / 取最新结果，绝不被检测卡住。
+
+    为什么需要（2026-12-07 用户报「拍标定图十分卡顿」）：粗检在 1080p 满屏板上
+    要 245 ms。哪怕降到 800 宽也要 ~30 ms —— 只要它跑在 `imshow` 的主线程上，
+    相机画面就会跟着停一下。放到后台线程后主线程照常以相机帧率读图/刷 HUD。
+
+    - **单槽**：`submit()` 只留最新一帧的 payload，还没开跑的旧帧被直接覆盖 ——
+      零队列堆积、零帧滞后（不是"排队然后全做一遍"）。
+    - **非阻塞**：`submit()` / `latest()` 只抢一把极短的锁，不等检测完成。
+    - **后台线程绝不碰 GUI / 文件**：只调 `gate_fn`；`imshow` / `waitKey` /
+      `WindowManager` / `imwrite` 全留在主线程。调用方必须在 `finally` 里 `stop()`。
+    """
+
+    def __init__(self, gate_fn) -> None:
+        self._gate_fn = gate_fn
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._pending: tuple[int, tuple] | None = None
+        self._result: tuple[int, tuple] | None = None
+        self._seq = 0
+        self._thread = threading.Thread(
+            target=self._loop, name="capture-gate", daemon=True)
+        self._thread.start()
+
+    def submit(self, payload: tuple) -> int:
+        """把最新一帧放进唯一槽位（旧帧未开跑就被覆盖），返回序号。"""
+        with self._lock:
+            self._seq += 1
+            self._pending = (self._seq, payload)
+            seq = self._seq
+        self._wake.set()
+        return seq
+
+    def latest(self, since: int = -1) -> tuple[tuple | None, int]:
+        """返回最新完成的 `(result, seq)`；没有比 `since` 更新的结果给 `(None, seq)`。"""
+        with self._lock:
+            if self._result is None:
+                return None, -1
+            seq, result = self._result
+            return (result, seq) if seq > since else (None, seq)
+
+    def stop(self) -> None:
+        """唤醒并等待后台线程退出（daemon，最多 2 s）。"""
+        self._stop.set()
+        self._wake.set()
+        self._thread.join(timeout=2.0)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait()
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            with self._lock:
+                item = self._pending
+                self._pending = None
+            if item is None:
+                continue
+            seq, payload = item
+            try:
+                result = self._gate_fn(*payload)
+            except Exception as exc:                         # noqa: BLE001
+                log.debug("后台 gate 失败：%s", exc)
+                result = None
+            with self._lock:
+                self._result = (seq, result)
+
+
+def _pair_run(pool: ThreadPoolExecutor, fn, left_arg, right_arg):
+    """在复用的 2 工位线程池里并发跑左右两路，按 (左, 右) 返回结果。
+
+    OpenCV 的棋盘检测在 C++ 侧释放 GIL，左右两幅帧互不依赖；同步路径顺序跑
+    两路会把整对耗时变成 2×。异常仍由 ``future.result()`` 原样抛出（与串行
+    一样不吞）。线程池由调用方创建并在 ``finally`` 里 ``shutdown``（见
+    ``_run_both``）；这里不自己建池，避免每帧付线程创建开销。
+    """
+    fut_l = pool.submit(fn, left_arg)
+    fut_r = pool.submit(fn, right_arg)
+    return fut_l.result(), fut_r.result()
+
+
+def _exact_board_review(gray: np.ndarray, spec: BoardSpec):
+    """落盘前的全分辨率整板复核；整板失败再退局部格网。返回 (obs, detector)。"""
+    acc = detect_board(gray, spec, exhaustive=True)
+    det = (acc.detector or "sb") if acc.found else ""
+    if not acc.found:
+        partial = _detect_partial_board(gray, spec)
+        if partial.found:
+            return partial, "partial_subgrid"
+    return acc, det
 
 
 def _backend_const(name: str):
@@ -444,6 +596,81 @@ def _warn_size_vs_calibration(w: int, h: int) -> None:
         print(f"[提醒] 这次按 {w}×{h} 拍图，但现有标定是 {cw}×{ch} —— "
               f"拍完之后要么按 {w}×{h} 重新标定，要么把采集尺寸改回 {cw}×{ch}。"
               f"（两档混用会让深度整体按比例偏，且看不出异常）", flush=True)
+
+
+class _PrefetchedSource:
+    """包装已经产出首帧的相机源：首帧交给采集循环，不重复读、不丢帧。
+
+    ``MFCameraSource`` 的首次 ``read()`` 才真正打开设备；``_open_source`` 在
+    后台打开线程里做一次有界首帧读取来尽早暴露失效设备。成功时把这一帧缓存在
+    这里，主循环第一次 ``read()`` 直接拿到它，之后透传给底层源。
+    """
+
+    def __init__(self, source, frame: np.ndarray, ts: float) -> None:
+        self._source = source
+        self._frame: np.ndarray | None = frame
+        self._ts = float(ts)
+
+    def read(self):
+        if self._frame is not None:
+            frame, ts = self._frame, self._ts
+            self._frame = None
+            return True, frame, ts
+        return self._source.read()
+
+    def release(self) -> None:
+        self._frame = None
+        rel = getattr(self._source, "release", None)
+        if callable(rel):
+            rel()
+
+    @property
+    def is_live(self) -> bool:
+        return bool(getattr(self._source, "is_live", False))
+
+    def __getattr__(self, name):
+        return getattr(self._source, name)
+
+
+class _EmptyReadGuard:
+    """实时相机连续空读计时：``consec_empty`` 超过上限就应报错退出。"""
+
+    def __init__(self) -> None:
+        self.consec_empty = 0.0
+
+    def reset(self) -> None:
+        self.consec_empty = 0.0
+
+    def stalled(self, src) -> bool:
+        if not bool(getattr(src, "is_live", False)):
+            return False
+        now = time.perf_counter()
+        if self.consec_empty <= 0.0:
+            self.consec_empty = now
+        return (now - self.consec_empty) >= float(LIVE_EMPTY_TIMEOUT_S)
+
+
+def _safe_release(src) -> None:
+    """Best-effort release for a source opened by a cancelled/failed open."""
+    if src is None:
+        return
+    rel = getattr(src, "release", None)
+    if callable(rel):
+        try:
+            rel()
+        except Exception as exc:                             # noqa: BLE001
+            log.debug("释放采集源失败：%s", exc)
+
+
+def _accepts_open_kwargs(fn, names: tuple[str, ...]) -> bool:
+    """Whether ``fn`` accepts all keyword names (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(name in params for name in names)
 
 
 def _open_source(source: str | None, camera: str | None, args,
@@ -551,9 +778,52 @@ def _open_source(source: str | None, camera: str | None, args,
     # 只有显式给的曝光（或高速预设填的曝光）才往前传；0 = 不动相机曝光。
     uvc_exposure = float(getattr(args, "_explicit_exposure_us", None) or 0.0) \
         or float(getattr(args, "exposure_us", 0.0) or 0.0)
-    src = open_source(camera=index, width=uvc_width, height=uvc_height,
-                      fps=uvc_fps, backend=_backend_const(args.backend),
-                      exposure_us=uvc_exposure)
+    backend_arg = str(getattr(args, "backend", "auto") or "auto").strip().lower()
+    real_open_source = getattr(open_source, "__module__", "") == "sphere_tracker.sources"
+    identity = str(getattr(_spec, "identity", "") or "") if _spec is not None else ""
+    port = str(getattr(_spec, "port", "") or "") if _spec is not None else ""
+    src = None
+    # UVC 角色（有设备身份、auto 后端、无显式曝光）走 MF 优先：它按 symlink
+    # 打开设备，且首帧读取有界（8.0s）。先在后台打开线程里读一次首帧：
+    # 失效设备（-2147483638 / ReadSample 超时）当场抛出，绝不掉进 10 秒 OpenCV
+    # 回退再拖 60 秒搜索。
+    if (real_open_source and (identity or port)
+            and backend_arg in ("", "auto") and uvc_exposure <= 0):
+        src = open_camera_source(
+            index=index, identity=identity, port=port,
+            width=int(uvc_width or 1920), height=int(uvc_height or 1080),
+            fps=float(uvc_fps or 30.0),
+            backend=_backend_const(getattr(args, "backend", "auto")),
+            optimize=False, first_frame_timeout_s=8.0, capture_api="auto")
+        info = getattr(src, "info", None)
+        if info is not None and getattr(info, "backend", "") == "MF":
+            try:
+                ok, first_frame, first_ts = src.read()
+            except Exception:
+                _safe_release(src)
+                raise
+            if ok and first_frame is not None:
+                src = _PrefetchedSource(src, first_frame, first_ts)
+            else:
+                err = str(getattr(src, "last_error", "") or "")
+                _safe_release(src)
+                src = None
+                if any(tok in err for tok in ("超时", "-2147483638",
+                                              "INVALIDATED", "ReadSample")):
+                    raise RuntimeError(err or "相机首帧读取失败")
+                if err:
+                    print(f"[采集] MF 首帧不可用（{err}），回退 OpenCV 打开",
+                          flush=True)
+    if src is None:
+        open_kwargs = dict(camera=index, width=uvc_width, height=uvc_height,
+                           fps=uvc_fps,
+                           backend=_backend_const(getattr(args, "backend", "auto")),
+                           exposure_us=uvc_exposure)
+        extras = ("optimize", "search_budget_s", "first_frame_timeout_s")
+        if _accepts_open_kwargs(open_source, extras):
+            open_kwargs.update(optimize=False, search_budget_s=15.0,
+                               first_frame_timeout_s=5.0)
+        src = open_source(**open_kwargs)
     # 采图边车/画布写真帧尺寸；控制报告是新接口，有就打印（不破坏替身）。
     args.width = int(src.info.width)
     args.height = int(src.info.height)
@@ -1058,15 +1328,51 @@ def _pair_hud_state(frame, spec: BoardSpec):                 # noqa: ANN001
                 max(0, min(w - 1, int(round(x1 * inv)))),
                 max(0, min(h - 1, int(round(y1 * inv)))))
 
-    both = detect_two_boards(gray, spec)
+    both = detect_two_boards(gray, spec, allow_enhance=False)
     if both is not None:
         return ("✅ 两块板都检出", (80, 220, 120),
                 [_full(_pair_box(o.corners)) for o in both])
-    one = detect_board(gray, spec, exhaustive=True)
+    one = detect_board(gray, spec, exhaustive=True, allow_enhance=False)
     if one.found and one.corners is not None:
         return ("⚠️ 只检出 1 块（另一块可能被裁边/太斜）", (60, 180, 255),
                 [_full(_pair_box(one.corners))])
     return ("❌ 未检出（把两块板都放进画面）", (60, 60, 220), [])
+
+
+def _show_opening_window(win_mgr: WindowManager, name: str,
+                         elapsed_s: float | None = None) -> None:
+    """Present a responsive placeholder before the asynchronous device open."""
+    canvas = np.full((360, 640, 3), (29, 32, 38), dtype=np.uint8)
+    if elapsed_s is None:
+        cv2.putText(canvas, "Opening camera...", (105, 185),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, (235, 235, 235), 2, cv2.LINE_AA)
+    else:
+        text = (f"Opening camera... ({max(0.0, float(elapsed_s)):.1f}s)"
+                "  [q / ESC to cancel]")
+        scale, thick = 0.8, 2
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        while tw > 600 and scale > 0.35:
+            scale -= 0.05
+            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        org = (max(10, (640 - tw) // 2), 185 + th // 2)
+        cv2.putText(canvas, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale,
+                    (235, 235, 235), thick, cv2.LINE_AA)
+    win_mgr.show(name, canvas)
+    cv2.waitKey(1)
+    if elapsed_s is None:
+        print("[采集] 正在打开相机…", flush=True)
+
+
+def _window_closed(wins, title: str) -> bool:
+    """Return True when the HighGUI window was closed by the user.
+
+    Only meaningful after the opening window was actually shown; callers guard
+    with a ``shown`` flag and failures (headless/no HighGUI) count as open.
+    """
+    try:
+        return float(cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE)) < 1.0
+    except Exception:                                        # noqa: BLE001
+        return False
 
 
 def _run_pair(args, out_dir: Path, show: bool, auto: bool,
@@ -1085,12 +1391,30 @@ def _run_pair(args, out_dir: Path, show: bool, auto: bool,
     """
     # 窗口助手在第一次用之前建好（`selftest_window_mode` 的"先建后用"约定）
     wins = WindowManager()
-
+    open_failed: Exception | None = None
+    opened = None
     try:
-        src = _open_source(args.source, args.camera, args, side=args.side)
+        opened = _open_sources_responsive(
+            wins, VIEW_SINGLE,
+            [lambda: _open_source(args.source, args.camera, args, side=args.side)],
+            show=show)
+        if opened is None:
+            print("[提示] 已取消打开相机")
+            return 3
+        src = opened[0]
     except Exception as exc:                                     # noqa: BLE001
-        print(f"[错误] 打不开相机/视频：{(str(exc).splitlines() or [type(exc).__name__])[0]}")
+        open_failed = exc
+        opened = None
+    finally:
+        if show and opened is None:
+            cv2.destroyAllWindows()
+    if open_failed is not None:
+        print(f"[错误] 打不开相机/视频：{(str(open_failed).splitlines() or [type(open_failed).__name__])[0]}")
         return 1
+    # 双板 HUD 探测（`detect_two_boards` + `detect_board(exhaustive=True)`）放到
+    # 后台线程：主线程只取最新结果画框，绝不被探测卡住。后台不碰 GUI / 文件。
+    hud_worker = _AsyncGateWorker(lambda fr: _pair_hud_state(fr, spec)) if show else None
+    hud_seq = -1
     log.info("同框图（pair）模式：单相机 %s %dx%d fps=%.0f，不做单板检测",
              src.info.kind, src.info.width, src.info.height, src.info.fps)
 
@@ -1100,6 +1424,8 @@ def _run_pair(args, out_dir: Path, show: bool, auto: bool,
     hud_status, hud_color, hud_boxes = ("❌ 未检出（把两块板都放进画面）",
                                         (60, 60, 220), [])
     last_hud = 0.0
+    last_show = 0.0
+    empty_guard = _EmptyReadGuard()
     t0 = time.perf_counter()
     try:
         while True:
@@ -1108,52 +1434,71 @@ def _run_pair(args, out_dir: Path, show: bool, auto: bool,
                 break
             ok, frame, ts = src.read()
             if not ok or frame is None:
+                if getattr(src, "is_live", False):
+                    if empty_guard.stalled(src):
+                        err = str(getattr(src, "last_error", "") or "")
+                        msg = err or f"连续 {LIVE_EMPTY_TIMEOUT_S:g} 秒没有新帧"
+                        print(f"[错误] 相机取帧中断：{msg}", flush=True)
+                        log.error("相机取帧中断：%s", msg)
+                        return 1
+                    time.sleep(0.01)
+                    continue
                 log.info("输入结束")
                 break
+            empty_guard.reset()
 
             pressed = -1
+            now = time.perf_counter()
             if show:
-                # 实时双板 HUD（每 0.4 s）：只显示"现在检出了几块"，
+                # 实时双板 HUD（每 0.4 s 投一次）：只显示"现在检出了几块"，
                 # **不参与保存判定** —— 同框图能不能用由 `check_chain_inputs`
-                # 的全分辨率自检说了算。
-                now = time.perf_counter()
+                # 的全分辨率自检说了算。探测在后台线程跑，主线程不阻塞。
                 if now - last_hud >= PAIR_HUD_EVERY_S:
-                    hud_status, hud_color, hud_boxes = _pair_hud_state(frame, spec)
+                    hud_worker.submit((frame,))
                     last_hud = now
-                # 标注只画在**副本**上：保存走的仍是原始 `frame`（HUD 不进文件）。
-                view = frame.copy()
-                for (bx0, by0, bx1, by1) in hud_boxes:
-                    cv2.rectangle(view, (bx0, by0), (bx1, by1), hud_color, 3,
-                                  cv2.LINE_AA)
-                fs_hud = max(0.6, view.shape[0] / 900.0)
-                (tw, th), _ = cv2.getTextSize(hud_status,
-                                              cv2.FONT_HERSHEY_SIMPLEX, fs_hud, 2)
-                tx = max(12, (view.shape[1] - tw) // 2)
-                ty = int(40 * fs_hud)
-                pad = int(10 * fs_hud)
-                cv2.rectangle(view, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad),
-                              (26, 26, 26), -1)
-                cv2.putText(view, hud_status, (tx, ty),
-                            cv2.FONT_HERSHEY_SIMPLEX, fs_hud, hud_color, 2,
-                            cv2.LINE_AA)
-                footer = (f"{saved}/{args.target} 张   {hud_status}   "
-                          f"HUD 只报检出，存完仍要自检   "
-                          f"空格 保存   q 退出   {wins.fullscreen_hint()}")
-                # obs 用空观测（found=False）而不是 None：`_paint_lane` 会读
-                # obs.found，传 None 直接 AttributeError。同框图不走单板检测，
-                # 引导框/角点都不该出现，只画（已标注的）画面 + 底部提示。
-                canvas = _compose(
-                    [{"title": f"{args.side or '相机'}", "frame": view,
-                      "obs": BoardObservation(), "ok": True, "reason": "",
-                      "spec": None}],
-                    _canvas_size(VIEW_SINGLE), footer, True)
-                wins.show(VIEW_SINGLE, canvas)
-                pressed = cv2.waitKey(1) & 0xFF
-                if wins.handle_key(VIEW_SINGLE, pressed, canvas):
-                    continue
-                if pressed == ord("q") or pressed == 27:
-                    log.info("用户退出（q/ESC）")
-                    break
+                res, seq = hud_worker.latest(hud_seq)
+                if res is not None:
+                    hud_status, hud_color, hud_boxes = res
+                    hud_seq = seq
+                # 预览（含 imshow / waitKey）限到 30 Hz：相机 500 fps 时
+                # 采集循环仍能全速读图，只有画面按人眼需要的频率刷新。
+                if now - last_show >= PREVIEW_EVERY_S:
+                    # 标注只画在**副本**上：保存走的仍是原始 `frame`（HUD 不进文件）。
+                    view = frame.copy()
+                    for (bx0, by0, bx1, by1) in hud_boxes:
+                        cv2.rectangle(view, (bx0, by0), (bx1, by1), hud_color, 3,
+                                      cv2.LINE_AA)
+                    fs_hud = max(0.6, view.shape[0] / 900.0)
+                    (tw, th), _ = cv2.getTextSize(hud_status,
+                                                  cv2.FONT_HERSHEY_SIMPLEX, fs_hud, 2)
+                    tx = max(12, (view.shape[1] - tw) // 2)
+                    ty = int(40 * fs_hud)
+                    pad = int(10 * fs_hud)
+                    cv2.rectangle(view, (tx - pad, ty - th - pad), (tx + tw + pad, ty + pad),
+                                  (26, 26, 26), -1)
+                    cv2.putText(view, hud_status, (tx, ty),
+                                cv2.FONT_HERSHEY_SIMPLEX, fs_hud, hud_color, 2,
+                                cv2.LINE_AA)
+                    footer = (f"{saved}/{args.target} 张   {hud_status}   "
+                              f"HUD 只报检出，存完仍要自检   "
+                              f"空格 保存   q 退出   {wins.fullscreen_hint()}")
+                    # obs 用空观测（found=False）而不是 None：`_paint_lane` 会读
+                    # obs.found，传 None 直接 AttributeError。同框图不走单板检测，
+                    # 引导框/角点都不该出现，只画（已标注的）画面 + 底部提示。
+                    canvas = _compose(
+                        [{"title": f"{args.side or '相机'}", "frame": view,
+                          "obs": BoardObservation(), "ok": True, "reason": "",
+                          "spec": None}],
+                        _canvas_size(VIEW_SINGLE), footer, True)
+                    wins.show(VIEW_SINGLE, canvas)
+                    pressed = cv2.waitKey(1) & 0xFF
+                    if wins.handle_key(VIEW_SINGLE, pressed, canvas):
+                        last_show = now
+                        continue
+                    if pressed == ord("q") or pressed == 27:
+                        log.info("用户退出（q/ESC）")
+                        break
+                    last_show = now
 
             manual = show and pressed == 32
             since = float("inf") if last_save_ts is None else ts - last_save_ts
@@ -1179,6 +1524,8 @@ def _run_pair(args, out_dir: Path, show: bool, auto: bool,
             if saved >= args.target:
                 break
     finally:
+        if hud_worker is not None:
+            hud_worker.stop()
         src.release()
         if show:
             cv2.destroyAllWindows()
@@ -1188,6 +1535,141 @@ def _run_pair(args, out_dir: Path, show: bool, auto: bool,
         print("[提示] 一张都没存：同框图是双板链式求 T_AB 的必需输入，"
               "没有它「开始标定」会缺 --pair-frame")
     return 0 if saved >= args.target else 3
+
+
+def _open_sources_responsive(wins, win_title: str, openers, *, show: bool):
+    """在后台线程打开一个或多个采集源，同时保持「正在打开…」窗口可响应。
+
+    ``openers`` 是一组 0 参可调用对象。无窗口（``show=False``）时按原顺序
+    同步执行，行为与旧实现逐字一致；``show=True`` 时每个 opener 各起一个
+    daemon 线程并发执行，主线程每 ~50 ms 泵一次 ``cv2.waitKey`` 刷新占位画面
+    与耗时，因此 Windows 不会把窗口标成「未响应」。
+
+    返回按 ``openers`` 顺序排列的源列表；用户按 ``q``/``ESC`` 或关窗时返回
+    ``None``。任一 opener 失败时抛出该异常；已打开成功的源与取消后晚到的源
+    都会被 ``release()``，不留泄漏的相机句柄。
+    """
+    openers = list(openers)
+    if not openers:
+        return []
+    if not show:
+        opened: list = []
+        try:
+            for fn in openers:
+                opened.append(fn())
+            return opened
+        except BaseException:
+            for source in opened:
+                _safe_release(source)
+            raise
+
+    print("[采集] 正在打开相机…", flush=True)
+    t0 = time.perf_counter()
+    _show_opening_window(wins, win_title, elapsed_s=0.0)
+    last_paint = time.perf_counter()
+
+    lock = threading.Lock()
+    cancelled = threading.Event()
+    results: list = [None] * len(openers)
+    errors: list[BaseException | None] = [None] * len(openers)
+    done = [False] * len(openers)
+    threads: list[threading.Thread] = []
+
+    def _worker(i: int, fn) -> None:
+        src = None
+        err: BaseException | None = None
+        try:
+            src = fn()
+        except BaseException as exc:                         # noqa: BLE001
+            err = exc
+        drop = False
+        with lock:
+            if cancelled.is_set():
+                drop = True
+            else:
+                results[i] = src
+                errors[i] = err
+                done[i] = True
+        if drop and src is not None:
+            _safe_release(src)
+
+    for i, fn in enumerate(openers):
+        th = threading.Thread(target=_worker, args=(i, fn),
+                              name=f"capture-open-{i}", daemon=True)
+        th.start()
+        threads.append(th)
+
+    # 让快速完成的 opener（包括测试替身）先获得一次调度机会，避免无 GUI
+    # 测试里 cv2.getWindowProperty 对未创建窗口返回 0 被误判成"用户关窗"。
+    time.sleep(0.005)
+
+    def _steal_results() -> list:
+        stolen: list = []
+        with lock:
+            cancelled.set()
+            for i, src in enumerate(results):
+                if src is not None:
+                    stolen.append(src)
+                    results[i] = None
+        return stolen
+
+    def _join_briefly(timeout_s: float) -> None:
+        deadline = time.perf_counter() + timeout_s
+        for th in threads:
+            remain = deadline - time.perf_counter()
+            if remain <= 0.0:
+                break
+            th.join(timeout=remain)
+
+    def _fail(err: BaseException) -> None:
+        stolen = _steal_results()
+        _join_briefly(0.1)
+        for src in stolen:
+            _safe_release(src)
+        raise err
+
+    shown = True
+    while True:
+        with lock:
+            all_done = all(done)
+            first_error = next((e for e in errors if e is not None), None)
+            snapshot = list(results) if all_done and first_error is None else None
+        if all_done:
+            if first_error is not None:
+                _fail(first_error)
+            return snapshot
+        if first_error is not None:
+            _fail(first_error)
+
+        elapsed = time.perf_counter() - t0
+        if elapsed - last_paint >= 0.5:
+            _show_opening_window(wins, win_title, elapsed_s=elapsed)
+            last_paint = elapsed
+        t_pump = time.perf_counter()
+        pressed = cv2.waitKey(50) & 0xFF
+        if time.perf_counter() - t_pump < 0.001:
+            time.sleep(0.005)        # 无 GUI / 测试替身立即返回时让出 GIL
+
+        with lock:
+            all_done = all(done)
+            first_error = next((e for e in errors if e is not None), None)
+            snapshot = list(results) if all_done and first_error is None else None
+        if all_done:
+            if first_error is not None:
+                _fail(first_error)
+            return snapshot
+        if first_error is not None:
+            _fail(first_error)
+        if pressed in (ord("q"), 27) or (shown and _window_closed(wins, win_title)):
+            stolen = _steal_results()
+            _join_briefly(0.1)
+            for src in stolen:
+                _safe_release(src)
+            return None
+
+
+def _reason_tag(text: str) -> str:
+    return (str(text or "").split() or [""])[0]
 
 
 def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
@@ -1202,15 +1684,47 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
     if args.pair:
         return _run_pair(args, out_dir, show, auto, gap, spec)
 
+    open_failed: Exception | None = None
+    opened = None
     try:
-        src = _open_source(args.source, args.camera, args, side=args.side)
+        opened = _open_sources_responsive(
+            wins, VIEW_SINGLE,
+            [lambda: _open_source(args.source, args.camera, args, side=args.side)],
+            show=show)
+        if opened is None:
+            print("[提示] 已取消打开相机")
+            return 3
+        src = opened[0]
     except Exception as exc:                                     # noqa: BLE001
-        print(f"[错误] 打不开相机/视频：{(str(exc).splitlines() or [type(exc).__name__])[0]}")
+        open_failed = exc
+        opened = None
+    finally:
+        if show and opened is None:
+            cv2.destroyAllWindows()
+    if open_failed is not None:
+        print(f"[错误] 打不开相机/视频：{(str(open_failed).splitlines() or [type(open_failed).__name__])[0]}")
         return 1
     log.info("输入 %s %dx%d fps=%.0f %s %s", src.info.kind, src.info.width,
              src.info.height, src.info.fps, src.info.backend, src.info.path)
     if auto:
         log.info("自动保存：连稳 %d 帧、间隔 %.1f s（空格仍可随时存）", hold, gap)
+
+    # 实时取景窗：检测放后台线程，HUD 只取最新结果；无头/`--source` 仍同步节流。
+    gate_worker: _AsyncGateWorker | None = None
+    gate_seq = -1
+    gate_prev: np.ndarray | None = None
+
+    def _live_gate(bgr: np.ndarray, hist: list[float]):
+        nonlocal gate_prev
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        obs, still, can, reason, gate_prev = gate_frame(
+            gray, spec, gate_prev, args.stationary_px, args.min_sharpness, hist,
+            work_width=FAST_GATE_WORK_WIDTH,
+            partial_max_width=FAST_PARTIAL_MAX_WIDTH)
+        return obs, still, can, reason
+
+    if show:
+        gate_worker = _AsyncGateWorker(_live_gate)
 
     saved: list[Path] = []
     shots: list[dict] = []            # 逐张溯源：file / detector / n_corners / focus
@@ -1232,8 +1746,13 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
     last_gate_ts = 0.0
     last_obs = None
     last_can = False
-    last_reason = ""
+    last_reason = "检测初始化中…"
+    still = float("inf")
+    last_show = 0.0
+    last_submit_ts = 0.0
+    last_gate_update = 0.0
     pressed_prev = -1
+    empty_guard = _EmptyReadGuard()
     t0 = time.perf_counter()
 
     try:
@@ -1243,49 +1762,89 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
                 break
             ok, frame, ts = src.read()
             if not ok or frame is None:
+                if getattr(src, "is_live", False):
+                    if empty_guard.stalled(src):
+                        err = str(getattr(src, "last_error", "") or "")
+                        msg = err or f"连续 {LIVE_EMPTY_TIMEOUT_S:g} 秒没有新帧"
+                        print(f"[错误] 相机取帧中断：{msg}", flush=True)
+                        log.error("相机取帧中断：%s", msg)
+                        return 1
+                    time.sleep(0.01)
+                    continue
                 log.info("输入结束（视频放完或相机断流）")
                 break
+            empty_guard.reset()
 
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            # 检测**节流**（2026-12-02 用户报"拍标定图十分卡顿"）。
-            #
-            # 实测（`selftest_board_limits.py` 的计时用例，1920 宽的合成图）：
-            #   8×5   全分辨率 82 ms → 640 宽 17 ms
-            #   37×30 全分辨率 142 ms → 640 宽 55 ms
-            # 也就是说每帧检测一次，37×30 的板最多 18 fps，8×5 也只有 60 fps 且
-            # 全被这一步吃掉。用户的板正是 37×30 —— 卡的是这一步，不是 Python。
-            #
-            # 判据本身不需要 60 Hz：`judge_capture` 要的是"板停稳了没有"，
-            # 而人摆板是秒级动作。所以按 `GATE_EVERY_S` 节流，但**保住三处必须立刻重算**：
-            #   ① 有按键（空格保存前必须知道当前帧到底能不能存）；
-            #   ② 状态从"不可存"变成可存（不能因为节流而漏掉可存窗口）；
-            #   ③ 已连稳、正要自动存（`stable` 的推进不能靠旧观测）。
-            # 显示仍每帧刷新 —— 画面跟手，只是角点标注最多 5 Hz 更新。
             now_gate = time.perf_counter()
-            must_recompute = (
-                pressed_prev == 32                     # 上一次是空格
-                or now_gate - last_gate_ts >= GATE_EVERY_S
-                or last_obs is None
-                or stable > 0                          # 正在连稳：需要连续观测
-            )
-            if must_recompute:
-                obs, still, can, reason, prev_corners = gate_frame(
-                    gray, spec, prev_corners, args.stationary_px,
-                    args.min_sharpness, focus_hist)
-                last_gate_ts = now_gate
-                last_obs, last_can, last_reason = obs, can, reason
+            gray: np.ndarray | None = None
+            fresh_gate = False
+            if gate_worker is not None:
+                # 后台粗检：主线程只投**最新帧**并取最新完成结果，从不等待。
+                # gray 不在主线程算 —— 只有真要落盘时才按需转换（见下方）。
+                # 投帧按 LIVE_GATE_EVERY_S 节流，避免高帧率相机把后台线程跑满。
+                if now_gate - last_submit_ts >= LIVE_GATE_EVERY_S:
+                    gate_worker.submit((frame, list(focus_hist)))
+                    last_submit_ts = now_gate
+                res, seq = gate_worker.latest(gate_seq)
+                if res is not None:
+                    gate_seq = seq
+                    obs, still, can, reason = res
+                    last_obs, last_can, last_reason = obs, can, reason
+                    fresh_gate = True
+                    last_gate_update = now_gate
+                else:
+                    # 首帧结果还没回来：画空观测，不阻塞取帧。
+                    obs = last_obs if last_obs is not None else BoardObservation()
+                    can, reason = last_can, last_reason
             else:
-                # 沿用上一次的判定，但**角点来源标明是旧的**：
-                # `_compose` 用 obs 画角点，而画面已经换了 —— 不标会画错位置。
-                obs, can, reason = last_obs, last_can, last_reason
-            stable = stable + 1 if can else 0
+                # 同步路径（无头 / video 源）：检测**节流**（2026-12-02 用户报
+                # "拍标定图十分卡顿"）。实测 1920 宽合成图：37×30 全分辨率 142 ms、
+                # 640 宽 55 ms —— 每帧都检最多 18 fps，卡的是这一步。判据本身
+                # 不需要 60 Hz（人摆板是秒级动作），按 `GATE_EVERY_S` 节流，但
+                # **保住三处必须立刻重算**：① 有按键；② 刚检出（不能漏掉可存
+                # 窗口）；③ 已连稳、正要自动存。
+                #
+                # 关键：`cvtColor` **只在这里做** —— 跳过的帧连灰度转换都省掉。
+                # 500 帧合成视频因此能跑满采集速度（~250 ms），而不是每帧白转
+                # 一遍 1080p 灰度图。落盘时也只在候选帧按需转一次。
+                must_recompute = (
+                    pressed_prev == 32                     # 上一次是空格
+                    or now_gate - last_gate_ts >= GATE_EVERY_S
+                    or last_obs is None
+                    or stable > 0                          # 正在连稳：需要连续观测
+                )
+                if must_recompute:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    obs, still, can, reason, prev_corners = gate_frame(
+                        gray, spec, prev_corners, args.stationary_px,
+                        args.min_sharpness, focus_hist,
+                        # 离线视频/图片保留完整增强回退；实时相机走快速门控。
+                        allow_enhance=not bool(getattr(src, "is_live", False)))
+                    last_gate_ts = now_gate
+                    last_obs, last_can, last_reason = obs, can, reason
+                else:
+                    # 沿用上一次的判定（角点来源可能来自换掉的前一帧）。
+                    obs, can, reason = last_obs, last_can, last_reason
+            # 后台模式下只在**新结果**到达时推进连稳计数：旧结果在
+            # 多个相机帧上重复使用会把 hold=6 变成 6 帧画面（几十毫秒）。
+            if gate_worker is None or fresh_gate:
+                stable = stable + 1 if can else 0
 
             since = float("inf") if last_save_ts is None else ts - last_save_ts
             go, auto_reason = (should_autosave(stable, hold, since, gap)
                                if (auto and can) else (False, reason))
+            if gate_worker is not None and go and not fresh_gate:
+                # 自动存只在新检测结果到达这一轮触发；落盘前还会用当前帧
+                # 全分辨率复核并与该结果对比停稳（见下方）。
+                go = False
+                auto_reason = "等待新的后台检测结果"
 
             pressed = -1
-            if show:
+            if show and now_gate - last_show >= PREVIEW_EVERY_S:
+                # 预览限到 30 Hz：采集/检测照常全速跑，只有 HUD 与
+                # `waitKey(1)`（按键轮询）按人眼需要的频率做，避免 HighGUI
+                # 把 500 fps 的采集循环拖到 30 fps。
+                last_show = now_gate
                 hint = (f"自动：连稳 {hold} 帧 / 间隔 {gap:.1f} s   空格 立即存   "
                         f"q 退出   {wins.fullscreen_hint()}"
                         if auto else
@@ -1338,7 +1897,7 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
             if not can and not manual:
                 # 不刷屏：原因类别变了、或距上次打印超过 0.5 s 才输出一行
                 now = time.perf_counter()
-                cat = reason.split()[0]
+                cat = _reason_tag(reason)
                 if cat != last_cat or now - last_print > 0.5:
                     log.info("跳过：%s", reason)
                     last_cat = cat
@@ -1349,14 +1908,19 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
                 now = time.perf_counter()
                 # 「冷却中 x.x s」必须打出来：用户看到"板停住了却没存"，
                 # 唯一的解释就在这一行里。
-                cat = auto_reason.split()[0]
+                cat = _reason_tag(auto_reason)
                 if cat != last_cat or now - last_print > 0.5:
                     log.info("不存：%s", auto_reason)
                     last_cat = cat
                     last_print = now
                 continue
 
-            # 真要落盘：全分辨率精确复核（这一步才贵，所以只在候选帧上做）
+            # 真要落盘：全分辨率精确复核（这一步才贵，所以只在候选帧上做）。
+            # 预览走后台线程时主线程没转过灰度，这里才按需转一次；同步路径
+            # 若本帧刚好重算过则直接复用。精确复核/局部降级都用**全分辨率**，
+            # 不共享 fast_preview 的 640/800 快路径参数。
+            if gray is None:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             acc = detect_board(gray, spec, exhaustive=True)
             det = (acc.detector or "sb") if acc.found else ""
             if not acc.found:
@@ -1376,6 +1940,30 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
                 focus = 0.0
                 print("[手动存原图] 未检出完整/局部棋盘，已直接保存原图")
             else:
+                # 后台结果可能是上一帧的：落盘前必须把**当前帧**的全分辨率
+                # 精确复核结果与最近一次后台观测对比，确认当前帧确实停稳且
+                # 结果足够新；否则自动存跳过，绝不错存正在动的当前帧。
+                if gate_worker is not None:
+                    prev_obs_corners = (
+                        last_obs.corners
+                        if (last_obs is not None and last_obs.found
+                            and last_obs.corners is not None) else None)
+                    if manual:
+                        if prev_obs_corners is not None and acc.corners is not None:
+                            still = corner_shift_px(prev_obs_corners, acc.corners)
+                    else:
+                        if (prev_obs_corners is None or acc.corners is None
+                                or now_gate - last_gate_update > ASYNC_STILL_MAX_AGE_S):
+                            log.info("跳过：后台检测结果缺失或过旧，无法确认当前帧停稳")
+                            stable = 0
+                            continue
+                        still = corner_shift_px(prev_obs_corners, acc.corners)
+                        if (not math.isfinite(still)
+                                or still > float(args.stationary_px)):
+                            log.info("跳过：当前帧仍在移动（与后台观测差 %.1f px > %.1f px）",
+                                     still, args.stationary_px)
+                            stable = 0
+                            continue
                 can_acc, reason_acc = judge_capture(
                     True, still, acc.focus, args.stationary_px, args.min_sharpness,
                     median_focus=float(np.median(focus_hist)) if focus_hist else float("nan"),
@@ -1438,6 +2026,8 @@ def _run_single(args, spec: BoardSpec, out_dir: Path) -> int:
             if cover_reached:
                 break
     finally:
+        if gate_worker is not None:
+            gate_worker.stop()
         src.release()
         if show:
             cv2.destroyAllWindows()
@@ -1480,14 +2070,26 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
     hold, gap = _auto_settings(args)
     # 同上：先建后用一个字都不能省（`selftest_window_mode` §3 会扫顺序）。
     wins = WindowManager()
-    src_l = src_r = None
+    open_failed: Exception | None = None
+    opened = None
     try:
-        src_l = _open_source(args.source_left, args.camera_left, args, side="left")
-        src_r = _open_source(args.source_right, args.camera_right, args, side="right")
+        opened = _open_sources_responsive(
+            wins, VIEW_BOTH,
+            [lambda: _open_source(args.source_left, args.camera_left, args, side="left"),
+             lambda: _open_source(args.source_right, args.camera_right, args, side="right")],
+            show=show)
+        if opened is None:
+            print("[提示] 已取消打开相机")
+            return 3
+        src_l, src_r = opened
     except Exception as exc:                                     # noqa: BLE001
-        print(f"[错误] 打不开相机/视频：{(str(exc).splitlines() or [type(exc).__name__])[0]}")
-        if src_l is not None:
-            src_l.release()
+        open_failed = exc
+        opened = None
+    finally:
+        if show and opened is None:
+            cv2.destroyAllWindows()
+    if open_failed is not None:
+        print(f"[错误] 打不开相机/视频：{(str(open_failed).splitlines() or [type(open_failed).__name__])[0]}")
         return 1
     log.info("左路 %s %dx%d；右路 %s %dx%d", src_l.info.kind, src_l.info.width,
              src_l.info.height, src_r.info.kind, src_r.info.width, src_r.info.height)
@@ -1496,6 +2098,30 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                     src_l.info.width, src_l.info.height,
                     src_r.info.width, src_r.info.height)
     log.info("双路自动保存：连稳 %d 帧、间隔 %.1f s，目标 %d 对", hold, gap, args.target)
+
+    # 实时窗口：两路各一个后台单槽 worker（各自维护 prev_corners / focus_hist）。
+    # 原来每帧 2× gate_frame（满屏板时 ~490 ms）直接把预览冻住；现在主线程
+    # 只投帧 + 取最新结果，检测全在后台。无头/video 源仍走同步节流。
+    worker_l: _AsyncGateWorker | None = None
+    worker_r: _AsyncGateWorker | None = None
+    seq_l = seq_r = -1
+
+    def _make_live_gate(prev_holder: dict, key: str):
+        def _gate(bgr: np.ndarray, hist: list[float]):
+            g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+            obs, still, can, why, prev_holder[key] = gate_frame(
+                g, spec, prev_holder[key], args.stationary_px,
+                args.min_sharpness, hist,
+                work_width=FAST_GATE_WORK_WIDTH,
+                partial_max_width=FAST_PARTIAL_MAX_WIDTH,
+                allow_enhance=False)
+            return obs, still, can, why
+        return _gate
+
+    _prev: dict[str, np.ndarray | None] = {"l": None, "r": None}
+    if show:
+        worker_l = _AsyncGateWorker(_make_live_gate(_prev, "l"))
+        worker_r = _AsyncGateWorker(_make_live_gate(_prev, "r"))
 
     saved = 0
     shots_l: list[dict] = []            # 两路各自的逐张溯源（文件名成对一致）
@@ -1515,34 +2141,133 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
     last_save_ts: float | None = None
     last_cat = ""
     last_print = 0.0
+    # 同步节流状态（无头/video 源）：只在必须重算的帧上做两路 cvtColor。
+    last_gate_ts = 0.0
+    last_obs_l = last_obs_r = None
+    last_can_l = last_can_r = False
+    last_why_l = last_why_r = "检测初始化中…"
+    still_l = still_r = float("inf")
+    last_show = 0.0
+    last_submit_ts = 0.0
+    last_gate_update_l = last_gate_update_r = 0.0
+    empty_guard_l = _EmptyReadGuard()
+    empty_guard_r = _EmptyReadGuard()
     t0 = time.perf_counter()
+    # 同步路径（无头 / video 源）与落盘前精确复核共用这一个 2 工位线程池：
+    # 左右两路 detect_board/gate_frame 并发（cv2 释放 GIL），整对耗时接近单路；
+    # finally 里 shutdown，不留下线程。
+    pair_pool: ThreadPoolExecutor | None = None
 
     try:
+        pair_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture-pair")
         while True:
             if args.timeout > 0 and time.perf_counter() - t0 >= args.timeout:
                 log.info("到 --timeout %.1f s，停止", args.timeout)
                 break
             ok_l, fl, ts_l = src_l.read()
             ok_r, fr, ts_r = src_r.read()
-            if not ok_l or fl is None or not ok_r or fr is None:
-                log.info("输入结束（有一路放完或断流）")
-                break
+            left_ok = bool(ok_l and fl is not None)
+            right_ok = bool(ok_r and fr is not None)
+            if not left_ok:
+                if not getattr(src_l, "is_live", False):
+                    log.info("输入结束（有一路放完或断流）")
+                    break
+                if empty_guard_l.stalled(src_l):
+                    err = str(getattr(src_l, "last_error", "") or "")
+                    msg = err or f"连续 {LIVE_EMPTY_TIMEOUT_S:g} 秒没有新帧"
+                    print(f"[错误] 相机取帧中断：左路 {msg}", flush=True)
+                    log.error("相机取帧中断（左路）：%s", msg)
+                    return 1
+            else:
+                empty_guard_l.reset()
+            if not right_ok:
+                if not getattr(src_r, "is_live", False):
+                    log.info("输入结束（有一路放完或断流）")
+                    break
+                if empty_guard_r.stalled(src_r):
+                    err = str(getattr(src_r, "last_error", "") or "")
+                    msg = err or f"连续 {LIVE_EMPTY_TIMEOUT_S:g} 秒没有新帧"
+                    print(f"[错误] 相机取帧中断：右路 {msg}", flush=True)
+                    log.error("相机取帧中断（右路）：%s", msg)
+                    return 1
+            else:
+                empty_guard_r.reset()
+            if not (left_ok and right_ok):
+                time.sleep(0.01)
+                continue
 
-            gl = cv2.cvtColor(fl, cv2.COLOR_BGR2GRAY)
-            gr = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
-            obs_l, still_l, can_l, why_l, prev_l = gate_frame(
-                gl, spec, prev_l, args.stationary_px, args.min_sharpness, focus_hist_l)
-            obs_r, still_r, can_r, why_r, prev_r = gate_frame(
-                gr, spec, prev_r, args.stationary_px, args.min_sharpness, focus_hist_r)
+            now_gate = time.perf_counter()
+            gl = gr = None
+            fresh_gate = False
+            if worker_l is not None and worker_r is not None:
+                # 两路后台检测：主线程不转灰度、不等待。投帧按固定间隔节流，
+                # 单槽 worker 再自动只保留最新帧。
+                if now_gate - last_submit_ts >= LIVE_GATE_EVERY_S:
+                    worker_l.submit((fl, list(focus_hist_l)))
+                    worker_r.submit((fr, list(focus_hist_r)))
+                    last_submit_ts = now_gate
+                res, seq = worker_l.latest(seq_l)
+                if res is not None:
+                    seq_l = seq
+                    obs_l, still_l, can_l, why_l = res
+                    last_obs_l, last_can_l, last_why_l = obs_l, can_l, why_l
+                    last_gate_update_l = now_gate
+                    fresh_gate = True
+                else:
+                    obs_l = last_obs_l if last_obs_l is not None else BoardObservation()
+                    can_l, why_l = last_can_l, last_why_l
+                res, seq = worker_r.latest(seq_r)
+                if res is not None:
+                    seq_r = seq
+                    obs_r, still_r, can_r, why_r = res
+                    last_obs_r, last_can_r, last_why_r = obs_r, can_r, why_r
+                    last_gate_update_r = now_gate
+                    fresh_gate = True
+                else:
+                    obs_r = last_obs_r if last_obs_r is not None else BoardObservation()
+                    can_r, why_r = last_can_r, last_why_r
+            else:
+                # 同步路径：两路检测共用 GATE_EVERY_S 节流；跳过的帧连
+                # cvtColor 都不做，500 帧双路视频才能跑满采集速度。
+                must_recompute = (
+                    now_gate - last_gate_ts >= GATE_EVERY_S
+                    or last_obs_l is None or last_obs_r is None
+                    or stable > 0
+                )
+                if must_recompute:
+                    gl = cv2.cvtColor(fl, cv2.COLOR_BGR2GRAY)
+                    gr = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+                    (obs_l, still_l, can_l, why_l, prev_l), \
+                        (obs_r, still_r, can_r, why_r, prev_r) = _pair_run(
+                            pair_pool,
+                            lambda t: gate_frame(
+                                t[0], spec, t[1], args.stationary_px,
+                                args.min_sharpness, t[2],
+                                allow_enhance=not bool(getattr(src_l, "is_live", False))),
+                            (gl, prev_l, focus_hist_l),
+                            (gr, prev_r, focus_hist_r))
+                    last_gate_ts = now_gate
+                    last_obs_l, last_can_l, last_why_l = obs_l, can_l, why_l
+                    last_obs_r, last_can_r, last_why_r = obs_r, can_r, why_r
+                else:
+                    obs_l, can_l, why_l = last_obs_l, last_can_l, last_why_l
+                    obs_r, can_r, why_r = last_obs_r, last_can_r, last_why_r
             both_ok = can_l and can_r
-            stable = stable + 1 if both_ok else 0
+            if worker_l is None or fresh_gate:
+                stable = stable + 1 if both_ok else 0
             ts = max(ts_l, ts_r)
             since = float("inf") if last_save_ts is None else ts - last_save_ts
             go, auto_reason = (should_autosave(stable, hold, since, gap)
                                if both_ok else (False, why_l or why_r))
+            if worker_l is not None and go and not fresh_gate:
+                go = False
+                auto_reason = "等待新的后台检测结果"
 
             pressed = -1
-            if show:
+            if show and now_gate - last_show >= PREVIEW_EVERY_S:
+                # 预览限到 30 Hz：两路采集/检测全速跑，HUD 与 waitKey 按
+                # 人眼需要的频率做（见 `_run_single` 同一条注释）。
+                last_show = now_gate
                 # 两路各自的原因 + **共同可见**状态：单板参考图的核心就是
                 # "同一块板同一位置，两路同时看到" —— 所以这一条必须一眼可见，
                 # 不能只显示"左 OK / 右：还在动"就完事。
@@ -1581,7 +2306,7 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
             manual = show and pressed == 32
             if not both_ok and not manual:
                 now = time.perf_counter()
-                cat = (why_l or why_r).split()[0]
+                cat = _reason_tag(why_l or why_r)
                 if cat != last_cat or now - last_print > 0.5:
                     log.info("跳过：左 %s｜右 %s", why_l or "OK", why_r or "OK")
                     last_cat = cat
@@ -1590,7 +2315,7 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
 
             if not (go or manual):
                 now = time.perf_counter()
-                cat = auto_reason.split()[0]
+                cat = _reason_tag(auto_reason)
                 if cat != last_cat or now - last_print > 0.5:
                     log.info("不存：%s", auto_reason)
                     last_cat = cat
@@ -1598,18 +2323,14 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                 continue
 
             # 两路都精确复核：整板失败再用局部格网；两级都失败才分自动/手动。
-            acc_l = detect_board(gl, spec, exhaustive=True)
-            acc_r = detect_board(gr, spec, exhaustive=True)
-            det_l = (acc_l.detector or "sb") if acc_l.found else ""
-            det_r = (acc_r.detector or "sb") if acc_r.found else ""
-            if not acc_l.found:
-                p = _detect_partial_board(gl, spec)
-                if p.found:
-                    acc_l, det_l = p, "partial_subgrid"
-            if not acc_r.found:
-                p = _detect_partial_board(gr, spec)
-                if p.found:
-                    acc_r, det_r = p, "partial_subgrid"
+            # 预览走后台线程时主线程没转过灰度，这里才按需转一次；精确复核
+            # 与局部降级都保持全分辨率，不共享 fast_preview 的快路径参数。
+            if gl is None:
+                gl = cv2.cvtColor(fl, cv2.COLOR_BGR2GRAY)
+            if gr is None:
+                gr = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+            (acc_l, det_l), (acc_r, det_r) = _pair_run(
+                pair_pool, lambda g: _exact_board_review(g, spec), gl, gr)
             raw_pair = not (acc_l.found and acc_r.found)
             if raw_pair and not manual:
                 log.info("跳过：精确复核 左 %s｜右 %s",
@@ -1622,6 +2343,39 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
                 focus_l = focus_r = 0.0
                 print("[手动存原图] 未检出完整/局部棋盘，已直接保存原图")
             else:
+                # 后台结果可能滞后：落盘前拿**当前帧**全分辨率精确复核角点
+                # 与最近一次后台观测对比，确认双路当前帧都停稳且结果够新。
+                if worker_l is not None:
+                    prev_l_corners = (
+                        last_obs_l.corners
+                        if (last_obs_l is not None and last_obs_l.found
+                            and last_obs_l.corners is not None) else None)
+                    prev_r_corners = (
+                        last_obs_r.corners
+                        if (last_obs_r is not None and last_obs_r.found
+                            and last_obs_r.corners is not None) else None)
+                    if manual:
+                        if prev_l_corners is not None and acc_l.corners is not None:
+                            still_l = corner_shift_px(prev_l_corners, acc_l.corners)
+                        if prev_r_corners is not None and acc_r.corners is not None:
+                            still_r = corner_shift_px(prev_r_corners, acc_r.corners)
+                    else:
+                        if (prev_l_corners is None or prev_r_corners is None
+                                or acc_l.corners is None or acc_r.corners is None
+                                or now_gate - last_gate_update_l > ASYNC_STILL_MAX_AGE_S
+                                or now_gate - last_gate_update_r > ASYNC_STILL_MAX_AGE_S):
+                            log.info("跳过：后台检测结果缺失或过旧，无法确认当前帧停稳")
+                            stable = 0
+                            continue
+                        still_l = corner_shift_px(prev_l_corners, acc_l.corners)
+                        still_r = corner_shift_px(prev_r_corners, acc_r.corners)
+                        if (not math.isfinite(still_l) or not math.isfinite(still_r)
+                                or still_l > float(args.stationary_px)
+                                or still_r > float(args.stationary_px)):
+                            log.info("跳过：当前帧仍在移动（左 %.1f px / 右 %.1f px，上限 %.1f）",
+                                     still_l, still_r, args.stationary_px)
+                            stable = 0
+                            continue
                 ok_l2, why_l2 = judge_capture(
                     True, still_l, acc_l.focus, args.stationary_px, args.min_sharpness,
                     median_focus=float(np.median(focus_hist_l)) if focus_hist_l else float("nan"),
@@ -1682,6 +2436,12 @@ def _run_both(args, spec: BoardSpec, out_left: Path, out_right: Path) -> int:
             if saved >= args.target:
                 break
     finally:
+        if worker_l is not None:
+            worker_l.stop()
+        if worker_r is not None:
+            worker_r.stop()
+        if pair_pool is not None:
+            pair_pool.shutdown(wait=True)
         src_l.release()
         src_r.release()
         if show:

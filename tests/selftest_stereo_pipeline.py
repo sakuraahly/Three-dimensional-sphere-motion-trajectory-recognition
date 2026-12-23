@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -50,6 +52,9 @@ from stereo import (
 )
 from stereo.fov_align import FovAlignment, estimate_fov_alignment
 from stereo.joint_refine import describe_result, refine_pair
+from stereo.motion import (kinematics, resample_uniform, smooth_positions,
+                           split_segments)
+from stereo.sync import brightness_jumps, brightness_series
 from stereo.triangulate import (anchor_accepts, anchor_problem,
                                 build_radius_anchor, epipolar_gate_px,
                                 rectify_point_left, rectify_point_right)
@@ -115,6 +120,338 @@ def test_sync() -> bool:
     ok = ok and good
     print(f"  时间戳兜底：右路晚 3 帧 -> offset={ts.offset:+d}，"
           f"中位差 {ts.median_abs_ms:.2f} ms  {'通过' if good else '不达标'}")
+    return ok
+
+
+def test_motion_sync_fusion_edge_cases() -> bool:
+    """motion / depth_fusion / sync 的退化输入与快速路径判据（无 Tk/硬件）。"""
+    print("----- 运动学 / 深度融合 / 同步的退化输入与快速路径 -----")
+    checks: list[tuple[str, bool]] = []
+
+    def _no_runtime_warning(fn):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            value = fn()
+        runtime = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        return value, runtime
+
+    # ---------------- motion.py ----------------
+    t0 = np.empty(0)
+    P0 = np.zeros((0, 3))
+    segs0 = split_segments(t0)
+    out0, valid0 = smooth_positions(t0, P0)
+    kin0 = kinematics(t0, P0)
+    tu0, Pu0 = resample_uniform(t0, P0, 1.0 / 30.0)
+    checks.append((
+        "motion 空数组 (0,3)：不崩、形状保持、无 NaN/Inf 产生",
+        segs0 == [] and out0.shape == (0, 3) and Pu0.shape == (0, 3)
+        and valid0.size == 0 and kin0["V"].shape == (0, 3)
+        and kin0["speed"].shape == (0,)))
+
+    t1 = np.array([0.0])
+    P1 = np.array([[1.0, 2.0, 3.0]])
+    segs1 = split_segments(t1)
+    out1, valid1 = smooth_positions(t1, P1)
+    kin1 = kinematics(t1, P1, smooth=False)
+    checks.append((
+        "motion 1 点：分段保留、不平滑标 False、速度留 NaN（未参与计算）",
+        len(segs1) == 1 and segs1[0].tolist() == [0]
+        and np.array_equal(out1, P1) and not bool(np.any(valid1))
+        and kin1["segment"].tolist() == [-1]
+        and bool(np.all(np.isnan(kin1["V"])))
+        and bool(np.all(np.isnan(kin1["A"])))))
+
+    t2 = np.array([0.0, 1.0 / 30.0])
+    P2 = np.column_stack([0.5 * t2, np.zeros(2), np.zeros(2)])
+    out2, valid2 = smooth_positions(t2, P2)
+    kin2, warn2 = _no_runtime_warning(
+        lambda: kinematics(t2, P2, smooth=False))
+    finite_v = bool(np.all(np.isfinite(kin2["V"])))
+    speed_err = (float(np.max(np.abs(kin2["speed"] - 0.5)))
+                 if finite_v else 9e9)
+    checks.append((
+        f"motion 2 点：不平滑、速度有限且={speed_err:.1e} 误差、加速度留 NaN（无除零/警告）",
+        np.array_equal(out2, P2) and not bool(np.any(valid2))
+        and finite_v and speed_err < 1e-9
+        and bool(np.all(np.isnan(kin2["A"]))) and not warn2))
+
+    t_dup = np.array([0.0, 0.033, 0.033, 0.099, 0.132])
+    P5 = np.column_stack([0.5 * t_dup, np.zeros(5), np.zeros(5)])
+    out_dup, valid_dup = smooth_positions(t_dup, P5)
+    kin_dup, warn_dup = _no_runtime_warning(
+        lambda: kinematics(t_dup, P5, smooth=False))
+    checks.append((
+        "motion 重复时间戳：平滑整段跳过、速度/加速度全 NaN 且无 inf/警告",
+        not bool(np.any(valid_dup)) and np.array_equal(out_dup, P5)
+        and bool(np.all(np.isnan(kin_dup["V"])))
+        and bool(np.all(np.isnan(kin_dup["A"])))
+        and not bool(np.any(np.isinf(kin_dup["V"]))) and not warn_dup))
+
+    t_non = np.array([0.0, 0.066, 0.033, 0.099, 0.132])
+    P_non = np.column_stack([0.5 * t_non, np.zeros(5), np.zeros(5)])
+    out_non, valid_non = smooth_positions(t_non, P_non)
+    kin_non, warn_non = _no_runtime_warning(
+        lambda: kinematics(t_non, P_non, smooth=False))
+    checks.append((
+        "motion 非单调时间：整段标 False、区间不求导、无 inf/警告",
+        not bool(np.any(valid_non)) and np.array_equal(out_non, P_non)
+        and bool(np.all(np.isnan(kin_non["V"])))
+        and bool(np.all(np.isnan(kin_non["A"]))) and not warn_non))
+
+    t_nan = np.array([0.0, 0.033, np.nan, 0.099, 0.132])
+    t_inf = np.array([0.0, 0.033, np.inf, 0.099, 0.132])
+    Pn = np.column_stack([0.5 * np.arange(5.0), np.zeros(5), np.zeros(5)])
+    out_nan, valid_nan = _no_runtime_warning(
+        lambda: smooth_positions(t_nan, Pn))[0]
+    kin_nan, warn_nan = _no_runtime_warning(
+        lambda: kinematics(t_nan, Pn, smooth=False))
+    out_inf, valid_inf = _no_runtime_warning(
+        lambda: smooth_positions(t_inf, Pn))[0]
+    kin_inf, warn_inf = _no_runtime_warning(
+        lambda: kinematics(t_inf, Pn, smooth=False))
+    checks.append((
+        "motion NaN/Inf 时间戳：不崩、无警告、保持原始位置、不产生 inf",
+        not bool(np.any(valid_nan)) and not bool(np.any(valid_inf))
+        and bool(np.all(np.isfinite(out_nan))) and bool(np.all(np.isfinite(out_inf)))
+        and bool(np.all(np.isnan(kin_nan["V"])))
+        and not bool(np.any(np.isinf(kin_nan["V"])))
+        and not bool(np.any(np.isinf(kin_inf["V"])))
+        and not warn_nan and not warn_inf))
+
+    P_bad = np.column_stack([0.5 * np.arange(6.0) / 30.0,
+                             np.zeros(6), np.zeros(6)])
+    t6 = np.arange(6.0) / 30.0
+    P_bad[2, 1] = np.nan
+    out_bad, valid_bad = _no_runtime_warning(
+        lambda: smooth_positions(t6, P_bad))[0]
+    kin_bad, warn_bad = _no_runtime_warning(
+        lambda: kinematics(t6, P_bad, smooth=False))
+    P_inf_coord = P_bad.copy()
+    P_inf_coord[2, 1] = np.inf
+    out_infc, valid_infc = _no_runtime_warning(
+        lambda: smooth_positions(t6, P_inf_coord))[0]
+    kin_infc, warn_infc = _no_runtime_warning(
+        lambda: kinematics(t6, P_inf_coord, smooth=False))
+    checks.append((
+        "motion NaN/Inf 坐标：不标“已平滑”、整段不求导、无 inf/警告",
+        not bool(np.any(valid_bad)) and not bool(np.any(valid_infc))
+        and np.array_equal(out_bad, P_bad, equal_nan=True)
+        and np.array_equal(out_infc, P_inf_coord)
+        and bool(np.all(np.isnan(kin_bad["V"])))
+        and bool(np.all(np.isnan(kin_infc["V"])))
+        and not bool(np.any(np.isinf(kin_infc["V"])))
+        and not warn_bad and not warn_infc))
+
+    # 混合段：前一段正常、后一段坏坐标；正常段仍应被处理。
+    t_mix = np.concatenate([t6, t6 + 1.0])
+    P_mix = np.vstack([np.column_stack([0.5 * t6, np.zeros(6), np.zeros(6)]),
+                       np.column_stack([0.5 * (t6 + 1.0), np.zeros(6),
+                                        np.zeros(6)])])
+    P_mix[8, 2] = np.nan
+    out_mix, valid_mix = _no_runtime_warning(
+        lambda: smooth_positions(t_mix, P_mix))[0]
+    checks.append((
+        "motion 混合段：坏坐标只影响本段，好段仍平滑/标 True",
+        bool(np.all(valid_mix[:6])) and not bool(np.any(valid_mix[6:]))
+        and np.array_equal(out_mix[6:], P_mix[6:], equal_nan=True)))
+
+    # resample_uniform 的坏 dt / 坏时间 / 长度不一致
+    tu_nan, Pu_nan = _no_runtime_warning(
+        lambda: resample_uniform(t6[:3], P_mix[:3], float("nan")))[0]
+    tu_zero, Pu_zero = resample_uniform(t6[:3], P_mix[:3], 0.0)
+    tu_bad_t, Pu_bad_t = resample_uniform(t_inf[:3], P_mix[:3], 1.0 / 30.0)
+    tu_non_t, Pu_non_t = resample_uniform(t_non[:3], P_mix[:3], 1.0 / 30.0)
+    try:
+        resample_uniform(t6[:3], P_mix[:2], 1.0 / 30.0)
+        mismatch = ""
+    except ValueError as exc:
+        mismatch = str(exc)
+    t_lin = np.array([0.0, 0.01, 0.03])
+    P_lin = np.column_stack([2.0 * t_lin, np.ones(3), np.zeros(3)])
+    tu_lin, Pu_lin = resample_uniform(t_lin, P_lin, 0.01)
+    checks.append((
+        "resample_uniform：坏 dt/坏时间原样返回、长度不一致点名 ValueError、好数据插值正确",
+        np.array_equal(Pu_nan, P_mix[:3]) and np.array_equal(Pu_zero, P_mix[:3])
+        and np.array_equal(Pu_bad_t, P_mix[:3])
+        and np.array_equal(Pu_non_t, P_mix[:3])
+        and "长度不一致" in mismatch
+        and tu_lin.size == 4 and abs(Pu_lin[2, 0] - 0.04) < 1e-12))
+
+    try:
+        split_segments(t6, float("nan"))
+        bad_gap = ""
+    except ValueError as exc:
+        bad_gap = str(exc)
+    checks.append(("split_segments：非有限 max_gap_s 给清晰 ValueError",
+                   "max_gap_s" in bad_gap))
+
+    # ---------------- depth_fusion.py ----------------
+    z_s = stereo_depth(90.0, 900.0, 0.100)
+    z_neg = stereo_depth(-90.0, 900.0, 0.100)
+    z_m = mono_depth(18.0, 900.0, 0.040)
+    z_f, sig_f = fuse_depth(1.0, 0.01, 1.0, 0.05)
+    bad_depths = [
+        stereo_depth(0.0, 900.0, 0.1),
+        stereo_depth(float("nan"), 900.0, 0.1),
+        stereo_depth(float("inf"), 900.0, 0.1),
+        stereo_depth(90.0, float("nan"), 0.1),
+        stereo_depth(90.0, 900.0, float("inf")),
+        stereo_depth(90.0, -1.0, 0.1),
+        stereo_depth(90.0, 900.0, 0.0),
+        mono_depth(0.0, 900.0, 0.04),
+        mono_depth(-2.0, 900.0, 0.04),
+        mono_depth(float("nan"), 900.0, 0.04),
+        mono_depth(float("inf"), 900.0, 0.04),
+        mono_depth(18.0, 900.0, float("nan")),
+        mono_depth(18.0, float("inf"), 0.04),
+        mono_depth(18.0, 900.0, -0.04),
+    ]
+    checks.append((
+        "depth_fusion 单路：正常值精确、NaN/Inf/<=0 全部返回 inf",
+        abs(z_s - 1.0) < 1e-12 and abs(z_neg - 1.0) < 1e-12
+        and abs(z_m - 1.0) < 1e-12
+        and all(math.isinf(v) and v > 0 for v in bad_depths),
+    ))
+    checks.append((
+        f"fuse_depth 正常融合 Z={z_f:.6f} σ={sig_f:.6f}（与旧精度一致）",
+        abs(z_f - 1.0) < 1e-12 and abs(sig_f - 0.01 / math.sqrt(1.04)) < 1e-12))
+
+    fb_pairs = [
+        (fuse_depth(float("inf"), 0.0, 1.2, 0.05), (1.2, 0.05)),
+        (fuse_depth(float("nan"), 0.01, 1.2, 0.05), (1.2, 0.05)),
+        (fuse_depth(1.0, 0.0, 1.2, 0.05), (1.2, 0.05)),
+        (fuse_depth(1.0, -0.1, 1.2, 0.05), (1.2, 0.05)),
+        (fuse_depth(0.0, 0.01, 1.2, 0.05), (1.2, 0.05)),
+        (fuse_depth(-1.0, 0.01, 1.2, 0.05), (1.2, 0.05)),
+        (fuse_depth(1.0, 0.01, float("nan"), 0.05), (1.0, 0.01)),
+        (fuse_depth(1.0, 0.01, float("inf"), 0.05), (1.0, 0.01)),
+        (fuse_depth(1.0, 0.01, 1.2, 0.0), (1.0, 0.01)),
+        (fuse_depth(1.0, 0.01, 1.2, float("inf")), (1.0, 0.01)),
+        (fuse_depth(float("inf"), 0.1, float("nan"), 0.1),
+         (math.inf, math.inf)),
+    ]
+    fb_ok = True
+    for got, want in fb_pairs:
+        if math.isinf(want[0]):
+            fb_ok = fb_ok and math.isinf(got[0]) and math.isinf(got[1])
+        else:
+            fb_ok = (fb_ok and abs(got[0] - want[0]) < 1e-12
+                     and abs(got[1] - want[1]) < 1e-12)
+    checks.append(("fuse_depth 单路无效/nan/inf/<=0/σ<=0 全退化到另一路，两路无效 (inf,inf)",
+                   fb_ok))
+
+    ext, warn_ext = _no_runtime_warning(
+        lambda: (fuse_depth(1.0, 1e200, 2.0, 1e200),
+                 fuse_depth(1.0, 1e-300, 2.0, 1e-300)))
+    (z_big, s_big), (z_small, s_small) = ext
+    checks.append((
+        "fuse_depth 极端 σ（1e±300）不除零/不上溢，结果有限且为正",
+        math.isfinite(z_big) and abs(z_big - 1.5) < 1e-12
+        and math.isfinite(s_big) and s_big > 0
+        and math.isfinite(z_small) and abs(z_small - 1.5) < 1e-12
+        and math.isfinite(s_small) and s_small > 0 and not warn_ext))
+
+    # ---------------- sync.py ----------------
+    rng = np.random.default_rng(1234)
+    gray_frames = [rng.integers(0, 256, (h, w), dtype=np.uint8)
+                   for h, w in ((1, 1), (3, 5), (48, 64))]
+    bgr_frames = [rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+                  for h, w in ((1, 1), (3, 5), (48, 64))]
+    got_gray, warn_gray = _no_runtime_warning(
+        lambda: brightness_series(gray_frames))
+    got_bgr, warn_bgr = _no_runtime_warning(
+        lambda: brightness_series(bgr_frames))
+    ref_gray = np.array([f.mean() for f in gray_frames], dtype=float)
+    ref_bgr = np.array([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).mean()
+                        for f in bgr_frames], dtype=float)
+    got_sm = brightness_series(gray_frames, smooth=3)
+    ref_sm = np.convolve(ref_gray, np.ones(3) / 3.0, mode="same")
+    checks.append((
+        "brightness_series 快速 cv2.mean 路径与 numpy 参考一致（uint8 灰度/BGR/平滑）",
+        got_gray.size == 3 and got_bgr.size == 3
+        and float(np.max(np.abs(got_gray - ref_gray))) < 1e-9
+        and float(np.max(np.abs(got_bgr - ref_bgr))) < 1e-9
+        and float(np.max(np.abs(got_sm - ref_sm))) < 1e-9
+        and not warn_gray and not warn_bgr))
+    empty_series = brightness_series([])
+    float_series = brightness_series([np.full((2, 2), 0.5, np.float32)])
+    checks.append((
+        "brightness_series 空序列/浮点帧仍可用（浮点帧保留 numpy 精度）",
+        empty_series.size == 0 and abs(float(float_series[0]) - 0.5) < 1e-6))
+
+    j_empty = brightness_jumps([])
+    j_one = brightness_jumps([5.0])
+    j_const = brightness_jumps(np.full(10, 120.0), min_jump=0.5)
+    base_j = np.full(30, 10.0)
+    for idx in (5, 14, 24):
+        base_j[idx] += 60.0
+    j_peak = brightness_jumps(base_j, min_jump=1.0)
+    j_nan, warn_nan = _no_runtime_warning(
+        lambda: brightness_jumps([10.0, np.nan, 60.0, 10.0, np.inf]))
+    checks.append((
+        "brightness_jumps 空/单点/常量安全，峰值计数正确，NaN/Inf 不产生 nan",
+        j_empty["peak_count"] == 0 and j_one["peak_count"] == 0
+        and j_const["max_jump"] == 0.0 and j_const["peak_count"] == 0
+        and j_peak["peak_count"] == 6
+        and math.isfinite(j_nan["max_jump"])
+        and math.isfinite(j_nan["median_abs_diff"])
+        and math.isfinite(j_nan["threshold"]) and j_nan["peak_count"] == 0
+        and not warn_nan))
+
+    res_cases = {}
+    res_cases["empty"], w1 = _no_runtime_warning(
+        lambda: find_offset([], [], SyncConfig(max_offset=20)))
+    res_cases["short"], w2 = _no_runtime_warning(
+        lambda: find_offset([1.0, 2.0], [1.0, 2.0], SyncConfig(max_offset=20)))
+    res_cases["const"], w3 = _no_runtime_warning(
+        lambda: find_offset(np.full(120, 120.0), np.full(120, 120.0),
+                            SyncConfig(max_offset=20)))
+    res_cases["nan"], w4 = _no_runtime_warning(
+        lambda: find_offset(np.array([1.0, np.nan, 3.0, 4.0]),
+                            np.array([1.0, 2.0, 3.0, 4.0]),
+                            SyncConfig(max_offset=3)))
+    res_cases["inf"], w5 = _no_runtime_warning(
+        lambda: find_offset(np.array([1.0, np.inf, 3.0, 4.0]),
+                            np.array([1.0, 2.0, 3.0, 4.0]),
+                            SyncConfig(max_offset=3)))
+    checks.append((
+        "find_offset 空/<3 帧/常量/NaN/Inf：无异常警告，不可用，NaN/Inf 给出明确说明",
+        all(not r.usable for r in res_cases.values())
+        and res_cases["empty"].offset == 0 and res_cases["short"].offset == 0
+        and res_cases["const"].offset == 0
+        and res_cases["const"].confidence == 0.0
+        and "序列太短" in res_cases["empty"].note
+        and "非有限值" in res_cases["nan"].note
+        and "非有限值" in res_cases["inf"].note
+        and not (w1 or w2 or w3 or w4 or w5)))
+
+    ts_good = np.arange(12.0) / 30.0
+    ts_empty, tw1 = _no_runtime_warning(
+        lambda: timestamp_offset([], [], 30.0))
+    ts_short, tw2 = _no_runtime_warning(
+        lambda: timestamp_offset([0.0, 0.1, 0.2], [0.0, 0.1, 0.2], 30.0))
+    ts_nan, tw3 = _no_runtime_warning(
+        lambda: timestamp_offset(
+            np.array([0.0, 0.033, np.nan, 0.099, 0.132, 0.165]),
+            ts_good[:6], 30.0))
+    ts_const, tw4 = _no_runtime_warning(
+        lambda: timestamp_offset(np.full(12, 0.5), np.full(12, 0.5), 30.0))
+    ts_fps, tw5 = _no_runtime_warning(
+        lambda: timestamp_offset(ts_good, ts_good, float("nan")))
+    checks.append((
+        "timestamp_offset 空/<5/NaN/常量时间戳/非法 fps：不可用且无异常/警告",
+        not any(t.usable for t in (ts_empty, ts_short, ts_nan, ts_const, ts_fps))
+        and math.isinf(ts_empty.median_abs_ms)
+        and "非有限值" in ts_nan.note
+        and "常量" in ts_const.note
+        and "帧率" in ts_fps.note
+        and ts_const.offset == 0
+        and not (tw1 or tw2 or tw3 or tw4 or tw5)))
+
+    ok = True
+    for label, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {label}")
+        ok = ok and passed
     return ok
 
 
@@ -1214,11 +1551,1068 @@ def test_joint_refine() -> bool:
     return ok
 
 
+def test_cli_entrypoint_contract() -> bool:
+    """入口脚本的坏参数/坏输入必须**干净退出**，不甩 traceback（2026-12-14 审计）。
+
+    守的都是本轮真查出来的缺陷：
+
+    - `apps/calibrate_stereo.py` 的 joint 路径把
+      ``{"cols","rows","square"}`` 交给 `make_board_spec()`，而它只读
+      ``values["square_mm"]`` → **平行/大角度标定在开相机之前就 KeyError**
+      （GUI「开始标定」100% 失败）。这里用 `main()` 的真实字典形状钉住。
+    - `run_stereo_video.py` 缺会话 / `run_video.py` 缺输入文件时，库层抛的
+      `SessionError` / `FileNotFoundError` 以前没人接 → 一段 traceback。
+    - `check_stereo_setup.py --cols 0` / `verify_stereo.py --cols 0` 以前也在
+      `BoardSpec` 的 `ValueError` 上崩（其它标定入口早就是 `[参数错误]` + 2）。
+    - `check_dataset.py --root <拼错的目录>` 以前与“根下还没有会话”同样返回 0，
+      会被 run_all/GUI 当成**校验通过**。
+    - `calibrate_mono.py --check` 在“一张棋盘都没检出”时以前返回 0
+      （模块头写的是“1 = 这组图不可用”）。
+    """
+    import os
+    import subprocess
+
+    from apps.calibrate_stereo import make_board_spec
+    from apps.run_stereo_video import _parse_horizons
+
+    checks: list[tuple[str, bool]] = []
+
+    # 1) 板规格：main() 的原始字典（square）与核对结果（square_mm）都必须能构造
+    spec_a, code_a = make_board_spec({"cols": 8, "rows": 5, "square": 25})
+    spec_b, code_b = make_board_spec({"cols": 8, "rows": 5, "square_mm": 25})
+    checks.append((
+        "make_board_spec 接受 main() 的 --square 字典（joint 标定不再 KeyError）",
+        code_a == 0 and spec_a is not None and spec_a.square_mm == 25.0))
+    checks.append((
+        "make_board_spec 仍接受 resolve_board_spec 的 square_mm 键",
+        code_b == 0 and spec_b == spec_a))
+
+    # 2) --predict-horizons：nan/inf/0/负数/空/非数字都必须在开跑前被拒
+    bad_all_rejected = True
+    for text in ("nan", "inf", "0", "-1", "", "0.1,abc"):
+        try:
+            _parse_horizons(text)
+        except ValueError:
+            continue
+        bad_all_rejected = False
+    checks.append((
+        "--predict-horizons 拒绝 nan/inf/0/负数/空/非数字",
+        bad_all_rejected and _parse_horizons("0.1,0.2") == (0.1, 0.2)))
+
+    # 3) 实时双目：--max-skew-ms nan/-5 会让门禁静默失效或丢掉每一对
+    import apps.run_realtime_stereo as rts
+
+    def _arg_error(argv: list[str]) -> int:
+        try:
+            rts.parse_args(argv)
+        except SystemExit as exc:
+            return int(exc.code or 0)
+        return 0
+
+    default = rts.parse_args([])
+    checks.append((
+        "--max-skew-ms nan/-5 被 argparse 拒绝（退出 2）",
+        _arg_error(["--max-skew-ms", "nan"]) == 2
+        and _arg_error(["--max-skew-ms", "-5"]) == 2))
+    checks.append((
+        "默认 --max-skew-ms 仍是 60 ms（不合法的校验没改掉旧行为）",
+        abs(float(default.max_skew_ms) - 60.0) < 1e-9))
+
+    # 4) --focal 非法值不能偷偷乘进深度：保持原 fx + 来源说明里明确警告
+    from types import SimpleNamespace
+
+    from apps._common import apply_mono_calibration
+    from sphere_tracker.config import AppConfig
+
+    cfg = AppConfig()
+    cfg.camera.fx = 1234.5
+    note = apply_mono_calibration(
+        cfg, SimpleNamespace(focal=float("nan"), mono_calib=None,
+                             no_mono_calib=True))
+    checks.append((
+        "--focal nan 被忽略、fx 保持原值且来源说明里有警告",
+        abs(float(cfg.camera.fx) - 1234.5) < 1e-9 and "已忽略" in note))
+
+    # 5) 真跑入口：坏输入必须 exit 非 0、输出人话、且没有 Traceback
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    tmp = Path(tempfile.mkdtemp(prefix="cli_contract_"))
+    missing = tmp / "missing_session"
+
+    def _run(rel: str, *argv: str) -> tuple[int, str]:
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "apps" / rel), *argv],
+            cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", env=env, timeout=180)
+        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+    rc, out = _run("run_stereo_video.py", str(missing))
+    checks.append((
+        "run_stereo_video 缺会话 -> 退出 2，无 traceback",
+        rc == 2 and "Traceback" not in out and "读不了会话" in out))
+
+    rc, out = _run("run_video.py", str(tmp / "missing_clip.mp4"),
+                   "--ball-diameter", "0.0216", "--method", "color")
+    checks.append((
+        "run_video 缺输入文件 -> 退出 2，无 traceback",
+        rc == 2 and "Traceback" not in out and "打不开输入" in out))
+
+    rc, out = _run("tools/check_stereo_setup.py", "--cols", "0", "--no-show")
+    checks.append((
+        "check_stereo_setup --cols 0 -> [参数错误] + 2，无 traceback",
+        rc == 2 and "[参数错误]" in out and "Traceback" not in out))
+
+    rc, out = _run("tools/check_dataset.py", "--root", str(tmp / "missing_root"))
+    checks.append((
+        "check_dataset --root 拼错 -> 退出 2（不再冒充“没有会话 = 通过”）",
+        rc == 2 and "不存在" in out and "Traceback" not in out))
+
+    blank_dir = tmp / "blank_board"
+    blank_dir.mkdir()
+    cv2.imwrite(str(blank_dir / "blank.png"),
+                np.full((480, 640, 3), 127, np.uint8))
+    rc, out = _run("calibrate_mono.py", "--dir", str(blank_dir), "--check")
+    checks.append((
+        "calibrate_mono --check 一张棋盘都没检出 -> 退出 1（不再报“通过”）",
+        rc == 1 and "不通过" in out and "Traceback" not in out))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
+def test_realtime_recording_reliability() -> bool:
+    """实时/录制入口的坏参数、断线停录、资源释放与原子元数据（2026-12-15）。"""
+    print("----- 实时/录制可靠性：坏参数 / 断线 / 释放 / 原子元数据 -----")
+    import contextlib
+    import csv as _csv
+    import io
+    import json
+    import threading
+    from unittest.mock import patch
+
+    import apps.record_mono as record_mono
+    import apps.record_stereo as record_stereo
+    import apps.run_realtime as run_realtime
+    import apps.run_realtime_stereo as rts
+    import sphere_tracker.sources as sources
+    from sphere_tracker import video_profiles
+
+    checks: list[tuple[str, bool]] = []
+
+    def _arg_exit(fn, argv) -> int:
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                fn(argv)
+            except SystemExit as exc:
+                return int(exc.code or 0)
+        return 0
+
+    def _code_noarg(fn, argv) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                rc = fn(argv)
+            except SystemExit as exc:
+                rc = int(exc.code if exc.code is not None else 2)
+        return int(rc), buf.getvalue()
+
+    # 1) run_realtime：nan/inf/0/负数数值参数在开相机前被 argparse 拒绝
+    bad_rt = [
+        ["--width", "0"], ["--height", "-1"], ["--fps", "0"],
+        ["--fps", "nan"], ["--ball-diameter", "nan"],
+        ["--ball-diameter", "-1"], ["--horizon", "0"],
+        ["--horizon", "inf"], ["--scale", "0"],
+        ["--display-width", "-5"], ["--detect-width", "-1"],
+        ["--log-every", "-1"], ["--log-every", "nan"],
+    ]
+    rejected = sum(1 for argv in bad_rt if _arg_exit(run_realtime.parse_args, argv) == 2)
+    checks.append((
+        "run_realtime 拒绝 nan/inf/0/负数数值参数（退出码 2）",
+        rejected == len(bad_rt)))
+    default_rt = run_realtime.parse_args([])
+    checks.append((
+        "run_realtime 默认参数仍可用（默认采集档/帧率未改）",
+        default_rt.width == video_profiles.DEFAULT.width
+        and default_rt.height == video_profiles.DEFAULT.height
+        and abs(float(default_rt.fps) - video_profiles.DEFAULT_FPS) < 1e-9))
+
+    # 2) run_realtime_stereo：同样在开相机前拒绝，默认仍自动挑相机
+    bad_rts = [
+        ["--width", "-1"], ["--height", "-1"], ["--exposure-us", "nan"],
+        ["--exposure-us", "-1"], ["--detect-width", "-1"],
+        ["--display-width", "-1"], ["--horizon", "nan"], ["--horizon", "0"],
+        ["--log-every", "-1"], ["--log-every", "inf"],
+        ["--max-skew-ms", "nan"],
+    ]
+    ok_rts = all(_arg_exit(rts.parse_args, a) == 2 for a in bad_rts)
+    default_rts = rts.parse_args([])
+    checks.append((
+        "run_realtime_stereo 拒绝 NaN/Inf/负数参数且默认仍自动挑相机",
+        ok_rts and default_rts.auto_cameras is True))
+
+    # 3) record_stereo：坏数值参数在开相机/读标定前干净退出 2，无 traceback
+    bad_stereo = [
+        ["--duration", "-1"], ["--duration", "nan"], ["--fps", "nan"],
+        ["--exposure-us", "nan"], ["--exposure-us", "-1"],
+        ["--width", "0"], ["--height", "-1"], ["--baseline-mm", "nan"],
+    ]
+    ok_st = 0
+    for argv in bad_stereo:
+        rc, out = _code_noarg(record_stereo.main, argv)
+        if rc == 2 and "Traceback" not in out:
+            ok_st += 1
+    checks.append((
+        "record_stereo 坏数值参数开相机前退出 2、无 traceback",
+        ok_st == len(bad_stereo)))
+
+    # 4) record_mono：坏数值参数退出 2 并明确 [参数错误]
+    bad_mono = [
+        ["--width", "0"], ["--height", "-1"], ["--fps", "nan"],
+        ["--fps", "0"], ["--duration", "-1"], ["--countdown", "nan"],
+    ]
+    ok_mono = 0
+    for argv in bad_mono:
+        rc, out = _code_noarg(record_mono.main, argv)
+        if rc == 2 and "[参数错误]" in out and "Traceback" not in out:
+            ok_mono += 1
+    checks.append((
+        "record_mono 坏数值参数退出 2 并说明 [参数错误]",
+        ok_mono == len(bad_mono)))
+
+    # 5) record_mono：录制中途断线（连续 ok=False）-> 干净停录、释放资源、
+    #    保留已写帧并落原子元数据（标 incomplete_reason）+ 非 0 退出
+    class _Info:
+        width, height, fps, backend = 64, 48, 30.0, "selftest"
+
+    class _Src:
+        def __init__(self):
+            self.info = _Info()
+            self.index = "selftest"
+            self.released = False
+            self.n = 0
+
+        def read(self):
+            self.n += 1
+            if self.n <= 3:
+                return True, np.zeros((48, 64, 3), np.uint8), float(self.n)
+            return False, None, 0.0
+
+        def release(self):
+            self.released = True
+
+    class _Writer:
+        def __init__(self, path):
+            self.path = Path(path)
+            self.released = False
+            self.writes = 0
+
+        def isOpened(self):
+            return True
+
+        def write(self, frame):
+            self.writes += 1
+
+        def release(self):
+            self.released = True
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_bytes(b"fake-video" * 8)
+            except OSError:
+                pass
+
+    from apps.record_stereo import FormatNegotiation
+
+    fake_neg = FormatNegotiation("auto", "mkv", "", "HFYU", "selftest")
+    with tempfile.TemporaryDirectory(prefix="rec_mono_disconnect_") as td:
+        out = Path(td) / "mono" / "clip.mkv"
+        src = _Src()
+        writers: list[_Writer] = []
+
+        def fake_vw(path, *a, **k):
+            w = _Writer(path)
+            writers.append(w)
+            return w
+
+        buf = io.StringIO()
+        try:
+            with patch.object(record_mono, "negotiate_recording_format",
+                              lambda *a, **k: fake_neg), \
+                    patch.object(record_mono.cv2, "VideoWriter", side_effect=fake_vw), \
+                    patch.object(sources, "open_camera_arg", lambda *a, **k: src):
+                with contextlib.redirect_stdout(buf):
+                    rc = record_mono.main([
+                        "--no-preview", "--duration", "0", "--countdown", "0",
+                        "--out", str(out)])
+        finally:
+            pass
+        msg = buf.getvalue()
+        meta_path = out.with_suffix(".mkv.json")
+        meta = None
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except ValueError:
+                meta = None
+        checks.append((
+            "record_mono 连续读不到帧：停录、释放 writer 与相机、退出码非 0",
+            rc != 0 and src.released and bool(writers)
+            and all(w.released for w in writers)
+            and "读不到帧" in msg and "Traceback" not in msg))
+        checks.append((
+            "record_mono 断线后保留已写 3 帧并原子写出元数据（标 incomplete_reason，无 .tmp 残留）",
+            meta is not None and meta.get("frames") == 3
+            and "读不到" in str(meta.get("incomplete_reason") or "")
+            and not any(".tmp-" in p.name for p in out.parent.iterdir())))
+
+    # 6) record_stereo._open_pair：一路打不开时必须释放另一路已打开的相机
+    class _FakeCam:
+        def __init__(self):
+            self.released = False
+
+        def release(self):
+            self.released = True
+
+    fake_cam = _FakeCam()
+
+    def fake_open_one(side, value, args, api, out):
+        if side == "left":
+            out["left"] = (0, fake_cam)
+        else:
+            out["right"] = RuntimeError("right camera missing")
+
+    pair_args = record_stereo.build_parser().parse_args(
+        ["--left", "0", "--right", "1"])
+    with patch.object(record_stereo, "_open_one", fake_open_one), \
+            contextlib.redirect_stdout(io.StringIO()):
+        cams, code = record_stereo._open_pair(pair_args)
+    checks.append((
+        "_open_pair 一路失败时释放另一路已打开的相机（设备不被占住）",
+        code == 1 and cams == {} and fake_cam.released))
+
+    # 7) record_stereo._SideRecorder：连续空帧（拔线典型形态）会停录并置 stop_evt
+    class _DeadSrc:
+        def read(self):
+            return False, None, 0.0
+
+    class _DummyWriter:
+        def write(self, frame):
+            pass
+
+    start = threading.Event()
+    stop = threading.Event()
+    rec = record_stereo._SideRecorder(
+        "left", _DeadSrc(), _DummyWriter(), start, stop, None, threading.Lock())
+    rec.start()
+    start.set()
+    rec.join(timeout=2.0)
+    checks.append((
+        "_SideRecorder 连续读不到帧会停录并置 stop_evt（不静默死等）",
+        (not rec.is_alive()) and stop.is_set() and "读不到" in rec.error))
+
+    # 8) run_realtime_stereo.run_loop：read_pair 抛异常不崩，按连续失败计数收尾
+    class _BoomSrc:
+        def read_pair(self):
+            raise RuntimeError("camera unplugged")
+
+        def stalled_sides(self):
+            return (False, False)
+
+        def release(self):
+            pass
+
+    class _Pipe:
+        def process(self, frame, t):
+            raise AssertionError("failed reads must not be processed")
+
+    st_boom = rts.run_loop(
+        _BoomSrc(), _Pipe(), _Pipe(), None, max_frames=1, log_every=0.0,
+        render_every_s=0.0, on_frame=lambda c, s: True)
+    checks.append((
+        "run_loop read_pair 抛异常：计数到上限后收尾且原因含异常（不崩溃）",
+        st_boom.failed_reads == rts.MAX_CONSECUTIVE_READ_FAILS
+        and "camera unplugged" in st_boom.stop_reason
+        and st_boom.pairs == 0))
+
+    # 9) _SessionRecorder：CSV 原子写；会话目录建不出来时 save 返回 None 不抛
+    with tempfile.TemporaryDirectory(prefix="rts_recorder_") as td:
+        d = Path(td) / "sess"
+        (d / "derived").mkdir(parents=True)
+        rec_s = rts._SessionRecorder(
+            root=Path(td), mode="parallel", image_size=(64, 48), fps=30.0)
+        st_rows = rts.LoopStats()
+        st_rows.session_rows = [[
+            "0", "0.0000", "1", "0.0", "0.0", "1.0",
+            "1.0", "2.0", "3.0", "2.0", "0.1", "0.2", "1", "", ""]]
+        rec_s._write_csv(d, st_rows)
+        csv_path = d / "derived" / "traj3d.csv"
+        rows_ok = False
+        if csv_path.is_file():
+            rows = list(_csv.reader(io.StringIO(
+                csv_path.read_text(encoding="utf-8"))))
+            rows_ok = (len(rows) == 2 and len(rows[0]) == 15
+                       and len(rows[1]) == 15)
+        checks.append((
+            "_SessionRecorder._write_csv 原子写出合法 CSV（表头+1 行，无 .tmp 残留）",
+            rows_ok and not any(".tmp-" in p.name
+                                for p in (d / "derived").iterdir())))
+
+        blocked = Path(td) / "blocked_file"
+        blocked.write_text("not a dir", encoding="utf-8")
+        rec_bad = rts._SessionRecorder(
+            root=blocked, mode="parallel", image_size=(64, 48), fps=30.0)
+        rec_bad.keep_anyway = True
+        st_pts = rts.LoopStats(points=100, frame_index=100)
+        crashed = False
+        saved = None
+        try:
+            saved = rec_bad.save(st_pts)
+        except Exception:                                   # noqa: BLE001
+            crashed = True
+        checks.append((
+            "_SessionRecorder.save 目录建不出来时返回 None（不抛异常掀翻收尾）",
+            (not crashed) and saved is None))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
+def test_async_writer_and_finite_guards() -> bool:
+    """§15 异步视频写入 / NaN-Inf 检测坐标 / 实时三维预测 helper。
+
+    这三条守的是 2026-12-15 的性能与鲁棒性改造：
+    * `_AsyncVideoWriter` 严格档必须**逐帧按序**写完（不能丢一帧，视频与
+      `*_times.csv` / 轨迹 frame 列一一对应），且内层异常要能被调用方看到；
+    * `StereoReconstructor.update` / `AngledReconstructor.update` 收到
+      NaN/Inf 的 (x, y, radius) 时必须跳过，不能喂给
+      `cv2.undistortPoints` / `cv2.triangulatePoints` 或写进轨迹；
+    * `realtime_predict_3d` 的抛物外推误差 < 1 mm、样本不足返回 None。
+    """
+    print("----- 异步写入 / 非有限检测 / 实时三维预测 -----")
+    from types import SimpleNamespace
+
+    import apps.run_realtime_stereo as rts
+    from apps.record_stereo import _AsyncVideoWriter
+    from stereo.angled import AngledReconstructor
+
+    checks: list[tuple[str, bool]] = []
+    rig, (K1, D1, K2, D2, R, T) = make_rig()
+    rvec_R, _ = cv2.Rodrigues(R)
+    pts3d = np.array([[0.0, 0.0, 0.60]], np.float64)
+    uv1 = cv2.projectPoints(pts3d, np.zeros(3), np.zeros(3), K1, D1)[0].reshape(-1, 2)
+    uv2 = cv2.projectPoints(pts3d, rvec_R, T, K2, D2)[0].reshape(-1, 2)
+    good_l = Detection(x=float(uv1[0, 0]), y=float(uv1[0, 1]), radius=20.0)
+    good_r = Detection(x=float(uv2[0, 0]), y=float(uv2[0, 1]), radius=20.0)
+    nan_l = Detection(x=float("nan"), y=good_l.y, radius=20.0)
+    inf_l = Detection(x=good_l.x, y=float("inf"), radius=20.0)
+    nan_r = Detection(x=float("nan"), y=good_r.y, radius=20.0)
+
+    rec = StereoReconstructor(rig, MatchConfig(max_epipolar_px=3.0),
+                              allow_zero_match=True)
+    p_nan = rec.update(0.0, nan_l, [good_r])
+    p_inf = rec.update(0.01, inf_l, [good_r])
+    p_all_bad = rec.update(0.02, good_l, [nan_r])
+    traj_empty = not rec.trajectory
+    matched_before = rec.n_matched
+    p_good = rec.update(0.03, good_l, [nan_r, good_r])
+    checks.append(("parallel：NaN/Inf 左点与全坏右候选都被拒（不出点、不进轨迹、"
+                   "n_rejected=3）",
+                   p_nan is None and p_inf is None and p_all_bad is None
+                   and traj_empty and rec.n_rejected == 3
+                   and matched_before == 0))
+    checks.append(("parallel：坏候选被跳过，真候选仍配上（xyz 有限、只进轨迹一次）",
+                   p_good is not None and bool(np.all(np.isfinite(p_good.xyz)))
+                   and len(rec.trajectory) == 1 and rec.n_matched == 1
+                   and all(math.isfinite(float(d)) for d in rec.dy_samples)))
+
+    a_rig = SimpleNamespace(K1=K1, D1=D1, K2=K2, D2=D2, R=R, T=T, F=None)
+    a_rec = AngledReconstructor(a_rig)
+    a1 = a_rec.update(0.0, nan_l, [good_r])
+    a2 = a_rec.update(0.01, good_l, [nan_r])
+    a3 = a_rec.update(0.02, good_l, [nan_r, good_r])
+    checks.append(("angled：NaN 左点 / 全坏右候选被拒；坏候选被跳过后真候选仍配上",
+                   a1 is None and a2 is None and a3 is not None
+                   and bool(np.all(np.isfinite(a3.xyz)))
+                   and a_rec.n_matched == 1 and a_rec.n_rejected == 2))
+
+    class _Sink:
+        def __init__(self) -> None:
+            self.frames: list[int] = []
+            self.released = False
+
+        def write(self, frame) -> None:
+            self.frames.append(int(np.asarray(frame).reshape(-1)[0]))
+
+        def release(self) -> None:
+            self.released = True
+
+    sink = _Sink()
+    aw = _AsyncVideoWriter(sink, maxsize=4)
+    frames = [np.full((2, 2, 3), i, np.uint8) for i in range(12)]
+    accepted = all(aw.write(f) for f in frames)
+    aw.close()
+    checks.append(("_AsyncVideoWriter 严格档：12 帧顺序完整、close 排空后 release",
+                   accepted and sink.frames == list(range(12))
+                   and sink.released and aw.error is None))
+
+    class _Boom:
+        def __init__(self) -> None:
+            self.released = False
+
+        def write(self, frame) -> None:
+            raise RuntimeError("boom-pipeline")
+
+        def release(self) -> None:
+            self.released = True
+
+    boom = _Boom()
+    aw_bad = _AsyncVideoWriter(boom, maxsize=2)
+    aw_bad.write(np.zeros((2, 2, 3), np.uint8))
+    aw_bad.close()
+    checks.append(("_AsyncVideoWriter 写异常被 capture（error 保留原文且仍 release）",
+                   aw_bad.error is not None
+                   and "boom-pipeline" in str(aw_bad.error) and boom.released))
+
+    g = np.array([0.0, 9.81, 0.0])
+    p0 = np.array([-0.2, 0.5, 1.5])
+    v0 = np.array([1.2, -0.3, 0.2])
+    t = np.arange(0.0, 0.4 + 1e-9, 1.0 / 30.0)
+    traj = p0 + v0 * t[:, None] + 0.5 * g * (t ** 2)[:, None]
+    pred, meta = rts.realtime_predict_3d(
+        [(float(ti), p.copy()) for ti, p in zip(t, traj)], horizon_s=0.3, steps=9)
+    t_ref = float(t[-1])
+    hs = np.array([(0.3 / 9.0) * k for k in range(1, 10)], np.float64)
+    truth = (p0 + v0 * ((t_ref + hs)[:, None])
+             + 0.5 * g * ((t_ref + hs) ** 2)[:, None])
+    err = (float(np.max(np.linalg.norm(pred - truth, axis=1)))
+           if pred is not None else 9e9)
+    short_pts, short_meta = rts.realtime_predict_3d(
+        [(float(ti), p.copy()) for ti, p in zip(t[:3], traj[:3])])
+    checks.append((f"realtime_predict_3d 抛物外推：9 点、最大误差 {err * 1000:.2e} mm "
+                   "< 1 mm", pred is not None and pred.shape == (9, 3)
+                   and err < 1e-3 and meta.get("bounced") is False))
+    checks.append(("realtime_predict_3d 样本不足 -> (None, status=few)",
+                   short_pts is None and short_meta.get("status") == "few"))
+
+    ok = True
+    for label, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {label}")
+        ok = ok and passed
+    return ok
+
+
+def test_joint_refine_hardening() -> bool:
+    """联合细化加固 / 缓存隔离 / 数值与速度回归（Wave 13）。"""
+    print("----- 联合细化加固 / 缓存隔离 / 速度回归 -----")
+    import dataclasses
+    import statistics
+    import time
+    from types import SimpleNamespace
+
+    import stereo.joint_refine as jr
+
+    checks: list[tuple[str, bool]] = []
+    size = (320, 240)
+    rig = _joint_rig(size)
+    gl = _draw_arc_ball(size, (160.0, 120.0), 22.0, -54, 54, -4.0, seed=3)
+    gr = _draw_arc_ball(size, (145.0, 120.0), 22.0, -144, -36, 4.0, seed=4)
+    dl = Detection(x=160.0, y=118.0, radius=22.0)
+    dr = Detection(x=145.0, y=122.0, radius=22.0)
+
+    def finite_result(res) -> bool:
+        vals = (res.left[0], res.left[1], res.right[0], res.right[1],
+                res.dv_before, res.dv_after, res.support_left,
+                res.support_right, res.support_left_own,
+                res.support_right_own)
+        try:
+            return (all(math.isfinite(float(v)) for v in vals)
+                    and bool(str(res.reason).strip()))
+        except (TypeError, ValueError, AttributeError, IndexError):
+            return False
+
+    bad_inputs = [
+        ("None 检测", jr.refine_pair(gl, gr, None, dr, rig)),
+        ("畸形检测对象", jr.refine_pair(
+            gl, gr, SimpleNamespace(x="bad"), dr, rig)),
+        ("NaN 圆心", jr.refine_pair(
+            gl, gr, Detection(float("nan"), 118.0, 22.0), dr, rig)),
+        ("Inf 圆心", jr.refine_pair(
+            gl, gr, dl, Detection(float("inf"), 122.0, 22.0), rig)),
+        ("NaN 半径", jr.refine_pair(
+            gl, gr, Detection(160.0, 118.0, float("nan")), dr, rig)),
+        ("Inf 半径", jr.refine_pair(
+            gl, gr, dl, Detection(145.0, 122.0, float("inf")), rig)),
+        ("零半径", jr.refine_pair(
+            gl, gr, Detection(160.0, 118.0, 0.0), dr, rig)),
+        ("负半径", jr.refine_pair(
+            gl, gr, Detection(160.0, 118.0, -8.0), dr, rig)),
+        ("巨大半径", jr.refine_pair(
+            gl, gr, Detection(160.0, 118.0, 1e6), dr, rig)),
+        ("越界圆心底边", jr.refine_pair(
+            gl, gr, Detection(160.0, -5.0, 22.0), dr, rig)),
+        ("越界圆心右边", jr.refine_pair(
+            gl, gr, dl, Detection(9999.0, 122.0, 22.0), rig)),
+        ("空图", jr.refine_pair(
+            np.zeros((0, 0), np.uint8), gr, dl, dr, rig)),
+        ("1D 图", jr.refine_pair(
+            np.zeros(100, np.uint8), gr, dl, dr, rig)),
+        ("2 通道图", jr.refine_pair(
+            np.zeros((240, 320, 2), np.uint8), gr, dl, dr, rig)),
+        ("NaN 浮点图", jr.refine_pair(
+            gl.astype(np.float32) * np.nan, gr, dl, dr, rig)),
+        ("Inf 浮点图", jr.refine_pair(
+            gl, np.full_like(gr, np.inf, dtype=np.float32), dl, dr, rig)),
+        ("NaN 阈值", jr.refine_pair(
+            gl, gr, dl, dr, rig, min_support=float("nan"))),
+    ]
+    checks.append((
+        "NaN/Inf/0/负/巨大半径/越界/坏图/坏阈值：不崩、不采纳、字段全有限",
+        all((not res.applied) and finite_result(res) for _tag, res in bad_inputs)))
+
+    deg_rigs = [
+        ("无标定", None, "没有标定"),
+        ("none_raw", dataclasses.replace(rig, meta={"rectification": "none_raw"}),
+         "极线校正"),
+        ("零基线", dataclasses.replace(rig, T=np.zeros((3, 1))), "基线"),
+        ("NaN T", dataclasses.replace(rig, T=np.full((3, 1), np.nan)),
+         "标定参数"),
+    ]
+    k_sing = rig.K1.copy()
+    k_sing[0, 0] = 0.0
+    deg_rigs.append(("奇异 K", dataclasses.replace(rig, K1=k_sing),
+                     "标定参数"))
+    deg_rigs.append(("NaN R", dataclasses.replace(
+        rig, R=np.full((3, 3), np.nan)), "标定参数"))
+    deg_rigs.append(("退化 P1", dataclasses.replace(
+        rig, P1=np.zeros((3, 4))), "标定参数"))
+    deg_rigs.append(("退化 R1", dataclasses.replace(
+        rig, R1=np.zeros((3, 3))), "标定参数"))
+    deg_res = [(tag, jr.refine_pair(gl, gr, dl, dr, r), token)
+               for tag, r, token in deg_rigs]
+    checks.append((
+        "退化 rig（None/none_raw/零基线/NaN/奇异 K/零 P1/R1）：干净拒绝且字段有限",
+        all((not res.applied) and token in res.reason and finite_result(res)
+            for _tag, res, token in deg_res)))
+
+    desc_none = describe_result(None)
+    desc_bad = jr.describe_result(SimpleNamespace(
+        applied=False, reason=None, left=None, right=(float("nan"), 1.0)))
+    good = jr.refine_pair(gl, gr, dl, dr, rig)
+    desc_good = describe_result(good)
+    checks.append((
+        "describe_result：None/残缺/NaN 字段不崩；正常结果仍带『左 (』与标签",
+        isinstance(desc_none, str) and bool(desc_none)
+        and isinstance(desc_bad, str) and "非有限" in desc_bad
+        and isinstance(desc_good, str) and "左 (" in desc_good
+        and ("[已采纳]" in desc_good or "[未采纳]" in desc_good)))
+
+    # ---- 映射缓存按内容索引：不同 rig 不串，rig 就地修改后映射刷新 ----
+    def _rig_with(fx: float, tx: float) -> StereoRig:
+        K = _K(fx, fx, 160.0, 120.0)
+        Dz = np.zeros(5)
+        R = np.eye(3)
+        T = np.array([[tx], [0.0], [0.0]], np.float64)
+        R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(
+            K, Dz, K, Dz, (320, 240), R, T,
+            flags=cv2.CALIB_ZERO_DISPARITY, alpha=0.0)
+        return StereoRig(K1=K, D1=Dz, K2=K, D2=Dz, R=R, T=T,
+                         image_size=(320, 240), R1=R1, R2=R2,
+                         P1=P1, P2=P2, Q=Q)
+
+    def _fresh_maps(rig_obj, side: str):
+        K, Dz, R, P = rig_obj._side_target(side)
+        R, P = rig_obj._undistort_target(R, P, K)
+        return cv2.initUndistortRectifyMap(
+            K, Dz, R, P, (320, 240), cv2.CV_32FC1)
+
+    rig_a = _rig_with(300.0, -0.10)
+    rig_b = _rig_with(330.0, -0.12)
+    saved_cache = dict(jr._MAP_CACHE)
+    try:
+        jr._MAP_CACHE.clear()
+        ma = jr._rectify_maps(rig_a, "left", (320, 240))
+        mb = jr._rectify_maps(rig_b, "left", (320, 240))
+        ea = _fresh_maps(rig_a, "left")
+        eb = _fresh_maps(rig_b, "left")
+        same_a = all(np.array_equal(x, y) for x, y in zip(ma, ea))
+        same_b = all(np.array_equal(x, y) for x, y in zip(mb, eb))
+        differ = not np.array_equal(ma[0], mb[0])
+        rig_a.K1 = rig_a.K1.copy()
+        rig_a.K1[0, 2] += 25.0
+        ma2 = jr._rectify_maps(rig_a, "left", (320, 240))
+        ea2 = _fresh_maps(rig_a, "left")
+        refreshed = (not np.array_equal(ma2[0], ma[0])
+                     and all(np.array_equal(x, y) for x, y in zip(ma2, ea2)))
+    finally:
+        jr._MAP_CACHE.clear()
+        jr._MAP_CACHE.update(saved_cache)
+    checks.append((
+        "校正映射缓存按标定矩阵内容隔离：不同 rig 不混用、就地改 K 后刷新",
+        same_a and same_b and differ and refreshed))
+
+    # ---- 只读缓存结构 / 非法半径 / 中位数快路径逐位一致 ----
+    k1, h1 = jr._ring_kernel(22.0)
+    k2, h2 = jr._ring_kernel(22.0)
+    bad_k, bad_h = jr._ring_kernel(float("nan"))
+    g1 = jr._support_grid(22.0)
+    g2 = jr._support_grid(22.0)
+    band = jr._support_band(22.0)
+    rr = np.arange(22.0 - band, 22.0 + band + 1e-6, jr._SUPPORT_STEP_PX)
+    grid_ok = (g1 is not None and g1 is g2
+               and np.array_equal(g1[0], np.outer(rr, jr._SUPPORT_COS))
+               and np.array_equal(g1[1], np.outer(rr, jr._SUPPORT_SIN))
+               and not g1[0].flags.writeable and not g1[1].flags.writeable)
+    checks.append((
+        "环核/支撑网格缓存同一对象且只读；NaN 半径返回安全占位/None",
+        k1 is k2 and h1 == h2 and not k1.flags.writeable
+        and np.all(np.isfinite(k1)) and float(k1.sum()) > 0.0
+        and bad_k.shape == (1, 1) and bad_h == 0
+        and grid_ok and jr._support_grid(float("nan")) is None))
+
+    rng = np.random.default_rng(11)
+    med_ok = True
+    for dtype in (np.float32, np.float64):
+        for n in (1, 2, 17, 18, 101, 102):
+            arr = (rng.random(n) * 100.0).astype(dtype)
+            if jr._median_value(arr) != float(np.median(arr)):
+                med_ok = False
+    checks.append((
+        "梯度底噪快路径 _median_value 与 np.median 逐位一致（float32/64 奇偶）",
+        med_ok))
+    sup_bad = jr._ray_support(
+        np.zeros((4, 4), np.float32), np.zeros((4, 4), np.float32),
+        0.0, float("nan"), 0.0, 22.0)
+    checks.append((
+        "_ray_support 遇到 NaN 中心返回 (0,0)；_best_u 空表不崩",
+        sup_bad == (0.0, 0.0)
+        and jr._best_u(np.zeros((0, 3), np.float64))[0].size == 0))
+
+    # ---- 1080p 速度回归（防退化成逐点采样 / 过大窗口）----
+    big = (1920, 1080)
+    rig_big = _joint_rig(big)
+    gl_b = _draw_arc_ball(big, (1000.0, 540.0), 70.0, -54, 54, -10.0, seed=5)
+    gr_b = _draw_arc_ball(big, (925.0, 540.0), 70.0, -144, -36, 10.0, seed=6)
+    dl_b = Detection(x=1000.0, y=530.0, radius=70.0)
+    dr_b = Detection(x=925.0, y=550.0, radius=70.0)
+    jr.refine_pair(gl_b, gr_b, dl_b, dr_b, rig_big)
+    times = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        for _ in range(20):
+            res_big = jr.refine_pair(gl_b, gr_b, dl_b, dr_b, rig_big)
+        times.append((time.perf_counter() - t0) / 20.0 * 1000.0)
+    ms_pair = float(statistics.median(times))
+    print(f"  1080p 联合细化中位 {ms_pair:.2f} ms/对（{res_big.dv_before:.1f} -> "
+          f"{res_big.dv_after:.1f} px）")
+    checks.append((
+        f"1080p 联合细化中位 {ms_pair:.2f} ms/对（< 12 ms 且结果仍采纳）",
+        ms_pair < 12.0 and res_big.applied and res_big.dv_after < 0.05))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
+def test_fov_align_hardening() -> bool:
+    """FOV 对齐：坏图 / 坏参数 / 退化 homography 加固（Wave 13）。"""
+    print("----- FOV 对齐加固（坏图 / 退化参数）-----")
+    from stereo import fov_align as fa
+
+    checks: list[tuple[str, bool]] = []
+
+    def _ve(fn) -> bool:
+        try:
+            fn()
+        except ValueError:
+            return True
+        except Exception:                                     # noqa: BLE001
+            return False
+        return False
+
+    bad_gray = [
+        ("None", lambda: fa._as_gray(None, "left")),
+        ("空帧", lambda: fa._as_gray(np.zeros((0, 0, 3), np.uint8), "left")),
+        ("1D", lambda: fa._as_gray(np.zeros(12, np.uint8), "left")),
+        ("2 通道", lambda: fa._as_gray(np.zeros((16, 16, 2), np.uint8), "left")),
+        ("NaN float", lambda: fa._as_gray(
+            np.full((16, 16), np.nan, np.float32), "left")),
+        ("Inf float", lambda: fa._as_gray(
+            np.full((16, 16), np.inf, np.float32), "left")),
+        ("complex", lambda: fa._as_gray(
+            np.zeros((16, 16), np.complex64), "left")),
+        ("空图估计", lambda: fa.estimate_fov_alignment(
+            np.zeros((0, 0, 3), np.uint8), np.zeros((0, 0, 3), np.uint8))),
+        ("8x8 太小", lambda: fa.estimate_fov_alignment(
+            np.zeros((8, 8, 3), np.uint8), np.zeros((8, 8, 3), np.uint8))),
+        ("NaN 图估计", lambda: fa.estimate_fov_alignment(
+            np.full((32, 32, 3), np.nan, np.float32),
+            np.zeros((32, 32, 3), np.uint8))),
+        ("min_inliers=inf", lambda: fa.estimate_fov_alignment(
+            np.zeros((32, 32, 3), np.uint8),
+            np.zeros((32, 32, 3), np.uint8), min_inliers=float("inf"))),
+        ("max_scale=nan", lambda: fa.estimate_fov_alignment(
+            np.zeros((32, 32, 3), np.uint8),
+            np.zeros((32, 32, 3), np.uint8), max_scale=float("nan"))),
+    ]
+    checks.append((
+        "坏图/小图/NaN/complex/坏阈值 -> ValueError（不崩、不静默返回对齐）",
+        all(_ve(fn) for _name, fn in bad_gray)))
+
+    bad_align = [
+        lambda: fa.FovAlignment("left", "right", (0, 0, float("inf"), 10),
+                                (10, 10), 0.5, "sift", 10, 0.5),
+        lambda: fa.FovAlignment("left", "right", (0, 0, 10, 10),
+                                (float("nan"), 10), 0.5, "sift", 10, 0.5),
+        lambda: fa.FovAlignment("left", "right", (0, 0, 10, 10),
+                                (10, 10), float("inf"), "sift", 10, 0.5),
+        lambda: fa.FovAlignment("left", "right", (0, 0, 10, 10),
+                                (10, 10), 0.5, "sift", float("inf"), 0.5),
+        lambda: fa.FovAlignment("left", "right", (0, 0, 10, 10),
+                                (10, 10), 0.5, "sift", 10, float("nan")),
+    ]
+    checks.append((
+        "FovAlignment：crop_rect/target_size 含 Inf/NaN、scale/inliers/quality 非法 -> ValueError",
+        all(_ve(fn) for fn in bad_align)))
+
+    frame = np.arange(100 * 100 * 3, dtype=np.uint8).reshape(100, 100, 3)
+    align = fa.FovAlignment("left", "right", (10, 10, 50, 40), (50, 40),
+                            0.5, "sift", 100, 0.9)
+    bad_apply = [
+        lambda: align.apply_side(np.zeros((0, 0, 3), np.uint8), "right"),
+        lambda: align.apply_side(np.zeros(100, np.uint8), "right"),
+        lambda: align.apply(np.zeros((10, 10, 0), np.uint8),
+                            np.zeros((10, 10, 0), np.uint8)),
+        lambda: align.apply_side(np.zeros((30, 30, 3), np.uint8), "left"),
+        lambda: align.apply_side(np.zeros((20, 20, 3), np.uint8), "right"),
+    ]
+    right_out = align.apply_side(frame, "right")
+    expect_region = frame[10:50, 10:60]
+    checks.append((
+        "apply_side/apply：空/1D/0 通道/过小帧 -> ValueError；等尺寸裁剪返回独立副本",
+        all(_ve(fn) for fn in bad_apply)
+        and np.array_equal(right_out, expect_region)
+        and not np.shares_memory(right_out, frame)))
+
+    corners = np.float32(
+        [[0, 0], [100, 0], [100, 100], [0, 100]]).reshape(-1, 1, 2)
+    h_nan = np.eye(3)
+    h_nan[0, 0] = np.nan
+    bad_rect = [
+        lambda: fa._mapped_rect(corners, h_nan, 100, 100),
+        lambda: fa._mapped_rect(corners, np.eye(2), 100, 100),
+        lambda: fa._mapped_rect(corners, np.eye(3), 0, 100),
+        lambda: fa._mapped_rect(np.zeros((0, 1, 2), np.float32),
+                                np.eye(3), 100, 100),
+    ]
+    checks.append((
+        "_mapped_rect：NaN/非 3x3 homography、0 宽或空角点 -> ValueError",
+        all(_ve(fn) for fn in bad_rect)))
+
+    h_bad_fit = fa._find_homography(
+        np.array([[0., 0.], [1., 1.], [np.nan, 2.], [3., 3.]]),
+        np.zeros((4, 2)))
+    aff_bad = fa._find_affine(np.zeros((4, 3)), np.zeros((4, 3)))
+    hs_bad = [fa._homography_scale(np.eye(2), 0.0, 0.0),
+              fa._homography_scale(np.full((3, 3), np.nan), 0.0, 0.0),
+              fa._homography_scale(np.diag([1.0, 1.0, 0.0]), 0.0, 0.0)]
+    checks.append((
+        "几何辅助：NaN 点 homography/坏形状 affine 干净失败；退化 H 的尺度为 None；"
+        "_scale_sane/_ratio_matches 坏参数安全",
+        h_bad_fit == (None, None, 0)
+        and aff_bad == (None, None, 0)
+        and all(v is None for v in hs_bad)
+        and not any(fa._scale_sane(v, 2.5)
+                    for v in (float("nan"), float("inf"), 0.0, -1.0))
+        and fa._scale_sane(1.0, 2.5)
+        and fa._ratio_matches(object(), np.zeros((2, 1)), np.zeros((2, 1)),
+                              float("nan")) == []
+        and fa._ratio_matches(object(), None, None, 0.75) == []))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
+def test_flash_alignment_protection() -> bool:
+    """Wave 14b：标定闪光同步保护 + 自适应光照闪光瞬态保护 + 只读缓冲。"""
+    print("----- 标定闪光同步保护 & 只读缓冲 -----")
+    from sphere_tracker.config import AppConfig, ColorConfig
+    from sphere_tracker.pipeline import SpherePipeline
+
+    checks: list[tuple[str, bool]] = []
+
+    def _pipeline() -> SpherePipeline:
+        cfg = AppConfig()
+        cfg.detector.adaptive_lighting = True
+        cfg.detector.color = ColorConfig.preset("white_ball")
+        cfg.camera.ball_diameter_m = None
+        return SpherePipeline(cfg)
+
+    def _raw_mean(fr: np.ndarray) -> float:
+        sub = fr[::8, ::8]
+        b = sub[..., 0].astype(np.uint16)
+        g = sub[..., 1].astype(np.uint16)
+        r = sub[..., 2].astype(np.uint16)
+        luma = (((r * 77 + g * 150 + b * 29) >> 8).astype(np.uint8))
+        return float(luma.mean())
+
+    # ---- 1) 已知偏移 +4 + 2 帧闪光：管线处理前后 find_offset 仍精确 +4 ----
+    H, W = 64, 80
+    N = 96
+    template = np.repeat(
+        np.linspace(100.0, 130.0, H, dtype=np.float32)[:, None], W, axis=1)
+    template = np.repeat(template[:, :, None], 3, axis=2)
+    base_vals = 115.0 + 3.0 * np.sin(np.arange(N + 4) / 7.0)
+    for idx in (25, 26, 60, 61):
+        base_vals[idx] = min(255.0, base_vals[idx] + 80.0)
+
+    def _timeline_frame(val: float) -> np.ndarray:
+        out = np.clip(
+            template + (float(val) - 115.0), 0.0, 255.0).astype(np.uint8)
+        out.setflags(write=False)
+        return out
+
+    left_frames = [_timeline_frame(base_vals[i]) for i in range(N)]
+    right_frames = [
+        _timeline_frame(base_vals[j - 4] if j >= 4 else base_vals[0])
+        for j in range(N)
+    ]
+    left_snaps = [f.copy() for f in left_frames]
+    right_snaps = [f.copy() for f in right_frames]
+    sync_cfg = SyncConfig(max_offset=20, min_overlap=30)
+    sl_before = brightness_series(left_frames)
+    sr_before = brightness_series(right_frames)
+    res_before = find_offset(sl_before, sr_before, sync_cfg)
+
+    pipe_l = _pipeline()
+    pipe_r = _pipeline()
+    left_flash_ok = True
+    for i, fr in enumerate(left_frames):
+        pipe_l.process(fr, i / 30.0)
+        lp = pipe_l.lighting_analyzer.last_profile
+        if i in (25, 26):
+            left_flash_ok = left_flash_ok and lp is not None and lp.flash_spike
+        if i in (27, 28, 29):
+            left_flash_ok = left_flash_ok and lp is not None and (
+                not lp.flash_spike and lp.regime == "normal")
+    for i, fr in enumerate(right_frames):
+        pipe_r.process(fr, i / 30.0)
+
+    unchanged = (
+        all(np.array_equal(f, s) and not f.flags.writeable
+            for f, s in zip(left_frames, left_snaps))
+        and all(np.array_equal(f, s) and not f.flags.writeable
+                for f, s in zip(right_frames, right_snaps)))
+    sl_after = brightness_series(left_frames)
+    sr_after = brightness_series(right_frames)
+    res_after = find_offset(sl_after, sr_after, sync_cfg)
+    sync_ok = (
+        res_before.offset == 4 and res_before.usable
+        and res_after.offset == 4 and res_after.usable
+        and res_after.confidence > 0.85
+        and np.array_equal(sl_before, sl_after)
+        and np.array_equal(sr_before, sr_after)
+        and unchanged and left_flash_ok)
+    checks.append((
+        f"stereo.sync 闪光同步在 SpherePipeline(adaptive_lighting=True) 处理 "
+        f"write=False 帧前后均精确 offset=+4（置信度 "
+        f"{res_before.confidence:.3f}->{res_after.confidence:.3f}，"
+        f"帧内容逐字节不变={unchanged}，闪光帧标记={left_flash_ok}）",
+        sync_ok))
+
+    # ---- 2) [normal x5, flash x2 (+90), normal x5] 不污染 post-flash regime ----
+    fh, fw = 72, 96
+    fb = np.repeat(
+        np.linspace(100.0, 130.0, fh, dtype=np.float32)[:, None], fw, axis=1)
+    base = np.clip(np.rint(fb), 0, 255).astype(np.uint8)
+    base = np.repeat(base[:, :, None], 3, axis=2)
+    base.setflags(write=False)
+    flash = np.clip(base.astype(np.int16) + 90, 0, 255).astype(np.uint8)
+    flash.setflags(write=False)
+    seq = [base] * 5 + [flash] * 2 + [base] * 5
+    pipe_seq = _pipeline()
+    profs = []
+    for i, fr in enumerate(seq):
+        pipe_seq.process(fr, i / 30.0)
+        profs.append(pipe_seq.lighting_analyzer.last_profile)
+    raw_means = [_raw_mean(fr) for fr in seq]
+    deltas_ok = True
+    for i in range(1, len(seq)):
+        want_delta = raw_means[i] - raw_means[i - 1]
+        deltas_ok = deltas_ok and abs(profs[i].delta_luma - want_delta) < 1e-6
+    post_ok = all(
+        profs[i] is not None and not profs[i].flash_spike
+        and profs[i].regime == "normal"
+        for i in range(7, 12))
+    flash_ok = all(
+        profs[i] is not None and profs[i].flash_spike
+        and profs[i].regime == "normal"
+        and abs(profs[i].mean_luma - profs[4].mean_luma) < 1e-9
+        for i in (5, 6))
+    delta_flash_ok = (
+        profs[5].delta_luma > 50.0 and abs(profs[6].delta_luma) < 1e-6
+        and profs[7].delta_luma < -50.0)
+    checks.append((
+        f"Pipeline [normal x5, flash x2 (+90), normal x5]：闪光帧 flash_spike=True "
+        f"且保持基线（delta={profs[5].delta_luma:.1f}/{profs[6].delta_luma:.1f}），"
+        f"post-flash 立即 normal/flash_spike=False（回归 delta={profs[7].delta_luma:.1f}）",
+        post_ok and flash_ok and deltas_ok and delta_flash_ok))
+
+    # ---- 3) 持续 >=4 帧亮/暗变化能干净切换到 overexposed / low_light ----
+    over = np.clip(base.astype(np.float32) * 1.55 + 80.0, 0, 255).astype(np.uint8)
+    low = np.clip(base.astype(np.float32) * 0.35, 0, 255).astype(np.uint8)
+    over.setflags(write=False)
+    low.setflags(write=False)
+    sustained_ok = True
+    sus_notes = []
+    for label, bad, want in (("overexposed", over, "overexposed"),
+                             ("low_light", low, "low_light")):
+        pipe_s = _pipeline()
+        seq_s = [base] * 5 + [bad] * 4
+        ps = []
+        for i, fr in enumerate(seq_s):
+            pipe_s.process(fr, i / 30.0)
+            ps.append(pipe_s.lighting_analyzer.last_profile)
+        one_ok = (
+            ps[5].flash_spike and ps[6].flash_spike
+            and ps[5].regime == "normal" and ps[6].regime == "normal"
+            and not ps[7].flash_spike and not ps[8].flash_spike
+            and ps[7].regime == want and ps[8].regime == want)
+        sustained_ok = sustained_ok and one_ok
+        sus_notes.append(
+            f"{label}: 帧5/6 spike={ps[5].flash_spike}/{ps[6].flash_spike} "
+            f"regime={ps[5].regime}/{ps[6].regime} -> 帧7/8 "
+            f"spike={ps[7].flash_spike}/{ps[8].flash_spike} "
+            f"regime={ps[7].regime}/{ps[8].regime}")
+    checks.append((
+        "Pipeline 持续 >=4 帧亮/暗变化：前 2 帧闪光保护、第 3 帧提交并切入 "
+        "overexposed / low_light（" + "；".join(sus_notes) + "）",
+        sustained_ok))
+
+    ok = True
+    for name, passed in checks:
+        print(f"  [{'通过' if passed else '不达标'}] {name}")
+        ok = ok and passed
+    return ok
+
+
 def main() -> int:
     print("=" * 62)
     print("双目链路自测（合成真值）")
     print("=" * 62)
     a = test_sync()
+    print()
+    sa = test_flash_alignment_protection()
+    print()
+    ms = test_motion_sync_fusion_edge_cases()
     print()
     b = test_triangulate()
     print()
@@ -1242,7 +2636,18 @@ def main() -> int:
     print()
     j = test_joint_refine()
     print()
-    results = [a, b, c, d, dg, e, f, p3, g, h, w, j]
+    jh = test_joint_refine_hardening()
+    print()
+    fh = test_fov_align_hardening()
+    print()
+    cl = test_cli_entrypoint_contract()
+    print()
+    rr = test_realtime_recording_reliability()
+    print()
+    ng = test_async_writer_and_finite_guards()
+    print()
+    results = [a, sa, ms, b, c, d, dg, e, f, p3, g, h, w, j, jh, fh,
+               cl, rr, ng]
     allok = all(results)
     print(f"合计 {len(results)} 项：通过 {sum(1 for r in results if r)}，"
           f"不达标 {sum(1 for r in results if not r)}")

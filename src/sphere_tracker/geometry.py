@@ -10,6 +10,28 @@ import numpy as np
 from sphere_tracker import _native_core
 
 
+def _finite_values(*values) -> bool:
+    """所有值都能转成 float 且有限（NaN/Inf/不可转 → False）。"""
+    try:
+        return all(math.isfinite(float(v)) for v in values)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _finite_float_or(value, fallback: float = 0.0) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float(fallback)
+    return v if math.isfinite(v) else float(fallback)
+
+
+def _refine_fail(cx, cy, radius) -> tuple[float, float, float, bool]:
+    """细化失败：返回有限的输入副本 + False（NaN/Inf 输入退回 0.0，不传播 NaN）。"""
+    return (_finite_float_or(cx), _finite_float_or(cy),
+            _finite_float_or(radius), False)
+
+
 # --------------------------------------------------------------------------
 # 圆的拟合
 # --------------------------------------------------------------------------
@@ -18,10 +40,20 @@ def fit_circle_taubin(points: np.ndarray) -> tuple[float, float, float]:
 
     比 minEnclosingCircle 精度高得多（亚像素级），是做轨迹预测的关键：
     圆心抖动 1 px，速度就会被放大成很大的噪声。
+
+    输入不足 3 点、含 NaN/Inf、或结果非有限时抛 ``ValueError``（不返回 NaN 圆）。
     """
-    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    try:
+        raw = np.asarray(points, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"圆拟合输入无法解析为点集：{exc}") from exc
+    if raw.ndim == 0 or raw.size == 0 or raw.size % 2 != 0:
+        raise ValueError("圆拟合需要 Nx2 的点集")
+    pts = raw.reshape(-1, 2)
     if pts.shape[0] < 3:
         raise ValueError("圆拟合至少需要 3 个点")
+    if not np.all(np.isfinite(pts)):
+        raise ValueError("圆拟合输入包含 NaN 或 Inf")
     x, y = pts[:, 0], pts[:, 1]
     x_m, y_m = x.mean(), y.mean()
     u, v = x - x_m, y - y_m
@@ -38,8 +70,14 @@ def fit_circle_taubin(points: np.ndarray) -> tuple[float, float, float]:
         uc, vc = np.linalg.solve(A, b)
     except np.linalg.LinAlgError:
         uc = vc = 0.0
-    r = math.sqrt(max(uc * uc + vc * vc + (Suu + Svv) / pts.shape[0], 0.0))
-    return float(uc + x_m), float(vc + y_m), float(r)
+    radicand = uc * uc + vc * vc + (Suu + Svv) / pts.shape[0]
+    cx, cy = float(uc + x_m), float(vc + y_m)
+    if not (math.isfinite(radicand) and math.isfinite(cx) and math.isfinite(cy)):
+        raise ValueError("圆拟合结果非有限")
+    r = math.sqrt(max(radicand, 0.0))
+    if not math.isfinite(r):
+        raise ValueError("圆拟合结果非有限")
+    return cx, cy, float(r)
 
 
 def fit_circle_robust(
@@ -51,10 +89,37 @@ def fit_circle_robust(
 
     轮廓点里常混有粘连的噪声点，直接用最小二乘会被拉偏；
     这里反复拟合并把残差超过 trim_sigma 倍标准差的点丢掉。
+
+    v6：优先走 Rust `sm_fit_circle_robust`（同一套 Taubin + sigma 裁剪，
+    省掉每轮 `np.hypot` / `std` / 布尔索引的临时数组）；DLL 缺失或输入不合法
+    时透明回退纯 NumPy 实现。
     """
-    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    try:
+        raw = np.asarray(points, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("圆拟合输入无法解析为点集") from None
+    if raw.ndim == 0 or raw.size == 0 or raw.size % 2 != 0:
+        raise ValueError("圆拟合需要 Nx2 的点集")
+    pts = raw.reshape(-1, 2)
     if pts.shape[0] < 5:
         return fit_circle_taubin(pts)
+    if not np.all(np.isfinite(pts)):
+        raise ValueError("圆拟合输入包含 NaN 或 Inf")
+    try:
+        iterations = max(1, int(iterations))
+    except (TypeError, ValueError, OverflowError):
+        iterations = 3
+    try:
+        trim_sigma = float(trim_sigma)
+    except (TypeError, ValueError, OverflowError):
+        trim_sigma = 2.0
+    if not math.isfinite(trim_sigma) or trim_sigma <= 0.0:
+        trim_sigma = 2.0
+    if _native_core.available():
+        native = _native_core.fit_circle_robust(
+            pts, iterations=iterations, trim_sigma=trim_sigma)
+        if native is not None and all(math.isfinite(float(v)) for v in native):
+            return native
     work = pts
     cx = cy = r = 0.0
     for _ in range(iterations):
@@ -70,14 +135,30 @@ def fit_circle_robust(
         if keep.sum() < 5 or keep.all():
             break
         work = work[keep]
+    if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(r)):
+        raise ValueError("圆拟合结果非有限")
     return float(cx), float(cy), float(r)
 
 
 def _bilinear(image: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
-    """双线性采样（xs/ys 是浮点坐标）。"""
-    h, w = image.shape[:2]
-    x = np.clip(xs, 0.0, w - 1.001)
-    y = np.clip(ys, 0.0, h - 1.001)
+    """双线性采样（xs/ys 是浮点坐标）。空图/非法坐标安全返回 0。"""
+    xs_arr = np.asarray(xs, dtype=np.float64)
+    if (image is None or not isinstance(image, np.ndarray)
+            or image.ndim < 2 or image.shape[0] < 1 or image.shape[1] < 1):
+        return np.zeros_like(xs_arr, dtype=np.float64)
+    h, w = int(image.shape[0]), int(image.shape[1])
+    if h < 2 or w < 2:
+        # 退化到 1 行/1 列时只取唯一的像素（不越界、不产生 NaN）
+        x = np.nan_to_num(xs_arr, nan=0.0, posinf=0.0, neginf=0.0)
+        y = np.nan_to_num(np.asarray(ys, dtype=np.float64),
+                          nan=0.0, posinf=0.0, neginf=0.0)
+        xi = np.clip(np.floor(x).astype(np.int32), 0, w - 1)
+        yi = np.clip(np.floor(y).astype(np.int32), 0, h - 1)
+        return image[yi, xi].astype(np.float64)
+    x = np.clip(np.nan_to_num(xs_arr, nan=0.0,
+                              posinf=w - 1.001, neginf=0.0), 0.0, w - 1.001)
+    y = np.clip(np.nan_to_num(np.asarray(ys, dtype=np.float64), nan=0.0,
+                              posinf=h - 1.001, neginf=0.0), 0.0, h - 1.001)
     x0 = np.floor(x).astype(np.int32)
     y0 = np.floor(y).astype(np.int32)
     x1 = np.minimum(x0 + 1, w - 1)
@@ -134,16 +215,32 @@ def _sobel_roi(
     3x3 邻域都落在 ROI 内部（贴图边时 ROI 边与原图边重合，``BORDER_DEFAULT`` 行为一致），
     数值与整帧 Sobel 严格等价，但在 1080p 等大图上避免整帧卷积开销。
     """
-    h, w = gray.shape[:2]
-    x0 = max(0, int(math.floor(cx - margin)))
-    y0 = max(0, int(math.floor(cy - margin)))
-    x1 = min(w, int(math.ceil(cx + margin)) + 1)
-    y1 = min(h, int(math.ceil(cy + margin)) + 1)
+    if (gray is None or not isinstance(gray, np.ndarray)
+            or gray.ndim != 2 or gray.size == 0):
+        return None
+    try:
+        cx_f, cy_f, margin_f = float(cx), float(cy), float(margin)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(v) for v in (cx_f, cy_f, margin_f)):
+        return None
+    h, w = int(gray.shape[0]), int(gray.shape[1])
+    if h < 1 or w < 1:
+        return None
+    x0 = max(0, int(math.floor(cx_f - margin_f)))
+    y0 = max(0, int(math.floor(cy_f - margin_f)))
+    x1 = min(w, int(math.ceil(cx_f + margin_f)) + 1)
+    y1 = min(h, int(math.ceil(cy_f + margin_f)) + 1)
     if x1 <= x0 or y1 <= y0:
         return None
     roi = gray[y0:y1, x0:x1]
-    gx = cv2.Sobel(roi, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(roi, cv2.CV_32F, 0, 1, ksize=3)
+    if roi.size == 0:
+        return None
+    try:
+        gx = cv2.Sobel(roi, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(roi, cv2.CV_32F, 0, 1, ksize=3)
+    except cv2.error:
+        return None
     return gx, gy, x0, y0
 
 
@@ -158,15 +255,23 @@ def _refine_circle_subpixel_checked_py(
     min_gradient: float = 15.0,
 ) -> tuple[float, float, float, bool]:
     """纯 Python / OpenCV 局部 ROI 实现（作为 Rust 原生核心不可用或非 uint8 输入的回退）。"""
-    if radius < 3.0 or gray.size == 0:
-        return cx, cy, radius, False
+    if (not isinstance(gray, np.ndarray) or gray.ndim != 2 or gray.size == 0
+            or not _finite_values(cx, cy, radius, search, step, min_gradient)):
+        return _refine_fail(cx, cy, radius)
+    try:
+        n_rays_i = int(n_rays)
+    except (TypeError, ValueError, OverflowError):
+        return _refine_fail(cx, cy, radius)
+    if radius < 3.0 or search <= 0.0 or step <= 0.0 or n_rays_i < 3:
+        return _refine_fail(cx, cy, radius)
+    n_rays = n_rays_i
     n_samples = int(2 * search / step) + 1
     offsets = radius - search + step * np.arange(n_samples)
     if offsets[0] <= 1.0:
-        return cx, cy, radius, False
+        return _refine_fail(cx, cy, radius)
     sobel = _sobel_roi(gray, cx, cy, radius + search + 4.0)
     if sobel is None:
-        return cx, cy, radius, False
+        return _refine_fail(cx, cy, radius)
     gx, gy, rx0, ry0 = sobel
     mag = cv2.magnitude(gx, gy)
     angles = np.linspace(0.0, 2.0 * math.pi, n_rays, endpoint=False)
@@ -180,7 +285,7 @@ def _refine_circle_subpixel_checked_py(
     rows = np.arange(n_rays)
     valid = (peaks > 0) & (peaks < n_samples - 1) & (prof[rows, peaks] >= min_gradient)
     if int(valid.sum()) < max(8, n_rays // 3):
-        return cx, cy, radius, False
+        return _refine_fail(cx, cy, radius)
     rows_v = rows[valid]
     k_v = peaks[valid]
     y0 = prof[rows_v, k_v - 1]
@@ -213,8 +318,16 @@ def refine_circle_subpixel_checked(
     "压根没找到足够梯度"。靠比对"输出是否与输入逐位相同"来分辨，是把语义
     压在浮点相等上；这里直接给出判据。
     """
-    if radius < 3.0 or gray.size == 0:
-        return cx, cy, radius, False
+    if (not isinstance(gray, np.ndarray) or gray.ndim != 2 or gray.size == 0
+            or not _finite_values(cx, cy, radius, search, step, min_gradient)):
+        return _refine_fail(cx, cy, radius)
+    try:
+        n_rays_i = int(n_rays)
+    except (TypeError, ValueError, OverflowError):
+        return _refine_fail(cx, cy, radius)
+    if radius < 3.0 or search <= 0.0 or step <= 0.0 or n_rays_i < 3:
+        return _refine_fail(cx, cy, radius)
+    n_rays = n_rays_i
     if (
         _native_core.available()
         and isinstance(gray, np.ndarray)
@@ -231,7 +344,7 @@ def refine_circle_subpixel_checked(
             step=step,
             min_gradient=min_gradient,
         )
-        if res is not None:
+        if res is not None and all(math.isfinite(float(v)) for v in res):
             return res
     return _refine_circle_subpixel_checked_py(
         gray,
@@ -246,8 +359,19 @@ def refine_circle_subpixel_checked(
 
 
 def contour_circularity(contour: np.ndarray) -> float:
-    area = cv2.contourArea(contour)
-    peri = cv2.arcLength(contour, True)
+    if contour is None or not isinstance(contour, np.ndarray) or contour.size == 0:
+        return 0.0
+    try:
+        if not np.all(np.isfinite(contour)):
+            return 0.0
+        if contour.ndim not in (2, 3):
+            return 0.0
+        area = cv2.contourArea(contour)
+        peri = cv2.arcLength(contour, True)
+    except (cv2.error, TypeError, ValueError):
+        return 0.0
+    if not (math.isfinite(area) and math.isfinite(peri)):
+        return 0.0
     if peri <= 1e-6 or area <= 0:
         return 0.0
     return float(min(4.0 * math.pi * area / (peri * peri), 1.0))
@@ -259,12 +383,29 @@ def radial_consistency(points: np.ndarray, cx: float, cy: float, radius: float) 
     这是区分"圆"和"方块/胶囊/人形"最有效的一个指标：
     圆上所有点到圆心的距离几乎相同（std 很小），方块的顶点比边中点远 41%，
     所以方块的径向一致性明显偏低，而圆度、填充率都可能骗过去。
+
+    v6：优先走 Rust `sm_radial_consistency`（逐点循环 + 两次遍历求标准差，
+    省掉 `np.hypot` 的两份临时数组），失败时回退 NumPy。
     """
-    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
-    if pts.shape[0] < 3 or radius <= 1e-6:
+    try:
+        raw = np.asarray(points, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
-    return float(max(0.0, 1.0 - float(d.std()) / radius))
+    if raw.ndim == 0 or raw.size == 0 or raw.size % 2 != 0:
+        return 0.0
+    pts = raw.reshape(-1, 2)
+    if not _finite_values(cx, cy, radius):
+        return 0.0
+    cx_f, cy_f, rad = float(cx), float(cy), float(radius)
+    if pts.shape[0] < 3 or rad <= 1e-6 or not np.all(np.isfinite(pts)):
+        return 0.0
+    if _native_core.available():
+        native = _native_core.radial_consistency(pts, cx_f, cy_f, rad)
+        if native is not None and math.isfinite(float(native)):
+            return float(native)
+    d = np.hypot(pts[:, 0] - cx_f, pts[:, 1] - cy_f)
+    val = 1.0 - float(d.std()) / rad
+    return float(max(0.0, val)) if math.isfinite(val) else 0.0
 
 
 def _circle_radial_gradient_stats_py(
@@ -277,8 +418,16 @@ def _circle_radial_gradient_stats_py(
     min_alignment: float = 0.65,
 ) -> tuple[float, float]:
     """纯 Python / OpenCV 局部 ROI 实现（作为 Rust 原生核心不可用或非 uint8 输入的回退）。"""
-    if radius <= 1.5 or gray.size == 0:
+    if (not isinstance(gray, np.ndarray) or gray.ndim != 2 or gray.size == 0
+            or not _finite_values(cx, cy, radius, min_magnitude, min_alignment)):
         return 0.0, 0.0
+    try:
+        samples_i = int(samples)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, 0.0
+    if radius <= 1.5 or samples_i < 1:
+        return 0.0, 0.0
+    samples = samples_i
     sobel = _sobel_roi(gray, cx, cy, radius + 4.0)
     if sobel is None:
         return 0.0, 0.0
@@ -329,8 +478,16 @@ def circle_radial_gradient_stats(
     而霍夫圆在纹理、直线、角点上凑出来的假圆，梯度方向正负混杂，
     符号一致性会很低。这一项能把霍夫的乱检压下去一大截。
     """
-    if radius <= 1.5 or gray.size == 0:
+    if (not isinstance(gray, np.ndarray) or gray.ndim != 2 or gray.size == 0
+            or not _finite_values(cx, cy, radius, min_magnitude, min_alignment)):
         return 0.0, 0.0
+    try:
+        samples_i = int(samples)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, 0.0
+    if radius <= 1.5 or samples_i < 1:
+        return 0.0, 0.0
+    samples = samples_i
     if (
         _native_core.available()
         and isinstance(gray, np.ndarray)
@@ -346,7 +503,7 @@ def circle_radial_gradient_stats(
             min_magnitude=min_magnitude,
             min_alignment=min_alignment,
         )
-        if res is not None:
+        if res is not None and all(math.isfinite(float(v)) for v in res):
             return res
     return _circle_radial_gradient_stats_py(
         gray,
@@ -380,9 +537,31 @@ def circle_gradient_support(
 
 
 def circle_edge_support(edges: np.ndarray, cx: float, cy: float, radius: float, samples: int = 72) -> float:
-    """圆上有多少比例的点真的落在边缘图上（0-1）。用于给霍夫圆打分。"""
-    if radius <= 1.0 or edges.size == 0:
+    """圆上有多少比例的点真的落在边缘图上（0-1）。用于给霍夫圆打分。
+
+    v6：优先走 Rust `sm_circle_edge_support`（同一个 3x3 `any()` 邻域判据、
+    同样 1 px 内缩、同样 `np.rint` 采样位置，逐位等价）；纯 Python 版是
+    72 次 NumPy 切片 + `.any()`，单个候选实测 ~185 us，候选一多就吃掉整帧。
+    """
+    if (edges is None or not isinstance(edges, np.ndarray) or edges.ndim != 2
+            or edges.size == 0 or not _finite_values(cx, cy, radius)):
         return 0.0
+    try:
+        samples_i = int(samples)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if radius <= 1.0 or samples_i < 1:
+        return 0.0
+    samples = samples_i
+    if (
+        _native_core.available()
+        and isinstance(edges, np.ndarray)
+        and edges.ndim == 2
+        and edges.dtype == np.uint8
+    ):
+        native = _native_core.circle_edge_support(edges, cx, cy, radius, samples)
+        if native is not None and math.isfinite(float(native)):
+            return float(native)
     h, w = edges.shape[:2]
     angles = np.linspace(0.0, 2.0 * math.pi, samples, endpoint=False)
     xs = np.rint(cx + radius * np.cos(angles)).astype(np.int32)
@@ -445,23 +624,46 @@ def estimate_radius_px(
     找不到任何局部极大（全零分）时**原样返回 (r0, 0.0)**，不猜。调用方拿到
     ``score`` 很低就该保留用户/Hough 的原值，而不是悄悄换掉。
     """
+    try:
+        r0f = float(r0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, 0.0
+    if not math.isfinite(r0f) or r0f <= 2.0:
+        return (r0f if math.isfinite(r0f) else 0.0), 0.0
+    if gray is None:
+        return r0f, 0.0
     img = np.asarray(gray)
-    if img.size == 0:
-        return float(r0), 0.0
-    if img.ndim == 3:
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    r0f = float(r0)
-    if not np.isfinite(r0f) or r0f <= 2.0:
+    if img.size == 0 or img.ndim not in (2, 3):
+        return r0f, 0.0
+    try:
+        if img.ndim == 3:
+            if img.shape[2] == 1:
+                img = img[:, :, 0]
+            elif img.shape[2] in (3, 4):
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            else:
+                return r0f, 0.0
+        if img.ndim != 2 or img.shape[0] < 1 or img.shape[1] < 1:
+            return r0f, 0.0
+        h, w = img.shape[:2]
+        gx = cv2.Sobel(img, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(img, cv2.CV_32F, 0, 1, ksize=3)
+        mag = cv2.magnitude(gx, gy)
+    except cv2.error:
+        return r0f, 0.0
+    try:
+        cx, cy = float(cx), float(cy)
+        r_min_ratio, r_max_ratio = float(r_min_ratio), float(r_max_ratio)
+        n_radii, n_angles = int(n_radii), int(n_angles)
+    except (TypeError, ValueError, OverflowError):
+        return r0f, 0.0
+    if (not _finite_values(cx, cy, r_min_ratio, r_max_ratio)
+            or n_radii < 1 or n_angles < 1):
         return r0f, 0.0
 
-    h, w = img.shape[:2]
-    gx = cv2.Sobel(img, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(img, cv2.CV_32F, 0, 1, ksize=3)
-    mag = cv2.magnitude(gx, gy)
-
-    r_min = max(3.0, float(r_min_ratio) * r0f)
-    r_max = min(min(h, w) * 0.5 - 2.0, float(r_max_ratio) * r0f)
-    if r_max <= r_min + 1.0:
+    r_min = max(3.0, r_min_ratio * r0f)
+    r_max = min(min(h, w) * 0.5 - 2.0, r_max_ratio * r0f)
+    if not (math.isfinite(r_min) and math.isfinite(r_max)) or r_max <= r_min + 1.0:
         return r0f, 0.0
 
     # 底噪：点击点周围这块 ROI 的 Sobel 幅值中位数（与 joint_refine._ray_support
@@ -469,21 +671,25 @@ def estimate_radius_px(
     half = int(round(r_max * 1.1)) + 1
     x0, x1 = max(0, int(cx) - half), min(w, int(cx) + half + 1)
     y0, y1 = max(0, int(cy) - half), min(h, int(cy) + half + 1)
+    if x1 <= x0 or y1 <= y0:
+        return r0f, 0.0
     floor = float(np.median(mag[y0:y1, x0:x1]))
+    if not math.isfinite(floor):
+        return r0f, 0.0
     thr = max(3.0 * floor, 8.0)
 
-    ang = np.linspace(0.0, 2.0 * math.pi, int(n_angles), endpoint=False)
+    ang = np.linspace(0.0, 2.0 * math.pi, n_angles, endpoint=False)
     cos_a = np.cos(ang)
     sin_a = np.sin(ang)
-    rows = np.arange(int(n_angles))
+    rows = np.arange(n_angles)
 
     def _radial_mean(radius: float) -> float:
-        xs = float(cx) + radius * cos_a
-        ys = float(cy) + radius * sin_a
+        xs = cx + radius * cos_a
+        ys = cy + radius * sin_a
         gr = _bilinear(gx, xs, ys) * cos_a + _bilinear(gy, xs, ys) * sin_a
         return float(np.mean(np.abs(gr)))
 
-    radii = np.linspace(r_min, r_max, int(n_radii))
+    radii = np.linspace(r_min, r_max, n_radii)
     support = np.zeros(radii.size)
     boundary = np.zeros(radii.size)
     peak_pos = np.full(radii.size, np.nan)
@@ -659,27 +865,70 @@ class CameraModel:
         # 现在唯一口径是**有效直径**（名义 25 mm 的球 → 21.6 mm，检测器半径
         # 系统性偏小 13.6%），依据见交接文档 §35.2。传 -1 等于没传，当场报错，
         # 而不是悄悄用一个谁都记不住的旧默认值。
-        if ball_diameter_m is None or float(ball_diameter_m) <= 0:
+        try:
+            diameter = float(ball_diameter_m)
+        except (TypeError, ValueError, OverflowError):
+            diameter = float("nan")
+        if ball_diameter_m is None or not math.isfinite(diameter) or diameter <= 0:
             raise ValueError(
                 "CameraModel 必须显式给出 ball_diameter_m（有效直径：名义 25 mm 的球"
                 " 约 21.6 mm，见交接文档 §35.2）—— 这个参数没有安全的默认值")
-        self.width = int(width)
-        self.height = int(height)
-        self.ball_diameter_m = float(ball_diameter_m)
-        if fx and fx > 0:
-            self.fx = float(fx)
+        try:
+            width_i, height_i = int(width), int(height)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("CameraModel：width / height 必须是正整数") from exc
+        if width_i <= 0 or height_i <= 0:
+            raise ValueError("CameraModel：width / height 必须是正整数")
+        self.width = width_i
+        self.height = height_i
+        self.ball_diameter_m = diameter
+        try:
+            fx_f = float(fx) if fx is not None else 0.0
+        except (TypeError, ValueError, OverflowError):
+            fx_f = 0.0
+        if not math.isfinite(fx_f) or fx_f <= 0.0:
+            try:
+                hfov = float(hfov_deg)
+            except (TypeError, ValueError, OverflowError):
+                hfov = float("nan")
+            if not math.isfinite(hfov) or hfov <= 0.0 or hfov >= 180.0:
+                raise ValueError("CameraModel：fx 无效且 hfov_deg 不在 (0, 180) 内")
+            fx_v = (self.width / 2.0) / math.tan(math.radians(hfov) / 2.0)
+            calibrated = False
         else:
-            self.fx = (self.width / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
-        self.fy = float(fy) if fy and fy > 0 else self.fx
-        self.cx = float(cx) if cx is not None and cx >= 0 else self.width / 2.0
-        self.cy = float(cy) if cy is not None and cy >= 0 else self.height / 2.0
+            fx_v = fx_f
+            calibrated = True
+        if not math.isfinite(fx_v) or fx_v <= 0.0:
+            raise ValueError("CameraModel：无法得到正的有限 fx")
+        self.fx = float(fx_v)
+        try:
+            fy_f = float(fy) if fy is not None else 0.0
+        except (TypeError, ValueError, OverflowError):
+            fy_f = 0.0
+        self.fy = fy_f if (math.isfinite(fy_f) and fy_f > 0.0) else self.fx
+        try:
+            cx_f = float(cx) if cx is not None else -1.0
+        except (TypeError, ValueError, OverflowError):
+            cx_f = -1.0
+        try:
+            cy_f = float(cy) if cy is not None else -1.0
+        except (TypeError, ValueError, OverflowError):
+            cy_f = -1.0
+        self.cx = cx_f if (math.isfinite(cx_f) and cx_f >= 0.0) else self.width / 2.0
+        self.cy = cy_f if (math.isfinite(cy_f) and cy_f >= 0.0) else self.height / 2.0
         # 畸变系数 (k1, k2, p1, p2, k3)，缺省为空 = 没有畸变模型。
         # **无畸变时下面所有去畸变路径都直接短路**，所以不标定的用户零开销。
-        d = np.asarray([] if distortion is None else distortion, np.float64).ravel()
+        try:
+            d = np.asarray([] if distortion is None else distortion, np.float64).ravel()
+        except (TypeError, ValueError, OverflowError):
+            d = np.asarray([], np.float64)
+        if d.size and not np.all(np.isfinite(d)):
+            # 半坏（含 NaN/Inf）的畸变系数整组丢弃，避免把 NaN 带进去畸变
+            d = np.asarray([], np.float64)
         self.distortion: tuple[float, ...] = (
             tuple(float(x) for x in d[:5]) + (0.0,) * max(0, 5 - d[:5].size)
             if d.size else ())
-        self.calibrated = bool(fx and fx > 0)
+        self.calibrated = bool(calibrated and math.isfinite(self.fx) and self.fx > 0.0)
 
     # -- 畸变 -----------------------------------------------------------------
     @property
@@ -705,38 +954,63 @@ class CameraModel:
         在错误的尺度上去畸变还会把两件事搅在一起。点级校正只在你真正要
         三维坐标的那几步付代价，且与检测分辨率无关。
         """
-        pts = np.asarray(uv, np.float64).reshape(-1, 2)
+        try:
+            pts = np.asarray(uv, np.float64).reshape(-1, 2)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("undistort_points 需要 Nx2 点集") from exc
+        if not np.all(np.isfinite(pts)):
+            raise ValueError("undistort_points 输入包含 NaN 或 Inf")
         if not self.has_distortion:
             return pts
         out = cv2.undistortPoints(pts.reshape(-1, 1, 2), self._K, self._D,
                                   P=self._K)
-        return out.reshape(-1, 2)
+        out = out.reshape(-1, 2)
+        if not np.all(np.isfinite(out)):
+            raise ValueError("undistort_points 结果非有限")
+        return out
 
     def distort_points(self, uv) -> np.ndarray:
         """无畸变像素坐标 -> 畸变像素坐标（画图用；没有畸变时原样返回）。"""
-        pts = np.asarray(uv, np.float64).reshape(-1, 2)
+        try:
+            pts = np.asarray(uv, np.float64).reshape(-1, 2)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("distort_points 需要 Nx2 点集") from exc
+        if not np.all(np.isfinite(pts)):
+            raise ValueError("distort_points 输入包含 NaN 或 Inf")
         if not self.has_distortion:
             return pts
         x = (pts[:, 0] - self.cx) / self.fx
         y = (pts[:, 1] - self.cy) / self.fy
         obj = np.stack([x, y, np.ones_like(x)], axis=1).reshape(-1, 1, 3)
         out, _ = cv2.projectPoints(obj, np.zeros(3), np.zeros(3), self._K, self._D)
-        return out.reshape(-1, 2)
+        out = out.reshape(-1, 2)
+        if not np.all(np.isfinite(out)):
+            raise ValueError("distort_points 结果非有限")
+        return out
 
     def undistort_radius(self, u: float, v: float, r_px: float) -> float:
         """畸变图上的像素半径 -> 无畸变半径（8 个方向取中位）。
 
         为什么取中位而不是直接量水平半径：球在画面边缘时畸变会把它压成椭圆，
         长轴与短轴差几个百分点，取任一方向都会引入方向性偏差。
+        非有限输入/结果一律退回有限值（0.0 或原半径），不传播 NaN。
         """
-        if not self.has_distortion or r_px <= 0:
-            return float(r_px)
+        try:
+            u_f, v_f, r_f = float(u), float(v), float(r_px)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not math.isfinite(r_f):
+            return 0.0
+        if (not self.has_distortion or r_f <= 0.0
+                or not (math.isfinite(u_f) and math.isfinite(v_f))):
+            return r_f
         ang = np.arange(8) * (math.pi / 4.0)
-        ring = np.stack([u + r_px * np.cos(ang),
-                         v + r_px * np.sin(ang)], axis=1)
-        centre = self.undistort_points(np.array([[u, v]]))[0]
+        ring = np.stack([u_f + r_f * np.cos(ang),
+                         v_f + r_f * np.sin(ang)], axis=1)
+        centre = self.undistort_points(np.array([[u_f, v_f]]))[0]
         pts = self.undistort_points(ring)
-        return float(np.median(np.linalg.norm(pts - centre, axis=1)))
+        val = float(np.median(np.linalg.norm(pts - centre, axis=1)))
+        return val if math.isfinite(val) else r_f
 
     # -- 单目测深：球在图像里的像素半径与距离成反比 ------------------------
     def depth_from_radius(self, radius_px: float,
@@ -747,11 +1021,26 @@ class CameraModel:
         给了 ``u, v`` 且有畸变模型时，先把半径校正到无畸变尺度再算 ——
         否则同一个球在画面边缘会比在中心"看起来更大"，深度随之偏近。
         """
-        if radius_px <= 1e-6:
+        try:
+            r_px = float(radius_px)
+        except (TypeError, ValueError, OverflowError):
             return float("inf")
-        r = radius_px if (u is None or v is None) else self.undistort_radius(u, v, radius_px)
+        if not math.isfinite(r_px) or r_px <= 1e-6:
+            return float("inf")
+        r = r_px
+        if u is not None and v is not None:
+            try:
+                u_f, v_f = float(u), float(v)
+            except (TypeError, ValueError, OverflowError):
+                u_f = v_f = float("nan")
+            if math.isfinite(u_f) and math.isfinite(v_f):
+                r = self.undistort_radius(u_f, v_f, r_px)
+            # u/v 非有限时跳过去畸变校正，仍用原像素半径（不把 NaN 带进深度）
+        if not math.isfinite(r) or r <= 1e-6:
+            return float("inf")
         f = 0.5 * (self.fx + self.fy)
-        return f * (self.ball_diameter_m / 2.0) / r
+        depth = f * (self.ball_diameter_m / 2.0) / r
+        return float(depth) if math.isfinite(depth) else float("inf")
 
     def backproject(self, u: float, v: float, z: float) -> np.ndarray:
         """像素 + 深度 -> 相机坐标系下的三维点 (X, Y, Z)，单位米，Z 向前。
@@ -759,22 +1048,43 @@ class CameraModel:
         有畸变模型时**先把像素校正到无畸变坐标**——反投影公式只对无畸变的
         针孔成像成立，直接拿畸变坐标代入会在画面边缘偏出好几厘米。
         """
+        try:
+            u_f, v_f, z_f = float(u), float(v), float(z)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("backproject 输入必须是有限数值") from exc
+        if not all(math.isfinite(val) for val in (u_f, v_f, z_f)):
+            raise ValueError("backproject 输入必须是有限数值")
         if self.has_distortion:
-            u, v = (float(x) for x in self.undistort_points(np.array([[u, v]]))[0])
-        x = (u - self.cx) * z / self.fx
-        y = (v - self.cy) * z / self.fy
-        return np.array([x, y, z], dtype=np.float64)
+            u_f, v_f = (float(val) for val in
+                        self.undistort_points(np.array([[u_f, v_f]]))[0])
+        x = (u_f - self.cx) * z_f / self.fx
+        y = (v_f - self.cy) * z_f / self.fy
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("backproject 结果非有限")
+        return np.array([x, y, z_f], dtype=np.float64)
 
     def project(self, point3d: np.ndarray) -> tuple[float, float]:
         """三维点 -> 像素坐标（有畸变模型时把结果投回畸变图，画图才对得上）。"""
-        x, y, z = (float(v) for v in point3d[:3])
+        try:
+            arr = np.asarray(point3d, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("project 需要三维点 (x, y, z)") from exc
+        if arr.size < 3:
+            raise ValueError("project 需要三维点 (x, y, z)")
+        x, y, z = float(arr[0]), float(arr[1]), float(arr[2])
+        if not all(math.isfinite(val) for val in (x, y, z)):
+            raise ValueError("project 输入包含 NaN 或 Inf")
         if abs(z) < 1e-9:
             z = 1e-9
         u = self.cx + self.fx * x / z
         v = self.cy + self.fy * y / z
+        if not (math.isfinite(u) and math.isfinite(v)):
+            raise ValueError("project 结果非有限")
         if self.has_distortion:
             u, v = (float(a) for a in self.distort_points(np.array([[u, v]]))[0])
-        return u, v
+        if not (math.isfinite(u) and math.isfinite(v)):
+            raise ValueError("project 结果非有限")
+        return float(u), float(v)
 
 
 def estimate_focal_from_known_ball(
@@ -785,6 +1095,18 @@ def estimate_focal_from_known_ball(
     这是最省事的"半标定"：把球放在量好的距离上，量出像素半径即可。
     返回像素焦距 f。
     """
-    if measured_radius_px <= 1e-6:
+    if not _finite_values(measured_radius_px, distance_m, ball_diameter_m):
+        raise ValueError("像素半径 / 距离 / 球径必须是有限数值")
+    r_px = float(measured_radius_px)
+    d_m = float(distance_m)
+    diameter = float(ball_diameter_m)
+    if r_px <= 1e-6:
         raise ValueError("像素半径必须大于 0")
-    return measured_radius_px * distance_m / (ball_diameter_m / 2.0)
+    if d_m <= 0.0:
+        raise ValueError("距离必须大于 0")
+    if diameter <= 0.0:
+        raise ValueError("球直径必须大于 0")
+    val = r_px * d_m / (diameter / 2.0)
+    if not math.isfinite(val):
+        raise ValueError("估算焦距结果非有限")
+    return float(val)

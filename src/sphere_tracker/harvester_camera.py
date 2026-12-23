@@ -40,11 +40,15 @@ DEFAULT_CTI_PATH = Path(
 
 #: ``PixelFormat`` → OpenCV Bayer 转换码。只列本项目会遇到的 8-bit 格式；
 #: 其它格式明确报错，不拿一个近似转换糊过去。
+#:
+#: 注意：OpenCV 的两字母常量按 Bayer 第二行命名，与 GenICam SFNC 按左上 2×2
+#: 首行命名正好相反。以前用 ``COLOR_BayerRG2BGR`` 处理 ``BayerRG8`` 会把 R/B
+#: 通道完全对调（红色变蓝色）。这里统一用无歧义的四字母 GenICam 同名常量。
 _BAYER_TO_BGR = {
-    "BayerRG8": cv2.COLOR_BayerRG2BGR,
-    "BayerGB8": cv2.COLOR_BayerGB2BGR,
-    "BayerGR8": cv2.COLOR_BayerGR2BGR,
-    "BayerBG8": cv2.COLOR_BayerBG2BGR,
+    "BayerRG8": cv2.COLOR_BayerRGGB2BGR,  # GenICam RGGB（等价于 OpenCV 旧常量 COLOR_BayerBG2BGR）
+    "BayerGB8": cv2.COLOR_BayerGBRG2BGR,  # GenICam GBRG（等价于 OpenCV 旧常量 COLOR_BayerGR2BGR）
+    "BayerGR8": cv2.COLOR_BayerGRBG2BGR,  # GenICam GRBG（等价于 OpenCV 旧常量 COLOR_BayerGB2BGR）
+    "BayerBG8": cv2.COLOR_BayerBGGR2BGR,  # GenICam BGGR（等价于 OpenCV 旧常量 COLOR_BayerRG2BGR）
 }
 
 
@@ -107,6 +111,12 @@ def resolve_cti_path(path: str | Path = "") -> Path:
 
 
 def _import_harvester():
+    # harvesters/_version.py 在 import 时会 spawn `git rev-parse`，漏了
+    # CREATE_NO_WINDOW 就会在 GUI 进程里闪一次黑色终端（sys.modules 缓存后只闪
+    # 第一次）。必须在 import harvesters.core **之前**装好兜底 hook。
+    # 延迟导入 camera_registry：它在 role_health() 里反过来惰性 import 本模块。
+    from .camera_registry import install_no_window_subprocess_default
+    install_no_window_subprocess_default()
     try:
         from harvesters.core import Harvester
     except Exception as exc:                                # noqa: BLE001
@@ -821,6 +831,10 @@ class HarvesterSource(VideoSource):
             kind="camera", width=w, height=hgt, fps=actual_fps,
             backend=BACKEND_NAME, path=self.serial)
         if w <= 0 or hgt <= 0:
+            # 取流已经 start()，必须先把 acquirer/producer 释放掉再抛：
+            # 构造器抛异常后调用方拿不到这个对象，没有第二次机会 release()，
+            # 相机（和 _SHARED_REFS）会一直挂到进程退出，重试也打不开。
+            self.release()
             raise HarvesterError(
                 f"GenTL 相机没有报告有效尺寸：serial={self.serial} "
                 f"{w}x{hgt}")
@@ -878,10 +892,14 @@ class HarvesterSource(VideoSource):
             with self._ia.fetch(timeout=self._timeout_s) as buffer:
                 component = buffer.payload.components[0]
                 data = np.asarray(component.data)
-                # Harvesters 对 BayerRG8 的 expand() 可能给一维数组；
-                # 用 component 的宽高恢复成 (h, w)，再交给 _convert_frame。
+                # Harvesters 对 BayerRG8 / Mono8 或展开后的 RGB8/BGR8 可能给一维
+                # 数组；用 component 的宽高恢复成 (h, w) 或 (h, w, 3)，再交给 _convert_frame。
                 if data.ndim == 1 and component.width > 0 and component.height > 0:
-                    data = data.reshape(component.height, component.width)
+                    h, w = int(component.height), int(component.width)
+                    if data.size == h * w * 3:
+                        data = data.reshape(h, w, 3)
+                    elif data.size == h * w:
+                        data = data.reshape(h, w)
                 fmt = str(component.data_format or "")
                 try:
                     frame = _convert_frame(data, fmt)

@@ -75,31 +75,48 @@ PUBLIC_DOCS = (
     "docs/插件化架构.md", "docs/主线.md", "docs/坐标系统图.png",
 )
 #: 原生 exe 启动器的重建源码（产物 exe 不进包：平台相关、体积大）
+#: 2026-12-14：`splash_windows.go` 曾漏在这张表外 —— `main.go` 的
+#: `launchWithSplash()` 就定义在它里面，拿到源码包的人执行 build.bat 会
+#: 得到 "undefined: launchWithSplash"（而被 `.gitignore` 白名单挡着，
+#: 谁都没发现）。它不是"多一个文件"，是"启动器能不能重建"。
 EXTRA_BUILD_FILES = (
-    "native/launcher/main.go", "native/launcher/go.mod",
+    "native/launcher/main.go", "native/launcher/splash_windows.go",
+    "native/launcher/go.mod",
     "native/launcher/build.bat", "native/launcher/icon.rc",
     "native/launcher/icon.ico", "native/launcher/launcher.manifest",
 )
+#: Rust 原生核的重建源码：`sphere_core.dll` 是安装包 payload 的必需文件
+#: （verify_payload.REQUIRED / build_installer.bat 都按路径找它），
+#: 只带 DLL 不带源码 = 接收方无法重建。模块会继续增加（median / solid_bg）
+#: 所以这里用 **glob** 而不是逐文件清单 —— 漏一个模块的表现是
+#: `cargo build` 报 unresolved import，而打包脚本一路成功。
+#: `Cargo.lock` 与 `.cargo/config.toml` 被 `.gitignore` 的 `/native/**` 挡着
+#: （check-ignore 会判冲突），所以只收已被白名单放行的 `Cargo.toml` 与
+#: `src/*.rs`；`--target x86_64-pc-windows-gnu` 在交接文档的命令行里显式给出。
+NATIVE_CORE_FILES = ("native/core_rs/Cargo.toml",)
+NATIVE_CORE_GLOBS = ("native/core_rs/src/**/*.rs",)
 #: Windows 安装程序（Inno Setup）的重建脚本（setup.exe 产物不进包）。
 #: 与 native/launcher 同样对待：只带源码，拿到包的人能自己重建发布物。
 INSTALLER_FILES = (
     "installer/sphere_motion.iss",
     "installer/ChineseSimplified.isl",
     "installer/build_installer.bat",
-    "installer/build_runtime.py",
-    "installer/verify_payload.py",
     "installer/stop_app.ps1",
 )
+#: installer/*.py 用 glob：2026-12-14 发现 `verify_runtime.py`（打包机与
+#: 目标机共用的运行时自检）新增后没人把它加进白名单 —— 这类"新脚本漏收"
+#: 只能靠目录级规则防，逐文件清单迟早再漏一个。
+INSTALLER_GLOBS = ("installer/*.py",)
 #: 发布包首页：本地 README.md 是内部状态概览，不适合当 GitHub 首页。
 #: 打包时用它替换根目录 README.md（名字不变，所以白名单与 zip 清单仍对得上）。
 GITHUB_README = ROOT / "docs" / "GitHub-README.md"
 
 ALLOWED_SUFFIX = {".py", ".md", ".txt", ".yml", ".toml", ".bat", ".png", ".pdf",
                   ".go", ".mod", ".rc", ".ico", ".iss", ".isl", ".manifest",
-                  ".ps1"}
+                  ".ps1", ".rs"}
 ALLOWED_NAMES = {".gitignore", ".gitattributes", ".gitkeep", "LICENSE"}
 TEXT_SUFFIX = {".py", ".md", ".txt", ".yml", ".toml", ".bat", ".go", ".mod", ".rc",
-               ".iss", ".isl", ".manifest", ".ps1"}
+               ".iss", ".isl", ".manifest", ".ps1", ".rs"}
 FORBIDDEN_PARTS = {
     "outputs", "logs", "legacy", ".workbuddy", "__pycache__",
     ".git", "node_modules", "venv", ".venv",
@@ -127,8 +144,16 @@ def collect(*, with_tests: bool = True, with_assets: bool = True) -> list[Path]:
         add(ROOT / rel)
     for rel in EXTRA_BUILD_FILES:
         add(ROOT / rel)
+    for rel in NATIVE_CORE_FILES:
+        add(ROOT / rel)
+    for pattern in NATIVE_CORE_GLOBS:
+        for p in ROOT.glob(pattern):
+            add(p)
     for rel in INSTALLER_FILES:
         add(ROOT / rel)
+    for pattern in INSTALLER_GLOBS:
+        for p in ROOT.glob(pattern):
+            add(p)
     dirs = PY_DIRS if with_tests else tuple(d for d in PY_DIRS if d != "tests")
     for d in dirs:
         base = ROOT / d

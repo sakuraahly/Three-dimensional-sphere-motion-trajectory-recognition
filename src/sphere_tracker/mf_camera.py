@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import math
 import sys
 import threading
 import time
@@ -51,6 +52,19 @@ FIRST_VIDEO = 0xFFFFFFFC
 MF_SOURCE_READERF_STREAMTICK = 0x100
 MF_SOURCE_READERF_ENDOFSTREAM = 0x2
 MF_SOURCE_READERF_ERROR = 0x1
+
+#: `IMFMediaSource::Shutdown` 在 `IMFMediaSourceVtbl` 的索引（Windows SDK
+#: `mfidl.h` 逐项核对）：
+#:   IUnknown:                  QueryInterface=0, AddRef=1, Release=2
+#:   IMFMediaEventGenerator:    GetEvent=3, BeginGetEvent=4,
+#:                              EndGetEvent=5, QueueEvent=6
+#:   IMFMediaSource:            GetCharacteristics=7,
+#:                              CreatePresentationDescriptor=8,
+#:                              Start=9, Stop=10, Pause=11, Shutdown=12
+_IMF_MEDIA_SOURCE_SHUTDOWN = 12
+#: `IMFSourceReader::ReadSample` 在 `IMFSourceReaderVtbl` 的索引
+#: （`mfreadwrite.h`：SetCurrentPosition=8 之后）。
+_IMF_SOURCE_READER_READSAMPLE = 9
 
 #: MF 原生 subtype 的 Data1（GUID 前 4 字节，小端显示即 FourCC）。
 SUBTYPE_RGB32 = 0x00000016
@@ -151,7 +165,7 @@ class MediaType:
 # --------------------------------------------------------------------------- #
 G_SOURCE_TYPE = GUID.parse("c60ac5fe-252a-478f-a0ef-bc8fa5f7cad3")
 G_VIDCAP = GUID.parse("8ac3587a-4ae7-42d8-99e0-0a6013eef90f")
-G_FRIENDLY = GUID.parse("60d0e559-52f8-4fa2-bbce-acdb8c772500")
+G_FRIENDLY = GUID.parse("60d0e559-52f8-4fa2-bbce-acdb34a8ec01")
 G_SYMLINK = GUID.parse("58f0aad8-22bf-4f8a-bb3d-d2c4978c6e2f")
 G_IID_MEDIASOURCE = GUID.parse("279a808d-aec7-40c8-9c6b-a6b492c78a66")
 G_MT_SUBTYPE = GUID.parse("f7e34c9a-42e8-4714-b74b-cb29d72c35e5")
@@ -191,13 +205,34 @@ if _IS_WINDOWS:
     _mfreadwrite.MFCreateSourceReaderFromMediaSource.restype = HRESULT
 
 _mf_lock = threading.Lock()
+#: 打开阶段的全局串行锁：MF 枚举 / ActivateObject / SourceReader 创建 /
+#: SetCurrentMediaType 等激活动作并发跑在 FrameServer 上会互相竞争，
+#: 冷启动两台外接相机时应排队完成激活。**绝不**包住 ReadSample 循环。
+_MF_OPEN_LOCK = threading.Lock()
 _mf_ready = False
 _mf_shutdown_registered = False
 
 
+def _hresult_hint(hr: int) -> str:
+    """把常见 MF/HRESULT 错误码翻译成可照着排查的一句话（未知返回空串）。"""
+    code = int(getattr(hr, "value", hr)) & 0xFFFFFFFF
+    if code == 0x8000000A:
+        return ("MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED：采集会话已失效，"
+                "请拔插相机 USB 或关闭占用它的程序")
+    if code == 0x80070005:
+        return "E_ACCESSDENIED：相机被独占或权限不足"
+    if code in (0xC00D36B4, 0xC00D36C4):
+        return "MF_E_INVALIDMEDIATYPE/MF_E_UNSUPPORTED_BYTESTREAM_TYPE：相机不支持所选格式或分辨率"
+    return ""
+
+
 def _check(hr: int, what: str) -> None:
-    if hr < 0:
-        raise MFError(f"{what} 失败：HRESULT 0x{hr & 0xFFFFFFFF:08X}")
+    value = int(getattr(hr, "value", hr))
+    if value < 0 or (value & 0xFFFFFFFF) >= 0x80000000:
+        hint = _hresult_hint(hr)
+        suffix = f"（{hint}）" if hint else ""
+        raise MFError(
+            f"{what} 失败：HRESULT 0x{value & 0xFFFFFFFF:08X}{suffix}")
 
 
 def _ensure_mf() -> None:
@@ -207,11 +242,15 @@ def _ensure_mf() -> None:
     with _mf_lock:
         if _mf_ready:
             return
-        hr = _ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+        hr_raw = _ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+        hr = int(getattr(hr_raw, "value", hr_raw))
         # S_FALSE / RPC_E_CHANGED_MODE 都表示 COM 已经被初始化；MF 仍可用。
-        if hr < 0 and hr != RPC_E_CHANGED_MODE:
+        # HRESULT 是有符号 c_int32（-2147417850），常量是无符号 0x80010106，
+        # 必须先统一成无符号 32 位再比较。
+        if hr < 0 and (int(hr) & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
             raise MFError(f"CoInitializeEx 失败：0x{hr & 0xFFFFFFFF:08X}")
-        hr = _mfplat.MFStartup(MF_VERSION, 0)
+        hr_raw = _mfplat.MFStartup(MF_VERSION, 0)
+        hr = int(getattr(hr_raw, "value", hr_raw))
         if hr < 0:
             raise MFError(f"MFStartup 失败：0x{hr & 0xFFFFFFFF:08X}")
         _mf_ready = True
@@ -240,8 +279,9 @@ def _co_init_thread() -> None:
     """每个调用 MF 的线程都要有 COM 初始化（MTA；重复调用无害）。"""
     if not _IS_WINDOWS:
         return
-    hr = _ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
-    if hr < 0 and hr != RPC_E_CHANGED_MODE:
+    hr_raw = _ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+    hr = int(getattr(hr_raw, "value", hr_raw))
+    if hr < 0 and (int(hr) & 0xFFFFFFFF) != RPC_E_CHANGED_MODE:
         raise MFError(f"线程 CoInitializeEx 失败：0x{hr & 0xFFFFFFFF:08X}")
 
 
@@ -436,7 +476,7 @@ def list_native_modes(
     复用同一套 COM / `MFEnumDeviceSources` / `IMFSourceReader` 基础设施，但只走到
     ``GetNativeMediaType(FIRST_VIDEO, idx)`` 为止：**绝不**调用
     ``SetCurrentMediaType`` / ``ReadSample``，所以不会有 6–24 s 的协商/等帧，
-    也不改变相机当前的媒体类型。
+    也不改变相机当前的媒体类型。激活阶段持 `_MF_OPEN_LOCK`，与打开/预览串行。
 
     ## 句柄契约
 
@@ -446,6 +486,14 @@ def list_native_modes(
     调用方（`camera_capabilities`）据此安全返回 `None`。
     """
     _co_init_thread()
+    with _MF_OPEN_LOCK:
+        return _list_native_modes_locked(
+            identity=identity, port=port, symbolic_link=symbolic_link)
+
+
+def _list_native_modes_locked(
+    *, identity: str = "", port: str = "", symbolic_link: str = ""
+) -> list[MediaType]:
     pairs = _enumerate()
     act = None
     act_val = 0
@@ -583,6 +631,10 @@ def decode_frame(raw: bytes | np.ndarray, subtype: int, width: int,
 class MFCameraSource(VideoSource):
     """按 symbolic link 打开的 MF 相机（首次 read 时才真正打开）。"""
 
+    #: release()/超时路径等仍在 ReadSample 里的 worker 退出的最长宽限（秒）。
+    #: 超过就交所有权给 worker 退出时释放，绝不无限等、也不边读边 Release。
+    _RELEASE_GRACE_S = 0.25
+
     def __init__(
         self,
         *,
@@ -592,6 +644,7 @@ class MFCameraSource(VideoSource):
         width: int = 1920,
         height: int = 1080,
         fps: float = 30.0,
+        read_timeout_s: float = 3.0,
     ) -> None:
         if not (identity or port or symbolic_link):
             raise MFError("MFCameraSource 需要 identity / port / symbolic_link 之一")
@@ -600,6 +653,17 @@ class MFCameraSource(VideoSource):
         self._symbolic_link = symbolic_link
         self._req_w, self._req_h = int(width), int(height)
         self._req_fps = float(fps or 0.0)
+        # 单次 ReadSample 的阻塞上限；非法/负数/NaN 回落 3.0 s。
+        # 设备不响应（实测 MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED 时
+        # ReadSample 会永久阻塞，60+ s 不返回）时由看门狗调用
+        # IMFMediaSource::Shutdown() 把阻塞中的同步读打断。
+        try:
+            timeout_s = float(read_timeout_s)
+        except (TypeError, ValueError):
+            timeout_s = 3.0
+        if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+            timeout_s = 3.0
+        self._read_timeout_s = timeout_s
         self.info = SourceInfo(
             kind="camera", width=self._req_w, height=self._req_h,
             fps=self._req_fps, backend="MF", path=symbolic_link)
@@ -607,6 +671,13 @@ class MFCameraSource(VideoSource):
         # 与 HarvesterSource / CameraSource 同名字段：真正设上的 / 没设上的。
         self.applied: dict[str, str] = {}
         self.rejected: dict[str, str] = {}
+        #: 最近一次打开/取帧/解码失败的**结构化原因**（成功一帧就清空）。
+        #:
+        #: 为什么不能只靠 `print`：GUI 由 `pythonw.exe` 启动时 **stdout 没有控制台**
+        #: （写入被丢弃），于是"相机打不开"在界面/日志里一个字都没有 ——
+        #: 上层只能看到"一直没帧"。这个字段是给调用方（相机管理、诊断工具、
+        #: `describe_identity` 风格的报告）读的**唯一出口**，措辞保持一句话。
+        self.last_error: str = ""
         self._opened = False
         self._failed = False
         self._reader = None
@@ -617,53 +688,67 @@ class MFCameraSource(VideoSource):
         self._h = self._req_h
         self._native_fps = self._req_fps
         self._lock = threading.Lock()
+        # COM 指针生命周期锁：看门狗线程可能调用 Shutdown()，必须与
+        # release() 的 _release(self._source) 互斥，绝不能在 Release 之后再
+        # 调 Shutdown（UAF）。_read_sample_active 记录正在 ReadSample 里的
+        # 线程数，release() 先 Shutdown 再等它归零，避免边读边释放。
+        self._life_lock = threading.Lock()
+        self._life_cv = threading.Condition(self._life_lock)
+        self._shutdown_called = False
+        self._read_sample_active = 0
+        # 已从 self 摘除、但对应 worker 仍卡在 ReadSample 里的 COM 指针：
+        # 由最后一个退出的 worker 释放（避免边读边 Release 的 UAF）。
+        self._pending_cleanups: list[tuple[Any, Any, Any]] = []
+        #: MF 枚举里的设备序号（与 OpenCV 编号空间无关；命名/诊断用）。
+        self.mf_index: int | None = None
         # 构造期只做**枚举/匹配**，不打开相机：这样 identity/端口写错会在
         # 创建时立刻报出来，auto 才能决定是否回退 OpenCV。真正打开在 read()。
         self._device = find_device(
             identity=identity, port=port, symbolic_link=symbolic_link)
+        self.mf_index = int(self._device.index)
 
     # ------------------------------------------------------------------
     def _open(self) -> None:
         _co_init_thread()
+        with _MF_OPEN_LOCK:
+            self._open_locked()
+
+    def _open_locked(self) -> None:
         pairs = _enumerate()
         target = None
-        try:
-            target = find_device(
-                identity=self._identity, port=self._port,
-                symbolic_link=self._symbolic_link,
-                devices=[dev for dev, _ in pairs])
-            # 找到对应的 activate 指针
-            act = next(a for d, a in pairs if d == target)
-        except Exception:
-            for _, a in pairs:
-                _release(a)
-            raise
-        for d, a in pairs:
-            if a is not act:
-                _release(a)
+        act = None
         source = ctypes.c_void_p()
+        reader_attrs = ctypes.c_void_p()
+        reader = ctypes.c_void_p()
+        types: list[tuple[MediaType, ctypes.c_void_p]] = []
+        opened_ok = False
         try:
+            try:
+                target = find_device(
+                    identity=self._identity, port=self._port,
+                    symbolic_link=self._symbolic_link,
+                    devices=[dev for dev, _ in pairs])
+                # 找到对应的 activate 指针
+                act = next(a for d, a in pairs if d == target)
+            finally:
+                # 未选中（或 find_device 抛错）的所有 activate 都必须释放。
+                for _d, a in pairs:
+                    if a is not act:
+                        _release(a)
+            self._device = target
+            self.mf_index = int(target.index)
             _check(_vt(act, 33, HRESULT, ctypes.POINTER(GUID),
                        ctypes.POINTER(ctypes.c_void_p))(
                 act, ctypes.byref(G_IID_MEDIASOURCE), ctypes.byref(source)),
                 "ActivateObject")
-        finally:
             _release(act)
-        reader_attrs = ctypes.c_void_p()
-        _check(_mfplat.MFCreateAttributes(ctypes.byref(reader_attrs), 1),
-               "MFCreateAttributes(reader)")
-        _set_u32(reader_attrs, G_ENABLE_PROCESSING, 1)
-        reader = ctypes.c_void_p()
-        try:
+            act = None
+            _check(_mfplat.MFCreateAttributes(ctypes.byref(reader_attrs), 1),
+                   "MFCreateAttributes(reader)")
+            _set_u32(reader_attrs, G_ENABLE_PROCESSING, 1)
             _check(_mfreadwrite.MFCreateSourceReaderFromMediaSource(
                 source, reader_attrs, ctypes.byref(reader)),
                 "MFCreateSourceReaderFromMediaSource")
-        except Exception:
-            _release(reader_attrs)
-            _release(source)
-            raise
-        types: list[tuple[MediaType, ctypes.c_void_p]] = []
-        try:
             idx = 0
             while True:
                 mt = ctypes.c_void_p()
@@ -701,6 +786,9 @@ class MFCameraSource(VideoSource):
                 kind="camera", width=self._w, height=self._h,
                 fps=self._native_fps, backend="MF",
                 path=target.symbolic_link)
+            # 重新打开时不要把上一次的 applied/rejected 残留在报告里。
+            self.applied.clear()
+            self.rejected.clear()
             self.applied["Width"] = str(self._w)
             self.applied["Height"] = str(self._h)
             self.applied["FPS"] = f"{self._native_fps:.2f}"
@@ -709,21 +797,26 @@ class MFCameraSource(VideoSource):
                 self.rejected["Resolution"] = (
                     f"Resolution: 请求 {self._req_w}x{self._req_h}，"
                     f"实际 {self._w}x{self._h}")
-            self._reader = reader
-            self._reader_attrs = reader_attrs
-            self._source = source
+            with self._life_lock:
+                self._reader = reader
+                self._reader_attrs = reader_attrs
+                self._source = source
+                self._shutdown_called = False
             self._opened = True
+            self.last_error = ""
+            opened_ok = True
             print(f"[MF] {target.port or target.symbolic_link} -> {chosen.label}"
                   + ("（请求档被回退）" if self.resolution_fallback else ""),
                   flush=True)
-        except Exception:
-            _release(reader)
-            _release(reader_attrs)
-            _release(source)
-            raise
         finally:
             for _t, ptr in types:
                 _release(ptr)
+            if act is not None:
+                _release(act)
+            if not opened_ok:
+                _release(reader)
+                _release(reader_attrs)
+                _release(source)
 
     # ------------------------------------------------------------------
     def control_report(self) -> dict[str, Any]:
@@ -741,6 +834,68 @@ class MFCameraSource(VideoSource):
         }
 
     # ------------------------------------------------------------------
+    # COM 生命周期 / 超时中止
+    # ------------------------------------------------------------------
+    def _shutdown_source(self) -> None:
+        """调用 IMFMediaSource::Shutdown()（vtable index 12）中止阻塞中的读帧。
+
+        持 _life_lock 调用：与 _release(self._source) 严格串行，保证绝不在
+        Release 之后再碰已释放的 COM 指针（UAF）。从 Python 线程（threading.Timer）
+        直接调用 ctypes COM 方法，不使用 Win32 回调，避免 Python 3.14 回调问题。
+        """
+        with self._life_lock:
+            src = self._source
+            if not src or self._shutdown_called:
+                return
+            self._shutdown_called = True
+            try:
+                _vt(src, _IMF_MEDIA_SOURCE_SHUTDOWN, HRESULT)(src)
+            except Exception:                                # noqa: BLE001
+                pass
+
+    def _release_com(self, grace_s: float | None = None) -> bool:
+        """Shutdown -> 有界等在途 ReadSample 返回 -> 释放或转交 COM 指针（幂等）。
+
+        实测这台机器上的失效相机（MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED）：
+        IMFMediaSource::Shutdown() 返回 S_OK（~0.25s）后同步 ReadSample 仍不返回。
+        所以 ReadSample 本身放到 daemon worker 线程里跑、主线程只等有界时间；
+        释放时若 worker 还在 COM 调用里，就把三枚指针转交给 worker 退出时释放
+        （self 中立即清空，绝不在调用进行中 Release 造成 UAF）。
+        返回 True 表示指针已在本次调用内释放；False 表示已转交给在途 worker。
+        """
+        self._shutdown_source()
+        with self._life_lock:
+            has_ptrs = any((self._reader, self._reader_attrs, self._source))
+            if not has_ptrs:
+                self._opened = False
+                return True
+            wait_s = (self._RELEASE_GRACE_S if grace_s is None
+                      else max(0.0, float(grace_s)))
+            deadline = time.monotonic() + wait_s
+            while self._read_sample_active > 0:
+                remain = deadline - time.monotonic()
+                if remain <= 0.0:
+                    break
+                self._life_cv.wait(remain)
+            reader = self._reader
+            attrs = self._reader_attrs
+            source = self._source
+            self._reader = None
+            self._reader_attrs = None
+            self._source = None
+            self._opened = False
+            if self._read_sample_active > 0:
+                self._pending_cleanups.append((reader, attrs, source))
+                detached = True
+            else:
+                detached = False
+        if not detached:
+            _release(reader)
+            _release(attrs)
+            _release(source)
+        return not detached
+
+    # ------------------------------------------------------------------
     def read(self) -> tuple[bool, np.ndarray | None, float]:
         _co_init_thread()
         with self._lock:
@@ -751,33 +906,142 @@ class MFCameraSource(VideoSource):
                     self._open()
                 except Exception as exc:                    # noqa: BLE001
                     self._failed = True
+                    self.last_error = f"打开失败：{exc}"
                     print(f"[MF] 打开失败：{exc}", flush=True)
                     return False, None, time.perf_counter()
+        with self._life_lock:
+            if self._failed or not self._opened or self._reader is None:
+                return False, None, time.perf_counter()
         # Windows MF 开流初期会先吐 STREAMTICK / 空 sample（实测 0 次 251 ms
         # 返回空、第 1 次 446 ms 才出真帧）。这里做**有界**重试跳过它们：
-        # 最多 2.0 s / 10 次 ReadSample；hr < 0 立即失败，绝不死等。
+        # 最多 max(read_timeout_s, 0.2) s / 10 次 ReadSample；hr < 0 立即失败，
+        # 绝不死等。预热等待与单次读超时用同一个 read_timeout_s 口径，
+        # 避免调用方把超时调短后预热仍硬等旧常量。
         # 注意锁只包住上面的 _open() 初始化，重试循环不持锁，避免阻塞 release()。
-        deadline = time.monotonic() + 2.0
+        # 每次 ReadSample 放到 daemon worker 线程里执行，主线程最多等
+        # read_timeout_s；看门狗 Timer 到点调用 IMFMediaSource::Shutdown()
+        # 尝试中断。实测 Shutdown 可能打不断失效设备的同步 ReadSample，
+        # 因此主线程到点必须自己返回（不能让同步 COM 调用把整个程序拖死）。
+        warmup_timeout_s = max(self._read_timeout_s, 0.2)
+        deadline = time.monotonic() + warmup_timeout_s
         for _attempt in range(10):
             if time.monotonic() >= deadline:
+                self.last_error = (
+                    f"{warmup_timeout_s:g} s 内没有真帧"
+                    "（ReadSample 只返回 STREAMTICK/空）")
                 return False, None, time.perf_counter()
+            with self._life_lock:
+                if self._failed or not self._opened:
+                    return False, None, time.perf_counter()
+                reader = self._reader
+                if reader is None:
+                    return False, None, time.perf_counter()
+                self._read_sample_active += 1
             actual = ctypes.c_uint32()
             flags = ctypes.c_uint32()
             ts = ctypes.c_longlong()
             sample = ctypes.c_void_p()
-            hr = _vt(self._reader, 9, HRESULT, ctypes.c_uint32, ctypes.c_uint32,
-                     ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
-                     ctypes.POINTER(ctypes.c_longlong),
-                     ctypes.POINTER(ctypes.c_void_p))(
-                self._reader, FIRST_VIDEO, 0, ctypes.byref(actual),
-                ctypes.byref(flags), ctypes.byref(ts), ctypes.byref(sample))
+            call_state = {"done": False, "timed_out": False}
+            state_cv = threading.Condition()
+            holder: dict[str, Any] = {}
+
+            def _on_read_timeout() -> None:
+                with state_cv:
+                    if call_state["done"] or call_state["timed_out"]:
+                        return
+                    call_state["timed_out"] = True
+                    state_cv.notify_all()
+                self._shutdown_source()
+
+            def _run_read_sample() -> None:
+                _co_init_thread()
+                hr_val = 0
+                exc: BaseException | None = None
+                try:
+                    hr_val = _vt(reader, _IMF_SOURCE_READER_READSAMPLE, HRESULT,
+                                 ctypes.c_uint32, ctypes.c_uint32,
+                                 ctypes.POINTER(ctypes.c_uint32),
+                                 ctypes.POINTER(ctypes.c_uint32),
+                                 ctypes.POINTER(ctypes.c_longlong),
+                                 ctypes.POINTER(ctypes.c_void_p))(
+                        reader, FIRST_VIDEO, 0, ctypes.byref(actual),
+                        ctypes.byref(flags), ctypes.byref(ts),
+                        ctypes.byref(sample))
+                except BaseException as exc_inner:          # noqa: BLE001
+                    exc = exc_inner
+                with self._life_lock:
+                    self._read_sample_active -= 1
+                    if self._read_sample_active <= 0:
+                        self._read_sample_active = 0
+                        pending = self._pending_cleanups
+                        self._pending_cleanups = []
+                        for ptrs in pending:
+                            for ptr in ptrs:
+                                _release(ptr)
+                    self._life_cv.notify_all()
+                with state_cv:
+                    final_timed_out = bool(call_state["timed_out"])
+                    call_state["done"] = True
+                    holder["hr"] = hr_val
+                    holder["exc"] = exc
+                    state_cv.notify_all()
+                if final_timed_out and sample:
+                    _release(sample)
+
+            timer = threading.Timer(self._read_timeout_s, _on_read_timeout)
+            timer.daemon = True
+            timer.start()
+            worker = threading.Thread(
+                target=_run_read_sample, name="MFReadSample", daemon=True)
+            worker.start()
+            need_self_shutdown = False
+            with state_cv:
+                if not call_state["done"] and not call_state["timed_out"]:
+                    state_cv.wait_for(
+                        lambda: call_state["done"] or call_state["timed_out"],
+                        timeout=self._read_timeout_s)
+                if not call_state["done"] and not call_state["timed_out"]:
+                    # Timer 调度迟到：主线程兜底标记超时并自己触发 Shutdown。
+                    call_state["timed_out"] = True
+                    need_self_shutdown = True
+                    state_cv.notify_all()
+                timed_out_flag = bool(call_state["timed_out"])
+            timer.cancel()
+            if need_self_shutdown:
+                self._shutdown_source()
+            if timed_out_flag:
+                self._failed = True
+                self._opened = False
+                hr_val = holder.get("hr")
+                hr_txt = ""
+                if hr_val is not None and int(hr_val) < 0:
+                    hr_txt = f"；HRESULT 0x{int(hr_val) & 0xFFFFFFFF:08X}"
+                self.last_error = (
+                    f"读帧超时：ReadSample 超过 {self._read_timeout_s:g} s 未返回"
+                    f"{hr_txt}（已调用 IMFMediaSource::Shutdown 中止）。"
+                    "可能是相机采集会话已失效"
+                    "（MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED / -2147483638），"
+                    "请拔插相机 USB 或关闭占用它的程序")
+                self._release_com(grace_s=0.2)
+                return False, None, time.perf_counter()
+            exc = holder.get("exc")
+            if exc is not None:
+                raise exc
+            hr = int(holder.get("hr", 0))
             if hr < 0:
+                if sample:
+                    _release(sample)
+                hint = _hresult_hint(hr)
+                self.last_error = (
+                    f"ReadSample 失败：HRESULT 0x{hr & 0xFFFFFFFF:08X}"
+                    + (f"（{hint}）" if hint else ""))
                 return False, None, time.perf_counter()
             if (not sample) or (int(flags.value) & MF_SOURCE_READERF_STREAMTICK):
                 _release(sample)
                 continue
             break
         else:
+            self.last_error = "连续 10 次 ReadSample 都没有真帧（全是 STREAMTICK/空）"
             return False, None, time.perf_counter()
         buf = ctypes.c_void_p()
         try:
@@ -803,19 +1067,28 @@ class MFCameraSource(VideoSource):
         try:
             frame = decode_frame(raw, self._subtype, self._w, self._h)
         except Exception as exc:                            # noqa: BLE001
+            self.last_error = f"解码失败：{exc}"
             print(f"[MF] 解码失败：{exc}", flush=True)
             return False, None, time.perf_counter()
+        self.last_error = ""
         return True, frame, time.perf_counter()
 
     # ------------------------------------------------------------------
+    @property
+    def is_healthy(self) -> bool:
+        """是否健康：已打开、未进入失败态、且最近一次打开/取帧没有错误。
+
+        给 GUI 预览 / 标板采集这类连续调用方一个不用翻内部字段的判定；
+        可读的原因仍由 ``last_error`` 提供。
+        """
+        return bool(self._opened) and not self._failed and not self.last_error
+
     def release(self) -> None:
         with self._lock:
-            for ptr in (self._reader, self._reader_attrs, self._source):
-                _release(ptr)
-            self._reader = None
-            self._reader_attrs = None
-            self._source = None
+            # 先 Shutdown（打断可能正卡在 ReadSample 里的线程），再等在途
+            # ReadSample 返回，最后才 Release 三个 COM 句柄。
             self._opened = False
+            self._release_com()
 
 
 __all__ = [

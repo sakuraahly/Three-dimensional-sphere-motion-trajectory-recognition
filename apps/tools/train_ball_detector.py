@@ -60,6 +60,8 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from apps._common import ensure_utf8_stdio  # noqa: E402
+
 #: 训练集至少要有几个会话（同一录像只能落在一侧，见模块 docstring）。
 MIN_SESSIONS = 2
 #: 正样本框数下限。200 是"勉强能学出一类外观"的量级，不是"够好"。
@@ -824,6 +826,7 @@ def _project_path(text: str) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()     # 训练/验收输出全中文；管道在非中文码页上会崩
     args = parse_args(argv)
 
     try:

@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -39,7 +40,7 @@ for _p in (ROOT / "src",):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from apps._common import current_calibration              # noqa: E402
+from apps._common import current_calibration, ensure_utf8_stdio   # noqa: E402
 from calib import BoardSpec, StereoRig                     # noqa: E402
 from calib.world_frame import MAX_BOARD_RMSE_PX, from_board  # noqa: E402
 
@@ -96,12 +97,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = ap.parse_args(_join_axis_value(list(sys.argv[1:] if argv is None else argv)))
     if args.board_cols < 2 or args.board_rows < 2:
         ap.error("--board-cols / --board-rows 必须 >= 2（内角点数）")
-    if args.board_square <= 0:
-        ap.error("--board-square 必须 > 0（毫米）")
+    # `nan <= 0` 是 False，旧写法会让 NaN 通过检查、随后在 BoardSpec(...) 里
+    # 抛 ValueError（traceback）。NaN/Inf 必须在 argparse 这一层就拒绝。
+    if not (math.isfinite(args.board_square) and args.board_square > 0):
+        ap.error(f"--board-square 必须是有限正数（毫米），收到 {args.board_square!r}")
     return args
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     args = parse_args()
 
     # 前置校验 1：没有标定就谈不上世界系（K1/D1 是 PnP 的输入）
@@ -120,7 +124,12 @@ def main() -> int:
         print(f"[错误] 找不到图片：{args.image}")
         return 1
 
-    spec = BoardSpec(args.board_cols, args.board_rows, args.board_square)
+    try:
+        spec = BoardSpec(args.board_cols, args.board_rows, args.board_square)
+    except ValueError as exc:
+        # 角点/边长超出 BoardSpec 的物理范围（例如 --board-cols 61）也是参数问题。
+        print(f"[错误] 板规格非法：{exc}")
+        return 2
     try:
         # rig_path 只用于报错文案（"哪份标定"）；分辨率校验在 from_board() 里。
         wf = from_board(args.image, spec, rig, ground_axis=args.ground_axis,

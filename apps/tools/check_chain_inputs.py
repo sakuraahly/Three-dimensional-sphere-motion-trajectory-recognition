@@ -49,6 +49,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -68,6 +69,7 @@ from calib.board_coverage import (                        # noqa: E402
     REF_STILL_PX, coverage_regions, reference_shift)
 from calib.capture import focus_gate                      # noqa: E402
 from calib.mono_calib import QUALITY                      # noqa: E402
+from apps._common import ensure_utf8_stdio                # noqa: E402
 
 # `REF_STILL_PX` 与两条判据本身都住在 `calib/board_coverage.py` ——
 # 采集窗口的 HUD 直接调同一份，这里不再定义任何数字。
@@ -132,6 +134,22 @@ def _grid_residual(obs, spec: BoardSpec) -> float:
     return float(np.sqrt(np.mean(np.sum(err * err, axis=1))))
 
 
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+
+def _list_images(d: Path) -> list[Path]:
+    """本工具认的图像后缀与 `calibrate_stereo._list_images` 同源（大小写不敏感）。"""
+    try:
+        if d.is_file():
+            return [d] if d.suffix.lower() in _IMAGE_SUFFIXES else []
+        if not d.is_dir():
+            return []
+        return sorted(p for p in d.iterdir()
+                      if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES)
+    except OSError:
+        return []
+
+
 def _load_gray(path: Path):
     return cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
 
@@ -158,7 +176,7 @@ def check_intrinsics(d: Path, spec: BoardSpec, side: str,
     problems: list[str] = []
     if not d.is_dir():
         return [f"{side}：目录不存在 {d}"], False
-    files = sorted(list(d.glob("*.png")) + list(d.glob("*.jpg")))
+    files = _list_images(d)
     if len(files) < MIN_VIEWS_HARD:
         problems.append(f"{side}：只有 {len(files)} 张，chain 标定至少要 "
                         f"{MIN_VIEWS_HARD} 张")
@@ -248,12 +266,144 @@ def check_intrinsics(d: Path, spec: BoardSpec, side: str,
     return problems, not problems
 
 
+def _session_device90_spec(root: Path) -> tuple[BoardSpec | None, str]:
+    """读 schema 2 会话里记录的棋盘规格；没有/损坏/不合法返回 ``(None, 原因)``。"""
+    sp = root / "session.json"
+    if not sp.is_file():
+        return None, ""
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, ""
+    dev = data.get("device90") if isinstance(data, dict) else None
+    if not isinstance(dev, dict) or dev.get("capture_schema") != 2:
+        return None, ""
+    b = dev.get("board")
+    if not isinstance(b, dict):
+        return None, "session.json 的 device90.board 缺失"
+    try:
+        return BoardSpec(int(b["cols"]), int(b["rows"]),
+                         float(b["square_mm"])), ""
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, f"session.json 的 device90.board 非法（{exc}）"
+
+
+def check_device90(root: Path, spec: BoardSpec,
+                   warnings: list[str] | None = None) -> tuple[list[str], bool]:
+    """中轴 90° 固定装置：schema 2 按站位配对检查，旧目录要求每段有可用整板图。
+
+    与单板 chain 的“参考图必须静止”**不同**：device90 的逐站图本来就沿导轨
+    按 step_mm 后移，不能拿静止判据误杀；这里检查的是能否用于标定：
+    每张图能检出（整板优先/局部降级）、A/B 站位配对、至少 2 站且存在相邻
+    两站两侧整板锚定（否则逐站求解器会判不可用）。
+    """
+    from calib.device90_calib import detect_device90_board
+    warns = warnings if warnings is not None else []
+    problems: list[str] = []
+    sp = root / "session.json"
+    schema2 = False
+    if sp.is_file():
+        try:
+            raw_doc = json.loads(sp.read_text(encoding="utf-8"))
+            dev_raw = raw_doc.get("device90") if isinstance(raw_doc, dict) else None
+            schema2 = (isinstance(dev_raw, dict)
+                       and dev_raw.get("capture_schema") == 2)
+        except (OSError, ValueError):
+            schema2 = False
+
+    if schema2:
+        try:
+            from calib.device90_session import load_device90_draft
+            session = load_device90_draft(sp)
+        except Exception as exc:                           # noqa: BLE001
+            return [f"session.json 无法解析为 schema 2 会话：{exc}"], False
+        sess_dir = sp.parent
+        frames_by_stage = {
+            "A": sorted(session.stages["A"].frames,
+                        key=lambda f: f.position_index),
+            "B": sorted(session.stages["B"].frames,
+                        key=lambda f: f.position_index),
+        }
+        modes: dict[str, dict[int, str]] = {"A": {}, "B": {}}
+        for stage in ("A", "B"):
+            label = "left(① A板)" if stage == "A" else "board_b(② B板)"
+            fs = frames_by_stage[stage]
+            if not fs:
+                problems.append(f"{label}：没有任何站位照片")
+                continue
+            for f in fs:
+                p = sess_dir / f.file
+                gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) if p.is_file() else None
+                if gray is None:
+                    problems.append(f"{label} k={f.position_index}：读不出图像 {f.file}")
+                    modes[stage][f.position_index] = "none"
+                    continue
+                obs = detect_device90_board(gray, spec)
+                modes[stage][f.position_index] = obs.detection_mode
+                detail = (f"{obs.detection_mode}（{obs.corner_count} 点"
+                          + (f"，{obs.note}" if obs.note else "") + "）")
+                print(f"  {label} k={f.position_index}: {detail}")
+                if obs.detection_mode == "none":
+                    problems.append(
+                        f"{label} k={f.position_index}（{f.file}）未检出棋盘："
+                        f"{obs.note or '未知原因'}")
+                elif obs.detection_mode == "partial_subgrid":
+                    warns.append(
+                        f"{label} k={f.position_index}（{f.file}）仅局部棋盘"
+                        f"（{obs.corner_count} 点，无板中心锚点）")
+        idx_a = {f.position_index for f in frames_by_stage["A"]}
+        idx_b = {f.position_index for f in frames_by_stage["B"]}
+        if idx_a != idx_b:
+            problems.append(
+                f"A/B 站位不配对：A={sorted(idx_a)}，B={sorted(idx_b)}")
+        if len(idx_a) < 2:
+            problems.append(
+                f"有效站位只有 {len(idx_a)} 个（至少需要 2 个不同站位）")
+        anchors = sorted(k for k in idx_a & idx_b
+                         if modes["A"].get(k) == "full_board"
+                         and modes["B"].get(k) == "full_board")
+        adjacent = [k for k in anchors if (k + 1) in anchors]
+        print(f"  站位配对：A={sorted(idx_a)}，B={sorted(idx_b)}；"
+              f"相邻整板锚定站 {adjacent}")
+        if len(idx_a) >= 2 and not adjacent:
+            problems.append(
+                "没有任何相邻两站 A/B 两侧都是整板（full_board）——"
+                "固定步距与导向轴方向无法验证，标定会判「不可用」；"
+                "请补拍相邻站位两侧整板")
+        return problems, not problems
+
+    # 旧 schema / 单张入口：只要求 left/board_b 各有至少一张完整可检出图
+    for d, label in ((root / "left", "left(① A板)"),
+                     (root / "board_b", "board_b(② B板)")):
+        if not d.is_dir():
+            problems.append(f"{label}：目录不存在 {d}")
+            continue
+        files = _list_images(d)
+        if not files:
+            problems.append(f"{label}：目录是空的 {d}")
+            continue
+        ok_n = 0
+        bad = []
+        for p in files:
+            shape, obs, why = _corners(p, spec)
+            if obs is not None:
+                ok_n += 1
+            else:
+                bad.append(f"{p.name}（{why}）")
+        print(f"  {label}: {len(files)} 张，整板可用 {ok_n} 张")
+        if ok_n == 0:
+            problems.append(f"{label}：全部未检出整板：" + "、".join(bad[:3]))
+        elif bad:
+            warns.append(f"{label}：{len(bad)} 张未检出整板：" + "、".join(bad[:3]))
+    return problems, not problems
+
+
 def check_reference(d: Path, spec: BoardSpec, side: str) -> tuple[list[str], bool]:
     """检查参考段：板**必须没动**（角点位移 < REF_STILL_PX）。"""
     problems: list[str] = []
     if not d.is_dir():
         return [f"{side}：参考目录不存在 {d}"], False
-    files = sorted(list(d.glob("*.png")) + list(d.glob("*.jpg")))
+    files = _list_images(d)
     if not files:
         return [f"{side}：参考目录是空的 {d}"], False
     corners: list[np.ndarray] = []
@@ -300,7 +450,7 @@ def check_ref_pair(root: Path, spec: BoardSpec) -> tuple[list[str], bool]:
         return problems, False
 
     def _images(d: Path):
-        return sorted(list(d.glob("*.png")) + list(d.glob("*.jpg")))
+        return _list_images(d)
 
     fl, fr = _images(dl), _images(dr)
     if not fl or not fr:
@@ -408,7 +558,7 @@ def check_pairs(d: Path, spec: BoardSpec) -> tuple[list[str], bool]:
     problems: list[str] = []
     if not d.is_dir():
         return [f"pair：同框图目录不存在 {d}"], False
-    files = sorted(list(d.glob("*.png")) + list(d.glob("*.jpg")))
+    files = _list_images(d)
     if not files:
         return [f"pair：同框图目录是空的 {d}"], False
 
@@ -461,6 +611,7 @@ def check_pairs(d: Path, spec: BoardSpec) -> tuple[list[str], bool]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()     # 诊断行里含中文；非中文码页的管道会 UnicodeEncodeError
     ap = argparse.ArgumentParser(description="chain 标定输入自检（不写文件、不开相机）")
     ap.add_argument("--root", required=True, help="各段目录的父目录")
     ap.add_argument("--cols", type=int, default=8)
@@ -482,6 +633,14 @@ def main(argv: list[str] | None = None) -> int:
         spec = BoardSpec(cols=args.cols, rows=args.rows, square_mm=args.square)
     except ValueError as exc:
         print(f"[参数错误] {exc}")
+        return 2
+    if args.mode in ("single", "dual") and args.cols == args.rows:
+        print(
+            f"[参数错误] chain 的 {args.mode} 模式不支持正方形（对称）棋盘格 "
+            f"{args.cols}x{args.rows}：正方形内角点阵在 90° 旋转下自同构，"
+            "不同视角的检测器可能把角点编号整体转 90°，链式外参会静默出错却仍判"
+            "「优秀/可用」。请改用非正方形棋盘格（cols ≠ rows，如 8x5）；"
+            "device90 等其它方法不受此限制。")
         return 2
 
     print("=" * 72)
@@ -506,10 +665,20 @@ def main(argv: list[str] | None = None) -> int:
         p3, ok3 = check_pairs(root / "pair", spec)
         problems = p1 + p2 + p4 + p3
     elif args.mode == "device90":
-        print("-- 中轴 90° 正对参考图（两段均需静止且完整检出棋盘）--")
-        p1, ok1 = check_reference(root / "left", spec, "left(① A板正对)")
-        p2, ok2 = check_reference(root / "board_b", spec, "board_b(② B板正对)")
-        problems = p1 + p2
+        _sess_spec, _sess_spec_err = _session_device90_spec(root)
+        if _sess_spec_err:
+            print(f"[警告] {_sess_spec_err}；改用命令行板规格 {spec.describe()}")
+        elif _sess_spec is not None:
+            if (_sess_spec.cols != spec.cols or _sess_spec.rows != spec.rows
+                    or abs(_sess_spec.square_mm - spec.square_mm) > 1e-9):
+                print(f"[提示] schema 2 会话记录板规格为 {_sess_spec.describe()}，"
+                      f"改用会话记录（命令行给的是 {spec.cols}x{spec.rows} / "
+                      f"{spec.square_mm:g} mm）")
+            spec = _sess_spec
+        print(f"-- 中轴 90° 标定图（{spec.describe()}；按站位/A-B 配对检查，"
+              f"不要求多站静止）--")
+        p1, ok1 = check_device90(root, spec, warnings)
+        problems = p1
     else:
         print("-- 内参段（板应摆满画面四角+中央，每个姿态倾斜 30–45°）--")
         p1, ok1 = check_intrinsics(root / "left", spec, "left", warnings)
@@ -546,10 +715,15 @@ def main(argv: list[str] | None = None) -> int:
               f"--pair-frame {root / 'pair'} --pair-camera {args.pair_camera} "
               f"--cols {args.cols} --rows {args.rows} --square {args.square:g}")
     elif args.mode == "device90":
-        print(f"  python apps/calibrate_device90.py "
-              f"--left-dir {root / 'left'} --right-dir {root / 'board_b'} "
-              f"--intrinsics <内参.npz或目录> "
-              f"--cols {args.cols} --rows {args.rows} --square {args.square:g}")
+        if (root / "session.json").is_file():
+            print(f"  python apps/calibrate_device90.py --session {root / 'session.json'} "
+                  f"--left-intrinsics <左内参.json> --right-intrinsics <右内参.json> "
+                  f"--cols {spec.cols} --rows {spec.rows} --square {spec.square_mm:g}")
+        else:
+            print(f"  python apps/calibrate_device90.py "
+                  f"--left-dir {root / 'left'} --right-dir {root / 'board_b'} "
+                  f"--intrinsics <内参.npz或目录> "
+                  f"--cols {spec.cols} --rows {spec.rows} --square {spec.square_mm:g}")
     else:
         print(f"  python apps/calibrate_stereo.py --method chain --same-board "
               f"--left-dir {root / 'left'} --right-dir {root / 'right'} "

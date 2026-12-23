@@ -73,6 +73,38 @@
       pickCalibTitle: '选择双目标定文件',
       pickIntrTitle: '选择单目内参文件',
       noSelectionHint: '点击左侧任意档案的「编辑」，或点「新建档案」在此配置参数。',
+      fovTitle: 'FOV 管理与标定同步',
+      fovSub: '查看当前装置档案的两路视场差记录、裁剪参数与标定联动状态',
+      fovProfile: '装置档案',
+      fovEnabled: '把这份 FOV 应用到当前装置的左右相机（标定与录制都服从）',
+      fovScale: '尺度 left→right',
+      fovCrop: '裁剪框 (x,y,w,h)',
+      fovTarget: '共同输出尺寸 (w,h)',
+      fovMargin: '裁剪余量 (左/上/右/下)',
+      fovDeg: '视场角标注 (°)',
+      fovSource: '来源',
+      fovCalibState: '标定状态',
+      fovCalibPath: '标定路径',
+      fovCalibSpecs: '标定摘要',
+      fovCalibRecord: '标定自带 FOV',
+      fovCalibMatch: '标定与档案一致',
+      fovStatusApplied: '已应用',
+      fovStatusStored: '已记录未应用',
+      fovStatusEmpty: '无记录',
+      fovStatusNoActive: '未选择装置',
+      fovYes: '是',
+      fovNo: '否',
+      fovUnknown: '—',
+      btnFovRefresh: '刷新联动',
+      btnFovSave: '保存 FOV',
+      btnFovSync: '从标定同步',
+      btnFovReset: '清除记录',
+      toastFovSaved: 'FOV 已保存',
+      toastFovSynced: '标定 FOV 已同步到装置档案',
+      toastFovReset: 'FOV 记录已清除，应用开关已关闭',
+      fovDaemonErr: '无法读取 FOV 状态',
+      errFovFields: '裁剪框需 4 个整数 (x,y,w,h)，输出尺寸需 2 个正整数，尺度需为正数',
+      confirmFovReset: '确定清除当前装置档案的 FOV 记录并关闭应用开关吗？',
     },
     'en-US': {
       listTitle: 'Rig Profiles',
@@ -140,11 +172,45 @@
       pickCalibTitle: 'Select Stereo Calibration File',
       pickIntrTitle: 'Select Mono Intrinsics File',
       noSelectionHint: 'Click "Edit" on any profile or "New Profile" to configure here.',
+      fovTitle: 'FOV Manager & Calibration Sync',
+      fovSub: 'Inspect the active rig\'s FOV record, crop parameters and calibration linkage',
+      fovProfile: 'Rig profile',
+      fovEnabled: 'Apply this FOV to both cameras of the active rig (calibration and recording follow it)',
+      fovScale: 'Scale left→right',
+      fovCrop: 'Crop rect (x,y,w,h)',
+      fovTarget: 'Shared output size (w,h)',
+      fovMargin: 'Crop margins (L/T/R/B)',
+      fovDeg: 'FOV angle annotation (°)',
+      fovSource: 'Source',
+      fovCalibState: 'Calibration state',
+      fovCalibPath: 'Calibration path',
+      fovCalibSpecs: 'Calibration specs',
+      fovCalibRecord: 'Calibration has FOV',
+      fovCalibMatch: 'Calibration matches profile',
+      fovStatusApplied: 'Applied',
+      fovStatusStored: 'Stored (not applied)',
+      fovStatusEmpty: 'No record',
+      fovStatusNoActive: 'No active rig',
+      fovYes: 'Yes',
+      fovNo: 'No',
+      fovUnknown: '—',
+      btnFovRefresh: 'Refresh linkage',
+      btnFovSave: 'Save FOV',
+      btnFovSync: 'Sync from calibration',
+      btnFovReset: 'Clear record',
+      toastFovSaved: 'FOV saved',
+      toastFovSynced: 'Calibration FOV synced to the rig profile',
+      toastFovReset: 'FOV record cleared and apply flag disabled',
+      fovDaemonErr: 'Failed to read FOV state',
+      errFovFields: 'Crop rect needs 4 integers (x,y,w,h), output size 2 positive integers, scale a positive number',
+      confirmFovReset: 'Clear the FOV record of this rig profile and disable its apply flag?',
     },
   };
 
   let hostCtx = null;
   let boundRoot = null;
+  // 离开页面后迟到的 profile.list / fov.get 不得覆盖新页面的状态。
+  let loadGeneration = 0;
 
   const viewState = {
     loading: false,
@@ -156,7 +222,24 @@
     editingName: null, // null = creating new, string = editing existing
     formError: '',
     form: emptyForm(),
+    fov: null,
+    fovLoading: false,
+    fovSaving: false,
+    fovError: '',
+    fovForm: emptyFovForm(),
   };
+
+  function emptyFovForm() {
+    return {
+      profile: '',
+      enabled: false,
+      crop_rect: '',
+      target_size: '',
+      scale: '',
+      fov_deg: '',
+      source: '',
+    };
+  }
 
   function emptyForm() {
     return {
@@ -437,6 +520,116 @@
     </div>`;
   }
 
+  function fovStatusLabel(status) {
+    const map = {
+      applied: 'fovStatusApplied',
+      stored: 'fovStatusStored',
+      empty: 'fovStatusEmpty',
+      no_active_profile: 'fovStatusNoActive',
+    };
+    return tr(map[status] || 'fovStatusEmpty');
+  }
+
+  function fovBadgeClass(status) {
+    if (status === 'applied') return 'badge-ok';
+    if (status === 'stored') return 'badge-warn';
+    if (status === 'empty' || status === 'no_active_profile') return 'badge-err';
+    return '';
+  }
+
+  function fovMetaRow(label, value, isMono) {
+    return `<div class="profile-meta-row">
+      <span class="meta-k">${esc(label)}</span>
+      <span class="meta-v ${isMono ? 'mono' : ''}">${esc(value)}</span>
+    </div>`;
+  }
+
+  function renderFovPanel() {
+    const s = viewState.fov;
+    const f = viewState.fovForm;
+    const calib = s && s.calibration;
+    const status = s ? s.status : 'no_active_profile';
+    const margin = s && s.margin;
+    const marginText = margin
+      ? `${margin.left}/${margin.top}/${margin.right}/${margin.bottom}` : tr('fovUnknown');
+    const rectText = Array.isArray(s && s.crop_rect)
+      ? s.crop_rect.join(', ') : tr('fovUnknown');
+    const targetText = Array.isArray(s && s.target_size)
+      ? s.target_size.join(' × ') : tr('fovUnknown');
+    const scaleText = (s && s.scale != null && Number.isFinite(Number(s.scale)))
+      ? Number(s.scale).toFixed(4) : tr('fovUnknown');
+    const calibLabel = calib ? (calib.label || calib.state) : tr('fovUnknown');
+    const calibPath = calib && calib.path ? calib.path : tr('fovUnknown');
+    const specs = calib && calib.specs_inline ? calib.specs_inline : tr('fovUnknown');
+    const calibFov = calib ? (calib.has_fov_record ? tr('fovYes') : tr('fovNo')) : tr('fovUnknown');
+    const calibMatch = calib && calib.fov_matches === true ? tr('fovYes')
+      : calib && calib.fov_matches === false ? tr('fovNo') : tr('fovUnknown');
+
+    return `<div class="panel fov-panel" id="fov-panel">
+      <div class="panel-head">
+        <div>
+          <h2>${esc(tr('fovTitle'))}</h2>
+          <p>${esc(tr('fovSub'))}</p>
+        </div>
+        <div class="panel-head-actions">
+          <span class="panel-tag ${fovBadgeClass(status)}">${esc(fovStatusLabel(status))}</span>
+          <button class="btn small" id="fov-refresh" ${viewState.fovLoading || viewState.fovSaving ? 'disabled' : ''}>
+            <svg><use href="#i-refresh"/></svg><span>${esc(tr('btnFovRefresh'))}</span>
+          </button>
+        </div>
+      </div>
+      ${viewState.fovError ? `<div class="form-error"><svg><use href="#i-warn"/></svg><span>${esc(viewState.fovError)}</span></div>` : ''}
+
+      <div class="profile-meta">
+        ${fovMetaRow(tr('fovProfile'), (s && s.profile) || tr('fovUnknown'))}
+        ${fovMetaRow(tr('fovScale'), scaleText, true)}
+        ${fovMetaRow(tr('fovCrop'), rectText, true)}
+        ${fovMetaRow(tr('fovTarget'), targetText, true)}
+        ${fovMetaRow(tr('fovMargin'), marginText, true)}
+        ${fovMetaRow(tr('fovSource'), (s && s.source) || tr('fovUnknown'))}
+        ${fovMetaRow(tr('fovCalibState'), calibLabel)}
+        ${fovMetaRow(tr('fovCalibPath'), calibPath, true)}
+        ${fovMetaRow(tr('fovCalibSpecs'), specs, true)}
+        ${fovMetaRow(tr('fovCalibRecord'), calibFov)}
+        ${fovMetaRow(tr('fovCalibMatch'), calibMatch)}
+      </div>
+
+      <div class="form-grid">
+        <label class="switch-row span-2-field">
+          <input type="checkbox" id="fov-enabled" ${f.enabled ? 'checked' : ''} ${!s || !s.has_record ? 'disabled' : ''}>
+          ${esc(tr('fovEnabled'))}
+        </label>
+        <label>${esc(tr('fovCrop'))}
+          <input id="fov-crop-rect" class="mono" value="${esc(f.crop_rect)}" placeholder="0, 0, 1684, 978">
+        </label>
+        <label>${esc(tr('fovTarget'))}
+          <input id="fov-target-size" class="mono" value="${esc(f.target_size)}" placeholder="1684, 978">
+        </label>
+        <label>${esc(tr('fovScale'))}
+          <input id="fov-scale" type="number" step="0.0001" value="${esc(f.scale)}" placeholder="0.667">
+        </label>
+        <label>${esc(tr('fovDeg'))}
+          <input id="fov-deg" type="number" step="0.1" value="${esc(f.fov_deg)}" placeholder="60">
+        </label>
+        <label class="span-2-field">${esc(tr('fovSource'))}
+          <input id="fov-source" class="mono" value="${esc(f.source)}" placeholder="manual">
+        </label>
+      </div>
+
+      <div class="drawer-actions">
+        <button class="btn primary" id="fov-save" ${viewState.fovSaving ? 'disabled' : ''}>
+          <svg><use href="#i-check"/></svg><span>${esc(tr('btnFovSave'))}</span>
+        </button>
+        <button class="btn" id="fov-sync" ${!calib || !calib.fov_record || viewState.fovSaving ? 'disabled' : ''}>
+          <svg><use href="#i-refresh"/></svg><span>${esc(tr('btnFovSync'))}</span>
+        </button>
+        <button class="btn danger" id="fov-reset" ${!s || !s.has_record || viewState.fovSaving ? 'disabled' : ''}>
+          <svg><use href="#i-close"/></svg><span>${esc(tr('btnFovReset'))}</span>
+        </button>
+      </div>
+    </div>`;
+  }
+
   function render() {
     const stage = document.querySelector('.stage[data-stage="profiles"]');
     if (!stage) return;
@@ -467,14 +660,17 @@
       ${viewState.error && viewState.items.length ? `<div class="form-error"><svg><use href="#i-warn"/></svg><span>${esc(viewState.error)}</span></div>` : ''}
       ${bodyHtml}
     </div>
+    ${renderFovPanel()}
     ${renderDrawer()}`;
   }
 
   async function load(quiet = true) {
+    const gen = loadGeneration;
     viewState.loading = true;
     viewState.error = '';
     render();
     const res = await daemonCall('profile.list', {});
+    if (gen !== loadGeneration) return;
     viewState.loading = false;
     if (res && res.ok && res.data) {
       viewState.active = res.data.active || null;
@@ -485,6 +681,7 @@
       if (!quiet) toast(`${tr('daemonErr')}: ${viewState.error}`);
     }
     render();
+    await loadFov(quiet);
   }
 
   function openNew() {
@@ -662,6 +859,141 @@
     render();
   }
 
+  // ---- FOV 管理与标定同步 ------------------------------------------------
+  function applyFovState(state) {
+    viewState.fov = state || null;
+    const s = viewState.fov || {};
+    viewState.fovForm = {
+      profile: s.profile || '',
+      enabled: !!s.enabled,
+      crop_rect: Array.isArray(s.crop_rect) ? s.crop_rect.join(',') : '',
+      target_size: Array.isArray(s.target_size) ? s.target_size.join(',') : '',
+      scale: s.scale != null ? String(s.scale) : '',
+      fov_deg: '',
+      source: s.source || '',
+    };
+  }
+
+  function syncFovFormFromDom() {
+    const val = (id) => {
+      const el = document.querySelector(id);
+      return el ? el.value : '';
+    };
+    const chk = document.querySelector('#fov-enabled');
+    viewState.fovForm.enabled = !!(chk && chk.checked);
+    viewState.fovForm.crop_rect = val('#fov-crop-rect');
+    viewState.fovForm.target_size = val('#fov-target-size');
+    viewState.fovForm.scale = val('#fov-scale');
+    viewState.fovForm.fov_deg = val('#fov-deg');
+    viewState.fovForm.source = val('#fov-source');
+  }
+
+  function parseFovInts(raw, count, min) {
+    const parts = String(raw ?? '').trim().split(/[\s,，x×]+/).filter(Boolean);
+    if (parts.length !== count) return null;
+    const nums = parts.map(Number);
+    if (nums.some((n) => !Number.isInteger(n) || n < min)) return null;
+    return nums;
+  }
+
+  async function loadFov(quiet = true) {
+    const gen = loadGeneration;
+    viewState.fovLoading = true;
+    render();
+    const res = await daemonCall('fov.get', {});
+    if (gen !== loadGeneration) return;
+    viewState.fovLoading = false;
+    if (res && res.ok && res.data) {
+      viewState.fovError = '';
+      applyFovState(res.data);
+    } else {
+      viewState.fovError = extractError(res, tr('fovDaemonErr'));
+      if (!quiet) toast(`${tr('fovDaemonErr')}: ${viewState.fovError}`);
+    }
+    render();
+  }
+
+  async function doFovSet(payload, successMsg) {
+    viewState.fovSaving = true;
+    viewState.fovError = '';
+    render();
+    const res = await daemonCall('fov.set', payload);
+    viewState.fovSaving = false;
+    if (!res || !res.ok) {
+      viewState.fovError = extractError(res, 'FOV save failed');
+      render();
+      return false;
+    }
+    toast(successMsg);
+    applyFovState(res.data);
+    render();
+    if (hostCtx && hostCtx.onChanged) hostCtx.onChanged();
+    return true;
+  }
+
+  async function saveFov() {
+    syncFovFormFromDom();
+    const f = viewState.fovForm;
+    const crop = parseFovInts(f.crop_rect, 4, 0);
+    const target = parseFovInts(f.target_size, 2, 1);
+    const scale = Number(f.scale);
+    if (!crop || crop[2] <= 0 || crop[3] <= 0 || !target
+        || !Number.isFinite(scale) || scale <= 0) {
+      viewState.fovError = tr('errFovFields');
+      render();
+      return;
+    }
+    const payload = {
+      crop_rect: crop,
+      target_size: target,
+      scale,
+      source: f.source.trim(),
+      enabled: f.enabled,
+    };
+    const deg = String(f.fov_deg || '').trim();
+    if (deg) {
+      const d = Number(deg);
+      if (Number.isFinite(d) && d > 0) payload.fov_deg = d;
+    }
+    if (!viewState.fov || !viewState.fov.has_record) {
+      // 新记录：补齐 FovAlignment 的必需字段；daemon 仍做权威校验与备份。
+      payload.reference_side = 'left';
+      payload.crop_side = 'right';
+      payload.method = 'manual';
+      payload.inliers = 0;
+      payload.quality = 0.0;
+    }
+    await doFovSet(payload, `${tr('toastFovSaved')} · ${viewState.fovForm.profile || ''}`);
+  }
+
+  async function syncFromCalibration() {
+    const calib = viewState.fov && viewState.fov.calibration;
+    if (!calib || !calib.fov_record) return;
+    const ok = await doFovSet({
+      fov: calib.fov_record,
+      enabled: !!(viewState.fov && viewState.fov.enabled),
+    }, tr('toastFovSynced'));
+    if (ok) await loadFov(true);
+  }
+
+  async function resetFov() {
+    if (!window.confirm(tr('confirmFovReset'))) return;
+    viewState.fovSaving = true;
+    viewState.fovError = '';
+    render();
+    const res = await daemonCall('fov.reset', {});
+    viewState.fovSaving = false;
+    if (!res || !res.ok) {
+      viewState.fovError = extractError(res, 'FOV reset failed');
+      render();
+      return;
+    }
+    toast(tr('toastFovReset'));
+    applyFovState(res.data);
+    render();
+    if (hostCtx && hostCtx.onChanged) hostCtx.onChanged();
+  }
+
   function bindEvents() {
     const stage = document.querySelector('.stage[data-stage="profiles"]');
     if (!stage || boundRoot === stage) return;
@@ -669,6 +1001,10 @@
 
     stage.addEventListener('click', (event) => {
       if (event.target.closest('#prof-refresh')) { void load(false); return; }
+      if (event.target.closest('#fov-refresh')) { void loadFov(false); return; }
+      if (event.target.closest('#fov-save')) { void saveFov(); return; }
+      if (event.target.closest('#fov-sync')) { void syncFromCalibration(); return; }
+      if (event.target.closest('#fov-reset')) { void resetFov(); return; }
       if (event.target.closest('#prof-new') || event.target.closest('#prof-new-inline')) {
         openNew(); return;
       }
@@ -709,5 +1045,11 @@
     load,
     render,
     openNew,
+    loadFov,
+    deactivate() {
+      loadGeneration += 1;
+      viewState.loading = false;
+      viewState.fovLoading = false;
+    },
   };
 })();

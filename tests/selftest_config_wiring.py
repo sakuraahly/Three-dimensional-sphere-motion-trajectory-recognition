@@ -1803,6 +1803,1450 @@ def test_calibration_specs_display() -> bool:
     return all(ok for _n, ok in checks)
 
 
+def test_action_argv_contract_matrix() -> bool:
+    """每一条动作 argv（_actions → 真实目标脚本的 argparse）都不许有参数错。
+
+    2026-12-15 Wave 8 worker3：把「参数传递弱智错」变成机械判据 ——
+    空 / None / 字面 "None" / 0 / 非法字符串绝不拼成 ``--width ""`` /
+    ``--fps None`` / ``--method None``；整数参数用整数校验、浮点用浮点校验；
+    ``--rot-axis -x`` 这类负值 token 必须能被真实 parser 接受；被丢弃的
+    GUI 选项不再静默（例如 angled 下的 --fov-from-profile、镜面球种子）。
+    """
+    import argparse
+    import contextlib
+    import importlib
+    import inspect
+    import io
+    import sys as _sys
+    import tempfile
+    from pathlib import Path as _P
+
+    from apps import _actions
+
+    print("----- 命令行动作 argv 契约矩阵（_actions → 真实 argparse）-----")
+    failures: list[str] = []
+
+    # ---- 1) 真的拿到每个目标脚本的 ArgumentParser ----
+    _SCRIPTS = {
+        "run_realtime.py": "apps.run_realtime",
+        "run_realtime_stereo.py": "apps.run_realtime_stereo",
+        "run_video.py": "apps.run_video",
+        "run_stereo_video.py": "apps.run_stereo_video",
+        "record_mono.py": "apps.record_mono",
+        "record_stereo.py": "apps.record_stereo",
+        "calibrate_mono.py": "apps.calibrate_mono",
+        "calibrate_stereo.py": "apps.calibrate_stereo",
+        "calibrate_axial.py": "apps.calibrate_axial",
+        "calibrate_device90.py": "apps.calibrate_device90",
+        "verify_stereo.py": "apps.verify_stereo",
+        "view_3d.py": "apps.view_3d",
+        "run_all.py": "apps.run_all",
+        "export_visualization.py": "apps.export_visualization",
+        "data_manager.py": "apps.data_manager",
+        "tools/cameras.py": "apps.tools.cameras",
+        "tools/capture_board.py": "apps.tools.capture_board",
+        "tools/check_dataset.py": "apps.tools.check_dataset",
+        "tools/check_stereo_setup.py": "apps.tools.check_stereo_setup",
+        "tools/check_chain_inputs.py": "apps.tools.check_chain_inputs",
+        "tools/calibrate_color.py": "apps.tools.calibrate_color",
+        "tools/calibrate_focal.py": "apps.tools.calibrate_focal",
+        "tools/measure_fov.py": "apps.tools.measure_fov",
+        "tools/set_world_frame.py": "apps.tools.set_world_frame",
+        "tools/make_calibration_board.py": "apps.tools.make_calibration_board",
+        "tools/export_calibration.py": "apps.tools.export_calibration",
+        "tools/export_ball_dataset.py": "apps.tools.export_ball_dataset",
+        "tools/train_ball_detector.py": "apps.tools.train_ball_detector",
+        "tools/camera_quality.py": "apps.tools.camera_quality",
+        "setup_env.py": "apps.setup_env",
+    }
+
+    class _Captured(Exception):
+        pass
+
+    _real_parse = argparse.ArgumentParser.parse_args
+
+    def _capture_parser(modname: str):
+        mod = importlib.import_module(modname)
+        for fn_name in ("build_parser", "_build_parser"):
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                try:
+                    got = fn()
+                    if isinstance(got, argparse.ArgumentParser):
+                        return got
+                except Exception:                            # noqa: BLE001
+                    pass
+        captured: list = []
+
+        def _fake(self, args=None, namespace=None):
+            captured.append(self)
+            raise _Captured()
+
+        argparse.ArgumentParser.parse_args = _fake
+        old_argv, old_out, old_err = _sys.argv, _sys.stdout, _sys.stderr
+        try:
+            _sys.argv = [modname]
+            _sys.stdout = io.StringIO()
+            _sys.stderr = io.StringIO()
+            entry = getattr(mod, "main")
+            try:
+                params = inspect.signature(entry).parameters
+                if params:
+                    entry([])
+                else:
+                    entry()
+            except (_Captured, SystemExit):
+                pass
+            except Exception:                                # noqa: BLE001
+                pass
+        finally:
+            argparse.ArgumentParser.parse_args = _real_parse
+            _sys.argv = old_argv
+            _sys.stdout = old_out
+            _sys.stderr = old_err
+        if not captured:
+            raise RuntimeError(f"没捕获到 {modname} 的 parser")
+        return captured[0]
+
+    parsers = {}
+    for rel, modname in _SCRIPTS.items():
+        try:
+            parsers[rel] = _capture_parser(modname)
+        except Exception as exc:                             # noqa: BLE001
+            failures.append(f"捕获 parser 失败 {rel}: {type(exc).__name__}: {exc}")
+
+    def _parse(name: str, cmd) -> bool:
+        if not isinstance(cmd, list) or len(cmd) < 2:
+            failures.append(f"{name}: 返回值不是 argv（{cmd!r}）")
+            return False
+        script = _P(str(cmd[1])).resolve()
+        try:
+            rel = script.relative_to((ROOT / "apps").resolve()).as_posix()
+        except ValueError:
+            failures.append(f"{name}: 脚本不在 apps/ 下：{script}")
+            return False
+        parser = parsers.get(rel)
+        if parser is None:
+            failures.append(f"{name}: 没有 {rel} 的 parser")
+            return False
+        argv = [str(x) for x in cmd[2:]]
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                if rel == "tools/set_world_frame.py":
+                    # 真实入口用 parse_args() 包装：_join_axis_value 把 -z 拼成 =-z
+                    import apps.tools.set_world_frame as _swf
+                    _swf.parse_args(argv)
+                else:
+                    parser.parse_args(argv)
+            return True
+        except SystemExit as exc:
+            failures.append(
+                f"{name}: argparse 失败 rc={exc.code} :: {' '.join(argv)}"
+                f" :: {err.getvalue().strip()[:180]}")
+            return False
+        except Exception as exc:                             # noqa: BLE001
+            failures.append(
+                f"{name}: parser 异常 {type(exc).__name__}: {exc} :: "
+                f"{' '.join(argv)}")
+            return False
+
+    with tempfile.TemporaryDirectory(prefix="w8_argv_matrix_") as _td:
+        tmp = _P(_td)
+        dirs = _actions.chain_dirs(tmp)
+
+        # ---- 2) 合法矩阵：每个 builder 的代表性组合 ----
+        valid_cmds = [
+            ("setup_env_adopt", _actions.setup_env_adopt(r"C:\py.exe")),
+            ("calibrate_axial", _actions.calibrate_axial_args(
+                root=str(tmp), board={"cols": "8", "rows": "5", "square": "25"},
+                out="o", assume_parallel=True, expected_baseline_mm="199.7",
+                baseline_tolerance=0.05, force_save=True)),
+            ("calibrate_device90", _actions.calibrate_device90_args(
+                session_json="s.json", intrinsics="i",
+                board={"cols": "8", "rows": "5", "square": "15"},
+                out="o", rot_axis="y", rot_angle="90",
+                expected_baseline_mm="65", force_save=True)),
+            ("calibrate_device90_z", _actions.calibrate_device90_args(
+                left_dir="l", right_dir="r", intrinsics="i",
+                board={"cols": "8", "rows": "5", "square": "15"},
+                out="o", rot_axis="-x", rot_angle="-90",
+                z_a_mm="650", z_b_mm="660")),
+            ("offline_stereo", _actions.offline_stereo(
+                "sess", mode="angled", anchor=True, method="color",
+                seed_json="s.json", preset="white_ball", min_radius="5",
+                max_radius="90", radius_auto=False, anchor_diameter_mm="25",
+                roi=True)),
+            ("offline_args", _actions.offline_args(
+                "sess", "parallel", anchor=False, roi=True)),
+            ("record_args", _actions.record_args(
+                left="0", right="1", duration="10", out="out",
+                mode="angled", label="L", container="MKV",
+                width="1920", height="1080", fps="29.97",
+                high_speed=True, exposure_us="100", calib="config/calib/x")),
+            ("cameras", _actions.cameras("identify")),
+            ("camera_modes", _actions.camera_modes(
+                indices="0,2", modes="1920x1080", fps="30", probe=True)),
+            ("camera_probe", _actions.camera_probe("2")),
+            ("data_manager", _actions.data_manager()),
+            ("run_all", _actions.run_all("sess", stereo_mode="angled",
+                                         detector="color")),
+            ("view_3d", _actions.view_3d("sess", "raw")),
+            ("view_3d_check", _actions.view_3d(
+                "sess", check=True, no_video=True, video="v.mp4")),
+            ("stereo_realtime_args", _actions.stereo_realtime_args(
+                left="left", right="right", width="1920", height="1080",
+                fps="29.97", calib="c", method="color", preset="white_ball",
+                high_speed=True, exposure_us="100", no_save_session=True,
+                no_roi=True)),
+            ("stereo_realtime_save", _actions.stereo_realtime_args(
+                left="left", right="right", method="motion",
+                save_session=True)),
+            ("check_dataset", _actions.check_dataset("sess")),
+            ("export_visualization", _actions.export_visualization(
+                "sess", plot=False)),
+            ("calibrate_mono", _actions.calibrate_mono(
+                frames_dir="d", cols="8", rows="5", square="25",
+                wide_angle=True, fix_principal_point=True)),
+            ("calibrate_focal", _actions.calibrate_focal(
+                diameter_m="0.025", extra=["--camera", "left"])),
+            ("record_mono", _actions.record_mono(
+                "left", "10", "out", width="1920", height="1080", fps="29.97",
+                container="MKV", backend="msmf", countdown="3", codec="mp4v",
+                label="x", no_preview=True)),
+            ("run_video", _actions.run_video(
+                "clip.mp4", diameter_m="0.025", method="color",
+                preset="white_ball", mono_calib="c.json", out="o.mp4",
+                csv="o.csv", vis_json="v.json", no_show=True, roi=True)),
+            ("run_realtime", _actions.run_realtime(
+                diameter_m="0.025", method="hough", preset="white_ball",
+                width="1920", height="1080", fps="30",
+                detect_width="960", display_width="1600",
+                camera="0", no_roi=True)),
+            ("capture_board", _actions.capture_board(
+                out="d", cols="8", rows="5", square="25", target="15",
+                extra=["--camera", "left"])),
+            ("capture_pair_frame", _actions.capture_pair_frame(
+                cols="8", rows="5", square="25", dirs=dirs,
+                fps="29.97", high_speed=True, exposure_us="100",
+                camera="right")),
+            ("check_chain_inputs", _actions.check_chain_inputs(
+                cols="8", rows="5", square="25", dirs=dirs,
+                mode="dual", pair_camera="right")),
+            ("check_setup_args", _actions.check_setup_args(
+                left="left", right="right",
+                board={"cols": "8", "rows": "5", "square": "25"},
+                stereo_mode="angled", width="1920", height="1080",
+                fps="29.97", high_speed=True, exposure_us="100")),
+            ("verify_stereo", _actions.verify_stereo(
+                calib="c", cols="8", rows="5", square="25", samples="6",
+                tolerance="0.15", width="1920", height="1080", fps="29.97",
+                no_show=True, high_speed=True, exposure_us="100")),
+            ("cameras_autobind", _actions.cameras_autobind(
+                left_serial="A", right_serial="B", max_index=4)),
+            ("capture_world", _actions.capture_world_floor_image(
+                out_dir="d", cols="8", rows="5", square="25", camera="left",
+                width=1920, height=1080)),
+            ("make_board", _actions.make_board(
+                cols="8", rows="5", square="25", page="a4-portrait", out="o")),
+            ("calibrate_color", _actions.calibrate_color(
+                image="i.png", save="s.json")),
+            ("set_world_frame", _actions.set_world_frame(
+                image="i.png", cols="8", rows="5", square="25", note="n",
+                out="o", ground_axis="-z", rig="r", dry_run=True)),
+            ("export_calibration", _actions.export_calibration(
+                calib="c", out="o", formats="json,yaml")),
+            ("export_ball_dataset", _actions.export_ball_dataset(
+                out="o", session="s", val_sessions="3", dry_run=True)),
+            ("train_ball_detector", _actions.train_ball_detector(
+                data="d", epochs="5", imgsz="640", batch="2",
+                device="cpu", out="o")),
+        ]
+        for m in ("joint", "joint_skip_fov", "chain", "chain_dual"):
+            valid_cmds.append((f"calibrate_args[{m}]", _actions.calibrate_args(
+                m, {"cols": "8", "rows": "5", "square": "25", "target": "8"},
+                "left", "right",
+                "parallel" if m != "chain_dual" else "angled",
+                dirs=dirs, stationary="3", sharpness="800", relaxed=True,
+                backend="dshow", out="o", baseline="123.4", use_fov=False,
+                width="1280", height="720", fps="60",
+                rational_model=True, fix_principal_point=True,
+                pair_camera="right", high_speed=(m == "joint"),
+                exposure_us="100" if m == "joint" else "",
+                left_dir=str(tmp / "l") if m == "joint" else "",
+                right_dir=str(tmp / "r") if m == "joint" else "")))
+        for stage in ("left", "right", "ref", "dual_b", "ref_pair"):
+            valid_cmds.append((f"capture_chain[{stage}]",
+                               _actions.capture_chain_frames(
+                                   stage=stage, cols="8", rows="5", square="25",
+                                   target="999" if stage in ("left", "right", "dual_b") else "3",
+                                   left="0", right="2", dirs=dirs,
+                                   min_cover=5, relax_after=10, per_region=3,
+                                   width=1920, height=1080, fps=29.97,
+                                   stationary="3", sharpness="800",
+                                   relaxed=True, high_speed=True,
+                                   exposure_us="100", manual=True)))
+        for cmd_pair in valid_cmds:
+            _parse(*cmd_pair)
+
+        # ---- 3) 边缘输入矩阵：空 / None / 字面 "None" 绝不喂炸 argparse ----
+        n_edge = 0
+        for empty in ("", None, "None"):
+            n_edge += 1
+            E = {"cols": empty, "rows": empty, "square": empty, "target": empty}
+            edge = [
+                ("calibrate_args", _actions.calibrate_args(
+                    "joint", E, "", "", "parallel", dirs=dirs, width=empty,
+                    height=empty, fps=empty, stationary=empty,
+                    sharpness=empty, exposure_us=empty, baseline=empty)),
+                ("calibrate_axial", _actions.calibrate_axial_args(
+                    root=str(tmp), board=E, expected_baseline_mm=empty)),
+                ("calibrate_device90", _actions.calibrate_device90_args(
+                    left_dir="l", right_dir="r", intrinsics="i", board=E,
+                    rot_axis=empty, rot_angle=empty, z_a_mm=empty,
+                    z_b_mm=empty, expected_baseline_mm=empty)),
+                ("offline_stereo", _actions.offline_stereo(
+                    "sess", mode=empty, anchor=True, method=empty,
+                    seed_json=empty, preset=empty, min_radius=empty,
+                    max_radius="abc", anchor_diameter_mm=empty)),
+                ("record_args", _actions.record_args(
+                    left=empty, right=empty, duration=empty, out="out",
+                    mode=empty, label=empty, container=empty, width=empty,
+                    height=empty, fps=empty, exposure_us=empty, calib=empty)),
+                ("camera_modes", _actions.camera_modes(
+                    left=empty, right=empty, indices=empty, modes=empty,
+                    fps=empty, backend=empty)),
+                ("calibrate_mono", _actions.calibrate_mono(
+                    frames_dir="d", cols=empty, rows=empty, square=empty)),
+                ("calibrate_focal", _actions.calibrate_focal(
+                    diameter_m=empty, distance_m=empty)),
+                ("record_mono", _actions.record_mono(
+                    empty, empty, "out", width=empty, height=empty, fps=empty,
+                    container=empty, backend=empty, countdown=empty,
+                    codec=empty, label=empty)),
+                ("run_video", _actions.run_video(
+                    "clip.mp4", diameter_m=empty, method=empty, preset=empty,
+                    mono_calib=empty)),
+                ("run_realtime", _actions.run_realtime(
+                    diameter_m=empty, method=empty, preset=empty, width=empty,
+                    height=empty, fps=empty, detect_width=empty,
+                    display_width=empty, camera=empty)),
+                ("capture_board", _actions.capture_board(
+                    out="d", cols=empty, rows=empty, square=empty,
+                    target=empty)),
+                ("capture_pair", _actions.capture_pair_frame(
+                    cols=empty, rows=empty, square=empty, dirs=dirs,
+                    width=empty, height=empty, fps=empty, exposure_us=empty)),
+                ("check_chain_inputs", _actions.check_chain_inputs(
+                    cols=empty, rows=empty, square=empty, dirs=dirs)),
+                ("check_setup_args", _actions.check_setup_args(
+                    left=empty, right=empty, board=E, stereo_mode=empty,
+                    width=empty, height=empty, fps=empty, exposure_us=empty)),
+                ("verify_stereo", _actions.verify_stereo(
+                    calib=empty, left=empty, right=empty, cols=empty,
+                    rows=empty, square=empty, samples=empty, tolerance=empty,
+                    width=empty, height=empty, fps=empty, exposure_us=empty)),
+                ("capture_world", _actions.capture_world_floor_image(
+                    out_dir="d", cols=empty, rows=empty, square=empty,
+                    camera=empty, width=empty, height=empty)),
+                ("make_board", _actions.make_board(
+                    cols=empty, rows=empty, square=empty, page=empty,
+                    out=empty)),
+                ("set_world_frame", _actions.set_world_frame(
+                    image="i.png", cols=empty, rows=empty, square=empty,
+                    note=empty, out=empty, ground_axis=empty, rig=empty)),
+                ("export_ball_dataset", _actions.export_ball_dataset(
+                    out=empty, session=empty, val_sessions=empty,
+                    all_sessions=False)),
+                ("train_ball_detector", _actions.train_ball_detector(
+                    data=empty, epochs=empty, imgsz=empty, batch=empty,
+                    device=empty, out=empty)),
+                ("stereo_realtime_args", _actions.stereo_realtime_args(
+                    left=empty, right=empty, width=empty, height=empty,
+                    fps=empty, detect_width=empty, display_width=empty,
+                    max_skew_ms=empty, calib=empty, method=empty,
+                    preset=empty, exposure_us=empty)),
+            ]
+            for stage in ("left", "right", "ref", "dual_b", "ref_pair"):
+                edge.append((f"capture_chain[{stage}]",
+                             _actions.capture_chain_frames(
+                                 stage=stage, cols=empty, rows=empty,
+                                 square=empty, target=empty, dirs=dirs,
+                                 width=empty, height=empty, fps=empty,
+                                 stationary=empty, sharpness=empty,
+                                 exposure_us=empty)))
+            for name, cmd in edge:
+                _parse(f"{name}<{empty!r}>", cmd)
+
+        # ---- 4) 逐条钉住「曾经会错」的具体参数 ----
+        sp = []
+
+        def _one(label, ok, detail=""):
+            sp.append((label, bool(ok)))
+            print(f"  [{'通过' if ok else '不达标'}] {label}"
+                  + (f"（{detail}）" if detail and not ok else ""))
+
+        d90_cmds = {}
+        for ax in ("-x", "-y", "-z"):
+            cmd = _actions.calibrate_device90_args(
+                left_dir="l", right_dir="r", intrinsics="i", rot_axis=ax)
+            d90_cmds[ax] = _parse(f"device90 {ax}", cmd)
+            _one(f"device90 {ax}：输出 --rot-axis={ax} 且真实 parser 接受",
+                 d90_cmds[ax] and f"--rot-axis={ax}" in cmd)
+        lead = _actions.calibrate_device90_args(session_json="s", board={})
+        _one("device90 空板参数落到自己的默认 15mm（不是普通标定的 25mm）",
+             _parse("device90 default", lead)
+             and _actions_flag_val(lead, "--square") == "15",
+             " ".join(lead))
+        one_side = _actions.calibrate_device90_args(
+            left_dir="l", right_dir="r", left_intrinsics="only_left.json",
+            right_intrinsics="")
+        _one("device90 单侧内参不静默丢弃（原样下传让后端报'必须成对'）",
+             _parse("device90 one-side", one_side)
+             and "--left-intrinsics" in one_side
+             and "--right-intrinsics" in one_side)
+        pair_cmd = _actions.capture_pair_frame(
+            cols="8", rows="5", square="25", fps="29.97", dirs=dirs)
+        _one("capture_pair_frame 的 --fps 29.97 不被截成 29",
+             _parse("pair fps", pair_cmd) and "29.97" in pair_cmd
+             and "29" not in pair_cmd)
+        ang_cmd = _actions.calibrate_args(
+            "joint", {"cols": "8", "rows": "5", "square": "25"},
+            "", "", "angled", fov_from_profile="P1")
+        par_cmd = _actions.calibrate_args(
+            "joint", {"cols": "8", "rows": "5", "square": "25"},
+            "", "", "parallel", fov_from_profile="P1")
+        _one("angled 不传 --fov-from-profile；parallel 仍传",
+             _parse("angled fov", ang_cmd) and "--fov-from-profile" not in ang_cmd
+             and "--fov-from-profile" in par_cmd, " ".join(ang_cmd))
+        ver = _actions.verify_stereo(
+            calib="c", left_dir="l", right_dir="r", high_speed=True,
+            exposure_us="100", no_show=True)
+        chk = _actions.check_setup_args(
+            left_dir="l", right_dir="r", high_speed=True, exposure_us="100")
+        _one("verify/check_setup 支持高速档+曝光+目录输入并进命令行",
+             _parse("verify hs", ver) and "--high-speed" in ver
+             and "--exposure-us" in ver and "--left-dir" in ver
+             and "--left" not in ver
+             and _parse("check_setup hs", chk) and "--high-speed" in chk
+             and "--left-dir" in chk, " ".join(ver))
+        cm_auto = _actions.camera_modes(backend="auto")
+        _one("camera_modes(backend='auto') 不拼非法 choice（parser 只收 msmf/dshow）",
+             _parse("camera_modes auto", cm_auto)
+             and "--backend" not in cm_auto, " ".join(cm_auto))
+        cm_ok = _actions.camera_modes(backend="dshow")
+        _one("camera_modes(backend='dshow') 正常下传",
+             _parse("camera_modes dshow", cm_ok) and "dshow" in cm_ok)
+        bad_val = _actions.export_ball_dataset(
+            all_sessions=True, val_sessions="abc")
+        _one("export_ball_dataset 非法 --val-sessions 不拼进命令行",
+             _parse("export val", bad_val) and "--val-sessions" not in bad_val)
+        mono_blank = _actions.calibrate_mono(
+            frames_dir="d", cols="", rows="None", square=None)
+        _one("calibrate_mono 空/None 板参数回落 8×5 / 25（不传空串）",
+             _parse("mono blank", mono_blank) and "--cols" in mono_blank
+             and "8" in mono_blank and "5" in mono_blank and "25" in mono_blank,
+             " ".join(mono_blank))
+        focal_blank = _actions.calibrate_focal(diameter_m="", distance_m="")
+        _one("calibrate_focal 空直径不拼 --ball-diameter ''（parser 不炸）",
+             _parse("focal blank", focal_blank)
+             and "--ball-diameter" not in focal_blank)
+        swf_neg = _actions.set_world_frame(image="i.png", ground_axis="-z")
+        _one("set_world_frame --ground-axis -z 被真实 parse_args 接受",
+             _parse("swf -z", swf_neg) and "--ground-axis" in swf_neg
+             and "-z" in swf_neg)
+        rv_noshow = _actions.run_video(
+            "c.mp4", diameter_m="0.02", method="color", no_show=True)
+        _one("run_video(no_show=True) 真的带 --no-show",
+             _parse("run_video no-show", rv_noshow)
+             and "--no-show" in rv_noshow)
+        rt_empty = _actions.run_realtime(
+            diameter_m="", method="color", display_width="0",
+            detect_width="0")
+        _one("run_realtime 空直径不炸；detect/display 的 0 合法保留",
+             _parse("run_realtime zeros", rt_empty)
+             and "--ball-diameter" not in rt_empty
+             and "--detect-width" in rt_empty and "--display-width" in rt_empty,
+             " ".join(rt_empty))
+
+        # ---- 4b) 新增/易错参数：device90 --z-a/--z-b、--roi、--calib、
+        # --camera、--save-session/--no-save-session、view_3d --check ----
+        d90_z = _actions.calibrate_device90_args(
+            left_dir="l", right_dir="r", intrinsics="i",
+            z_a_mm="650", z_b_mm="660")
+        _one("device90 旧单张模式透传 --z-a/--z-b 且真实 parser 接受",
+             _parse("device90 z", d90_z)
+             and _actions_flag_val(d90_z, "--z-a") == "650"
+             and _actions_flag_val(d90_z, "--z-b") == "660",
+             " ".join(d90_z))
+        d90_z_sess = _actions.calibrate_device90_args(
+            session_json="s.json", intrinsics="i", z_a_mm="650", z_b_mm="660")
+        _one("device90 schema2 会话不拼 --z-a/--z-b（后端拒收这组参数）",
+             _parse("device90 sess z", d90_z_sess)
+             and "--z-a" not in d90_z_sess and "--z-b" not in d90_z_sess)
+        d90_z_bad = _actions.calibrate_device90_args(
+            left_dir="l", right_dir="r", intrinsics="i",
+            z_a_mm="nan", z_b_mm="-5")
+        _one("device90 非法 z 深度不拼进命令行",
+             _parse("device90 bad z", d90_z_bad)
+             and "--z-a" not in d90_z_bad and "--z-b" not in d90_z_bad)
+
+        rv_roi = _actions.run_video(
+            "c.mp4", diameter_m="0.02", method="color", roi=True)
+        rv_def = _actions.run_video(
+            "c.mp4", diameter_m="0.02", method="color")
+        _one("run_video(roi=True) 透传 --roi；默认不带",
+             _parse("run_video roi", rv_roi) and "--roi" in rv_roi
+             and "--roi" not in rv_def and _parse("run_video plain", rv_def))
+        off_roi = _actions.offline_stereo("sess", method="color", roi=True)
+        off_def = _actions.offline_stereo("sess", method="color")
+        _one("offline_stereo(roi=True) 透传 --roi；默认不带",
+             _parse("offline roi", off_roi) and "--roi" in off_roi
+             and "--roi" not in off_def and _parse("offline plain", off_def))
+        rec_cal = _actions.record_args(out="out", calib="config/calib/x")
+        rec_def = _actions.record_args(out="out")
+        _one("record_args(calib=...) 透传 --calib；默认不带",
+             _parse("record calib", rec_cal)
+             and _actions_flag_val(rec_cal, "--calib") == "config/calib/x"
+             and "--calib" not in rec_def and _parse("record plain", rec_def))
+        rt_cam = _actions.run_realtime(
+            diameter_m="0.02", method="color", camera="0", no_roi=True)
+        _one("run_realtime(camera/no_roi) 透传 --camera/--no-roi",
+             _parse("run_realtime cam", rt_cam)
+             and _actions_flag_val(rt_cam, "--camera") == "0"
+             and "--no-roi" in rt_cam, " ".join(rt_cam))
+        rt_save = _actions.stereo_realtime_args(
+            left="l", right="r", method="motion", save_session=True)
+        rt_nosave = _actions.stereo_realtime_args(
+            left="l", right="r", method="motion", save_session=False)
+        rt_default_p = parsers["run_realtime_stereo.py"].parse_args(
+            [str(x) for x in _actions.stereo_realtime_args(
+                left="l", right="r", method="motion")[2:]])
+        rt_save_p = parsers["run_realtime_stereo.py"].parse_args(
+            [str(x) for x in rt_save[2:]])
+        rt_nosave_p = parsers["run_realtime_stereo.py"].parse_args(
+            [str(x) for x in rt_nosave[2:]])
+        _one("stereo_realtime_args：默认/显式 --save-session/--no-save-session 语义正确",
+             _parse("rt save", rt_save) and "--save-session" in rt_save
+             and _parse("rt nosave", rt_nosave)
+             and "--no-save-session" in rt_nosave
+             and rt_default_p.save_session is True
+             and rt_save_p.save_session is True
+             and rt_nosave_p.save_session is False)
+        v3d_cmd = _actions.view_3d(
+            "sess", check=True, no_video=True, video="v.mp4")
+        v3d_p = parsers["view_3d.py"].parse_args(
+            [str(x) for x in v3d_cmd[2:]])
+        _one("view_3d(check/no_video/video) 透传对应开关",
+             _parse("view_3d check", v3d_cmd) and v3d_p.check is True
+             and v3d_p.no_video is True and v3d_p.video == "v.mp4")
+
+        _one(f"合法矩阵 {len(valid_cmds)} 条 + 边缘矩阵 {n_edge} 组全部可被真实 parser 解析",
+             not failures and all(ok for _l, ok in sp),
+             f"失败 {len(failures)} 条；样例：{failures[:3]}")
+
+    for label, ok in sp[:-1]:
+        pass
+    if failures:
+        for f in failures[:12]:
+            print(f"    失败：{f}")
+    print(f"  （共检查 {len(valid_cmds)} 合法 + {n_edge} 组边缘输入）")
+    return not failures and all(ok for _l, ok in sp)
+
+
+def test_gui_parameter_forwarding_and_validation() -> bool:
+    """GUI 侧「选了/填了却静默丢」的回归：曝光、时长、实时方法、镜面种子。"""
+    import tempfile
+    from pathlib import Path as _P
+    from types import SimpleNamespace
+    from apps import _actions
+    from apps import _gui_stereo as gs
+    from apps._gui_device90_capture import Device90CaptureController
+    from calib.device90_session import load_device90_session
+
+    print("----- GUI 参数转发 / 校验（无 Tk 实例）-----")
+    checks: list[tuple[str, bool]] = []
+
+    class _Var:
+        def __init__(self, v):
+            self._v = v
+        def get(self):
+            return self._v
+        def set(self, v):
+            self._v = v
+
+    class _Status:
+        def __init__(self):
+            self.calls = []
+        def set_status(self, text, level="info"):
+            self.calls.append((text, level))
+
+    # 1) 曝光解析与闸门
+    w = object.__new__(gs.StereoWindow)
+    w.var_exposure_us = _Var("")
+    w.var_cap_width = _Var("")
+    w.var_cap_height = _Var("")
+    w.var_cap_fps = _Var("")
+    w.status = _Status()
+    ok_exp = (w._exposure_us_arg() == ("", "")
+              and w._exposure_us_arg()[1] == "")
+    w.var_exposure_us = _Var("120")
+    ok_exp = ok_exp and w._exposure_us_arg() == ("120", "")
+    w.var_exposure_us = _Var("0")
+    w.var_cap_width = _Var("1280"); w.var_cap_height = _Var("720")
+    w.var_cap_fps = _Var("30")
+    _p, _err = gs.parse_capture_params("1280", "720", "30", "0")
+    ok_exp = ok_exp and w._exposure_us_arg() == ("0", "") and not _err
+    for bad in ("abc", "nan", "inf", "-5"):
+        w.var_exposure_us = _Var(bad)
+        _text, err = w._exposure_us_arg()
+        ok_exp = ok_exp and _text == "" and bool(err)
+    w.var_exposure_us = _Var("nan")
+    w.status = _Status()
+    ok_gate = (w._exposure_gate() is False
+               and bool(w.status.calls)
+               and w.status.calls[-1][1] == "warn")
+    w.var_exposure_us = _Var("250")
+    w.status = _Status()
+    ok_gate = ok_gate and w._exposure_gate() is True and not w.status.calls
+    checks.append(("曝光输入：空/0/正数合法；abc/nan/inf/负数被拦且状态条 warn",
+                   ok_exp and ok_gate))
+
+    # 2) _cap_mode_fields 真的把曝光交给 parse_capture_params（以前少传）
+    w.var_exposure_us = _Var("abc")
+    fw, fh, ff, ferr = w._cap_mode_fields()
+    checks.append(("_cap_mode_fields 校验曝光输入（非法曝光不再拖到 argparse）",
+                   bool(ferr) and fw is None and fh is None and ff is None))
+
+    # 3) _capture_tier_kwargs：高速档时不传残留宽高/fps
+    w.var_high_speed = _Var("1")
+    tier_hs = w._capture_tier_kwargs()
+    w.var_high_speed = _Var("")
+    tier_norm = w._capture_tier_kwargs()
+    checks.append(("_capture_tier_kwargs：高速档三格为空；非高速透传三个输入",
+                   tier_hs == {"width": "", "height": "", "fps": ""}
+                   and tier_norm == {"width": "1280", "height": "720",
+                                     "fps": "30"}))
+
+    # 4) 录制时长非法 -> 不起任务、状态条说明
+    w2 = object.__new__(gs.StereoWindow)
+    w2._record_gate = lambda: (True, "")
+    w2.var_seconds = _Var("abc")
+    w2.var_exposure_us = _Var("")
+    w2.status = _Status()
+    w2._start_record()
+    checks.append(("_start_record：时长 abc 被拦（不起进程，状态条提录制时长）",
+                   bool(w2.status.calls)
+                   and w2.status.calls[-1][1] == "warn"
+                   and "录制时长" in w2.status.calls[-1][0]))
+
+    # 5) 实时三维方法拦截：hough/fusion/specular 不进子进程；motion 可进
+    import apps._common as _common
+    orig_cc = _common.current_calibration
+    try:
+        _common.current_calibration = lambda need_existing=True: ("probe", "")
+        for bad_method in ("hough", "fusion", "specular"):
+            w3 = object.__new__(gs.StereoWindow)
+            w3._record_gate = lambda: (True, "")
+            w3.var_exposure_us = _Var("")
+            w3.ball = SimpleNamespace(method=lambda m=bad_method: m,
+                                      preset=lambda: "")
+            w3.status = _Status()
+            w3._start_realtime_3d()
+            checks.append((f"_start_realtime_3d：{bad_method} 被拦（不 spawn）",
+                           bool(w3.status.calls)
+                           and w3.status.calls[-1][1] == "warn"
+                           and "实时三维只支持" in w3.status.calls[-1][0]))
+        started = []
+        w4 = object.__new__(gs.StereoWindow)
+        w4.mode = "parallel"
+        w4.task_owner = "stereo_parallel"
+        w4._record_gate = lambda: (True, "")
+        w4._high_speed_on = lambda: False
+        w4._cap_mode_fields = lambda: (None, None, None, "")
+        w4.var_exposure_us = _Var("")
+        w4.var_left = _Var("left")
+        w4.var_right = _Var("right")
+        w4.var_no_save_session = _Var(False)
+        w4.ball = SimpleNamespace(method=lambda: "motion", preset=lambda: "")
+        w4.status = _Status()
+        w4.app = SimpleNamespace(
+            state=SimpleNamespace(rig=SimpleNamespace(image_size=(1280, 720))),
+            tasks=SimpleNamespace(start=lambda cmd, title, **_k: started.append(cmd)))
+        w4._start_realtime_3d()
+        checks.append(("_start_realtime_3d：motion 放行且 --method motion 进 argv",
+                       bool(started)
+                       and _actions_flag_val(started[-1], "--method") == "motion"))
+    finally:
+        _common.current_calibration = orig_cc
+
+    # 6) 双目离线：金属球 + seeds.json -> method 必须切 specular + 传 seed-json
+    orig_blocker = gs.realtime_session_blocker
+    try:
+        gs.realtime_session_blocker = lambda _p: ""
+        with tempfile.TemporaryDirectory(prefix="w8_offline_seed_") as _td:
+            sess = _P(_td) / "sess"
+            (sess / "derived").mkdir(parents=True)
+            (sess / "derived" / "seeds.json").write_text("{}", encoding="utf-8")
+            started = []
+            w5 = object.__new__(gs.StereoWindow)
+            w5.mode = "parallel"
+            w5.task_owner = "stereo_parallel"
+            w5.var_session = _Var(str(sess))
+            w5.var_anchor = _Var(False)
+            w5.var_anchor_diameter = _Var("")
+            w5.ball = SimpleNamespace(
+                method=lambda: "metal", kind=lambda: "镜面金属球",
+                preset=lambda: "", min_radius=lambda: "",
+                max_radius=lambda: "", radius_auto=lambda: True,
+                problem=lambda: "")
+            w5.status = _Status()
+            w5.app = SimpleNamespace(
+                tasks=SimpleNamespace(start=lambda cmd, title, **_k: started.append(cmd)))
+            w5._start_offline()
+            got = started[-1] if started else []
+            checks.append((
+                "双目离线：金属球+seeds.json -> --method specular + --seed-json（以前 metal 静默忽略种子）",
+                bool(got) and _actions_flag_val(got, "--method") == "specular"
+                and _actions_flag_val(got, "--seed-json") == str(sess / "derived" / "seeds.json"),
+                " ".join(got)))
+            # 对照：纯色球有种子仍保留 color + seed-json
+            started.clear()
+            w5.ball = SimpleNamespace(
+                method=lambda: "color", kind=lambda: "纯色塑料球",
+                preset=lambda: "red_ball", min_radius=lambda: "",
+                max_radius=lambda: "", radius_auto=lambda: True,
+                problem=lambda: "")
+            w5._start_offline()
+            got2 = started[-1] if started else []
+            checks.append((
+                "双目离线：纯色球+seeds.json -> 保留 color 且传 seed-json",
+                bool(got2) and _actions_flag_val(got2, "--method") == "color"
+                and _actions_flag_val(got2, "--seed-json") == str(sess / "derived" / "seeds.json"),
+                " ".join(got2)))
+    finally:
+        gs.realtime_session_blocker = orig_blocker
+
+    # 7) device90 采集控制器把旋转轴/角度写进 schema 2 会话并可恢复
+    import numpy as _np
+    with tempfile.TemporaryDirectory(prefix="w8_d90_rot_") as _td:
+        root = _P(_td)
+        ctrl = Device90CaptureController(
+            root, board={"cols": 8, "rows": 5, "square_mm": 15.0},
+            rotation_axis="x", rotation_angle_deg=-90.0)
+        frame = _np.full((48, 64, 3), 128, _np.uint8)
+        ctrl.capture(frame)
+        ctrl.lock_step(40)
+        ctrl.confirm_move()
+        ctrl.capture(frame)
+        ctrl.end_stage()
+        ctrl.start_b(True)
+        ctrl.capture(frame)
+        ctrl.confirm_move()
+        ctrl.capture(frame)
+        ctrl.save_draft()
+        sess = load_device90_session(root / "session.json")
+        resumed = Device90CaptureController(root)
+        ok = (sess.rotation_axis == "x"
+              and abs(sess.rotation_angle_deg + 90.0) < 1e-9
+              and resumed.resume()
+              and resumed.rotation_axis == "x"
+              and abs(resumed.rotation_angle_deg + 90.0) < 1e-9)
+        checks.append(("device90 控制器：旋转轴 x/-90° 真的写进 schema 2 会话且 resume 保持",
+                       ok))
+    src = (ROOT / "apps" / "_gui_stereo.py").read_text(encoding="utf-8")
+    checks.append(("_open_device90_capture_dialog 把界面旋转轴/角度传进采集对话框",
+                   "rotation_axis=_axis" in src
+                   and "rotation_angle_deg=_angle" in src))
+
+    for item in checks:
+        name, ok = item[0], item[1]
+        print(f"  [{'通过' if ok else '不达标'}] {name}")
+    return all(item[1] for item in checks)
+
+
+def _w8_board_image(cols: int, rows: int, sq_px: int = 40):
+    """正面棋盘灰度图：内角点 cols×rows → (cols+1)×(rows+1) 格。"""
+    import numpy as np
+
+    w, h = (cols + 1) * sq_px, (rows + 1) * sq_px
+    img = np.full((h, w), 255, np.uint8)
+    for r in range(rows + 1):
+        for c in range(cols + 1):
+            if (r + c) % 2 == 0:
+                img[r * sq_px:(r + 1) * sq_px, c * sq_px:(c + 1) * sq_px] = 0
+    return img
+
+
+def _w8_render_board(K, size, rvec, tvec, cols, rows, sq_mm, board_img=None):
+    """把正面棋盘按真实透视投影贴到画布（mm 物点 + 毫米外参）。"""
+    import cv2
+    import numpy as np
+
+    if board_img is None:
+        board_img = _w8_board_image(cols, rows)
+    W, H = size
+    obj = np.array([[-sq_mm, -sq_mm, 0.0],
+                    [cols * sq_mm, -sq_mm, 0.0],
+                    [cols * sq_mm, rows * sq_mm, 0.0],
+                    [-sq_mm, rows * sq_mm, 0.0]], np.float32)
+    ip = cv2.projectPoints(obj, rvec, tvec, K, np.zeros(5))[0]
+    ip = ip.reshape(4, 2).astype(np.float32)
+    src = np.array([[0, 0], [board_img.shape[1], 0],
+                    [board_img.shape[1], board_img.shape[0]],
+                    [0, board_img.shape[0]]], np.float32)
+    m = cv2.getPerspectiveTransform(src, ip)
+    canvas = np.full((H, W), 210, np.uint8)
+    return cv2.warpPerspective(board_img, m, (W, H), dst=canvas,
+                               borderMode=cv2.BORDER_TRANSPARENT)
+
+
+def test_real_end_to_end_chains() -> bool:
+    """真实端到端：GUI/_actions 的 argv → 真实脚本 main() → 落盘产物。
+
+    2026-12-15 Wave 8 worker3：不只看 argparse 能不能解析，而是用合成视频 /
+    棋盘图 / 会话真的跑穿整条链路并核对产物单位与数值（单目标定 + run_video
+    + 双目标定 parallel/angled + run_stereo_video + verify/check_setup/
+    check_dataset/check_chain_inputs + calibrate_axial + calibrate_device90）。
+    """
+    import contextlib
+    import csv as _csv
+    import io
+    import json
+    import shutil
+    import sys as _sys
+    import tempfile
+    from pathlib import Path as _P
+
+    import cv2
+    import numpy as np
+
+    from apps import _actions
+    import apps.calibrate_mono as cm_mod
+    import apps.run_video as rv_mod
+    import apps.calibrate_stereo as cs_mod
+    import apps.run_stereo_video as rsv_mod
+    import apps.verify_stereo as vs_mod
+    import apps.tools.check_stereo_setup as css_mod
+    import apps.tools.check_dataset as cd_mod
+    import apps.tools.check_chain_inputs as cci_mod
+    import apps.calibrate_axial as ca_mod
+    import apps.calibrate_device90 as d90_mod
+    from calib.params import StereoRig
+    from stereo import sessions as sess_mod
+
+    print("----- 真实端到端：动作 argv → 真实 main() → 产物 -----")
+    checks: list[tuple[str, bool]] = []
+
+    def ck(label: str, ok: bool, detail: str = "") -> None:
+        checks.append((label, bool(ok)))
+        print(f"  [{'通过' if ok else '不达标'}] {label}"
+              + (f"（{detail[:240]}）" if detail and not ok else ""))
+
+    def _call_main(mod, cmd, *, takes_argv: bool):
+        buf = io.StringIO()
+        old_argv, old_out, old_err = _sys.argv, _sys.stdout, _sys.stderr
+        argvs = [str(x) for x in cmd]
+        try:
+            if takes_argv:
+                _sys.argv = argvs[:]
+            else:
+                _sys.argv = argvs[1:]
+            _sys.stdout, _sys.stderr = buf, buf
+            try:
+                with contextlib.redirect_stdout(buf), \
+                        contextlib.redirect_stderr(buf):
+                    rc = mod.main(argvs[2:]) if takes_argv else mod.main()
+            except SystemExit as exc:
+                rc = int(exc.code or 0) if isinstance(exc.code, int) else 1
+        finally:
+            _sys.argv = old_argv
+            _sys.stdout, _sys.stderr = old_out, old_err
+        return rc, buf.getvalue()
+
+    W, H, FX = 1280, 720, 900.0
+    K = np.array([[FX, 0.0, W / 2.0], [0.0, FX, H / 2.0], [0.0, 0.0, 1.0]], float)
+
+    with tempfile.TemporaryDirectory(prefix="w8_e2e_") as _td:
+        root = _P(_td)
+
+        # ---------- 1) 单目定标图（12 个姿态，复用于链式输入自检）----------
+        cols, rows, sq_mm = 8, 5, 25.0
+        mono_imgs = root / "mono_imgs"
+        mono_imgs.mkdir()
+        board = _w8_board_image(cols, rows)
+        center_b = np.array([(cols - 1) * sq_mm / 2.0,
+                             (rows - 1) * sq_mm / 2.0, 0.0])
+        targets = [(x, y) for x, y in (
+            (0.30, 0.30), (0.70, 0.30), (0.30, 0.70), (0.70, 0.70),
+            (0.50, 0.50), (0.50, 0.30), (0.50, 0.70), (0.30, 0.50),
+            (0.70, 0.50), (0.42, 0.42), (0.58, 0.58), (0.50, 0.38))]
+        tilts = [(30, 0), (-30, 0), (0, 30), (0, -30), (0, 0),
+                 (25, 25), (-25, -25), (25, -25), (-25, 25),
+                 (30, 10), (-20, 25), (15, -30)]
+        rzs = [0, 15, -15, 25, -25, 0, 20, -20, 10, -10, 22, -22]
+        for i, (tx, ty) in enumerate(targets):
+            u, v = tx * W, ty * H
+            rvec = np.deg2rad([tilts[i][0], tilts[i][1], rzs[i]])
+            R, _ = cv2.Rodrigues(rvec)
+            tvec = None
+            for z in (550.0, 620.0, 700.0, 790.0, 880.0, 980.0, 1100.0):
+                cand = np.array([(u - K[0, 2]) * z / K[0, 0],
+                                 (v - K[1, 2]) * z / K[1, 1], z]) - R @ center_b
+                pts = cv2.projectPoints(
+                    np.array([[-sq_mm, -sq_mm, 0], [cols * sq_mm, -sq_mm, 0],
+                              [cols * sq_mm, rows * sq_mm, 0],
+                              [-sq_mm, rows * sq_mm, 0]], np.float32),
+                    rvec, cand, K, np.zeros(5))[0].reshape(4, 2)
+                if (pts[:, 0].min() >= 20 and pts[:, 0].max() <= W - 20
+                        and pts[:, 1].min() >= 20 and pts[:, 1].max() <= H - 20):
+                    tvec = cand
+                    break
+            img = _w8_render_board(K, (W, H), rvec, tvec, cols, rows,
+                                   sq_mm, board)
+            cv2.imwrite(str(mono_imgs / f"v{i:02d}.png"), img)
+
+        mono_out = root / "mono_calib.json"
+        cmd = _actions.calibrate_mono(
+            frames_dir=str(mono_imgs), cols=str(cols), rows=str(rows),
+            square=str(sq_mm), out=str(mono_out))
+        rc, out = _call_main(cm_mod, cmd, takes_argv=True)
+        mono_data = {}
+        if mono_out.is_file():
+            mono_data = json.loads(mono_out.read_text(encoding="utf-8"))
+        fx_got = float(mono_data.get("fx") or 0.0)
+        ck("单目定标 E2E：_actions.calibrate_mono → calibrate_mono.py 产物可用且 fx≈900",
+           rc == 0 and fx_got > 0 and abs(fx_got - FX) / FX < 0.01
+           and bool(mono_data.get("usable", True)),
+           f"rc={rc} fx={fx_got} tail={out[-160:]}")
+
+        # ---------- 2) run_video：color(含 seed)/motion/generic/hough ----------
+        video = root / "ball.avi"
+        wr = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"),
+                             24, (W, H))
+        for i in range(12):
+            frame = np.full((H, W, 3), 230, np.uint8)
+            cv2.circle(frame, (200 + 30 * i, 360), 45, (0, 0, 255), -1,
+                       cv2.LINE_AA)
+            wr.write(frame)
+        wr.release()
+        method_ok = {}
+        for m in ("color", "motion", "generic", "hough"):
+            is_color = m == "color"
+            cmd = _actions.run_video(
+                video, diameter_m="0.1", method=m,
+                out=(root / "annotated.mp4" if is_color else None),
+                csv=(root / "mono_traj.csv" if is_color else None),
+                vis_json=(root / "mono_vis.json" if is_color else None),
+                preset=("red_ball" if is_color else ""),
+                mono_calib=mono_out if is_color else None, no_show=True)
+            if is_color:
+                cmd = cmd + ["--seed", "200,360,45"]
+            rc, out = _call_main(rv_mod, cmd, takes_argv=False)
+            method_ok[m] = (rc == 0 and "Traceback" not in out
+                            and "unrecognized arguments" not in out)
+        mono_csv = root / "mono_traj.csv"
+        mono_vis = root / "mono_vis.json"
+        mono_rows = []
+        if mono_csv.is_file():
+            with open(mono_csv, encoding="utf-8-sig", newline="") as fh:
+                mono_rows = list(_csv.DictReader(fh))
+        zs = []
+        for row in mono_rows:
+            try:
+                if row.get("Z_m"):
+                    zs.append(float(row["Z_m"]))
+            except ValueError:
+                pass
+        vis = (json.loads(mono_vis.read_text(encoding="utf-8"))
+               if mono_vis.is_file() else {})
+        ck("run_video E2E：color/motion/generic/hough 四种方法都退出 0（无参数错）",
+           all(method_ok.values()), str(method_ok))
+        ck("run_video E2E：color+--seed+--mono-calib+--out/--csv/--vis-json 产物齐全",
+           mono_csv.is_file() and mono_vis.is_file()
+           and (root / "annotated.mp4").is_file()
+           and (root / "annotated.mp4").stat().st_size > 0)
+        ck("run_video E2E：CSV 的 Z_m 是米制且≈1.0 m（D=0.1m, fx≈900, r=45px）",
+           bool(zs) and all(0.8 <= z <= 1.2 for z in zs[:6]),
+           f"Z={zs[:4]}")
+        traj = vis.get("trajectory") or []
+        ck("run_video E2E：vis-json schema/unit=m/fx/球径与点非空",
+           vis.get("schema") == "sphere-mono-visualization"
+           and vis.get("unit") == "m" and bool(traj)
+           and abs(float(vis.get("fx") or 0) - FX) / FX < 0.02
+           and abs(float(vis.get("ball_diameter_mm") or 0) - 100.0) < 0.5,
+           f"schema={vis.get('schema')} traj={len(traj)} fx={vis.get('fx')}")
+        hit_rows = sum(1 for row in mono_rows if row.get("X_m"))
+        ck("run_video E2E：CSV 行数==12 帧、命中行数==vis 点数==accepted_frames（≥10）",
+           len(mono_rows) == 12 and len(traj) == hit_rows
+           and int(vis.get("accepted_frames") or 0) == hit_rows
+           and hit_rows >= 10,
+           f"rows={len(mono_rows)} hits={hit_rows} traj={len(traj)} "
+           f"acc={vis.get('accepted_frames')}")
+        # view_3d 非交互校验：--check --video-source none 必须把它当“无视频”，
+        # 不要求 annotated.mp4 存在；缺失文件要干净非零 + 中文错误，不能 traceback。
+        import subprocess as _sub
+        _venv = dict(__import__("os").environ, PYTHONIOENCODING="utf-8",
+                     SM_LANG="zh-CN")
+        v3d_cmd = [_sys.executable, str(ROOT / "apps" / "view_3d.py"),
+                   str(mono_vis), "--check", "--video-source", "none"]
+        v3d = _sub.run(v3d_cmd, cwd=str(ROOT), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", env=_venv,
+                       timeout=90)
+        v3d_out = (v3d.stdout or "") + (v3d.stderr or "")
+        ck("view_3d E2E：合成单目可视化 --check --video-source none 退出 0",
+           v3d.returncode == 0 and f"points={len(traj)}" in v3d_out
+           and "video=disabled" in v3d_out and "Traceback" not in v3d_out,
+           f"rc={v3d.returncode} tail={v3d_out[-180:]}")
+        v3d_bad = _sub.run(
+            [_sys.executable, str(ROOT / "apps" / "view_3d.py"),
+             str(root / "missing_view.json"), "--check"],
+            cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", env=_venv, timeout=90)
+        v3d_bad_out = (v3d_bad.stdout or "") + (v3d_bad.stderr or "")
+        ck("view_3d E2E：缺失文件非 0 退出 + 中文错误 + 无 traceback",
+           v3d_bad.returncode != 0 and "Traceback" not in v3d_bad_out
+           and any("\u4e00" <= ch <= "\u9fff" for ch in v3d_bad_out),
+           f"rc={v3d_bad.returncode} tail={v3d_bad_out[-160:]}")
+
+        # ---------- 3) 双目标定 parallel & angled（合成棋盘图对）----------
+        s_cols, s_rows, s_sq = 8, 5, 30.0
+        s_left, s_right = root / "st_left", root / "st_right"
+        s_left.mkdir(); s_right.mkdir()
+        s_board = _w8_board_image(s_cols, s_rows)
+        s_center = np.array([(s_cols - 1) * s_sq / 2.0,
+                             (s_rows - 1) * s_sq / 2.0, 0.0])
+        B_mm = 80.0
+        s_obj = np.array([[-s_sq, -s_sq, 0], [s_cols * s_sq, -s_sq, 0],
+                          [s_cols * s_sq, s_rows * s_sq, 0],
+                          [-s_sq, s_rows * s_sq, 0]], np.float32)
+        n_pairs = 0
+        for i, (tx, ty) in enumerate(targets):
+            u, v = tx * W, ty * H
+            rvec = np.deg2rad([tilts[i][0], tilts[i][1], rzs[i]])
+            R, _ = cv2.Rodrigues(rvec)
+            tvec = None
+            for z in (650.0, 720.0, 800.0, 900.0, 1000.0, 1100.0):
+                cand = np.array([(u - K[0, 2]) * z / K[0, 0],
+                                 (v - K[1, 2]) * z / K[1, 1], z]) - R @ s_center
+                pl = cv2.projectPoints(s_obj, rvec, cand, K, np.zeros(5))[0].reshape(4, 2)
+                t_r = cand + np.array([-B_mm, 0.0, 0.0])
+                pr = cv2.projectPoints(s_obj, rvec, t_r, K, np.zeros(5))[0].reshape(4, 2)
+                if (pl[:, 0].min() >= 20 and pl[:, 0].max() <= W - 20
+                        and pl[:, 1].min() >= 20 and pl[:, 1].max() <= H - 20
+                        and pr[:, 0].min() >= 20 and pr[:, 0].max() <= W - 20
+                        and pr[:, 1].min() >= 20 and pr[:, 1].max() <= H - 20):
+                    tvec = cand
+                    break
+            if tvec is None:
+                continue
+            cv2.imwrite(str(s_left / f"p{n_pairs:02d}.png"),
+                        _w8_render_board(K, (W, H), rvec, tvec, s_cols,
+                                         s_rows, s_sq, s_board))
+            cv2.imwrite(str(s_right / f"p{n_pairs:02d}.png"),
+                        _w8_render_board(K, (W, H), rvec,
+                                         tvec + np.array([-B_mm, 0.0, 0.0]),
+                                         s_cols, s_rows, s_sq, s_board))
+            n_pairs += 1
+        calib_p = root / "stereo_calib_parallel"
+        cmd = _actions.calibrate_args(
+            "joint", {"cols": str(s_cols), "rows": str(s_rows),
+                      "square": str(s_sq), "target": "10"},
+            "", "", "parallel", use_fov=False, out=str(calib_p),
+            force_save=True, left_dir=str(s_left), right_dir=str(s_right))
+        rc, out = _call_main(cs_mod, cmd, takes_argv=False)
+        cmeta = (json.loads(calib_p.with_suffix(".json").read_text(encoding="utf-8"))
+                 if calib_p.with_suffix(".json").is_file() else {})
+        ck("双目标定 E2E（parallel）：目录输入经 actions → calibrate_stereo 产出 npz/json",
+           rc == 0 and calib_p.with_suffix(".npz").is_file()
+           and calib_p.with_suffix(".json").is_file()
+           and cmeta.get("stereo_mode") == "parallel"
+           and abs(float(cmeta.get("baseline_mm") or 0) - B_mm) < 5.0,
+           f"rc={rc} base={cmeta.get('baseline_mm')} tail={out[-160:]}")
+        calib_a = root / "stereo_calib_angled"
+        cmd_a = _actions.calibrate_args(
+            "joint", {"cols": str(s_cols), "rows": str(s_rows),
+                      "square": str(s_sq), "target": "10"},
+            "", "", "angled", use_fov=False, out=str(calib_a),
+            force_save=True, left_dir=str(s_left), right_dir=str(s_right))
+        rc_a, out_a = _call_main(cs_mod, cmd_a, takes_argv=False)
+        ameta = (json.loads(calib_a.with_suffix(".json").read_text(encoding="utf-8"))
+                 if calib_a.with_suffix(".json").is_file() else {})
+        ck("双目标定 E2E（angled）：--stereo-mode angled + 跳过 FOV，产物 meta=angled",
+           rc_a == 0 and ameta.get("stereo_mode") == "angled"
+           and calib_a.with_suffix(".npz").is_file(),
+           f"rc={rc_a} mode={ameta.get('stereo_mode')} tail={out_a[-160:]}")
+        # angled + --fov-from-profile 必须当场拒绝，不能静默忽略
+        # （_actions 在 angled 下不传该选项；直接敲命令行时后端必须报错）
+        cmd_bad_fov = [
+            _sys.executable, str(ROOT / "apps" / "calibrate_stereo.py"),
+            "--method", "joint", "--stereo-mode", "angled",
+            "--fov-from-profile", "rig",
+            "--left-dir", str(s_left), "--right-dir", str(s_right),
+            "--cols", str(s_cols), "--rows", str(s_rows),
+            "--square", str(s_sq), "--target", "10",
+            "--no-show", "--out", str(root / "bad_fov"),
+        ]
+        rc_bad, out_bad = _call_main(cs_mod, cmd_bad_fov, takes_argv=False)
+        ck("calibrate_stereo：--stereo-mode angled + --fov-from-profile 显式拒绝（exit 2）",
+           rc_bad == 2 and "fov-from-profile" in out_bad,
+           f"rc={rc_bad} tail={out_bad[-160:]}")
+
+        # ---------- 4) 合成双目会话 → _actions.offline_stereo → traj3d/vis ----------
+        rig = StereoRig.load(calib_p)
+        fx_l, fy_l = float(rig.K1[0, 0]), float(rig.K1[1, 1])
+        cx_l, cy_l = float(rig.K1[0, 2]), float(rig.K1[1, 2])
+        tx = float(np.asarray(rig.T).reshape(-1)[0])  # 米（右相机平移项）
+        lvid, rvid = root / "L.avi", root / "R.avi"
+        vw_l = cv2.VideoWriter(str(lvid), cv2.VideoWriter_fourcc(*"MJPG"),
+                               24, (W, H))
+        vw_r = cv2.VideoWriter(str(rvid), cv2.VideoWriter_fourcc(*"MJPG"),
+                               24, (W, H))
+        n_frames = 20
+        for i in range(n_frames):
+            t = i / 24.0
+            X, Y, Z = 0.05 + 0.15 * t, 0.02, 1.2 + 0.02 * t
+            r_ball = 0.05
+            img_l = np.full((H, W, 3), 230, np.uint8)
+            img_r = np.full((H, W, 3), 230, np.uint8)
+            ul = fx_l * X / Z + cx_l
+            vl = fy_l * Y / Z + cy_l
+            rl = fx_l * r_ball / Z
+            cv2.circle(img_l, (int(round(ul)), int(round(vl))),
+                       int(round(rl)), (0, 0, 255), -1, cv2.LINE_AA)
+            Xr = X + tx
+            ur = fx_l * Xr / Z + cx_l
+            vr = fy_l * Y / Z + cy_l
+            rr = fx_l * r_ball / Z
+            cv2.circle(img_r, (int(round(ur)), int(round(vr))),
+                       int(round(rr)), (0, 0, 255), -1, cv2.LINE_AA)
+            vw_l.write(img_l); vw_r.write(img_r)
+        vw_l.release(); vw_r.release()
+        sdir = root / "stereo_session"
+        (sdir / "calib").mkdir(parents=True)
+        (sdir / "derived").mkdir(parents=True)
+        shutil.copy2(calib_p.with_suffix(".npz"),
+                     sdir / "calib" / "stereo_calibration.npz")
+        shutil.copy2(calib_p.with_suffix(".json"),
+                     sdir / "calib" / "stereo_calibration.json")
+        shutil.copy2(lvid, sdir / "L.avi")
+        shutil.copy2(rvid, sdir / "R.avi")
+        import hashlib
+        cal_sha = hashlib.sha256(
+            (sdir / "calib" / "stereo_calibration.npz").read_bytes()).hexdigest()
+        session_obj = sess_mod.Session(
+            id=sdir.name, created="2026-12-15 00:00:00", label="w8_probe",
+            left=sess_mod.CameraInfo(
+                role="left", video="L.avi", width=W, height=H,
+                frame_count=n_frames, fps_requested=24.0, fps_measured=24.0,
+                backend="MSMF"),
+            right=sess_mod.CameraInfo(
+                role="right", video="R.avi", width=W, height=H,
+                frame_count=n_frames, fps_requested=24.0, fps_measured=24.0,
+                backend="MSMF"),
+            calibration=sess_mod.CalibrationInfo(
+                path="calib/stereo_calibration.npz", sha256=cal_sha,
+                image_size=[W, H], baseline_mm=float(rig.baseline_mm),
+                created="2026-12-15", verdict="可用"),
+            stereo_mode="parallel",
+            sync=sess_mod.SyncInfo(method="flash", offset=0, confidence=0.9),
+            lossless=True, codec="MJPG", container="avi")
+        sess_mod.save_session(session_obj, sdir)
+        val_errors, val_warnings = sess_mod.validate_session(sdir)
+        ck("合成双目会话 validate_session 无 error（可用于真实重建）",
+           val_errors == [], str(val_errors))
+        cmd = _actions.offline_stereo(
+            sdir, mode="parallel", anchor=False, method="color",
+            preset="red_ball", radius_auto=True)
+        cmd = cmd + ["--no-video", "--no-plot"]
+        rc, out = _call_main(rsv_mod, cmd, takes_argv=False)
+        traj_csv = sdir / "derived" / "traj3d.csv"
+        traj_js = sdir / "derived" / "traj3d.json"
+        vis_st = sdir / "derived" / "visualization.json"
+        st_rows = []
+        if traj_csv.is_file():
+            with open(traj_csv, encoding="utf-8-sig", newline="") as fh:
+                st_rows = list(_csv.DictReader(fh))
+        z3 = []
+        for row in st_rows:
+            try:
+                z3.append(float(row["Z"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+        ck("run_stereo_video E2E：_actions.offline_stereo → traj3d.csv/json + visualization.json",
+           rc == 0 and traj_csv.is_file() and traj_js.is_file()
+           and vis_st.is_file() and bool(st_rows),
+           f"rc={rc} rows={len(st_rows)} tail={out[-200:]}")
+        ck("run_stereo_video E2E：CSV 的 X/Y/Z 为米制且 Z≈1.2 m（视差恢复）",
+           bool(z3) and all(1.1 <= z <= 1.3 for z in z3[:8]),
+           f"Z={z3[:4]}")
+        st_vis = (json.loads(vis_st.read_text(encoding="utf-8"))
+                  if vis_st.is_file() else {})
+        ck("run_stereo_video E2E：vis-json 单位 m / 有 points / schema 正确",
+           st_vis.get("unit") == "m"
+           and bool(st_vis.get("points") or st_vis.get("samples")
+                    or st_vis.get("trajectory"))
+           and st_vis.get("schema") == "sphere-stereo-visualization",
+           f"keys={sorted(st_vis)[:8]}")
+        st_traj_obj = (json.loads(traj_js.read_text(encoding="utf-8"))
+                       if traj_js.is_file() else {})
+        st_matched_rows = sum(1 for row in st_rows
+                              if str(row.get("matched") or "0") == "1")
+        ck("run_stereo_video E2E：CSV 行数==20 帧、matched 命中数>0 且与 traj3d.json 一致",
+           len(st_rows) == n_frames and st_matched_rows >= n_frames - 2
+           and int(st_traj_obj.get("n_matched") or 0) == st_matched_rows,
+           f"rows={len(st_rows)} matched_rows={st_matched_rows} "
+           f"json_n_matched={st_traj_obj.get('n_matched')}")
+
+        # ---------- 4b) angled 会话：真实 AngledReconstructor + 25° 合成几何 ----------
+        ang_sdir = root / "stereo_session_angled"
+        (ang_sdir / "calib").mkdir(parents=True)
+        (ang_sdir / "derived").mkdir(parents=True)
+        alpha = np.deg2rad(25.0)
+        R_ang = cv2.Rodrigues(np.array([0.0, alpha, 0.0]))[0]
+        B_ang = 1.0 * np.tan(alpha)                # 让 (0,0,1.0) 落在右图中心
+        T_ang = (-R_ang @ np.array([B_ang, 0.0, 0.0])).reshape(3, 1)
+        rig_ang = StereoRig(
+            K1=K.copy(), D1=np.zeros(5), K2=K.copy(), D2=np.zeros(5),
+            R=R_ang, T=T_ang, image_size=(W, H),
+            meta={"stereo_mode": "angled", "rectification": "none_raw",
+                  "created": "2026-12-15", "capture_size": [W, H]},
+            quality={"verdict": "可用", "epipolar_rms": 0.2,
+                     "rectification": "none_raw"})
+        rig_ang.save(ang_sdir / "calib" / "stereo_calibration")
+        ang_l = ang_sdir / "L.avi"
+        ang_r = ang_sdir / "R.avi"
+        vw_al = cv2.VideoWriter(str(ang_l), cv2.VideoWriter_fourcc(*"MJPG"),
+                                24, (W, H))
+        vw_ar = cv2.VideoWriter(str(ang_r), cv2.VideoWriter_fourcc(*"MJPG"),
+                                24, (W, H))
+        n_ang = 20
+        for i in range(n_ang):
+            t = i / 24.0
+            Xl = np.array([0.05 + 0.05 * t, 0.02, 1.0 + 0.02 * t])
+            Xr = R_ang @ Xl + T_ang.reshape(3)
+            il = np.full((H, W, 3), 230, np.uint8)
+            ir = np.full((H, W, 3), 230, np.uint8)
+            ul = FX * Xl[0] / Xl[2] + W / 2.0
+            vl = FX * Xl[1] / Xl[2] + H / 2.0
+            rl = FX * 0.05 / Xl[2]
+            cv2.circle(il, (int(round(ul)), int(round(vl))),
+                       max(4, int(round(rl))), (0, 0, 255), -1, cv2.LINE_AA)
+            ur = FX * Xr[0] / Xr[2] + W / 2.0
+            vr = FX * Xr[1] / Xr[2] + H / 2.0
+            rr = FX * 0.05 / Xr[2]
+            cv2.circle(ir, (int(round(ur)), int(round(vr))),
+                       max(4, int(round(rr))), (0, 0, 255), -1, cv2.LINE_AA)
+            vw_al.write(il)
+            vw_ar.write(ir)
+        vw_al.release()
+        vw_ar.release()
+        ang_sha = hashlib.sha256(
+            (ang_sdir / "calib" / "stereo_calibration.npz").read_bytes()
+        ).hexdigest()
+        ang_session = sess_mod.Session(
+            id=ang_sdir.name, created="2026-12-15 00:00:00", label="w8_angled",
+            left=sess_mod.CameraInfo(
+                role="left", video="L.avi", width=W, height=H,
+                frame_count=n_ang, fps_requested=24.0, fps_measured=24.0,
+                backend="MSMF"),
+            right=sess_mod.CameraInfo(
+                role="right", video="R.avi", width=W, height=H,
+                frame_count=n_ang, fps_requested=24.0, fps_measured=24.0,
+                backend="MSMF"),
+            calibration=sess_mod.CalibrationInfo(
+                path="calib/stereo_calibration.npz", sha256=ang_sha,
+                image_size=[W, H], baseline_mm=float(rig_ang.baseline_mm),
+                created="2026-12-15", verdict="可用"),
+            stereo_mode="angled",
+            sync=sess_mod.SyncInfo(method="flash", offset=0, confidence=0.9),
+            lossless=True, codec="MJPG", container="avi")
+        sess_mod.save_session(ang_session, ang_sdir)
+        cmd_ang = _actions.offline_stereo(
+            ang_sdir, mode="angled", anchor=False, method="color",
+            preset="red_ball", radius_auto=True) + ["--no-video", "--no-plot"]
+        rc_ang, out_ang = _call_main(rsv_mod, cmd_ang, takes_argv=False)
+        ang_rows = []
+        if (ang_sdir / "derived" / "traj3d.csv").is_file():
+            with open(ang_sdir / "derived" / "traj3d.csv",
+                      encoding="utf-8-sig", newline="") as fh:
+                ang_rows = list(_csv.DictReader(fh))
+        z_ang = []
+        for row in ang_rows:
+            try:
+                if row.get("Z"):
+                    z_ang.append(float(row["Z"]))
+            except (TypeError, ValueError):
+                pass
+        ang_vis = {}
+        if (ang_sdir / "derived" / "visualization.json").is_file():
+            ang_vis = json.loads((ang_sdir / "derived"
+                                  / "visualization.json").read_text(encoding="utf-8"))
+        ck("run_stereo_video E2E（angled）：--stereo-mode angled + 25° 标定 → traj3d + vis",
+           rc_ang == 0 and "--stereo-mode" in cmd_ang
+           and _actions_flag_val(cmd_ang, "--stereo-mode") == "angled"
+           and bool(ang_rows)
+           and (ang_sdir / "derived" / "traj3d.json").is_file()
+           and ang_vis.get("unit") == "m"
+           and ang_vis.get("stereo_mode") == "angled"
+           and bool(ang_vis.get("trajectory") or ang_vis.get("samples")),
+           f"rc={rc_ang} rows={len(ang_rows)} tail={out_ang[-220:]}")
+        ck("run_stereo_video E2E（angled）：三维 Z≈1.0–1.02 m（25° 射线交会恢复真实深度）",
+           bool(z_ang) and all(0.95 <= z <= 1.10 for z in z_ang[:10]),
+           f"Z={z_ang[:4]}")
+
+        # ---------- 5) verify / check_setup / check_dataset / check_chain_inputs ----------
+        cmd = _actions.verify_stereo(
+            calib=str(calib_p), left_dir=str(s_left), right_dir=str(s_right),
+            cols=str(s_cols), rows=str(s_rows), square=str(s_sq),
+            samples="4", no_show=True)
+        rc, out = _call_main(vs_mod, cmd, takes_argv=False)
+        ck("verify_stereo E2E：合成棋盘图对复检通过（exit 0 + [通过]）",
+           rc == 0 and "[通过]" in out, f"rc={rc} tail={out[-160:]}")
+        cmd = _actions.check_setup_args(
+            left_dir=str(s_left), right_dir=str(s_right),
+            board={"cols": str(s_cols), "rows": str(s_rows),
+                   "square": str(s_sq)}, stereo_mode="parallel") + ["--no-show"]
+        rc, out = _call_main(css_mod, cmd, takes_argv=False)
+        ck("check_stereo_setup E2E：合成棋盘图对通过（exit 0）",
+           rc == 0 and "通过" in out and "Traceback" not in out,
+           f"rc={rc} tail={out[-160:]}")
+        cmd = _actions.check_dataset(sdir)
+        rc, out = _call_main(cd_mod, cmd, takes_argv=False)
+        ck("check_dataset E2E：合成会话 --strict 通过（exit 0）",
+           rc == 0 and "通过" in out, f"rc={rc} tail={out[-160:]}")
+        chain_root = root / "chain_sess"
+        for sub in ("left", "right"):
+            (chain_root / sub).mkdir(parents=True)
+            for src_img in sorted(mono_imgs.glob("*.png")):
+                shutil.copy2(src_img, chain_root / sub / src_img.name)
+        first_img = sorted(mono_imgs.glob("*.png"))[0]
+        for sub in ("ref_left", "ref_right"):
+            (chain_root / sub).mkdir(parents=True)
+            for j in (0, 1):
+                shutil.copy2(first_img, chain_root / sub / f"r{j}.png")
+        cmd = _actions.check_chain_inputs(
+            cols=str(cols), rows=str(rows), square=str(sq_mm),
+            dirs=_actions.chain_dirs(chain_root), mode="single")
+        rc, out = _call_main(cci_mod, cmd, takes_argv=True)
+        ck("check_chain_inputs E2E：合成四段链式图通过（exit 0）",
+           rc == 0 and "可以跑 chain" in out, f"rc={rc} tail={out[-160:]}")
+
+        # ---------- 5b) capture_board：actions argv → 真实采集循环 → 落盘 ----------
+        import apps.tools.capture_board as cb_mod
+        cb_video = root / "board_capture.avi"
+        cb_frame = _w8_render_board(
+            K, (W, H), np.zeros(3), np.array([0.0, 0.0, 700.0]) - center_b,
+            cols, rows, sq_mm, board)
+        cb_frame = cv2.cvtColor(cb_frame, cv2.COLOR_GRAY2BGR)
+        cb_wr = cv2.VideoWriter(str(cb_video), cv2.VideoWriter_fourcc(*"MJPG"),
+                                24, (W, H))
+        for _ in range(240):
+            cb_wr.write(cb_frame)
+        cb_wr.release()
+        cb_out = root / "cb_shots"
+        cmd = _actions.capture_board(
+            out=str(cb_out), cols=str(cols), rows=str(rows),
+            square=str(sq_mm), target="1",
+            extra=["--source", str(cb_video), "--auto-hold", "2",
+                   "--auto-gap", "0.05", "--timeout", "0.5", "--no-show"])
+        rc, out = _call_main(cb_mod, cmd, takes_argv=False)
+        cb_side = cb_out / "_capture.json"
+        cb_shots = sorted(cb_out.glob("shot_*.png"))
+        cb_meta = {}
+        if cb_side.is_file():
+            cb_meta = json.loads(cb_side.read_text(encoding="utf-8"))
+        ck("capture_board E2E：_actions.capture_board（--out/--auto）→ 存图+边车",
+           rc == 0 and bool(cb_shots) and cb_side.is_file()
+           and int(cb_meta.get("count") or 0) == len(cb_shots),
+           f"rc={rc} shots={len(cb_shots)} meta={cb_meta} tail={out[-160:]}")
+
+        # ---------- 6) calibrate_axial 真实求解 ----------
+        axial_root = root / "axial_run"
+        board_i = _w8_board_image(cols, rows)
+        for dz in (0, 40, 80, 120):
+            ddir = axial_root / f"z{dz:03d}mm"
+            (ddir / "left").mkdir(parents=True)
+            (ddir / "right").mkdir(parents=True)
+            z = 600.0 + dz
+            rvec = np.zeros(3)
+            tvec = np.array([0.0, 0.0, z]) - center_b
+            cv2.imwrite(str(ddir / "left" / "a.png"),
+                        _w8_render_board(K, (W, H), rvec, tvec, cols, rows,
+                                         sq_mm, board_i))
+            cv2.imwrite(str(ddir / "right" / "a.png"),
+                        _w8_render_board(K, (W, H), rvec,
+                                         tvec + np.array([-60.0, 0.0, 0.0]),
+                                         cols, rows, sq_mm, board_i))
+        axial_out = root / "axial_calib"
+        cmd = _actions.calibrate_axial_args(
+            root=str(axial_root),
+            board={"cols": str(cols), "rows": str(rows), "square": str(sq_mm)},
+            out=str(axial_out), expected_baseline_mm="60",
+            baseline_tolerance=0.05, force_save=True)
+        rc, out = _call_main(ca_mod, cmd, takes_argv=True)
+        ameta = (json.loads(axial_out.with_suffix(".json").read_text(encoding="utf-8"))
+                 if axial_out.with_suffix(".json").is_file() else {})
+        ck("calibrate_axial E2E：4 个深度目录 → baseline≈60mm / method=axial",
+           rc == 0 and axial_out.with_suffix(".npz").is_file()
+           and ameta.get("method") == "axial"
+           and abs(float(ameta.get("baseline_mm") or 0) - 60.0) < 3.0,
+           f"rc={rc} base={ameta.get('baseline_mm')} tail={out[-160:]}")
+
+        # ---------- 7) calibrate_device90 schema2 + 显式矛盾参数拒绝 ----------
+        try:
+            from tests import selftest_device90_sequence as _d90s
+            d90_dir = root / "d90_sess"
+            _d90s._build_session(
+                d90_dir, step_mm=_d90s.STEP_MM, Z0=_d90s.FULL_DEPTH,
+                station_depths=_d90s._full_stations(
+                    3, _d90s.FULL_DEPTH, _d90s.STEP_MM / 1000.0))
+            d90_rig = _d90s._write_rig(d90_dir, "rig")
+            d90_out = root / "d90_calib"
+            cmd = _actions.calibrate_device90_args(
+                session_json=str(d90_dir / "session.json"),
+                intrinsics=str(d90_rig),
+                board={"cols": str(_d90s.SPEC.cols),
+                       "rows": str(_d90s.SPEC.rows),
+                       "square": str(_d90s.SPEC.square_mm)},
+                out=str(d90_out), rot_axis="y", rot_angle="90")
+            rc, out = _call_main(d90_mod, cmd, takes_argv=True)
+            dmeta = (json.loads(d90_out.with_suffix(".json").read_text(encoding="utf-8"))
+                     if d90_out.with_suffix(".json").is_file() else {})
+            ck("calibrate_device90 E2E：schema2 会话 → npz/json（method=device90_sequence）",
+               rc == 0 and d90_out.with_suffix(".npz").is_file()
+               and dmeta.get("capture_schema") == 2
+               and float(dmeta.get("baseline_mm") or 0) > 0,
+               f"rc={rc} method={dmeta.get('method')} tail={out[-160:]}")
+            # 显式给与会话矛盾的旋转轴 -> 必须拒绝（且裸 -x 不会被 argparse 当成选项）
+            rc_bad, out_bad = _call_main(
+                d90_mod,
+                _actions.calibrate_device90_args(
+                    session_json=str(d90_dir / "session.json"),
+                    intrinsics=str(d90_rig), rot_axis="-x")[:2] +
+                ["--session", str(d90_dir / "session.json"),
+                 "--intrinsics", str(d90_rig), "--rot-axis", "-x",
+                 "--out", str(root / "d90_bad")],
+                takes_argv=True)
+            ck("calibrate_device90：--rot-axis -x 被 parse 吸收且与会话 y 矛盾被拒（exit 2）",
+               rc_bad == 2 and "不一致" in out_bad,
+               f"rc={rc_bad} tail={out_bad[-160:]}")
+        except Exception as exc:                             # noqa: BLE001
+            ck("calibrate_device90 E2E：合成 schema2 会话构造/求解", False,
+               f"{type(exc).__name__}: {exc}")
+
+    for name, ok in checks:
+        pass
+    return all(ok for _n, ok in checks)
+
+
+def _actions_flag_val(argv: list, flag: str) -> str:
+    try:
+        return str(argv[argv.index(flag) + 1])
+    except (ValueError, IndexError, TypeError):
+        return ""
+
+
 def main() -> int:
     print("=" * 62)
     print("配置接线自测（防止「死配置」：定义了却没人读）")
@@ -1841,8 +3285,14 @@ def main() -> int:
     print()
     q = test_calibration_specs_display()
     print()
+    r = test_action_argv_contract_matrix()
+    print()
+    s = test_gui_parameter_forwarding_and_validation()
+    print()
+    t = test_real_end_to_end_chains()
+    print()
     ok = a and b and c and d and e and f and g and h and i and j and k and l \
-        and m and n and o and p and q
+        and m and n and o and p and q and r and s and t
     print("判定结果：" + ("全部通过" if ok else "有不达标项"))
     return 0 if ok else 1
 

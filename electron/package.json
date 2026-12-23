@@ -7,7 +7,7 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron . --no-sandbox",
-    "smoke": "electron . --smoke=../outputs/electron_smoke.png"
+    "smoke": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_smoke.ps1"
   },
   "devDependencies": {
     "electron": "37.10.3"
