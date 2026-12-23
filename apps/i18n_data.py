@@ -1072,7 +1072,7 @@ EN_US: dict[str, str] = {
     '自动绑定左右相机': 'Auto-bind left/right cameras',
     '自动绑定未完成：{err}': 'Auto-bind did not finish: {err}',
     '自动绑定正在运行，请稍候…': 'Auto-bind is running, please wait…',
-    '自包含安装包 SphereMotion-0.3.5-setup.exe': 'Self-Contained Installer SphereMotion-0.3.5-setup.exe',
+    '自包含安装包 SphereMotion-0.0.1-setup.exe': 'Self-Contained Installer SphereMotion-0.0.1-setup.exe',
     '自定义': 'Custom',
     '自定义：检测方法直接取注册表里的实现；换一种球就换一个方法。': 'Custom: use the detector implementation from the registry directly; change the method when you change the ball.',
     '自检错误': 'Check errors',

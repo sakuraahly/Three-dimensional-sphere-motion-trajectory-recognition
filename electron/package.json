@@ -1,7 +1,7 @@
 {
   "name": "sphere-motion-shell",
   "productName": "SphereMotion",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "private": true,
   "description": "Experimental Electron shell prototype for SphereMotion; not a replacement of the Python GUI.",
   "main": "src/main.js",

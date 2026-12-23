@@ -1875,7 +1875,7 @@ SEED: dict[str, str] = {
     "标定板参数口径：内角点不是方格数": "Board Parameters: Inner Corners vs Squares",
     "标定质量诊断卡：0.6 m 深度不确定度": "Calibration Diagnostics Card: 0.6 m Depth Uncertainty",
     "格式协商：设备支持优先、用户选择其次": "Format Negotiation: Device Support First",
-    "自包含安装包 SphereMotion-0.3.5-setup.exe": "Self-Contained Installer SphereMotion-0.3.5-setup.exe",
+    "自包含安装包 SphereMotion-0.0.1-setup.exe": "Self-Contained Installer SphereMotion-0.0.1-setup.exe",
     "质量未达标：旁路保存与正式采用": "Below Quality Threshold: Side-Save vs Formal Adoption",
     "跨界面共享偏好记忆": "Shared Preferences Across Interfaces",
     "采集门限：停稳上限 / 清晰度下限 / 放宽模式": "Capture Gates: Stability / Sharpness / Relaxed Mode",

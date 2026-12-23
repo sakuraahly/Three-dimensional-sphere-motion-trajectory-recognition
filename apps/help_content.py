@@ -887,8 +887,8 @@ SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
         "安装包与桌面端",
         [
             (
-                "自包含安装包 SphereMotion-0.3.5-setup.exe",
-                "产物在 `outputs/releases/SphereMotion-0.3.5-setup.exe`，由 "
+                "自包含安装包 SphereMotion-0.0.1-setup.exe",
+                "产物在 `outputs/releases/SphereMotion-0.0.1-setup.exe`，由 "
                 "`installer/build_installer.bat` 构建（Inno Setup）。\n"
                 "  **装到哪**：程序默认在 `%LOCALAPPDATA%\\Programs\\SphereMotion`"
                 "（C 盘用户级、免管理员）；内嵌 Python 固定在 "

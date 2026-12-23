@@ -20,7 +20,7 @@
 ; ===========================================================================
 
 #define AppName "球形物体三维运动轨迹识别"
-#define AppVer "0.3.5"
+#define AppVer "0.0.1"
 ; 与 installer/build_runtime.py 的 PY_VERSION 保持一致（两边对不上就是打包错了）。
 #define PyVersion "3.14.10"
 #define Publisher "SphereMotion"
